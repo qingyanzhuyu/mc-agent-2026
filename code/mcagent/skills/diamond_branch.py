@@ -11,6 +11,7 @@ from .world_memo import memo_for
 
 
 SHAFT_TREAD_JOIN_RADIUS = 7
+DIAMOND_RIB_SPACING = 2  # C-1259: diamond ribs only; shared/iron spacing remains three.
 
 
 def primary_diamond_spine(shaft):

@@ -602,6 +602,7 @@ class AquaticAndTameTests(unittest.TestCase):
                 items={"water_bucket": 1},
                 entities=[{"id": 11, "name": mob, "type": "animal", "pos": [2.5, 64.0, 0.5]}],
             )
+            world.st.update(is_day=True, time_of_day=6000)
             ex, state = world.session()
             skill = CatchAquaticMob(target=target)
             drive(skill, ex, state)
@@ -642,8 +643,10 @@ class AquaticAndTameTests(unittest.TestCase):
                     self.assertEqual(ex.acts, [])
                     continue
                 drive(skill, ex, state)
-                self.assertEqual(ex.acts, (["place"] if situation == "portable table" else []) +
-                                 ["craft", "interact", "interact"])
+                if situation == "portable table":
+                    self.assertEqual(ex.acts, ["place", "craft", "interact", "move_to", "interact"])
+                else:
+                    self.assertEqual(ex.acts, ["craft", "interact", "interact"])
                 self.assertEqual(state.count("iron_ingot"), 3)
                 self.assertEqual(state.count("cod_bucket"), 1)
                 self.assertEqual(skill.verify_done(state, {"cod_bucket": 0}), "")

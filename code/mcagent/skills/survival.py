@@ -20,7 +20,6 @@ _SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
 _PLANKS = tuple(item for item in RECIPES if item.endswith("_planks"))
 _SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _PLANT_PROGRESS = "husbandry/plant_seed"
-_BREED_PROGRESS = "husbandry/breed_an_animal"
 _SLEEP_PROGRESS = "adventure/sleep_in_bed"
 _FISH_PROGRESS = "husbandry/fishy_business"
 

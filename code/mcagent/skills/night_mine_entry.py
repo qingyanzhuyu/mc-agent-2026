@@ -305,6 +305,7 @@ class NightMineEntry(Skill):
     name = 'night_mine_entry'
     goal = 'survive:night_mine_entry'
     description = '黄昏沿自家干燥矿梯下井封口，无旧路则开挖短矿梯'
+    prepare_home = False
 
     @staticmethod
     def _block_reason(state, st):
@@ -334,6 +335,8 @@ class NightMineEntry(Skill):
         return ''
 
     def run(self, ex, state):
+        from .home_room_build import build_on_night_entry
+
         st = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
         if reason := self._block_reason(state, st):
@@ -353,6 +356,8 @@ class NightMineEntry(Skill):
                 trip.stance(entry)
                 yield from trip.follow(prefix)
                 remember_underground(state, refuge_entry_y=prefix[0][1])
+                if self.prepare_home and (yield from build_on_night_entry(ex, state, prefix, trip)):
+                    return
                 yield from seal_mine(ex, state, trip.stance(prefix[-1]))
                 card_hit('C-986', '黄昏走回自家矿井下井过夜')
                 return
@@ -380,6 +385,8 @@ class NightMineEntry(Skill):
             rear, root = route[-2:]
             memo.set_mine_shaft(entry, lowest_pos=root, heading=(root[0] - rear[0], root[2] - rear[2]), route=route)
         remember_underground(state, refuge_entry_y=entry[1])
+        if self.prepare_home and (yield from build_on_night_entry(ex, state, route, trip)):
+            return
         yield from seal_mine(ex, state, trip.stance(route[-1]))
         if short:
             card_hit('C-1229', '不足八格但已确认干燥可拆封口，留在浅矿继续作业')

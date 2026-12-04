@@ -17,15 +17,18 @@ from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_cou
 from .deep_dark import diamond_opportunity
 from .declutter import drop_junk_in_place, pickup_backoff_remaining, select_junk
 from .diamond_branch import (
-    SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin,
+    DIAMOND_RIB_SPACING, SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine,
+    spine_rejoin, walk_spine_rejoin,
 )
+from .diamond_radar import OreRadar
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
     _above, _approach,
     _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
     _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
-    _standing, _standing_with, ensure_stable_diamond_stance,
+    _standing, _standing_with, cave_tread, ensure_stable_diamond_stance,
 )
+from .diamond_wall import cave_face, mine_wall_ore, wall_plan
 from .field import (
     DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, scan_blocks,
 )
@@ -44,9 +47,10 @@ from .mine_return import (
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DESCENT_SIDE_ORES, DIAMOND_LAYER_Y, _same_descent_context,
-    HERRINGBONE_RIB_SPACING, BranchProgress,
+    BranchProgress,
     branch_mine_level, column_has_water, column_touches_natural_cave, cool_shaft_entry,
-    horizontal_step, navigate_to_shaft, plug_descent_fluids, plug_or_detour_water, remember_shaft_descent,
+    find_natural_cave_breach_cells, horizontal_step, navigate_to_shaft, plug_descent_fluids,
+    plug_or_detour_water, remember_shaft_descent,
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
     sweep_descent_side_ores,
 )
@@ -696,6 +700,7 @@ def collect_bonus_ores(
     redstone_limit: int = _REDSTONE_QUOTA_BLOCKS,
     keep_last_pick: bool = False,
     optional_space: bool = False,
+    dig_guard=None,
 ) -> Generator[dict, None, int]:
     """Spend bounded ore quotas separately; lapis needs a confirmed pickup within two breaks."""
     status = _safe_status(ex, state, "overworld")
@@ -802,6 +807,8 @@ def collect_bonus_ores(
                 and _safe_side_cut(ex, stand_cell, pos, protected, materials=BONUS_ORES)):
             status = stand
             origin = stand_cell
+            continue
+        if dig_guard is not None and not dig_guard(pos, bname):
             continue
         before = state.count(drop_item)
         if use_lapis_quota:
@@ -1241,6 +1248,7 @@ class MineDiamond(Skill):
     def _mine_sealed(self, ex, state, shelter):
         self._mine_scope = mine_work_scope(self.goal, shelter)
         if state.count("diamond") < self.args["count"]:
+            OreRadar().scan(ex, state, state.st)
             if state.count("bucket") or state.count("water_bucket"):
                 status = _safe_status(ex, state, "overworld")
                 if sources := mine_lava_sources(ex, state, status):
@@ -1274,6 +1282,10 @@ class MineDiamond(Skill):
         tried_spine_headings = set()
         gravel = GravelSweep()
         deep_hurt_at = state.last_hurt_at
+        radar = OreRadar()
+        wall_misses: set[tuple[Cell, Cell]] = set()
+        wall_deferred: set[Cell] = set()
+        surveyed_walls: set[Cell] = set()
 
         def note_deep_ore(ore, y):
             nonlocal deadline
@@ -1458,9 +1470,18 @@ class MineDiamond(Skill):
                         action = next(exit_flow)
                     except StopIteration as done:
                         status = done.value
+                        if pit.get("kind") == MINE_SHELTER:
+                            anchor = _cell(pit["pos"])
+                            verified_air.update((anchor, _above(anchor, 1)))
                         break
                     except Replan as exc:
                         raise DiamondStanceUnconfirmed(f"采钻前黎明出洞未完成：{exc}") from exc
+                    if pit.get("kind") == MINE_SHELTER and not action.get("error_code"):
+                        if action["op"] == "dig" and action.get("pos"):
+                            verified_air.add(_cell(action["pos"]))
+                        elif action["op"] == "move_to" and action.get("pos"):
+                            tread = _cell(action["pos"])
+                            verified_air.update((tread, _above(tread, 1)))
                     yield action
             card_hit("C-776", "白天封口坑内按普通矿井起步采钻")
 
@@ -1491,8 +1512,10 @@ class MineDiamond(Skill):
                 lowest_y = min(lowest_y, _cell(state.pos)[1])
                 stairs += 1
                 remember_covered_trail(checkpoint=True)
+                radar.scan(ex, state, state.st)
 
             try:
+                radar.scan(ex, state, status)
                 yield from within_budget(cover.prospect(
                     ores=DIAMOND_ORES, drop="diamond", target=goal_qty, allowed_picks=frozenset(_IRON_PICKS),
                     steps=140, min_y=_MIN_Y, on_landing=record_covered_landing,
@@ -1723,10 +1746,8 @@ class MineDiamond(Skill):
         shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
         path = [_cell(start["pos"])]
         night_shaft = night_work and shelter is None
-        verified_air = (
-            _connected_shaft_air(state, path[0], shaft_anchors.union(primary_route))
-            if night_shaft else set()
-        )
+        if night_shaft:
+            verified_air.update(_connected_shaft_air(state, path[0], shaft_anchors.union(primary_route)))
         mark_shaft_air = bool(verified_air)
         start_y = lowest_y = path[0][1]
         started_with_two_iron = start_y > DEEP_DESCENT_TARGET_Y and state.count("iron_pickaxe") >= 2
@@ -1975,10 +1996,12 @@ class MineDiamond(Skill):
 
         def ore_preserved(ore, origin):
             return ((ore[0], ore[2]) in shelter_columns
-                    or (night_work and column_touches_natural_cave(ex, (ore,), prev_cell=origin,
-                                                                  known_air=known_work_air())))
+                    or ore in wall_deferred
+                    or (night_work and column_touches_natural_cave(
+                        ex, (ore,), prev_cell=origin, known_air=known_work_air(),
+                    )))
 
-        def sweep_side(origin, protected=(), blocks=None, *, previous_tread=None):
+        def sweep_side(origin, protected=(), blocks=None, *, previous_tread=None, dig_guard=None):
             def side_budget(_):
                 check_budget()
                 check_worksite()
@@ -2002,11 +2025,12 @@ class MineDiamond(Skill):
                 blocks=blocks, min_high_uses=max(15, exit_reserve), before_dig=side_budget,
                 previous_tread=previous_tread,
                 skip_ore=lambda cell: ore_preserved(cell, origin),
+                dig_guard=dig_guard,
             )
             check_budget()
             # A side dig can end one tread back; let the caller rejoin the landing first.
             if _cell(state.pos) == origin:
-                mined += yield from sweep_redstone(origin, blocks=blocks, tried=excluded)
+                mined += yield from sweep_redstone(origin, blocks=blocks, tried=excluded, dig_guard=dig_guard)
             return mined
 
         def guard_ore_wear(ore, *, origin=None):
@@ -2113,20 +2137,21 @@ class MineDiamond(Skill):
             ))
             mined_lapis = bool(collected) and state.count("lapis_lazuli") > before
 
-        def sweep_redstone(cell, *, blocks=None, tried=None):
+        def sweep_redstone(cell, *, blocks=None, tried=None, dig_guard=None):
             nonlocal mined_redstone
-            if (night_work or cell[1] > _REDSTONE_MAX_Y or cell in redstone_scan_cells
+            if (night_work or cell[1] > _REDSTONE_MAX_Y or (dig_guard is None and cell in redstone_scan_cells)
                     or mined_redstone >= _REDSTONE_QUOTA_BLOCKS or state.count("redstone") >= _REDSTONE_TARGET
                     or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
                 return 0
-            redstone_scan_cells.add(cell)
+            if dig_guard is None:
+                redstone_scan_cells.add(cell)
             observed = None if blocks is None else {"blocks": [
                 block for block in blocks if bare(block.get("name")) in REDSTONE_ORES
             ]}
             mined = (yield from within_budget(collect_bonus_ores(
                 ex, state, protected=path, tried=tried, observed=observed, max_blocks=0,
                 lapis_quota=False, redstone_quota=True, redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
-                keep_last_pick=True,
+                keep_last_pick=True, dig_guard=dig_guard,
             ), optional=True, preserve_prospect=True)) or 0
             mined_redstone += mined
             return mined
@@ -2227,7 +2252,8 @@ class MineDiamond(Skill):
             miss = None
             try:
                 stand = yield from within_budget(
-                    _approach(ex, state, ore, status, dimension="overworld", protected=path),
+                    _approach(ex, state, ore, status, dimension="overworld", protected=path,
+                              known_air=known_work_air() if origin[1] <= _DIAMOND_MAX_GEN_Y else None),
                     preserve_prospect=True,
                 )
             except Replan as exc:
@@ -2297,6 +2323,9 @@ class MineDiamond(Skill):
                     edge = origin, target  # Same column at a different height is a different tread.
                     if revisit and revisits is not None and edge in revisits:
                         continue
+                    if origin[1] <= _DIAMOND_MAX_GEN_Y and cave_tread(ex, target, air):
+                        card_hit("C-1259", "露钻近接不踏入天然洞腔")
+                        continue
                     if dy:
                         # Extra headroom is needed to climb back from a one-block drop.
                         if (not safe_mine_column(ex, target, solid=_DETOUR_ROCK, force=True)
@@ -2342,12 +2371,10 @@ class MineDiamond(Skill):
                     if picks is None:
                         continue
                     try:
-                        cave_tread = not enclosed and column_touches_natural_cave(
-                            ex, cuts, known_air=air, player_cell=origin,
-                        )
+                        avoid_caves = enclosed or origin[1] <= _DIAMOND_MAX_GEN_Y
                         advanced = yield from horizontal_step(
                             ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
-                            avoid_caves=enclosed, plug_caves=False, known_air=air,
+                            avoid_caves=avoid_caves, plug_caves=False, known_air=air,
                             before_dig=guard_enclosed_cut if enclosed else None, before_action=check_action,
                         )
                     except MineStepUnsafe as exc:
@@ -2355,8 +2382,6 @@ class MineDiamond(Skill):
                             raise
                         continue
                     ore_steps[ore] = steps + 1
-                    if cave_tread:
-                        card_hit("C-808", "在干燥有承重的临洞格完成暴露钻矿水平近接")
                     return advanced
             return None
 
@@ -2420,7 +2445,9 @@ class MineDiamond(Skill):
                 collect_bonus=True,
                 allowed_picks=frozenset(_IRON_PICKS),
                 scan_stride=1,
-                scan_radius=6,
+                rib_spacing=DIAMOND_RIB_SPACING,
+                local_faces_only=True,
+                interior_air=known_work_air(),
                 rib_groups=1,
                 dimension="overworld",
                 excluded=tried_ores,
@@ -2449,21 +2476,21 @@ class MineDiamond(Skill):
                     reported_branch_hits.update((end, tuple(ore)) for ore in branch_hits)
                     return True  # Harvest, then replay only this unfinished group from its spine node.
                 segment = path[path.index(origin) + 1:]
-                if (advance == HERRINGBONE_RIB_SPACING and end[1] == origin[1]
-                        and len(segment) == HERRINGBONE_RIB_SPACING
+                if (advance == DIAMOND_RIB_SPACING and end[1] == origin[1]
+                        and len(segment) == DIAMOND_RIB_SPACING
                         and memo.remember_diamond_spine(_cell(existing_shaft["entry"]), [*deep_spine, *segment])):
                     deep_spine.extend(segment)
                     tried_spine_headings.clear()
                     branches_done += 1
-                    card_hit("C-968", "主井脊柱实走满 3 格，保存下一组鱼骨断点")
+                    card_hit("C-968", "主井脊柱实走满一个肋骨间距，保存下一组断点")
                     return True
                 tried_spine_headings.add(branch_heading)
                 turn = branch_progress.turn
-                if turn in tried_spine_headings and branch_progress.turn_cut_cells >= HERRINGBONE_RIB_SPACING:
+                if turn in tried_spine_headings and branch_progress.turn_cut_cells >= DIAMOND_RIB_SPACING:
                     tx, tz = turn
                     if (origin[0] + tx, origin[1], origin[2] + tz) not in deep_spine:
                         tried_spine_headings.remove(turn)
-                        card_hit("C-1005", "已在曾封锁方向实掘并踏入至少三格，将新支道接为脊柱")
+                        card_hit("C-1005", "已在曾封锁方向实掘并踏入一个肋骨间距，将新支道接为脊柱")
                 branch_heading = next(
                     (h for h in (turn, (-hz, hx), (hz, -hx), (-hx, -hz))
                      if h is not None and h not in tried_spine_headings
@@ -2481,7 +2508,7 @@ class MineDiamond(Skill):
             if advanced and branches_done < _MAX_BRANCH_GROUPS:
                 if branch_progress.turn is not None:
                     branch_heading = branch_progress.turn
-                elif advance % HERRINGBONE_RIB_SPACING:
+                elif advance % DIAMOND_RIB_SPACING:
                     # A short spine is not a full interval: turn instead of crowding parallel ribs.
                     branch_heading = (-hz, hx)
             return bool(branch_hits or advanced)
@@ -2692,6 +2719,73 @@ class MineDiamond(Skill):
                 frontier.update(cell for cell in faces if cell not in tried_ores)
             return True
 
+        def wall_prospect(status, origin):
+            if memo is None or origin[1] > _DIAMOND_MAX_GEN_Y:
+                return False
+            # Survey loaded walls from the mine, not from the cave side of the wall.
+            for anchor in radar.cave_anchors(state, status):
+                if len(surveyed_walls) >= 8:
+                    break
+                section = tuple(n // 16 for n in anchor)
+                if section not in surveyed_walls:
+                    surveyed_walls.add(section)
+                    radar.scan_wall(ex, state, status, anchor)
+            air = known_work_air()
+            air.update(mined_ores)
+            protected = {_above(cell, dy) for cell in chain(path, primary_route, saved_face)
+                         for dy in (-1, 0, 1, 2)}
+            for entry in memo.query("diamond_ore", dimension="overworld", origin=status["pos"]):
+                ore = entry.pos
+                if math.dist(origin, ore) > 128:
+                    break
+                if (ore in tried_ores or ore in wall_deferred or ore in protected
+                        or (origin, ore) in wall_misses or (ore[0], ore[2]) in shelter_columns
+                        or entry.ore_confirmed_at is None):
+                    continue
+                if ore[1] not in (origin[1], origin[1] + 1):
+                    continue
+                if not ((entry.cave_adjacent is True or find_natural_cave_breach_cells(
+                            ex, (ore,), known_air=air, check_enclosed_air=False,
+                        )) and cave_face(ex, ore, air) is True):
+                    wall_misses.add((origin, ore))
+                    continue
+                if local_only or shelter or night_work:
+                    wall_deferred.add(ore)
+                    continue
+                routes = wall_plan(status, ore)
+                if not routes:
+                    continue
+                pick = _pick(state.inventory, _IRON_PICKS, 1 + 2 * len(routes[0]) + exit_reserve)
+                if pick is None:
+                    wall_deferred.add(ore)
+                    continue
+                if not (yield from _ensure_ore_space(ex, state, "diamond", optional=True)):
+                    wall_deferred.add(ore)
+                    continue
+
+                def guard():
+                    if not check_budget(optional=True):
+                        return False
+                    check_worksite()
+                    if not same_prospect():
+                        raise Replan("洞壁作业期间角色状态变化或安全抢占")
+                    return not night_work
+
+                removed = yield from mine_wall_ore(
+                    ex, state, ore, routes, known_air=air, protected=protected, pick=pick, guard=guard,
+                )
+                verified_air.update(air)
+                if removed:
+                    mark_diamond_depleted(ore)
+                    tried_ores.add(ore)
+                    mined_ores.add(ore)
+                    _fresh_inventory(ex, state)
+                    return True
+                wall_deferred.add(ore)
+                memo.mark_unreachable(ore, dimension="overworld", category="diamond_ore",
+                                      error_code="diamond_wall_deferred")
+            return False
+
         try:
             while deep_spine or len(tried_ores) < _MAX_ORES:
                 check_budget()
@@ -2709,6 +2803,11 @@ class MineDiamond(Skill):
                 origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
+                radar.scan(ex, state, status)
+                if (yield from wall_prospect(status, origin)):
+                    if state.count("diamond") >= goal_qty:
+                        return
+                    continue
                 yield from try_deep_dark()
                 status = state.st
                 yield from fill_prospect_lava(status)
@@ -2791,7 +2890,8 @@ class MineDiamond(Skill):
                 memo_detour = None
                 approached = set()
                 for ore in ores:
-                    if memo_detour is not None or ore in tried_ores or (not deep_spine and len(tried_ores) >= _MAX_ORES):
+                    if (memo_detour is not None or ore in tried_ores or ore in wall_deferred
+                            or (not deep_spine and len(tried_ores) >= _MAX_ORES)):
                         continue
                     if vc is not None and vc.is_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin):
                         continue
@@ -2988,7 +3088,7 @@ class MineDiamond(Skill):
                             ) if len(spine) > 1 else heading)
                             deep_hurt_at = state.last_hurt_at
                             check_worksite(status)
-                            card_hit("C-968", "已确认主井井底，改用持续 3 格鱼骨补齐钻石配额")
+                            card_hit("C-968", "已确认主井井底，改用持续鱼骨补齐钻石配额")
                     if deep_spine:
                         route = spine_rejoin(state, origin, deep_spine, path, saved_face)
                         if not route:
@@ -3025,7 +3125,7 @@ class MineDiamond(Skill):
                             break  # Don't chase another ledger candidate from off the staircase.
                     distance, ore_hint = min(
                         ((eye_to_block_dist(status, ore), ore) for ore in ores
-                         if ore not in tried_ores and ore not in memo_ore_cells
+                         if ore not in tried_ores and ore not in memo_ore_cells and ore not in wall_deferred
                          and (vc is None or not vc.is_unreachable(
                              "mine_diamond", ore, dimension="overworld", stance_cell=origin,
                          ))),

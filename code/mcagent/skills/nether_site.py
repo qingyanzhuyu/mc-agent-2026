@@ -78,6 +78,13 @@ def _above(pos):
     return x, y + 1, z
 
 
+def _step_head(start, dest):
+    """Extra headroom over the lower tread, in either direction."""
+    if start[1] != dest[1]:
+        return _above(_above(start if start[1] < dest[1] else dest))
+    return None
+
+
 def _flag(block, key):
     return str((block.get("properties") or {}).get(key, "")).lower() == "true"
 
@@ -114,12 +121,12 @@ def _clearance_cells(positions):
         yield _above(pos)
 
 
-def _standable(ex, pos, *, through_portal=False, terrain=None):
+def _standable(ex, pos, *, through_portal=False, terrain=None, fresh=False):
     # The material whitelist and the waterlogged check require a real floor observation.
-    if not _stable_block(_block(ex, _ground(pos)), stance=True):
+    if not _stable_block(observe_block(ex, _ground(pos), force=fresh), stance=True):
         return False
     if terrain is None:
-        terrain = SkillTerrain(ex, _clearance_cells((pos,)))
+        terrain = SkillTerrain(ex, _clearance_cells((pos,)), fresh=fresh)
     for cell in _clearance_cells((pos,)):
         name = terrain.geometry_name(cell)
         if name in AIR or (through_portal and name == PORTAL):
@@ -170,21 +177,26 @@ def _approach(ex, start, dest):
     return None
 
 
-def _walk(ex, state, route, dimension, *, through_portal=False):
+def _walk(ex, state, route, dimension, *, through_portal=False, allow_steps=False):
     """Use exact-cell short steps; stop if the server lands anywhere else."""
     for dest in route:
         before = state.refresh_status(ex.client, max_age_s=0)
         x, y, z = previous = _cell(_pos(before))
-        terrain = SkillTerrain(ex, _clearance_cells((previous, dest)))
-        if (_dimension(before) != dimension or not _standing(ex, before, through_portal=through_portal, terrain=terrain)
-                or dest[1] != y or abs(dest[0] - x) + abs(dest[2] - z) != 1
-                or not _standable(ex, dest, terrain=terrain)):
+        head = _step_head(previous, dest) if allow_steps else None
+        cells = (*_clearance_cells((previous, dest)), head) if head else _clearance_cells((previous, dest))
+        terrain = SkillTerrain(ex, cells, fresh=allow_steps)
+        if (_dimension(before) != dimension or not _grounded_status(before)
+                or not _standable(ex, previous, through_portal=through_portal, terrain=terrain, fresh=allow_steps)
+                or abs(dest[1] - y) > int(allow_steps) or abs(dest[0] - x) + abs(dest[2] - z) != 1
+                or (head is not None and not terrain.is_air(head))
+                or not _standable(ex, dest, terrain=terrain, fresh=allow_steps)):
             raise Replan("下一格的承重、净空或同维度路线已经变化")
         if terrain.used_section:
             card_hit("C-489", "下界移动前逐步批查净空")
         yield rec("move_to", ex.move_to(pos=_center(dest), rng=0, stop_on=("hurt", "death")),
                   from_cell=list(previous), pos=list(dest))
         after = state.refresh_status(ex.client, max_age_s=0)
-        if (_dimension(after) != dimension or _cell(_pos(after)) != dest or not _standing(ex, after)
+        if (_dimension(after) != dimension or _cell(_pos(after)) != dest or not _grounded_status(after)
+                or not _standable(ex, dest, fresh=allow_steps)
                 or after.get("health", 20) < before.get("health", 20)):
             raise Replan("移动后未确认到达预定安全格，停止下一步")

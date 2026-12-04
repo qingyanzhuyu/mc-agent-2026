@@ -802,6 +802,9 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.state.set_status(self.status)  # No nearby threat, so sleeping is now allowed.
         self.assertIn("sleep_in_bed", {row.goal_id for row in planner.build_context(self.state).eligible_goals})
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        memo = memo_for(self.state)
+        self.assertTrue(memo.has_landmark("chicken_flock"))
+        memo.mark_unreachable((3, 64, 0), category="landmark", cooldown_s=600)
         self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals}, {"tactical_fishing"})
         self.assertEqual(world.calls, 2)
 
@@ -869,7 +872,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 menu, _ = collect_objective_candidates(self.state, ledger=ledger, registry=registry)
                 self.assertEqual([entry.goal_id for entry in menu], [core.id])
 
-    def test_immediate_breeding_requires_matching_inventory_feed_and_close_evidence(self):
+    def test_immediate_breeding_requires_feed_and_pairs_within_the_scan_radius(self):
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo = memo_for(self.state)
 
@@ -877,15 +880,16 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             return immediate_opportunity_ready("breed_an_animal", self.state, self.state.snapshot(), memo)
 
         cows = [dict(id=i, name="cow", type="animal", pos=[x, 64, 0.5], health=10)
-                for i, x in ((1, 22.5), (2, 24.5))]
+                for i, x in ((1, 7.5), (2, 22.5))]
         memo.record_objective_entities(self.state.world_scope(), cows)
         self.inventory(wheat_seeds=2)
         self.assertFalse(ready())
         self.inventory(hay_block=1)
+        memo.mark_unreachable((7, 64, 0), category="landmark", cooldown_s=600)
         self.assertTrue(ready())
         memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "baby": True}])
         self.assertFalse(ready())
-        memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "pos": (24.6, 64, 0.5)}])
+        memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "pos": (40.5, 64, 0.5)}])
         self.assertFalse(ready())
 
         memo.record_landmark("sheep_flock", (33, 64, 0))

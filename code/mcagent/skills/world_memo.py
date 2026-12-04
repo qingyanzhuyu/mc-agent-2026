@@ -10,12 +10,14 @@
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import cache
+from itertools import pairwise
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ import weakref
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, Replan
+from .animal_husbandry import ANIMAL_RADIUS, FLOCK_TAGS, baby, live_parent
 from .items import bare
 from .items import norm_dim as _norm_dim
 from .scout_breakout import ScoutBreakout
@@ -169,6 +172,7 @@ _PASSIVE_BLOCK_LANDMARKS = {
     **SCULK_LANDMARKS,
 }
 _PASSIVE_RESOURCE_CATEGORIES = {
+    "hay_block": "structure",
     **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
     "sugar_cane": "sugar_cane",
     "bookshelf": "bookshelf",
@@ -276,7 +280,13 @@ def ledger_dimension(state: Any, dimension: str | None) -> str:
 
 
 def _finite_float(value: Any) -> Optional[float]:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _parse_cell(value: Any) -> Optional[Cell]:
@@ -307,6 +317,29 @@ def _parse_pair2(value: Any) -> Optional[tuple[int, int]]:
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
         return None
     return (int(value[0]), int(value[1]))
+
+
+def _parse_home_room(entry: Any, door: Any, forward: Any, route: Any) -> dict[str, Any] | None:
+    top, threshold, facing = _parse_cell(entry), _parse_cell(door), _parse_pair2(forward)
+    if (top is None or threshold is None or facing is None or sum(map(abs, facing)) != 1
+            or not 1 <= top[1] - threshold[1] <= 12 or not isinstance(route, (list, tuple))):
+        return None
+    if route:
+        anchor = threshold[0] - facing[0], threshold[1], threshold[2] - facing[1]
+        cells = _parse_shaft_route(route, top)
+        if cells is None or cells[-1] != anchor or len(set(cells)) != len(cells) or any(
+            abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or a[1] - b[1] not in (0, 1) for a, b in pairwise(cells)
+        ):
+            return None
+    else:
+        cells = ()
+    return {"entry": list(top), "door": list(threshold), "forward": list(facing),
+            "route": [list(cell) for cell in cells]}
+
+
+def _copy_home_room(home: Mapping[str, Any]) -> dict[str, Any]:
+    return {"entry": list(home["entry"]), "door": list(home["door"]), "forward": list(home["forward"]),
+            "route": [list(cell) for cell in home["route"]]}
 
 
 def _extract_xz(pos: Any) -> tuple[float, float]:
@@ -504,6 +537,8 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
         "mine_entry": list(camp["mine_entry"]) if camp.get("mine_entry") is not None else None,
         "kit_depleted": bool(camp.get("kit_depleted", False)),
     }
+    if (home := camp.get("home_room")) is not None:
+        copied["home_room"] = _copy_home_room(home)
     if (kit := camp.get("restart_kit")) is not None:
         copied["restart_kit"] = {
             "cell": list(kit["cell"]),
@@ -761,6 +796,8 @@ class ResourceEntry:
     stall_cooldown_s: float = 0.0
     water_access: str | None = None
     water_confirmed_at: float | None = None  # Epoch time, independent of route cooldown.
+    ore_confirmed_at: float | None = None  # Epoch time, independent of reachability.
+    cave_adjacent: bool | None = None  # Most recent observed adjacency, if known.
 
 
 GoalEnvScope = tuple[str, str, str]  # server, username, dimension; checkpoint scopes the episode
@@ -812,6 +849,94 @@ def _goal_env_names(kinds: tuple[str, ...]) -> tuple[frozenset[str], frozenset[s
         tags.add("pale_garden")
         blocks.add("creaking_heart")
     return frozenset(tags), frozenset(blocks)
+
+
+def _parse_checkpoint_camp(raw: Any, dim: str) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or (pos := _parse_cell(raw.get("pos"))) is None:
+        return None
+    camp: dict[str, Any] = {"pos": list(pos)}
+    for field in (*_CAMP_STATIONS, "mine_entry"):
+        value = raw.get(field)
+        cell = _parse_cell(value)
+        if value is not None and cell is None:
+            return None
+        camp[field] = list(cell) if cell is not None else None
+    items = _validate_strict_items(raw.get("stored_items", {}))
+    tier, depleted = raw.get("shelter_tier", 0), raw.get("kit_depleted", False)
+    if items is None or type(tier) is not int or tier not in (0, 1, 2) or type(depleted) is not bool:
+        return None
+    camp.update(stored_items=items, shelter_tier=tier, kit_depleted=depleted)
+    chests, chest_items = raw.get("chests", {}), raw.get("chest_items", {})
+    if not isinstance(chests, Mapping) or not isinstance(chest_items, Mapping):
+        return None
+    camp["chests"] = {}
+    for role, raw_cell in chests.items():
+        cell = _parse_cell(raw_cell)
+        if not _is_camp_chest_role(role) or cell is None:
+            return None
+        camp["chests"][role] = list(cell)
+    if not camp["chests"] and camp["chest"] is not None:
+        camp["chests"]["kit"] = list(camp["chest"])
+    camp["chest_items"] = {}
+    for role, raw_items in chest_items.items():
+        items = _validate_strict_items(raw_items)
+        if not _is_camp_chest_role(role) or items is None:
+            return None
+        camp["chest_items"][role] = items
+    if "restart_kit" in raw:
+        kit = raw["restart_kit"]
+        if dim != "overworld" or not isinstance(kit, Mapping):
+            return None
+        cell = _parse_cell(kit.get("cell"))
+        kit_items = _validate_strict_items(kit.get("items"))
+        stocked_at = _finite_float(kit.get("stocked_at"))
+        if cell is None or list(cell) != _camp_primary_chest(camp) or not kit_items or stocked_at is None:
+            return None
+        camp["restart_kit"] = {"cell": list(cell), "items": kit_items, "stocked_at": stocked_at}
+    if "home_room" in raw:
+        raw_home = raw["home_room"]
+        if dim != "overworld" or not isinstance(raw_home, Mapping):
+            return None
+        home = _parse_home_room(
+            raw_home.get("entry"), raw_home.get("door"), raw_home.get("forward"), raw_home.get("route", ()),
+        )
+        if home is None or home["entry"] != camp["pos"]:
+            return None
+        camp["home_room"] = home
+    return camp
+
+
+def _parse_checkpoint_shaft(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    entry, lowest = _parse_cell(raw.get("entry")), _parse_cell(raw.get("lowest_pos"))
+    lowest_y, heading = raw.get("lowest_y"), _parse_heading(raw.get("heading"))
+    branches = raw.get("branch_index", {})
+    if entry is None or lowest is None or type(lowest_y) is not int or heading is None or not isinstance(branches, Mapping):
+        return None
+    for level, count in branches.items():
+        try:
+            if str(int(level)) != level or type(count) is not int or count < 0:
+                return None
+        except ValueError:
+            return None
+    shaft: dict[str, Any] = {"entry": list(entry), "lowest_y": lowest_y, "lowest_pos": list(lowest),
+                             "heading": heading, "branch_index": dict(branches)}
+    # Legacy lowest_pos may be deeper than the verified staircase.
+    for field, anchor, parse in (("route", entry, _parse_shaft_route), ("diamond_spine", lowest, _parse_diamond_spine)):
+        if field in raw:
+            trail = raw[field]
+            if not isinstance(trail, list) or (route := parse(trail, anchor)) is None:
+                return None
+            shaft[field] = route
+    if "diamond_face" in raw:
+        spine = shaft.get("diamond_spine", (lowest,))
+        face = raw["diamond_face"]
+        if (not isinstance(face, list) or (route := _parse_diamond_spine(face, spine[-1])) is None
+                or set(spine[:-1]).intersection(route)):
+            return None
+        shaft["diamond_face"] = route
+    return shaft
 
 
 class WorldResourceMemo:
@@ -1022,6 +1147,7 @@ class WorldResourceMemo:
             dist_val if dist_val is not None else prev.last_dist, prev.attempts, next_at, tag if tag is not None else prev.tag,
             stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
             water_access=prev.water_access, water_confirmed_at=prev.water_confirmed_at,
+            ore_confirmed_at=prev.ore_confirmed_at, cave_adjacent=prev.cave_adjacent,
         ))
         if used_fb and drop_fb:
             self._entries.pop((dim, _FALLBACK_CAT, cell), None)
@@ -1035,6 +1161,32 @@ class WorldResourceMemo:
             raise ValueError(f"非法状态 {status!r}，必须属于 {VALID_STATUSES}")
         with self._lock:
             return self._upsert_seen(category, bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist), tag, status, True)
+
+    def record_exposed_ore(
+        self, category: str, block: str, cell: Cell, *, dimension: str = "overworld",
+        cave_adjacent: bool | None = None, dist: float | None = None,
+    ) -> ResourceEntry:
+        """C-1259: confirm an exposed ore without changing its route state or cooldown."""
+        dim, pos, name = _norm_dim(dimension), block_cell(cell), bare(block).strip()
+        confirmed_at, distance = time.time(), _finite_float(dist)
+        with self._lock:
+            entry = self._entries.get((dim, category, pos))
+            if entry is None:
+                self.checkpoint_revision += 1
+                return self._put(ResourceEntry(
+                    category, name, pos, dim, last_dist=distance, updated_at=self._clock(),
+                    ore_confirmed_at=confirmed_at, cave_adjacent=cave_adjacent,
+                ))
+            if (entry.ore_confirmed_at is None or entry.ore_confirmed_at // 60 != confirmed_at // 60
+                    or entry.block != name or (cave_adjacent is not None and cave_adjacent != entry.cave_adjacent)):
+                self.checkpoint_revision += 1
+            entry.block = name
+            entry.ore_confirmed_at = confirmed_at
+            if cave_adjacent is not None:
+                entry.cave_adjacent = cave_adjacent
+            if distance is not None:
+                entry.last_dist = distance
+            return replace(entry)
 
     def _water_entries(self, dim: str):
         return (e for (d, cat, _), e in self._entries.items()
@@ -1138,7 +1290,7 @@ class WorldResourceMemo:
         """Remove an observation disproved by a fresh block read."""
         with self._lock:
             removed = self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
-            if removed is not None and removed.water_confirmed_at is not None:
+            if removed is not None and (removed.water_confirmed_at is not None or removed.ore_confirmed_at is not None):
                 self.checkpoint_revision += 1
 
     def _update_status(
@@ -1191,6 +1343,8 @@ class WorldResourceMemo:
                     stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
                     water_access=prev.water_access if prev else None,
                     water_confirmed_at=prev.water_confirmed_at if prev else None,
+                    ore_confirmed_at=prev.ore_confirmed_at if prev else None,
+                    cave_adjacent=prev.cave_adjacent if prev else None,
                 ))
             assert last_saved is not None
             return last_saved
@@ -1982,6 +2136,33 @@ class WorldResourceMemo:
                 frozenset((dim, biome) for dim, biomes in self._confirmed_biomes.items() for biome in biomes),
             )
 
+    def record_breeding_flocks(self, entities: Iterable[Mapping[str, Any]], *, dimension: str) -> set[str]:
+        """Persist co-observed livestock, not lone sightings from different scans."""
+        groups: dict[str, dict[int, Point3]] = {}
+        found = set()
+        if _norm_dim(dimension) != "overworld":
+            return found
+        for row in entities:
+            if not isinstance(row, Mapping) or type(row.get("id")) is not int or not live_parent(row, FLOCK_TAGS) or baby(row):
+                continue
+            try:
+                pos = point3(row.get("pos"))
+            except Replan:
+                continue
+            name, eid = bare(row.get("name")), row["id"]
+            group = groups.setdefault(name, {})
+            peer = next((other for other_id, other in group.items() if other_id != eid
+                         and math.dist(pos, other) <= ANIMAL_RADIUS), None)
+            if peer is not None:
+                tag = FLOCK_TAGS[name]
+                if self.record_landmark(tag, peer, dimension=dimension, meta={"entity": name}):
+                    found.add(tag)
+                    if name != "sheep":
+                        card_hit("C-1251", f"登记可供繁殖搜索的 {name} 群地标")
+            group[eid] = pos
+        return found
+
+
     def record_objective_entities(self, scope: tuple[str, int, int], entities: Iterable[Mapping[str, Any]]) -> None:
         """Keep one bounded §3.5 roadside observation, never persisted in a checkpoint."""
         observed_at = self._clock()
@@ -1996,6 +2177,7 @@ class WorldResourceMemo:
             rows.append({**entity, "pos": pos})
             if len(rows) == 40:  # §3.5 response cap
                 break
+        self.record_breeding_flocks(rows, dimension=scope[0])
         with self._lock:
             self._objective_entities = scope, observed_at, tuple(rows)
 
@@ -2500,6 +2682,32 @@ class WorldResourceMemo:
                 self._camps["overworld"] = _new_camp(block_cell(pos))
                 self.checkpoint_revision += 1
 
+    def set_home_room(self, entry: Cell, door: Cell, forward: tuple[int, int], *, route: Sequence[Cell] = ()) -> None:
+        """Publish a verified Overworld room; only the builder decides when to replace it."""
+        home = _parse_home_room(entry, door, forward, route)
+        if home is None:
+            raise ValueError(f"非法地下据点：{entry!r}, {door!r}, {forward!r}")
+        with self._lock:
+            existing = self._camps.get("overworld")
+            previous = existing.get("home_room") if existing is not None else None
+            if previous is not None and all(previous[key] == home[key] for key in ("entry", "door", "forward")):
+                if not previous["route"] and home["route"]:
+                    existing["home_room"] = home
+                    self.checkpoint_revision += 1
+                return
+            camp = _new_camp(tuple(home["entry"]))
+            camp["mine_entry"] = list(home["entry"])
+            camp["home_room"] = home
+            self._camps["overworld"] = camp
+            self.checkpoint_revision += 1
+        card_hit("C-1241", "固定地下据点及其地表井口已记入主营地")
+
+    def get_home_room(self) -> dict[str, Any] | None:
+        """Return a defensive copy of the active Overworld room geometry."""
+        with self._lock:
+            home = self._camps.get("overworld", {}).get("home_room")
+            return _copy_home_room(home) if home is not None else None
+
     def set_camp(
         self,
         pos: Any,
@@ -2542,6 +2750,11 @@ class WorldResourceMemo:
             raise ValueError(f"shelter_tier 必须为 0/1/2；收到 {shelter_tier!r}")
         with self._lock:
             existing = self._camps.get(dim)
+            home = existing.get("home_room") if existing is not None else None
+            if home is not None and list(pos_cell) != home["entry"]:
+                # Only set_home_room may move this anchor. Legacy remote camp writes
+                # must not attach their fixtures or aggregate stock to the active room.
+                return _copy_camp(existing)
             camp = _copy_camp(existing) if existing is not None else _new_camp(pos_cell)
             camp["pos"] = list(pos_cell)
             for kind, cell in station_updates.items():
@@ -2597,6 +2810,13 @@ class WorldResourceMemo:
                 else:
                     camp["stored_items"] = normalized
             self._camps[dim] = camp
+            if home is not None:
+                if "kit" in chest_updates and (old := self._chest_at_locked(dim, chest_updates["kit"])):
+                    if old.invalid_reason == "missing_block":
+                        # A newly confirmed chest at the fixed slot has no known stock.
+                        del self._chests[dim, old.cells[0]]
+                if camp != existing:
+                    self.checkpoint_revision += 1
             self._seed_camp_chests_locked(dim, camp)
             if stored_items is not None and _is_camp_chest_role(norm_role):
                 self.update_camp_stored(stored_items, dimension=dim, role=norm_role)
@@ -3215,6 +3435,8 @@ class WorldResourceMemo:
                     **({"stall_cooldown_s": e.stall_cooldown_s} if e.stall_cooldown_s else {}),
                     **({"water_confirmed_at": e.water_confirmed_at, "water_access": e.water_access}
                        if e.water_confirmed_at is not None else {}),
+                    **({"ore_confirmed_at": e.ore_confirmed_at, "cave_adjacent": e.cave_adjacent}
+                       if e.ore_confirmed_at is not None else {}),
                 }
                 for e in self._entries.values()
             ]
@@ -3302,637 +3524,482 @@ class WorldResourceMemo:
 
     def load_checkpoint(
         self, path: str | os.PathLike[str], *, furnace_leases_out: list[Any] | None = None,
+        log: Callable[[str], None] | None = None,
     ) -> bool:
-        """安全读取、原子替换 v1 台账；成功时传出可选租约，缺失或非列表视为空。"""
-        try:
-            target = Path(path)
-            raw = target.read_text(encoding="utf-8")
-            data = json.loads(raw)
-            if not isinstance(data, Mapping):
-                return False
-            schema_ver = data.get("schema_version")
-            if isinstance(schema_ver, bool) or schema_ver != 1:
-                return False
-            lv = data.get("landmark_version")
-            if not isinstance(lv, int) or isinstance(lv, bool) or lv < 0:
-                return False
-            diamond_pick_seen = data.get("diamond_pick_seen", False)
-            if type(diamond_pick_seen) is not bool:
-                return False
+        """原子替换 v1 台账；损坏的条目/分区跳过，文件或版本不可读时保留当前台账。"""
+        target = Path(path)
+        logger = logging.getLogger(__name__)
+        info, warn = (logger.info, logger.warning) if log is None else (log, log)
 
-            stations_raw = data.get("stations")
-            landmarks_raw = data.get("landmarks")
-            portals_raw = data.get("portals")
-            resources_raw = data.get("resources")
-            if not (
-                isinstance(stations_raw, Mapping)
-                and isinstance(landmarks_raw, Mapping)
-                and isinstance(portals_raw, Mapping)
-                and isinstance(resources_raw, list)
-            ):
-                return False
-
-            new_stations: dict[tuple[str, str], list[Cell]] = {}
-            for raw_dim, kind_map in stations_raw.items():
-                if not isinstance(raw_dim, str) or not isinstance(kind_map, Mapping):
-                    return False
-                dim = _norm_dim(raw_dim)
-                for raw_kind, cells_raw in kind_map.items():
-                    if not isinstance(raw_kind, str) or not isinstance(cells_raw, list):
-                        return False
-                    k = bare(raw_kind).strip().lower()
-                    if not k:
-                        return False
-                    parsed_cells: list[Cell] = []
-                    for c in cells_raw:
-                        cell = _parse_cell(c)
-                        if cell is None:
-                            return False
-                        parsed_cells.append(cell)
-                    if parsed_cells:
-                        new_stations[(dim, k)] = parsed_cells
-
-            new_landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
-            for raw_dim, kind_map in landmarks_raw.items():
-                if not isinstance(raw_dim, str) or not isinstance(kind_map, Mapping):
-                    return False
-                dim = _norm_dim(raw_dim)
-                for raw_kind, items_raw in kind_map.items():
-                    if not isinstance(raw_kind, str) or not isinstance(items_raw, list):
-                        return False
-                    k = bare(raw_kind).strip().lower()
-                    if not k:
-                        return False
-                    parsed_items: list[tuple[Cell, dict[str, Any]]] = []
-                    for item in items_raw:
-                        if not isinstance(item, Mapping):
-                            return False
-                        cell = _parse_cell(item.get("pos"))
-                        if cell is None:
-                            return False
-                        meta = item.get("meta", {})
-                        if not isinstance(meta, Mapping):
-                            return False
-                        if k == "meadow" and (meta.get("block") == "allium" or meta.get("entity") == "goat"):
-                            card_hit("C-337", "恢复台账时淘汰旧版误报的草甸锚点")
-                            continue
-                        parsed_items.append((cell, dict(meta)))
-                    if parsed_items:
-                        new_landmarks[(dim, k)] = parsed_items
-            lv += discard_legacy_surface_strongholds(new_landmarks)
-
-            new_portals: dict[str, list[Cell]] = {}
-            for raw_dim, cells_raw in portals_raw.items():
-                if not isinstance(raw_dim, str) or not isinstance(cells_raw, list):
-                    return False
-                dim = _norm_dim(raw_dim)
-                parsed_cells = []
-                for c in cells_raw:
-                    cell = _parse_cell(c)
-                    if cell is None:
-                        return False
-                    parsed_cells.append(cell)
-                if parsed_cells:
-                    new_portals[dim] = parsed_cells
-
-            new_entries: dict[tuple[str, str, Cell], ResourceEntry] = {}
-            for item in resources_raw:
-                if not isinstance(item, Mapping):
-                    return False
-                cat = item.get("category")
-                if not isinstance(cat, str) or not cat.strip():
-                    return False
-                block = item.get("block", "")
-                if not isinstance(block, str):
-                    return False
-                cell = _parse_cell(item.get("pos"))
-                if cell is None:
-                    return False
-                raw_dim = item.get("dimension", "overworld")
-                if not isinstance(raw_dim, str):
-                    return False
-                dim = _norm_dim(raw_dim)
-                status = item.get("status", "untested")
-                if status not in VALID_STATUSES:
-                    return False
-                error_code = item.get("error_code", "")
-                if not isinstance(error_code, str):
-                    return False
-                last_dist_raw = item.get("last_dist")
-                last_dist = None if last_dist_raw is None else _finite_float(last_dist_raw)
-                if last_dist_raw is not None and last_dist is None:
-                    return False
-                attempts = item.get("attempts", 0)
-                if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
-                    return False
-                updated_at = _finite_float(item.get("updated_at", 0.0))
-                if updated_at is None:
-                    return False
-                tag = item.get("tag")
-                if tag is not None and not isinstance(tag, str):
-                    return False
-                stall_cooldown_s = _finite_float(item.get("stall_cooldown_s", 0.0))
-                if stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
-                    return False
-                access = item.get("water_access")
-                confirmed_raw = item.get("water_confirmed_at")
-                confirmed_at = _finite_float(confirmed_raw)
-                if ((access is not None and access not in _WATER_ACCESS)
-                        or (confirmed_raw is not None and (confirmed_at is None or confirmed_at < 0))):
-                    return False
-                new_entries[(dim, cat, cell)] = ResourceEntry(
-                    cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,
-                    stall_cooldown_s=stall_cooldown_s,
-                    water_access=access, water_confirmed_at=confirmed_at,
-                )
-
-            biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
-            for field, biome_map in biome_sets.items():
-                biomes_raw = data.get(field, {})
-                if not isinstance(biomes_raw, Mapping):
-                    return False
-                for raw_dim, biome_list in biomes_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(biome_list, list):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    parsed_biomes: set[str] = set()
-                    for raw_b in biome_list:
-                        if not isinstance(raw_b, str):
-                            return False
-                        b = bare(raw_b).strip().lower()
-                        if not b:
-                            return False
-                        parsed_biomes.add(b)
-                    if parsed_biomes:
-                        biome_map.setdefault(dim, set()).update(parsed_biomes)
-
-            new_sectors: dict[str, set[int]] = {}
-            if "survey_sectors_done" in data:
-                sectors_raw = data["survey_sectors_done"]
-                if not isinstance(sectors_raw, Mapping):
-                    return False
-                for raw_dim, sector_list in sectors_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(sector_list, list):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    parsed_sectors: set[int] = set()
-                    for s in sector_list:
-                        if not isinstance(s, int) or isinstance(s, bool) or s < 0:
-                            return False
-                        parsed_sectors.add(int(s))
-                    if parsed_sectors:
-                        new_sectors.setdefault(dim, set()).update(parsed_sectors)
-
-            new_camps: dict[str, dict[str, Any]] = {}
-            if "camps" in data:
-                camps_raw = data["camps"]
-                if not isinstance(camps_raw, Mapping):
-                    return False
-                for raw_dim, camp_raw in camps_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(camp_raw, Mapping):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    pos_cell = _parse_cell(camp_raw.get("pos"))
-                    if pos_cell is None:
-                        return False
-                    parsed_camp: dict[str, Any] = {"pos": list(pos_cell)}
-                    for field in _CAMP_STATIONS:
-                        raw_station = camp_raw.get(field)
-                        if raw_station is None:
-                            parsed_camp[field] = None
-                        else:
-                            st_cell = _parse_cell(raw_station)
-                            if st_cell is None:
-                                return False
-                            parsed_camp[field] = list(st_cell)
-                    stored_items = _validate_strict_items(camp_raw.get("stored_items", {}))
-                    if stored_items is None:
-                        return False
-                    parsed_camp["stored_items"] = stored_items
-                    raw_tier = camp_raw.get("shelter_tier", 0)
-                    if isinstance(raw_tier, bool) or not isinstance(raw_tier, int) or raw_tier not in (0, 1, 2):
-                        return False
-                    parsed_camp["shelter_tier"] = int(raw_tier)
-                    chests_out: dict[str, list[int]] = {}
-                    raw_chests = camp_raw.get("chests", {})
-                    if not isinstance(raw_chests, Mapping):
-                        return False
-                    for rname, rpos in raw_chests.items():
-                        if not isinstance(rname, str) or not _is_camp_chest_role(rname):
-                            return False
-                        rcell = _parse_cell(rpos)
-                        if rcell is None:
-                            return False
-                        chests_out[rname] = list(rcell)
-                    if not chests_out and parsed_camp.get("chest") is not None:
-                        chests_out["kit"] = list(parsed_camp["chest"])
-                    parsed_camp["chests"] = chests_out
-                    chest_items_out: dict[str, dict[str, int]] = {}
-                    raw_ci = camp_raw.get("chest_items", {})
-                    if not isinstance(raw_ci, Mapping):
-                        return False
-                    for rname, ritems in raw_ci.items():
-                        if not isinstance(rname, str) or not _is_camp_chest_role(rname):
-                            return False
-                        validated = _validate_strict_items(ritems)
-                        if validated is None:
-                            return False
-                        chest_items_out[rname] = validated
-                    parsed_camp["chest_items"] = chest_items_out
-                    raw_mine = camp_raw.get("mine_entry")
-                    if raw_mine is None:
-                        parsed_camp["mine_entry"] = None
-                    else:
-                        mcell = _parse_cell(raw_mine)
-                        if mcell is None:
-                            return False
-                        parsed_camp["mine_entry"] = list(mcell)
-                    raw_dep = camp_raw.get("kit_depleted", False)
-                    if not isinstance(raw_dep, bool):
-                        return False
-                    parsed_camp["kit_depleted"] = raw_dep
-                    if "restart_kit" in camp_raw:
-                        kit = camp_raw["restart_kit"]
-                        if dim != "overworld" or not isinstance(kit, Mapping):
-                            return False
-                        kit_cell = _parse_cell(kit.get("cell"))
-                        kit_items = _validate_strict_items(kit.get("items"))
-                        stocked_at = _finite_float(kit.get("stocked_at"))
-                        if (kit_cell is None or list(kit_cell) != _camp_primary_chest(parsed_camp)
-                                or not kit_items or stocked_at is None):
-                            return False
-                        parsed_camp["restart_kit"] = {
-                            "cell": list(kit_cell), "items": kit_items, "stocked_at": stocked_at,
-                        }
-                    new_camps[dim] = parsed_camp
-
-            barren_rows = data.get("barren_areas", [])
-            if not isinstance(barren_rows, list) or len(barren_rows) > _BARREN_AREA_LIMIT:
-                return False
-            new_barren_areas: dict[Cell, _BarrenArea] = {}
-            for row in barren_rows:
-                if not isinstance(row, Mapping):
-                    return False
-                origin = _parse_cell(row.get("origin"))
-                evidence_raw = row.get("evidence")
-                arrival_raw = row.get("arrival")
-                arrival = _parse_cell(arrival_raw)
-                if (origin is None or origin in new_barren_areas or not isinstance(evidence_raw, Mapping)
-                        or not evidence_raw or (arrival_raw is not None and arrival is None)):
-                    return False
-                evidence: dict[str, Cell] = {}
-                for predicate, sample_raw in evidence_raw.items():
-                    sample = _parse_cell(sample_raw)
-                    if (predicate not in _BARREN_PREDICATES or sample is None
-                            or _horizontal_dist_sq(sample, origin) > _BARREN_AREA_RADIUS_SQ
-                            or any(_horizontal_dist_sq(sample, p) > _BARREN_AREA_RADIUS_SQ
-                                   for p in evidence.values())):
-                        return False
-                    evidence[predicate] = sample
-                if arrival is not None and len(evidence) != len(_BARREN_PREDICATES):
-                    return False
-                new_barren_areas[origin] = _BarrenArea(evidence, arrival)
-            active_barren_origin = None
-            if "barren_migration_origin" in data:
-                active_barren_origin = _parse_cell(data["barren_migration_origin"])
-                active = new_barren_areas.get(active_barren_origin)
-                if active is None or not active.confirmed:
-                    return False
-
-            new_spawn_pos: dict[str, Cell] = {}
-            if "spawn_positions" in data:
-                spawns_raw = data["spawn_positions"]
-                if not isinstance(spawns_raw, Mapping):
-                    return False
-                for raw_dim, raw_sp in spawns_raw.items():
-                    if not isinstance(raw_dim, str):
-                        return False
-                    scell = _parse_cell(raw_sp)
-                    if scell is None:
-                        return False
-                    new_spawn_pos[_norm_dim(raw_dim)] = scell
-
-            new_respawn_beds: dict[str, dict[str, Any]] = {}
-            beds_raw = data.get("respawn_beds", {})
-            if not isinstance(beds_raw, Mapping):
-                return False
-            for raw_dim, row in beds_raw.items():
-                if not isinstance(raw_dim, str) or not isinstance(row, Mapping):
-                    return False
-                dim = _norm_dim(raw_dim)
-                if dim in new_respawn_beds or bare(row.get("dimension")).strip() != dim:
-                    return False
-                record = _respawn_bed_record(row.get("pos"), row.get("foot"), row.get("bed"), dim, row.get("bound_at"))
-                if record is None:
-                    return False
-                new_respawn_beds[dim] = record
-
-            deaths_raw = data.get("death_ledger")
-            legacy = data.get("last_deaths", {})
-            if not isinstance(legacy, Mapping):
-                return False
-            if deaths_raw is None:
-                deaths_raw = {dim: [entry] for dim, entry in legacy.items()}
-            elif legacy:
-                return False  # A checkpoint has exactly one source of death history.
-            if not isinstance(deaths_raw, Mapping):
-                return False
-            new_death_ledger: dict[str, list[dict[str, Any]]] = {}
-            for raw_dim, rows in deaths_raw.items():
-                if not isinstance(raw_dim, str) or not isinstance(rows, list) or len(rows) > _DEATH_LEDGER_LIMIT:
-                    return False
-                dim = _norm_dim(raw_dim)
-                entries = []
-                for row in rows:
-                    entry = _parse_death_entry(row)
-                    if entry is None or (entries and entry["id"] >= entries[-1]["id"]):
-                        return False
-                    entries.append(entry)
-                if entries:
-                    new_death_ledger[dim] = entries
-
-            new_mine_shafts: dict[str, dict[str, Any]] = {}
-            if "primary_mine_shafts" in data:
-                shafts_raw = data["primary_mine_shafts"]
-                if not isinstance(shafts_raw, Mapping):
-                    return False
-                for raw_dim, shaft_raw in shafts_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(shaft_raw, Mapping):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    entry_cell = _parse_cell(shaft_raw.get("entry"))
-                    if entry_cell is None:
-                        return False
-                    lowest_y_raw = shaft_raw.get("lowest_y")
-                    if isinstance(lowest_y_raw, bool) or not isinstance(lowest_y_raw, int):
-                        return False
-                    lowest_pos_cell = _parse_cell(shaft_raw.get("lowest_pos"))
-                    if lowest_pos_cell is None:
-                        return False
-                    head = _parse_heading(shaft_raw.get("heading"))
-                    if head is None:
-                        return False
-                    bi_raw = shaft_raw.get("branch_index", {})
-                    if not isinstance(bi_raw, Mapping):
-                        return False
-                    branch_index_out: dict[str, int] = {}
-                    for raw_k, raw_v in bi_raw.items():
-                        if not isinstance(raw_k, str):
-                            return False
-                        try:
-                            lvl = int(raw_k)
-                        except ValueError:
-                            return False
-                        if str(lvl) != raw_k:
-                            return False
-                        if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < 0:
-                            return False
-                        branch_index_out[str(lvl)] = int(raw_v)
-                    new_mine_shafts[dim] = {
-                        "entry": list(entry_cell),
-                        "lowest_y": int(lowest_y_raw),
-                        "lowest_pos": list(lowest_pos_cell),
-                        "heading": head,
-                        "branch_index": branch_index_out,
-                    }
-                    if "route" in shaft_raw:
-                        raw_route = shaft_raw["route"]
-                        if not isinstance(raw_route, list) or (route := _parse_shaft_route(raw_route, entry_cell)) is None:
-                            return False
-                        # Legacy lowest_pos may be deeper than the verified staircase.
-                        new_mine_shafts[dim]["route"] = route
-                    if "diamond_spine" in shaft_raw:
-                        raw_spine = shaft_raw["diamond_spine"]
-                        if (not isinstance(raw_spine, list)
-                                or (spine := _parse_diamond_spine(raw_spine, lowest_pos_cell)) is None):
-                            return False
-                        new_mine_shafts[dim]["diamond_spine"] = spine
-                    if "diamond_face" in shaft_raw:
-                        stored_spine = new_mine_shafts[dim].get("diamond_spine", (lowest_pos_cell,))
-                        raw_face = shaft_raw["diamond_face"]
-                        if (not isinstance(raw_face, list)
-                                or (face := _parse_diamond_spine(raw_face, stored_spine[-1])) is None
-                                or set(stored_spine[:-1]).intersection(face)):
-                            return False
-                        new_mine_shafts[dim]["diamond_face"] = face
-
-            new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
-            if "station_meta" in data:
-                sm_raw = data["station_meta"]
-                if not isinstance(sm_raw, list):
-                    return False
-                for row in sm_raw:
-                    if not isinstance(row, Mapping):
-                        return False
-                    r_dim = row.get("dimension")
-                    r_kind = row.get("kind")
-                    r_cell = _parse_cell(row.get("pos"))
-                    r_scope = row.get("scope", "field")
-                    if (
-                        not isinstance(r_dim, str)
-                        or not isinstance(r_kind, str)
-                        or r_cell is None
-                        or r_scope not in ("camp", "field")
-                    ):
-                        return False
-                    nk = bare(r_kind).strip().lower()
-                    if not nk:
-                        return False
-                    nd = _norm_dim(r_dim)
-                    placed_at = row.get("placed_at", 0.0)
-                    verified_at = row.get("verified_at", 0.0)
-                    new_station_meta[(nd, nk, r_cell)] = {
-                        "scope": r_scope,
-                        "placed_at": float(placed_at) if isinstance(placed_at, (int, float)) and not isinstance(placed_at, bool) and math.isfinite(float(placed_at)) else 0.0,
-                        "verified_at": float(verified_at) if isinstance(verified_at, (int, float)) and not isinstance(verified_at, bool) and math.isfinite(float(verified_at)) else 0.0,
-                        "status": str(row.get("status") or "active"),
-                    }
-
-            new_chests: dict[tuple[str, Cell], _ChestStock] = {}
-            wall, now = time.time(), self._clock()
-            if "chests" in data:
-                if not isinstance(data["chests"], list):
-                    return False
-                seen: set[tuple[str, Cell]] = set()
-                for raw in data["chests"]:
-                    if not isinstance(raw, Mapping) or not isinstance(raw.get("dimension"), str):
-                        return False
-                    dim, row = _norm_dim(raw["dimension"]), _ChestStock.from_checkpoint(raw, wall, now)
-                    keys = {(dim, cell) for cell in row.cells}
-                    if keys & seen:
-                        return False
-                    seen.update(keys)
-                    new_chests[dim, row.cells[0]] = row
-                    if row.role == "field":
-                        for cell in row.cells:
-                            if meta := new_station_meta.get((dim, "chest", cell)):
-                                meta["role"] = "field"
-            if "field_chests" in data:
-                field_raw = data["field_chests"]
-                if not isinstance(field_raw, list):
-                    return False
-                # Older variants stored the cooldown and field inventory in a separate section.
-                for row in field_raw:
-                    if not isinstance(row, Mapping):
-                        return False
-                    dim_raw = row.get("dimension")
-                    cell = _parse_cell(row.get("pos"))
-                    placed_at_wall = _finite_float(row.get("placed_at_wall"))
-                    if not isinstance(dim_raw, str) or cell is None or placed_at_wall is None:
-                        return False
-                    dim = _norm_dim(dim_raw)
-                    placed_at = now - max(0.0, wall - placed_at_wall)
-                    stock = None
-                    if row["stock"] is not None:
-                        stock = _validate_strict_items(row["stock"])
-                        meta = new_station_meta.get((dim, "chest", cell))
-                        if stock is None or meta is None or cell not in new_stations.get((dim, "chest"), ()):
-                            return False
-                        verified_delay = meta["verified_at"] - meta["placed_at"]
-                        meta.update(scope="field", role="field", placed_at=placed_at,
-                                    verified_at=min(now, placed_at + verified_delay))
-                    new_chests.setdefault((dim, cell), _ChestStock(
-                        (cell,), "field", stock or {}, stock is not None, placed_at_wall,
-                        invalid_reason="missing_block" if stock is None else "", placed_at=placed_at,
-                    ))
-
-            new_visited_grid: dict[str, set[tuple[int, int]]] = {}
-            if "visited_grid" in data:
-                grid_raw = data["visited_grid"]
-                if not isinstance(grid_raw, Mapping):
-                    return False
-                for raw_dim, cells_raw in grid_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(cells_raw, list):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    parsed_grid: set[tuple[int, int]] = set()
-                    for item in cells_raw:
-                        pair = _parse_pair2(item)
-                        if pair is None:
-                            return False
-                        parsed_grid.add(pair)
-                    if parsed_grid:
-                        new_visited_grid.setdefault(dim, set()).update(parsed_grid)
-
-            new_scout_breakout: dict[str, ScoutBreakout] = {}
-            breakout_raw = data.get("scout_breakout", {})
-            if not isinstance(breakout_raw, Mapping):
-                return False
-            for raw_dim, route in breakout_raw.items():
-                if not isinstance(route, Mapping):
-                    return False
-                heading, blocked = route["heading"], route["blocked_hops"]
-                if ((heading is not None and (type(heading) is not int or not 0 <= heading < 360))
-                        or type(blocked) is not int or not 0 <= blocked < 3
-                        or (heading is None and blocked)):
-                    return False
-                new_scout_breakout[_norm_dim(raw_dim)] = ScoutBreakout(heading, blocked)
-
-            new_spiral_cursor: dict[str, dict[str, int]] = {}
-            new_rings_completed: dict[str, int] = {}
-            if "spiral_cursor" in data:
-                cursor_raw = data["spiral_cursor"]
-                if not isinstance(cursor_raw, Mapping):
-                    return False
-                for raw_dim, cur_raw in cursor_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(cur_raw, Mapping):
-                        return False
-                    ring = cur_raw.get("ring")
-                    sector = cur_raw.get("sector")
-                    if isinstance(ring, bool) or not isinstance(ring, int) or not (0 <= ring < len(SPIRAL_RING_RADII)):
-                        return False
-                    if isinstance(sector, bool) or not isinstance(sector, int) or sector < 0:
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    new_spiral_cursor[dim] = {"ring": int(ring), "sector": int(sector)}
-                    new_rings_completed[dim] = int(ring)
-
-            # Older checkpoints have only shallow overworld evidence.
-            verified_raw = data.get("verified_overworld_void_edges", [])
-            if not isinstance(verified_raw, list):
-                return False
-            verified_overworld = {_parse_pair2(item) for item in verified_raw}
-            if None in verified_overworld:
-                return False
-            new_void_edges: dict[str, dict[tuple[int, int], bool]] = {}
-            if "void_edges" in data:
-                edges_raw = data["void_edges"]
-                if not isinstance(edges_raw, Mapping):
-                    return False
-                for raw_dim, pts_raw in edges_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(pts_raw, list):
-                        return False
-                    dim = _norm_dim(raw_dim)
-                    parsed_pts: list[tuple[int, int]] = []
-                    for item in pts_raw:
-                        pair = _parse_pair2(item)
-                        if pair is None:
-                            return False
-                        parsed_pts.append(pair)
-                    if parsed_pts:
-                        new_void_edges[dim] = {
-                            pt: dim != "overworld" or pt in verified_overworld for pt in parsed_pts[:64]
-                        }
-
-            new_goal_env_misses = {}
-            goal_env_rows = data.get("goal_env_misses", [])
-            if not isinstance(goal_env_rows, list):
-                return False
-            for row in goal_env_rows:
-                scope, goal = row["scope"], row["goal"]
-                if (not isinstance(scope, list) or len(scope) != 3 or not all(isinstance(p, str) for p in scope)
-                        or not isinstance(goal, str) or not goal):
-                    return False
-                new_goal_env_misses[(tuple(scope), goal)] = _GoalEnvMiss.from_checkpoint(row)
-
-            with self._lock:
-                self._entries = new_entries
-                self._stall_blacklist.clear()
-                self._stations = new_stations
-                self._station_meta = new_station_meta
-                self._chests = new_chests
-                self._landmarks = new_landmarks
-                self._portals = new_portals
-                self.visited_biomes = biome_sets["visited_biomes"]
-                self._confirmed_biomes = biome_sets["confirmed_biomes"]
-                self._biome_progress.clear()
-                self._last_biome_sample = None
-                self.survey_sectors_done = new_sectors
-                self._camps = new_camps
-                self._barren_areas = new_barren_areas
-                self._active_barren_origin = active_barren_origin
-                # A resumed account must not repeat the first-segment site survey.
-                self.startup_wood_checked = True
-                self.startup_wood_plan = None
-                for dim, camp in new_camps.items():
-                    self._seed_camp_chests_locked(dim, camp)
-                self._shelter_work.clear()
-                self._mine_shafts = new_mine_shafts
-                self._mine_shelter_exit = None
-                self._death_ledger = new_death_ledger
-                self._diamond_pick_seen = diamond_pick_seen
-                self._death_position = None
-                self._spawn_pos = new_spawn_pos
-                self._respawn_beds = new_respawn_beds
-                self._visited_grid = new_visited_grid
-                self._scout_breakout = new_scout_breakout
-                self._spiral_cursor = new_spiral_cursor
-                self._spiral_rings_completed = new_rings_completed
-                self._void_edges = new_void_edges
-                self._goal_env_misses = new_goal_env_misses
-                self.checkpoint_revision += 1
-                self.landmark_version = lv
-                if ("overworld", "trial_chambers") not in new_landmarks:
-                    # Earlier radars classified this exposed facade only as an ominous-vault clue.
-                    for cell, meta in new_landmarks.get(("overworld", "trial_vault_ominous"), ()):
-                        if meta.get("block") == _TRIAL_CHAMBER_TUFF:
-                            self._record_landmark_locked("trial_chambers", cell, "overworld", {"block": _TRIAL_CHAMBER_TUFF})
-            if furnace_leases_out is not None:
-                leases = data.get("furnace_leases")
-                furnace_leases_out[:] = leases if isinstance(leases, list) else []
-            return True
-        except Exception:
+        def failed(reason: str) -> bool:
+            warn(f"[memo] 检查点载入失败 ({target}): {reason}")
+            card_hit("C-1253", "检查点整体不可读，保留当前台账")
             return False
+
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            info(f"[memo] 检查点不存在 ({target})，从新台账开始")
+            return False
+        except (OSError, ValueError, RecursionError) as exc:
+            return failed(f"无法读取 UTF-8 JSON: {exc}")
+        if not isinstance(data, dict):
+            return failed("JSON 根节点不是对象")
+        schema_ver = data.get("schema_version")
+        if type(schema_ver) is not int or schema_ver != 1:
+            return failed("不支持的 schema_version（需要整数 1）")
+
+        skipped: Counter[str] = Counter()
+
+        def mapping(field: str) -> dict:
+            value = data.get(field, {})
+            if isinstance(value, dict):
+                return value
+            skipped[f"{field} 不是对象"] += 1
+            return {}
+
+        def rows(field: str) -> list:
+            value = data.get(field, [])
+            if isinstance(value, list):
+                return value
+            skipped[f"{field} 不是列表"] += 1
+            return []
+
+        lv = data.get("landmark_version", 0)
+        if type(lv) is not int or lv < 0:
+            skipped["landmark_version 非法"] += 1
+            lv = 0
+        diamond_pick_seen = data.get("diamond_pick_seen", False)
+        if type(diamond_pick_seen) is not bool:
+            skipped["diamond_pick_seen 非法"] += 1
+            diamond_pick_seen = False
+
+        new_stations: dict[tuple[str, str], list[Cell]] = {}
+        for raw_dim, kind_map in mapping("stations").items():
+            if not isinstance(kind_map, dict):
+                skipped["stations 维度不是对象"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            for raw_kind, cells in kind_map.items():
+                kind = bare(raw_kind).strip().lower()
+                if not kind or not isinstance(cells, list):
+                    skipped["stations 工作站类型或列表非法"] += 1
+                    continue
+                for raw_cell in cells:
+                    if (cell := _parse_cell(raw_cell)) is None:
+                        skipped["stations 坐标非法"] += 1
+                        continue
+                    new_stations.setdefault((dim, kind), []).append(cell)
+
+        new_landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
+        for raw_dim, kind_map in mapping("landmarks").items():
+            if not isinstance(kind_map, dict):
+                skipped["landmarks 维度不是对象"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            for raw_kind, items in kind_map.items():
+                kind = bare(raw_kind).strip().lower()
+                if not kind or not isinstance(items, list):
+                    skipped["landmarks 地标类型或列表非法"] += 1
+                    continue
+                for item in items:
+                    if (not isinstance(item, dict) or (cell := _parse_cell(item.get("pos"))) is None
+                            or not isinstance(meta := item.get("meta", {}), dict)):
+                        skipped["landmarks 坐标或元数据非法"] += 1
+                        continue
+                    if kind == "meadow" and (meta.get("block") == "allium" or meta.get("entity") == "goat"):
+                        card_hit("C-337", "恢复台账时淘汰旧版误报的草甸锚点")
+                        continue
+                    new_landmarks.setdefault((dim, kind), []).append((cell, meta))
+        lv += discard_legacy_surface_strongholds(new_landmarks)
+
+        new_portals: dict[str, list[Cell]] = {}
+        for raw_dim, cells in mapping("portals").items():
+            if not isinstance(cells, list):
+                skipped["portals 维度不是列表"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            for raw_cell in cells:
+                if (cell := _parse_cell(raw_cell)) is None:
+                    skipped["portals 坐标非法"] += 1
+                    continue
+                new_portals.setdefault(dim, []).append(cell)
+
+        new_entries: dict[tuple[str, str, Cell], ResourceEntry] = {}
+        custom_cooldown_seen = False
+        for item in rows("resources"):
+            if not isinstance(item, dict):
+                skipped["resources 条目不是对象"] += 1
+                continue
+            cat, block = item.get("category"), item.get("block", "")
+            cell, raw_dim = _parse_cell(item.get("pos")), item.get("dimension", "overworld")
+            if (not isinstance(cat, str) or not cat.strip() or not isinstance(block, str)
+                    or cell is None or not isinstance(raw_dim, str)):
+                skipped["resources 类别、方块、坐标或维度非法"] += 1
+                continue
+            status, error_code, tag = item.get("status", "untested"), item.get("error_code", ""), item.get("tag")
+            attempts = item.get("attempts", 0)
+            last_dist_raw = item.get("last_dist")
+            last_dist = _finite_float(last_dist_raw)
+            updated_at = _finite_float(item.get("updated_at", 0.0))
+            if (status not in VALID_STATUSES or not isinstance(error_code, str)
+                    or (tag is not None and not isinstance(tag, str))
+                    or type(attempts) is not int or attempts < 0
+                    or (last_dist_raw is not None and last_dist is None) or updated_at is None):
+                skipped["resources 状态、距离、时间或尝试次数非法"] += 1
+                continue
+            stall_cooldown_s = _finite_float(item.get("stall_cooldown_s", 0.0))
+            if stall_cooldown_s is None or stall_cooldown_s < 0:
+                skipped["resources.stall_cooldown_s 不是有限非负数"] += 1
+                continue
+            access = item.get("water_access")
+            confirmed_raw = item.get("water_confirmed_at")
+            confirmed_at = _finite_float(confirmed_raw)
+            if ((access is not None and access not in _WATER_ACCESS)
+                    or (confirmed_raw is not None and (confirmed_at is None or confirmed_at < 0))):
+                skipped["resources 水源访问或确认时间非法"] += 1
+                continue
+            ore_confirmed_raw = item.get("ore_confirmed_at")
+            ore_confirmed_at = _finite_float(ore_confirmed_raw)
+            cave_adjacent = item.get("cave_adjacent")
+            if ((ore_confirmed_raw is not None and (ore_confirmed_at is None or ore_confirmed_at < 0))
+                    or (cave_adjacent is not None and (type(cave_adjacent) is not bool or ore_confirmed_at is None))):
+                skipped["resources 矿石确认时间或临洞标记非法"] += 1
+                continue
+            if not custom_cooldown_seen and stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
+                card_hit("C-1253", f"接受旧白名单外的检查点冷却 {stall_cooldown_s:g}s")
+                custom_cooldown_seen = True
+            dim = _norm_dim(raw_dim)
+            new_entries[(dim, cat, cell)] = ResourceEntry(
+                cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,
+                stall_cooldown_s=stall_cooldown_s,
+                water_access=access, water_confirmed_at=confirmed_at,
+                ore_confirmed_at=ore_confirmed_at, cave_adjacent=cave_adjacent,
+            )
+
+        biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
+        for field, biome_map in biome_sets.items():
+            for raw_dim, biomes in mapping(field).items():
+                if not isinstance(biomes, list):
+                    skipped[f"{field} 维度不是列表"] += 1
+                    continue
+                dim = _norm_dim(raw_dim)
+                for raw_b in biomes:
+                    if not isinstance(raw_b, str) or not (name := bare(raw_b).strip().lower()):
+                        skipped[f"{field} 群系名非法"] += 1
+                        continue
+                    biome_map.setdefault(dim, set()).add(name)
+
+        new_sectors: dict[str, set[int]] = {}
+        for raw_dim, sectors in mapping("survey_sectors_done").items():
+            if not isinstance(sectors, list):
+                skipped["survey_sectors_done 维度不是列表"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            for sector in sectors:
+                if type(sector) is not int or sector < 0:
+                    skipped["survey_sectors_done 扇区编号非法"] += 1
+                    continue
+                new_sectors.setdefault(dim, set()).add(sector)
+
+        new_camps = {}
+        for raw_dim, raw_camp in mapping("camps").items():
+            dim = _norm_dim(raw_dim)
+            if (camp := _parse_checkpoint_camp(raw_camp, dim)) is None:
+                skipped["camps 营地记录非法"] += 1
+                continue
+            new_camps[dim] = camp
+
+        new_barren_areas: dict[Cell, _BarrenArea] = {}
+        for row in rows("barren_areas"):
+            if not isinstance(row, dict):
+                skipped["barren_areas 条目不是对象"] += 1
+                continue
+            if len(new_barren_areas) >= _BARREN_AREA_LIMIT:
+                skipped["barren_areas 超过容量"] += 1
+                continue
+            origin = _parse_cell(row.get("origin"))
+            evidence_raw = row.get("evidence")
+            arrival_raw = row.get("arrival")
+            arrival = _parse_cell(arrival_raw)
+            if (origin is None or origin in new_barren_areas or not isinstance(evidence_raw, dict)
+                    or not evidence_raw or (arrival_raw is not None and arrival is None)):
+                skipped["barren_areas 原点、抵达格或证据非法"] += 1
+                continue
+            evidence: dict[str, Cell] = {}
+            for predicate, sample_raw in evidence_raw.items():
+                sample = _parse_cell(sample_raw)
+                if (predicate not in _BARREN_PREDICATES or sample is None
+                        or _horizontal_dist_sq(sample, origin) > _BARREN_AREA_RADIUS_SQ
+                        or any(_horizontal_dist_sq(sample, p) > _BARREN_AREA_RADIUS_SQ for p in evidence.values())):
+                    break
+                evidence[predicate] = sample
+            if len(evidence) != len(evidence_raw) or (arrival is not None and len(evidence) != len(_BARREN_PREDICATES)):
+                skipped["barren_areas 证据非法"] += 1
+                continue
+            new_barren_areas[origin] = _BarrenArea(evidence, arrival)
+        active_barren_origin = None
+        if "barren_migration_origin" in data:
+            origin = _parse_cell(data["barren_migration_origin"])
+            active = new_barren_areas.get(origin)
+            if active is not None and active.confirmed:
+                active_barren_origin = origin
+            else:
+                skipped["barren_migration_origin 缺少有效证据"] += 1
+
+        new_spawn_pos: dict[str, Cell] = {}
+        for raw_dim, raw_sp in mapping("spawn_positions").items():
+            if (cell := _parse_cell(raw_sp)) is None:
+                skipped["spawn_positions 坐标非法"] += 1
+                continue
+            new_spawn_pos[_norm_dim(raw_dim)] = cell
+
+        new_respawn_beds: dict[str, dict[str, Any]] = {}
+        for raw_dim, row in mapping("respawn_beds").items():
+            dim = _norm_dim(raw_dim)
+            if not isinstance(row, dict) or dim in new_respawn_beds or bare(row.get("dimension")).strip() != dim:
+                skipped["respawn_beds 条目或维度非法"] += 1
+                continue
+            record = _respawn_bed_record(row.get("pos"), row.get("foot"), row.get("bed"), dim, row.get("bound_at"))
+            if record is None:
+                skipped["respawn_beds 床记录非法"] += 1
+                continue
+            new_respawn_beds[dim] = record
+
+        legacy = mapping("last_deaths")
+        if data.get("death_ledger") is None:
+            deaths_raw = {dim: [entry] for dim, entry in legacy.items()}
+        else:
+            deaths_raw = mapping("death_ledger")
+            if legacy:
+                skipped["last_deaths 与新版 death_ledger 重复"] += len(legacy)
+        new_death_ledger: dict[str, list[dict[str, Any]]] = {}
+        for raw_dim, deaths in deaths_raw.items():
+            if not isinstance(deaths, list):
+                skipped["death_ledger 维度不是列表"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            entries = []
+            for row in deaths:
+                entry = _parse_death_entry(row)
+                if entry is None or (entries and entry["id"] >= entries[-1]["id"]):
+                    skipped["death_ledger 死亡记录或顺序非法"] += 1
+                    continue
+                if len(entries) >= _DEATH_LEDGER_LIMIT:
+                    skipped["death_ledger 超过容量"] += 1
+                    continue
+                entries.append(entry)
+            if entries:
+                new_death_ledger[dim] = entries
+
+        new_mine_shafts = {}
+        for raw_dim, raw_shaft in mapping("primary_mine_shafts").items():
+            if (shaft := _parse_checkpoint_shaft(raw_shaft)) is None:
+                skipped["primary_mine_shafts 矿井或连续路线非法"] += 1
+                continue
+            new_mine_shafts[_norm_dim(raw_dim)] = shaft
+
+        new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
+        for row in rows("station_meta"):
+            if not isinstance(row, dict):
+                skipped["station_meta 条目不是对象"] += 1
+                continue
+            raw_dim, raw_kind = row.get("dimension"), row.get("kind")
+            cell, scope = _parse_cell(row.get("pos")), row.get("scope", "field")
+            placed_at, verified_at = (_finite_float(row.get(field, 0.0)) for field in ("placed_at", "verified_at"))
+            status = row.get("status", "active")
+            if (not isinstance(raw_dim, str) or not isinstance(raw_kind, str)
+                    or not (kind := bare(raw_kind).strip().lower()) or cell is None or scope not in ("camp", "field")
+                    or placed_at is None or verified_at is None or not isinstance(status, str)):
+                skipped["station_meta 工作站元数据非法"] += 1
+                continue
+            new_station_meta[(_norm_dim(raw_dim), kind, cell)] = {
+                "scope": scope, "placed_at": placed_at, "verified_at": verified_at, "status": status or "active",
+            }
+
+        new_chests: dict[tuple[str, Cell], _ChestStock] = {}
+        wall, now = time.time(), self._clock()
+        seen: set[tuple[str, Cell]] = set()
+        for raw in rows("chests"):
+            if not isinstance(raw, dict) or not isinstance(raw.get("dimension"), str):
+                skipped["chests 条目或维度非法"] += 1
+                continue
+            dim = _norm_dim(raw["dimension"])
+            try:
+                chest = _ChestStock.from_checkpoint(raw, wall, now)
+            except (KeyError, TypeError, ValueError):
+                skipped["chests 库存或站位非法"] += 1
+                continue
+            keys = {(dim, cell) for cell in chest.cells}
+            if not keys.isdisjoint(seen):
+                skipped["chests 箱位重复"] += 1
+                continue
+            seen.update(keys)
+            new_chests[dim, chest.cells[0]] = chest
+            if chest.role == "field":
+                for cell in chest.cells:
+                    if meta := new_station_meta.get((dim, "chest", cell)):
+                        meta["role"] = "field"
+        # Older variants stored the cooldown and field inventory in a separate section.
+        for row in rows("field_chests"):
+            if not isinstance(row, dict):
+                skipped["field_chests 条目不是对象"] += 1
+                continue
+            raw_dim = row.get("dimension")
+            cell = _parse_cell(row.get("pos"))
+            placed_at_wall = _finite_float(row.get("placed_at_wall"))
+            if not isinstance(raw_dim, str) or cell is None or placed_at_wall is None or "stock" not in row:
+                skipped["field_chests 坐标、时间或库存非法"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            placed_at = now - max(0.0, wall - placed_at_wall)
+            stock = None
+            if row["stock"] is not None:
+                stock = _validate_strict_items(row["stock"])
+                meta = new_station_meta.get((dim, "chest", cell))
+                if stock is None or meta is None or cell not in new_stations.get((dim, "chest"), ()):
+                    skipped["field_chests 库存非法或缺少对应工作站"] += 1
+                    continue
+                verified_delay = meta["verified_at"] - meta["placed_at"]
+                meta.update(scope="field", role="field", placed_at=placed_at,
+                            verified_at=min(now, placed_at + verified_delay))
+            new_chests.setdefault((dim, cell), _ChestStock(
+                (cell,), "field", stock or {}, stock is not None, placed_at_wall,
+                invalid_reason="missing_block" if stock is None else "", placed_at=placed_at,
+            ))
+
+        new_visited_grid: dict[str, set[tuple[int, int]]] = {}
+        for raw_dim, cells in mapping("visited_grid").items():
+            if not isinstance(cells, list):
+                skipped["visited_grid 维度不是列表"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            for item in cells:
+                if (pair := _parse_pair2(item)) is None:
+                    skipped["visited_grid 坐标非法"] += 1
+                    continue
+                new_visited_grid.setdefault(dim, set()).add(pair)
+
+        new_scout_breakout: dict[str, ScoutBreakout] = {}
+        for raw_dim, route in mapping("scout_breakout").items():
+            if not isinstance(route, dict) or "heading" not in route:
+                skipped["scout_breakout 条目非法"] += 1
+                continue
+            heading, blocked = route["heading"], route.get("blocked_hops")
+            if ((heading is not None and (type(heading) is not int or not 0 <= heading < 360))
+                    or type(blocked) is not int or not 0 <= blocked < 3 or (heading is None and blocked)):
+                skipped["scout_breakout 航向或受阻次数非法"] += 1
+                continue
+            new_scout_breakout[_norm_dim(raw_dim)] = ScoutBreakout(heading, blocked)
+
+        new_spiral_cursor: dict[str, dict[str, int]] = {}
+        new_rings_completed: dict[str, int] = {}
+        for raw_dim, cursor in mapping("spiral_cursor").items():
+            if not isinstance(cursor, dict):
+                skipped["spiral_cursor 条目不是对象"] += 1
+                continue
+            ring, sector = cursor.get("ring"), cursor.get("sector")
+            if (type(ring) is not int or not 0 <= ring < len(SPIRAL_RING_RADII)
+                    or type(sector) is not int or sector < 0):
+                skipped["spiral_cursor 圈数或扇区非法"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            new_spiral_cursor[dim] = {"ring": ring, "sector": sector}
+            new_rings_completed[dim] = ring
+
+        # Older checkpoints have only shallow overworld evidence.
+        verified_overworld = set()
+        for item in rows("verified_overworld_void_edges"):
+            if (pair := _parse_pair2(item)) is None:
+                skipped["verified_overworld_void_edges 坐标非法"] += 1
+                continue
+            verified_overworld.add(pair)
+        new_void_edges: dict[str, dict[tuple[int, int], bool]] = {}
+        for raw_dim, points in mapping("void_edges").items():
+            if not isinstance(points, list):
+                skipped["void_edges 维度不是列表"] += 1
+                continue
+            dim = _norm_dim(raw_dim)
+            parsed_points = []
+            for item in points:
+                if (pair := _parse_pair2(item)) is None:
+                    skipped["void_edges 坐标非法"] += 1
+                    continue
+                parsed_points.append(pair)
+            if parsed_points:
+                new_void_edges[dim] = {
+                    pt: dim != "overworld" or pt in verified_overworld for pt in parsed_points[:64]
+                }
+
+        new_goal_env_misses = {}
+        for row in rows("goal_env_misses"):
+            if not isinstance(row, dict):
+                skipped["goal_env_misses 条目不是对象"] += 1
+                continue
+            scope, goal = row.get("scope"), row.get("goal")
+            if (not isinstance(scope, list) or len(scope) != 3 or not all(isinstance(p, str) for p in scope)
+                    or not isinstance(goal, str) or not goal):
+                skipped["goal_env_misses 作用域或目标非法"] += 1
+                continue
+            try:
+                miss = _GoalEnvMiss.from_checkpoint(row)
+            except (KeyError, TypeError, ValueError):
+                skipped["goal_env_misses 失败记录或证据非法"] += 1
+                continue
+            new_goal_env_misses[(tuple(scope), goal)] = miss
+
+        leases = rows("furnace_leases")
+        with self._lock:
+            self._entries = new_entries
+            self._stall_blacklist.clear()
+            self._stations = new_stations
+            self._station_meta = new_station_meta
+            self._chests = new_chests
+            self._landmarks = new_landmarks
+            self._portals = new_portals
+            self.visited_biomes = biome_sets["visited_biomes"]
+            self._confirmed_biomes = biome_sets["confirmed_biomes"]
+            self._biome_progress.clear()
+            self._last_biome_sample = None
+            self.survey_sectors_done = new_sectors
+            self._camps = new_camps
+            self._barren_areas = new_barren_areas
+            self._active_barren_origin = active_barren_origin
+            # A resumed account must not repeat the first-segment site survey.
+            self.startup_wood_checked = True
+            self.startup_wood_plan = None
+            for dim, camp in new_camps.items():
+                self._seed_camp_chests_locked(dim, camp)
+            self._shelter_work.clear()
+            self._mine_shafts = new_mine_shafts
+            self._mine_shelter_exit = None
+            self._death_ledger = new_death_ledger
+            self._diamond_pick_seen = diamond_pick_seen
+            self._death_position = None
+            self._spawn_pos = new_spawn_pos
+            self._respawn_beds = new_respawn_beds
+            self._visited_grid = new_visited_grid
+            self._scout_breakout = new_scout_breakout
+            self._spiral_cursor = new_spiral_cursor
+            self._spiral_rings_completed = new_rings_completed
+            self._void_edges = new_void_edges
+            self._goal_env_misses = new_goal_env_misses
+            self.checkpoint_revision += 1
+            self.landmark_version = lv
+            if ("overworld", "trial_chambers") not in new_landmarks:
+                # Earlier radars classified this exposed facade only as an ominous-vault clue.
+                for cell, meta in new_landmarks.get(("overworld", "trial_vault_ominous"), ()):
+                    if meta.get("block") == _TRIAL_CHAMBER_TUFF:
+                        self._record_landmark_locked("trial_chambers", cell, "overworld", {"block": _TRIAL_CHAMBER_TUFF})
+            landmark_count = sum(len(items) for items in new_landmarks.values())
+        if furnace_leases_out is not None:
+            furnace_leases_out[:] = leases
+        if skipped:
+            reasons = "；".join(f"{reason} ×{count}" for reason, count in skipped.items())
+            warn(f"[memo] 检查点跳过 {skipped.total()} 条 ({target}): {reasons}")
+            card_hit("C-1253", "跳过损坏条目，恢复检查点其余记录")
+        info(f"[memo] 检查点 ({target}) 载入 {len(new_entries)} 条资源、{landmark_count} 条地标")
+        return True
 
 
 _STATE_MEMOS: weakref.WeakKeyDictionary[Any, WorldResourceMemo] = weakref.WeakKeyDictionary()
@@ -4023,6 +4090,7 @@ def harvest_passive_landmarks(
     fingerprints = structure_fingerprints_for(dim) if blocks is not None else ()
     memo = None
     water = []
+    livestock = []
     for rows, tags, source in (
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
         (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
@@ -4030,6 +4098,9 @@ def harvest_passive_landmarks(
         is_block = source == "block"
         for row in rows or ():
             name = bare(row.get("name"))
+            if not is_block and name in FLOCK_TAGS:
+                livestock.append(row)
+                continue
             tag = tags.get(name)
             category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
             is_station = is_block and name in _PASSIVE_STATIONS
@@ -4055,8 +4126,12 @@ def harvest_passive_landmarks(
                 memo = memo_for(state)
             try:
                 if category is not None:
-                    memo.record_seen(category, name, pos, dimension=dim, status="untested")
-                    card_hit("C-1125", "复用扫描命中登记稀缺资源")
+                    memo.record_seen(category, name, pos, dimension=dim, status="untested",
+                                     tag="village" if name == "hay_block" else None)
+                    if name == "hay_block":
+                        card_hit("C-1251", "登记实见干草块的坐标，不改村庄导航锚点")
+                    else:
+                        card_hit("C-1125", "复用扫描命中登记稀缺资源")
                 if is_station:
                     memo.record_station(name, pos, dimension=dim)
                     if name in ("lodestone", "stonecutter"):
@@ -4077,6 +4152,9 @@ def harvest_passive_landmarks(
         if memo is None:
             memo = memo_for(state)
         memo.record_water_scan(water, dimension=dim)
+
+    if livestock:
+        (memo if memo is not None else memo_for(state)).record_breeding_flocks(livestock, dimension=dim)
 
     if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
         if memo is None:

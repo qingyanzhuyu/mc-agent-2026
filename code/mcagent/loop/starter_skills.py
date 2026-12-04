@@ -23,12 +23,12 @@ from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import escape, nav, nav_control
-from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, _STONE_DROPS, batch_dig_and_collect
+from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
-from ..skills.camp_plan import empty_slot_count, full_without_pickup_stack
+from ..skills.camp_plan import full_without_pickup_stack
 from ..skills.combat_materials import arrow_craft_blocker, arrow_craft_plan, prepare_arrows
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
-from ..skills.declutter import DropUnconfirmed, drop_junk_in_place
+from ..skills.declutter import drop_junk_in_place
 from ..skills.field import _drop_name, collect_drops, settle_local_status
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.gravel import GravelSweep
@@ -54,7 +54,6 @@ from ..skills.night_shelter import (
 )
 from ..skills.observations import observe_block
 from ..skills.ore_ledger import (
-    _ORE_PRODUCTS,
     mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
 from ..skills.pick_budget import (
@@ -5022,6 +5021,18 @@ class CraftGear(Skill):
                     yield from finish_gear(tpos, avoid_on_timeout=True)
             return True
 
+        from ..skills.home_room import active_home, ensure_home_fixture
+
+        if (room := active_home(state, st)) is not None and local_pick is None and (
+                not night_starter or block_cell(st["pos"]) == room.stand):
+            table = yield from ensure_home_fixture(ex, state, room, "crafting_table", reserve_planks=p_need)
+            st = state.snapshot()
+            if table is not None and not skip_cooled_table(table) and (
+                    yield from reuse_local_table(list(table), verify_landing=True)):
+                card_hit("C-1241", "常规工具合成回室内据点，不另放临时台")
+                return
+            raise suspend_gear_table(state, st, target)
+
         def reachable_local_table(now: dict, *, recovering: bool = False) -> list | None:
             nearby = sorted(
                 (dist, pos) for row in valid_tables if tuple(pos := row["pos"]) not in skipped_tables
@@ -5482,35 +5493,6 @@ def _is_unsupported_stone_stance(ex: "Executor", cur: list[float], vc, dim: str)
     return not canopy
 
 
-_STONE_BONUS_PICKUPS = ("cobblestone", "raw_iron", "coal", "raw_copper", "cobbled_deepslate")
-
-
-def _stone_cut_drop(name: str) -> str:
-    return _STONE_DROPS.get(name) or _ORE_PRODUCTS.get(name.removeprefix("deepslate_"), name)
-
-
-def _ensure_stone_space(
-    ex: "Executor", state: "State", items: tuple[str, ...] = ("cobblestone",), *, phase: str = "采石前",
-) -> Generator[dict, None, bool]:
-    if state.inventory_dirty:
-        state.refresh_inventory(ex.client)
-    if not full_without_pickup_stack(state, items):
-        return False
-    card_hit("C-936", f"{phase}背包已满且掉落不能合并，尝试就地腾槽")
-    try:
-        yield from drop_junk_in_place(ex, state, target_slots=1, protected=("cobblestone", "cobbled_deepslate"))
-    except DropUnconfirmed:
-        # /inventory 已复读；未腾出空间时按背包变化挂起，不继续挖。
-        pass
-    if full_without_pickup_stack(state, items):
-        raise EnvBlocked(
-            "背包已满，无法为圆石或伴生矿腾出空槽",
-            missing_predicate="stone_pickup_space", searched_volume="同类掉落堆叠与就地清包白名单",
-            wake_on="inventory_changed",
-        )
-    return True
-
-
 @register
 class MineStone(Skill):
     name = "mine_stone"
@@ -5631,8 +5613,7 @@ class MineStone(Skill):
     def _prepare_stair_pickaxe(
         self, ex: "Executor", state: "State", name: str, pos, *, reserve: int = 0,
     ) -> Generator[dict, None, bool]:
-        ore_picks = required_picks_for_ore(name)
-        if ore_picks:
+        if required_picks_for_ore(name):
             state.refresh_inventory(ex.client)
             pick = pickaxe_for_ore(state, name)
             if pick is None:
@@ -5648,8 +5629,6 @@ class MineStone(Skill):
             and not name.endswith("_leaves")
         ):
             yield from self._prepare_pickaxe(ex, state, ordinary=name in self._ORDINARY_ROCK, reserve=reserve)
-        if name in STONE_Targets or ore_picks:
-            yield from _ensure_stone_space(ex, state, (_stone_cut_drop(name),), phase="开阶或洞内挖掘前")
         return True
 
     def _check_dig_tool(self, state: "State", result: dict) -> None:
@@ -6113,8 +6092,6 @@ class MineStone(Skill):
                 if _is_under_feet(st["pos"], pos) or self._touches_lava(ex, pos):
                     raise Replan("夜间开局采石补挖前目标不再安全")
 
-            if (yield from _ensure_stone_space(ex, state, (_stone_cut_drop(name),), phase="夜间露头采石前")):
-                check_dig_stance(state.refresh_status(ex.client, max_age_s=0))
             result = yield from nav.dig_with_recovery(
                 ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
                 tool=self._rock_tool(state),
@@ -6228,10 +6205,6 @@ class MineStone(Skill):
             yield from gravel.collect(ex, state, st, excluded=self._camp_shell)
             if not scanned_ores_once:
                 scanned_ores_once = True
-                if (yield from _ensure_stone_space(ex, state, _STONE_BONUS_PICKUPS, phase="顺采伴生矿前")):
-                    st, cur = self._refresh_dry_surface_stance(ex, state)
-                    dim = _dim_of(st)
-                    cur_cell = block_cell(cur)
                 ores_mined = yield from mine_reachable_ores_and_record(
                     ex, state, scan_radius=8, max_mine=3, dimension=dim,
                     excluded=bad_positions, skip_target_ores=False, allow_scan=True,
@@ -6244,18 +6217,14 @@ class MineStone(Skill):
                     if self._collected(state, start_cobble) >= want:
                         return
                 if copper_budget >= 2:
-                    yield from _ensure_stone_space(ex, state, _STONE_BONUS_PICKUPS, phase="顺采铜矿前")
-                    if full_without_pickup_stack(state, ("raw_copper",)):
-                        card_hit("C-936", "其他掉落能合并但粗铜无拾取空间，跳过顺采铜矿")
-                    else:
-                        copper_attempts = yield from collect_bonus_copper(
-                            ex, state, budget=copper_budget, excluded=bad_positions,
-                        )
-                        if copper_attempts:
-                            copper_budget -= copper_attempts
-                            st, cur = self._refresh_dry_surface_stance(ex, state)
-                            dim = _dim_of(st)
-                            cur_cell = block_cell(cur)
+                    copper_attempts = yield from collect_bonus_copper(
+                        ex, state, budget=copper_budget, excluded=bad_positions,
+                    )
+                    if copper_attempts:
+                        copper_budget -= copper_attempts
+                        st, cur = self._refresh_dry_surface_stance(ex, state)
+                        dim = _dim_of(st)
+                        cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             stair_cell = _stone_stair_cell(cur)
             if stair_origin is not None:
                 ox, oy, oz, dx, dz = stair_origin
@@ -6534,7 +6503,7 @@ class MineStone(Skill):
             t_key = (int(target[0]), int(target[1]), int(target[2]))
             names = section_names(ex.client, chain((t_key,), _fluid_cells(t_key)),
                                   dimension=dim, reason="采石露头目标材质及邻域流体")
-            if ((target_name := _probe_block_name(ex, target, vc=vc, dim=dim, names=names)) not in STONE_Targets
+            if (_probe_block_name(ex, target, vc=vc, dim=dim, names=names) not in STONE_Targets
                     or self._supports_station(ex, target, vc, dim, names=names)):
                 bad_positions.add(t_key)
                 continue
@@ -6588,8 +6557,7 @@ class MineStone(Skill):
                         ex.client, chain((t_key,), _fluid_cells(t_key)),
                         dimension=dim, force=True, reason="采石接近后复核目标材质及邻域流体",
                     )
-                    if ((target_name := _probe_block_name(ex, target, vc=vc, dim=dim, force=True, names=names))
-                            not in STONE_Targets
+                    if (_probe_block_name(ex, target, vc=vc, dim=dim, force=True, names=names) not in STONE_Targets
                             or self._supports_station(ex, target, vc, dim, names=names, force=True)):
                         bad_positions.add(t_key)
                         continue
@@ -6597,7 +6565,6 @@ class MineStone(Skill):
                         card_hit("C-484", "浅层采石跳过邻域未确认干燥的目标")
                         bad_positions.add(t_key)
                         continue
-                yield from _ensure_stone_space(ex, state, (_stone_cut_drop(target_name),), phase="露头采石前")
                 before_dig_count = self._collected(state, start_cobble)
                 held = state.inventory.get("held", st.get("held")) or {}
                 durability = held.get("durability")
@@ -6610,10 +6577,6 @@ class MineStone(Skill):
                         if (0 < to_upgrade <= remaining and (self.opening_kit or to_upgrade < remaining - 2)
                                 and _can_prepare_gear_wood(state, 0, 2, assume_no_table=False)):
                             limit = min(limit, to_upgrade)
-                slots = empty_slot_count(state)
-                if limit > 1 and slots is not None and slots < 2:
-                    card_hit("C-936", "背包余槽不足两格，逐块确认拾取后再挖")
-                    limit = 1
                 positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
                 for step in batch_dig_and_collect(
                     ex, state, positions, check_stance=check_surface_stance,

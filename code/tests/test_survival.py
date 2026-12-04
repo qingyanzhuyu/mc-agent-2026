@@ -486,7 +486,7 @@ class SurvivalTests(unittest.TestCase):
         self.assertEqual(world.items["wheat_seeds"], 1)
 
     def breeding_world(self, *, confirmed=None, extra_polls=0, action_count=2):
-        world = SurvivalWorld({"wheat_seeds": 3})
+        world = SurvivalWorld({"wheat_seeds": 3}, is_day=True, time_of_day=6000)
         world.queue("advancements", progress(), *([progress(confirmed)] * extra_polls))
         world.queue("get_entities", *([entities(FIRST, SECOND)] * (1 + 2 * action_count)))
         world.queue("interact", *([feed] * action_count))
@@ -551,15 +551,15 @@ class SurvivalTests(unittest.TestCase):
         self.assertEqual((state.count("hay_block"), state.count("wheat")), (0, 7))
         self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
-    def test_breed_prefers_nearer_sheep_over_a_fed_chicken_pair(self):
+    def test_breed_prefers_fed_chicken_pair_over_nearer_sheep(self):
         sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
-        chickens = [chicken(11, (3.5, 64, 0.5)), chicken(12, (4.5, 64, 0.5))]
-        world = SurvivalWorld({"wheat": 2, "wheat_seeds": 2})
+        chickens = [chicken(11, (2.0, 64, 0.5)), chicken(12, (2.8, 64, 0.5))]
+        world = SurvivalWorld({"wheat": 2, "wheat_seeds": 2}, is_day=True, time_of_day=6000)
         world.queue("advancements", progress(), progress(BREED))
-        world.queue("get_entities", entities(*chickens, *sheep), *([entities(*sheep)] * 4))
+        world.queue("get_entities", entities(*chickens, *sheep), *([entities(*chickens)] * 4))
         world.queue("interact", feed, feed)
         self.run_skill(world, "breed_animal")
-        self.assertEqual((world.items["wheat"], world.items["wheat_seeds"]), (0, 2))
+        self.assertEqual((world.items["wheat"], world.items["wheat_seeds"]), (2, 0))
 
     def test_breed_sheep_harvests_only_enough_ripe_wheat_and_replants(self):
         young, ripe, without_props, surplus = ((x, 64, z) for x, z in ((-1, 0), (0, 1), (1, 1), (2, 1)))
@@ -572,7 +572,7 @@ class SurvivalTests(unittest.TestCase):
                     row["properties"] = {"age": crops[tuple(pos)]}
                 return row
 
-        world = WheatField({"wheat_seeds": 2}, extra={
+        world = WheatField({"wheat_seeds": 2}, is_day=True, time_of_day=6000, extra={
             **dict.fromkeys(crops, "wheat"), **{(x, y - 1, z): "farmland" for x, y, z in crops},
         })
         sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
@@ -594,7 +594,7 @@ class SurvivalTests(unittest.TestCase):
 
         world.queue("dig", harvest, harvest)
         world.queue("interact", plant, plant, feed, feed)
-        _, steps = self.run_skill(world, "breed_animal")
+        _, steps = self.run_skill(world, "breed_animal", animal="sheep")
         self.assertEqual({tuple(req["pos"]) for op, req in world.calls if op == "dig"}, {ripe, without_props})
         self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls
                           if op == "interact" and req["entity_id"] is not None], [(21, "wheat"), (22, "wheat")])
@@ -757,10 +757,28 @@ class SurvivalTests(unittest.TestCase):
                 self.assert_blocked(world, "breed_animal", "reachable_pair:auto",
                                     "半径 32 格内最多 40 个候选", "entity_seen")
 
+    def test_breed_waits_for_delayed_server_progress_after_two_feeds(self):
+        world = self.breeding_world()
+        elapsed = 0.0
+
+        def tick(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def delayed_progress(_world, **_):
+            return progress(BREED if elapsed >= 3 else None)
+
+        world.queue("advancements", *([delayed_progress] * 3))
+        world.queue("get_entities", entities(FIRST, SECOND), entities(FIRST, SECOND))
+        with patch("mcagent.skills.survival_farm.sleep", side_effect=tick):
+            actions, steps = self.run_skill(world, "breed_animal")
+        self.assertEqual(actions, ["interact", "interact"])
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
     def test_breed_two_successful_feeds_without_breeding_fail(self):
         world = self.breeding_world(extra_polls=3)
         world.queue("get_entities", *([entities(FIRST, SECOND)] * 3))
-        with self.assertRaisesRegex(Replan, "尚未观察到繁殖"):
+        with patch("mcagent.skills.survival_farm.sleep"), self.assertRaisesRegex(Replan, "尚未观察到繁殖"):
             self.run_skill(world, "breed_animal")
 
     def test_abort_breed_leaves_second_parent_unfed(self):

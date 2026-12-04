@@ -967,8 +967,10 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
     ``extend`` permits one short dry approach for an outdoor table, not longer placement reach.
     """
     # An explicit slot set is for placing a carried station in a known work area.
+    from .home_room import active_home, ensure_home_fixture
     from .mine_shelter import KIND as MINE_SHELTER
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
+    from .recipes import craft_table_cooling
     from .shelter_work import (
         _RECESS_STATIONS, _mine_station_slots, _room, check_shelter_station_recess, low_health_station_work,
         require_shelter_worksite,
@@ -1018,6 +1020,21 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
             yield rec("temp_station_retained", item=kind, pos=list(cell), error_code=failure(exc)[0])
 
     st = checked_stance()
+    if (room := active_home(state, st)) is not None and room.contains(st.get("pos")) and kind == "crafting_table":
+        cell = room.crafting_table
+        if allowed(cell) and slots is None and not craft_table_cooling(state, cell):
+            if block_cell(st["pos"]) == room.stand:
+                cell = yield from ensure_home_fixture(ex, state, room, kind, reserve_planks=reserve_planks)
+            else:
+                terrain = SkillTerrain(ex, (cell,), fresh=True)
+                if (not _temp_reachable(ex, st, cell, read_block=terrain.block)
+                        or not _verify_station_cell(terrain, state, kind, cell, scope[0], (kind,))):
+                    cell = None
+            if cell is not None:
+                checked_stance()
+                card_hit("C-1241", "室内合成直接用预留工作台，不使用临时工位回收路径")
+                return (yield from work(cell))
+        raise TempStationUnavailable("当前室内站位不能使用预留工作台", missing_supplies=True)
     if reuse and (cell := _existing_temp_station(ex, state, st, kind, allowed)) is not None:
         checked_stance()
         return (yield from work(cell))

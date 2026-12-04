@@ -6,6 +6,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State
+from .animal_husbandry import protects_parent
 from .base import failure, rec
 from .combat_control import check_interrupted, check_preempted
 from .field import _drop_name
@@ -242,6 +243,9 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
         if sheep is None:
             reason = "sheep_gone_or_scan_full"
             break
+        if not shear and protects_parent(state, sheep, rows):
+            reason = "protected_breeding_parent"
+            break
         pos = point3(sheep["pos"])
         distance = dist(here, pos)
         if distance > radius or (anchor is not None and dist(anchor, pos) > radius):
@@ -353,7 +357,9 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
 
     anchor = None if dedicated else here
     attempted = set() if attempted is None else attempted
-    shear = dedicated and state.count("shears") > 0
+    shear = state.count("shears") > 0
+    if shear and not dedicated:
+        card_hit("C-1251", "补粮后顺手取羊毛改用剪刀，不击杀亲本")
     shear_attempted = set(attempted) if shear else None
     shear_tries = 0
     rejected = unavailable = False
@@ -397,6 +403,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         choices = [(*sheep_priority(state, e), distance, e["id"]) for distance, e in sheep
                    if e["id"] not in (shear_attempted if shear else attempted)
                    and (anchor is None or dist(anchor, e["pos"]) <= radius)
+                   and (shear or not protects_parent(state, e, rows))
                    and not hostile_near_segment(rows, here, e["pos"])]
         if not choices:
             if (dedicated and followed_flock is None and not sheep and seen_at is not None

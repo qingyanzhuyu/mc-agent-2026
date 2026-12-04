@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
+from ..skills.animal_husbandry import ANIMAL_RADIUS as _ANIMAL_RADIUS, FEEDS as _FEEDS, breedable_parent
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
@@ -30,7 +31,7 @@ from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import (
-    BreedAnimal, PlantSeed, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
+    BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
@@ -44,7 +45,7 @@ from .diamond_push import (
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
     diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
-from .goal_environment import record_goal_env_failure
+from .side_goal_prep import dynamic_supplies
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -83,8 +84,7 @@ def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: Wo
 def sniper_opportunity_ready(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> bool:
-    if (state.inventory_dirty or not state.count("bow") or SniperDuel.blocked(state)
-            or state.world_scope()[0] != "overworld"
+    if (state.inventory_dirty or state.world_scope()[0] != "overworld"
             or state.safety_intent or state.active_escape_intent
             or gate_reason(state, status)
             or not safe_for_night_work(state, status, clear_dist=_SNIPER_CLEARANCE)):
@@ -94,6 +94,8 @@ def sniper_opportunity_ready(
     except Replan:
         return False
     if state.is_in_sealed_shelter() or is_in_known_mine(state, origin, recorded_only=True):
+        return False
+    if SniperDuel.blocked(state) and not dynamic_supplies(goal.id, state, memo):
         return False
 
     radius = goal.args_dict.get("radius", SniperDuel.params["radius"].default)
@@ -163,21 +165,18 @@ def nearby_hostile_observed(
 
 
 def _observed_breeding_species(rows, origin, requested, radius):
-    """Yield each species with two distinct, live adults close enough to pair."""
-    peers: dict[str, list[dict]] = {}
-    paired = set()
+    """Yield species with two distinct adult observations within the player's scan radius."""
+    peers: dict[str, set[int]] = {}
     for row in rows:
         name = bare(row.get("name"))
-        if (name in paired or (requested != "auto" and name != requested)
-                or not _live_parent(row, _FEEDS) or _baby(row) or row.get("in_love") is True
+        if ((requested != "auto" and name != requested) or not breedable_parent(row)
                 or math.dist(origin, row["pos"]) > radius):
             continue
-        group = peers.setdefault(name, [])
-        if any(other["id"] != row["id"] and math.dist(other["pos"], row["pos"]) <= 6 for other in group):
-            paired.add(name)
-            yield name
-        else:
-            group.append(row)
+        group = peers.setdefault(name, set())
+        if len(group) < 2 and row["id"] not in group:
+            group.add(row["id"])
+            if len(group) == 2:
+                yield name
 
 
 def _breeding_opportunity_ready(state, status, memo, animal):
@@ -194,7 +193,8 @@ def _breeding_opportunity_ready(state, status, memo, animal):
     if _surface_blocked(state, scope[0], origin):
         return False
     rows = memo.recent_objective_entities(scope, max_age_s=12)
-    return any(_available_feed(state, species) for species in _observed_breeding_species(rows, origin, animal, 24)) or (
+    return any(can_feed_species(state, status, species)
+               for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS)) or (
         breeding_flock_anchor(state, status, animal, memo, max_dist=32) is not None
     )
 
@@ -397,7 +397,6 @@ def has_ominous_bottle_source(state: State, status: Mapping[str, Any], memo: Wor
 
 def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
-    record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
         if (diamond_milestone_reached(state, completed_advs)
@@ -457,11 +456,12 @@ def local_opportunity_reason(
     if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
         return lodestone_goal_blocker(state, status, memo)
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
-        if state.ready and (blocked := CrafterChain.blocked(state)):
-            if record_env_miss and not state.inventory_dirty:
-                record_goal_env_failure(goal.id, state, CrafterChain.missing_environment(state, blocked))
-            card_hit("C-460", "缺合成器材料或激活源，挂起 crafters_crafting_crafters")
-            return "缺少红石或合成器前置组件，待深矿备料后再做"
+        if not _ready_score_site(state, status):
+            return "当前站位不适合安全备料或搭建合成器"
+        if state.ready and CrafterChain.blocked(state) and not dynamic_supplies(goal.id, state, memo):
+            # An inventory deficit is not a failed visit and must not poison the site.
+            card_hit("C-1254", "合成器缺料只挂起候选，不写永久环境失败")
+            return "缺少红石或合成器前置组件，待备料后再做"
         return ""
 
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
@@ -507,10 +507,10 @@ def local_opportunity_reason(
             has_pair = True
             if can_feed_species(state, status, name):
                 if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
-                    card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
+                    card_hit("C-698", "繁殖目标接受干草块或成熟小麦作为饲料来源")
                 return ""
         if breeding_flock_anchor(state, status, species, memo) is not None:
-            card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
+            card_hit("C-698", "繁殖目标接受可前往备料的畜群地标")
             return ""
         return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 
@@ -573,12 +573,11 @@ def opening_score_ready(goal, step, state, status, memo, completed_advs):
 
 def chain_opportunity_reason(
     chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
-    record_env_miss: bool = False,
 ) -> tuple[str, str] | None:
-    """返回阻塞节点 id 和诊断；仅实际选取时登记合成器链缺件。"""
+    """返回阻塞节点 id 和诊断；库存缺口不是环境失败。"""
     for node in reversed(chain):
         reason = objective_opportunity_reason(node, status) or local_opportunity_reason(
-            node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
+            node, state, status, memo, completed_advs=completed_advs,
         )
         if reason:
             root = chain[-1]

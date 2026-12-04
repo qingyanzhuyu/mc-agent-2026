@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from itertools import product
 import math
 from time import monotonic
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -26,6 +26,9 @@ from .recipes import craft_table_cooling
 from .sightline import Cell, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, point3, voxel_line_cells
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
+
+if TYPE_CHECKING:
+    from .home_room import HomeRoom
 
 CONTAINERS = ("chest", "trapped_chest", "barrel")
 # Only known solid full blocks prove a lid obstruction; glass and slabs do not.
@@ -107,6 +110,8 @@ def _withdraw_options(
     state: State, max_eye_dist: float, requests: Mapping[str, int] | None = None,
 ) -> Iterator[tuple[str, Cell, tuple[tuple[str, int, int], ...]]]:
     """Yield eligible boxes in trip order, with named requests limited to confirmed unreserved stock."""
+    from .home_room import active_home
+
     status = state_snap(state)
     if not withdraw_safe(state, status):
         return
@@ -126,12 +131,17 @@ def _withdraw_options(
         if not needs:
             return
 
+    camp = memo.get_camp(dimension=dim) or {}
+    locations = camp_chests(camp)
+    home = active_home(state, status) if "home_room" in camp else None
+    home_cell = home.chest if home is not None and home.chest in locations.values() else None
+
     def route_ready(cell: Cell) -> bool:
-        return ((not local_only or eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
+        return ((not local_only or (eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH
+                                   and (cell != home_cell or home.contains(origin))))
                 and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
                 and not withdraw_on_backoff(state, dim, cell, origin))
 
-    camp = memo.get_camp(dimension=dim) or {}
     kit = restart_kit_for(camp)
     options = []
     field_allowed = None
@@ -147,6 +157,10 @@ def _withdraw_options(
                                  include_invalid=requests is None and bool(backoffs)):
         role = row["role"]
         cells = [block_cell(cell) for cell in row["cells"]]
+        if home_cell in cells:
+            # A double chest still has to be opened from the fixed home half.
+            cells = [home_cell]
+            role = "kit"
         if not row["valid"]:
             if row["invalid_reason"] not in ("window_timeout", "no_window"):
                 continue
@@ -182,8 +196,7 @@ def _withdraw_options(
     if requests is None:
         # Older checkpoints may have only a station or undifferentiated camp stock.
         # An invalid ledger entry or its other half must never become a legacy candidate.
-        locations = camp_chests(camp)
-        candidates = (locations.items() if locations else
+        candidates = (locations.items() if locations or "home_room" in camp else
                       (("kit", cell) for cell in memo.stations("chest", dimension=dim)))
         stock = camp.get("stored_items") or {}
         bare_respawn = (not stock and state.death_epoch > 0 and not best_pickaxe(state)
@@ -206,6 +219,7 @@ def _withdraw_options(
     # Emergency resupply still checks the kit before the other camp roles and field caches.
     order = {"kit": 0, "camp": 0, "vault": 1, "bulk": 2, "field": 4} if requests is None else {}
     yield from sorted(options, key=lambda target: (
+        target[1] != home_cell,
         order.get(target[0], 3), math.dist(origin, block_center(target[1])), target[1],
     ))
 
@@ -218,7 +232,7 @@ def withdraw_targets(
 
 
 def withdraw_requests(state: State, requests: Mapping[str, int]) -> Iterator[tuple[str, int, Cell, int]]:
-    """Yield concrete item, desired bag count, source cell and available shortfall, nearest first."""
+    """Yield concrete item, desired bag count, source cell and available shortfall in trip order."""
     if requests:
         for _, cell, matches in _withdraw_options(state, _MAX_TRIP, requests):
             for item, count, available in matches:
@@ -282,9 +296,41 @@ def _deposit_origin(state: State, status: Mapping) -> Point3 | None:
         return None
 
 
+def home_storage_room(state: State, status: Mapping) -> HomeRoom | None:
+    """Allow storage from the room, saved stairs, or a safe bounded surface trip."""
+    from .home_room import active_home
+
+    if not status.get("pos") or (room := active_home(state, status)) is None:
+        return None
+    origin = _deposit_origin(state, status)
+    return room if origin is not None and _home_deposit_allowed(state, status, room, origin) else None
+
+
+def _home_deposit_allowed(state: State, status: Mapping, room: HomeRoom, origin: Point3) -> bool:
+    if not withdraw_safe(state, status) or state.active_escape_intent:
+        return False
+    if room.contains(origin):
+        return True
+    if state.is_in_sealed_shelter():
+        return False
+    here = block_cell(origin)
+    if here == room.anchor or here in room.route:
+        return True
+    return (abs(origin[1] - room.entry[1]) <= _DEPOSIT_HEIGHT and not is_in_known_mine(state, origin)
+            and withdraw_route_allowed(state, status, "overworld", room.chest, origin))
+
+
 def deposit_local_chests(state: State, status: Mapping, chests: dict[str, Cell]) -> dict[str, Cell]:
     origin = _deposit_origin(state, status)
     if origin is None or not chests:
+        return {}
+    from .home_room import active_home
+
+    if (room := active_home(state, status)) is not None:
+        if (room.chest in chests.values()
+                and _home_deposit_allowed(state, status, room, origin)
+                and not withdraw_on_backoff(state, "overworld", room.chest, origin)):
+            return {role: cell for role, cell in chests.items() if cell == room.chest}
         return {}
     x, y, z = origin
     nearby = {role: cell for role, cell in chests.items()
@@ -357,6 +403,8 @@ def recheck_deposit_stand(ex: Executor, status: Mapping, cell: Cell, stand: Poin
 def _observe_deposit_opportunity(ex: Executor, state: State, status: Mapping) -> None:
     scope = state.world_scope()
     camp = memo_for(state).get_camp(dimension=scope[0]) or {}
+    if "home_room" in camp:
+        return  # Only the verified home route may approach an underground home chest.
     cells = tuple(dict.fromkeys(cell for cell in deposit_local_chests(state, status, camp_chests(camp)).values()
                                 if not deposit_chest_fused(state, cell)))
     if not cells or not (plan := compute_deposit_plan(state)):
@@ -406,13 +454,17 @@ _RESTART_SITES: WeakKeyDictionary[State, _RestartSite] = WeakKeyDictionary()
 
 def _restart_candidate(state: State):
     from ..loop.context import is_daytime
+    from .home_room import active_home
 
     st, scope = state_snap(state), state.world_scope()
+    home = active_home(state, st)
+    inside_home = home is not None and home.contains(st.get("pos"))
     if (scope[0] != "overworld" or state.inventory_dirty or best_pickaxe(state) != "stone_pickaxe"
             or st.get("on_ground") is not True or state.active_escape_intent
             or (state.safety_intent or {}).get("severity") == "urgent"
             or is_daytime(state) is not True or is_night_shelter_window(st)
-            or not safe_for_night_work(state, st, clear_dist=12.0) or state.is_in_sealed_shelter()):
+            or not safe_for_night_work(state, st, clear_dist=12.0)
+            or (state.is_in_sealed_shelter() and not inside_home)):
         return None
     camp = memo_for(state).get_camp(dimension="overworld") or {}
     if (cell := restart_chest(camp)) is None:
@@ -422,15 +474,22 @@ def _restart_candidate(state: State):
     except Replan:
         return None
     if (eye_to_block_dist(st, cell) > INTERACT_EYE_REACH or deposit_chest_fused(state, cell)
-            or is_in_known_mine(state, origin)):
+            or ("home_room" in camp and (not inside_home or cell != home.chest))
+            or (not inside_home and is_in_known_mine(state, origin))):
         return None
     kit = restart_kit_for(camp, cell)
     return st, (scope, origin, bool(st.get("sneaking")), cell), kit["items"] if kit else {}
 
 
 def local_restart_table(ex: Executor, state: State) -> Cell | None:
+    from .home_room import active_home
+
     st = state_snap(state)
-    for cell in memo_for(state).stations("crafting_table", dimension="overworld"):
+    memo = memo_for(state)
+    room = active_home(state, st)
+    cells = (room.crafting_table,) if room is not None and room.contains(st.get("pos")) else memo.stations(
+        "crafting_table", dimension="overworld")
+    for cell in cells:
         if (eye_to_block_dist(st, cell) <= INTERACT_EYE_REACH and not craft_table_cooling(state, cell)
                 and bare(get_cached_blocks(ex, (cell,), force=True).get(cell, {}).get("name")) == "crafting_table"
                 and fresh_chest_sightline(ex, st, cell)):
@@ -452,6 +511,8 @@ def restart_deposit_site(state: State, *, reservations=None) -> _RestartSite | N
 
 
 def _observe_restart_site(ex: Executor, state: State) -> None:
+    from .home_room import active_home
+
     if (candidate := _restart_candidate(state)) is None:
         return
     st, stance, stock = candidate
@@ -464,8 +525,11 @@ def _observe_restart_site(ex: Executor, state: State) -> None:
     scope, _, _, cell = stance
     try:
         geometry = _observe_chest_access_geometry(ex, state, scope, cell)
+        home = active_home(state, st)
+        inside_home = home is not None and cell == home.chest and home.contains(st.get("pos"))
         openable = bool(geometry and geometry.openable and _grounded(ex, st, force=True)
-                        and fresh_chest_sightline(ex, st, cell) and not is_underground_in_mine(ex, state))
+                        and fresh_chest_sightline(ex, st, cell)
+                        and (inside_home or not is_underground_in_mine(ex, state)))
         table = local_restart_table(ex, state) if openable and not possible[0][0].endswith("_pickaxe") else None
     except ApiError:
         return

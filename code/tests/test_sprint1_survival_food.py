@@ -32,6 +32,9 @@ from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
+_BREED = "minecraft:husbandry/breed_an_animal"
+
+
 EXPECTED_FOOD_RESTORE: dict[str, int] = {
     "cooked_beef": 8,
     "cooked_porkchop": 8,
@@ -144,6 +147,7 @@ class FoodWorld(GridWorld):
         delayed_furnace: bool = False,
         furnace_views: list[dict] | None = None,
         omit_is_day: bool = False,
+        bred: bool = True,
         **status_overrides,
     ):
         floor = {(x, 63, z): "stone" for x in range(-12, 13) for z in range(-12, 13)}
@@ -161,6 +165,8 @@ class FoodWorld(GridWorld):
             tuple(k): dict(v) for k, v in (block_props or {}).items()
         }
         self.entities: list[dict] = [deepcopy(e) for e in (entities or ())]
+        # Food-route tests start after breeding, so hunting isolated scripted prey is permitted.
+        self.bred = bred
         self.held: dict | None = None
         self.offhand: dict | None = None
         self._next_drop_id = 9000
@@ -172,6 +178,12 @@ class FoodWorld(GridWorld):
             "sections": deepcopy(self.furnace),
             "info": {"burning": False, "progress": 0.0, "fuel_left": 0.0},
         }
+
+    def session(self):
+        ex, state = super().session()
+        if self.bred:
+            state.completed_advancements.add(_BREED)
+        return ex, state
 
     def inventory(self, timeout=10) -> dict:
         inv = super().inventory(timeout)
@@ -405,7 +417,7 @@ class FoodWorld(GridWorld):
         return {"done": len(ops)}
 
     def advancements(self, status="completed", include_recipes=False) -> dict:
-        return {"ready": True, "advancements": []}
+        return {"ready": True, "advancements": [{"id": _BREED, "status": "completed"}] if self.bred else []}
 
 
 class TestRegistryAndContract(unittest.TestCase):

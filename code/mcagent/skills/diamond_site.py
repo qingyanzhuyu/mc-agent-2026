@@ -12,7 +12,7 @@ from .base import failure, rec
 from .canopy_escape import CanopyRouteUnavailable, DescendCanopy, _canopy
 from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .mine_shaft import _same_descent_context
+from .mine_shaft import _same_descent_context, find_natural_cave_breach_cells
 from .mining import (
     SOLID_SUPPORT, STAIR_GRAVITY_BLOCKS, _mine_column_cells, _thin_snow, cuttable_ground_cover,
     cuttable_stair_gravity, matches_fluid, safe_mine_column,
@@ -28,6 +28,7 @@ CARDINALS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAMOND_ORES = frozenset(("diamond_ore", "deepslate_diamond_ore"))
 CONTAINERS = frozenset(("chest", "trapped_chest", "barrel"))
 _STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
+_TUNNEL_LIGHTS = frozenset({"torch", "wall_torch"})
 _ORE_SIGHT_PASSABLE = AIR | PASSABLE_COVER
 _FLUID = {"water", "flowing_water", "lava", "flowing_lava", "bubble_column",
           "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
@@ -71,7 +72,7 @@ def _standing_with(read_block, cell: Cell) -> bool:
     foot_block = read_block(cell)
     feet = _dry_name(foot_block)
     thin_snow = feet == "snow" and _thin_snow(foot_block)
-    if feet not in AIR and feet not in PASSABLE_COVER and not thin_snow:
+    if feet not in AIR and feet not in PASSABLE_COVER and feet not in _TUNNEL_LIGHTS and not thin_snow:
         return False
     if _dry_name(read_block(_above(cell, 1))) not in AIR:
         return False
@@ -461,7 +462,14 @@ def _nearby(ex, state, kinds, *, radius: int, limit: int) -> list[Cell]:
                   key=lambda target: (math.dist(origin, foot_center(target)), target))
 
 
-def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
+def cave_tread(ex, stand, known_air, *, snapshot=None):
+    body = (stand, _above(stand, 1))
+    return any(_dry_name(mining_block(ex, cell, snapshot=snapshot)) == "cave_air" for cell in body) or bool(
+        find_natural_cave_breach_cells(ex, body, known_air=known_air, check_enclosed_air=False),
+    )
+
+
+def _approach(ex, state, target: Cell, status, *, dimension: str, protected, known_air=None):
     """Use the current stance or try observed dry cardinal footholds beside it."""
     if _in_reach(ex, status, target, reach=DIG_EYE_REACH):
         return status
@@ -469,11 +477,19 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
     stances = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in stances for dy in (-1, 0, 1)))
     missed_stance = False
+
+    def outside_cave(stand, *, evidence=None):
+        if known_air is None or not cave_tread(ex, stand, known_air, snapshot=evidence):
+            return True
+        card_hit("C-1259", "跳过通向天然洞腔的钻矿观察站位")
+        return False
+
     for stand in stances:
         next_stance = {"pos": foot_center(stand), "sneaking": bool(status.get("sneaking"))}
         if not (_standing(ex, stand, snapshot=snapshot)
                 and _in_reach(ex, next_stance, target, reach=DIG_EYE_REACH)
-                and _safe_excavation(ex, stand, (target,), protected)):
+                and _safe_excavation(ex, stand, (target,), protected)
+                and outside_cave(stand, evidence=snapshot)):
             continue
         if missed_stance:
             card_hit("C-771", "钻矿观察站位未到达，改试另一处已核验站位")
@@ -485,6 +501,8 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
         # An unsafe landing or a session change must stop the approach, not switch stances.
         status = _safe_status(ex, state, dimension)
         actual = block_cell(status["pos"])
+        if not outside_cave(actual):
+            raise DiamondStanceUnconfirmed("钻矿近接意外停在天然洞腔边缘")
         if actual == stand:
             if after is None or block_cell(after["pos"]) != stand:
                 card_hit("C-777", "以最新安全状态确认已进入钻矿观察站位")

@@ -21,6 +21,7 @@ from .deep_dark import (
     AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
     entry_block as deep_dark_entry_block, underground_trip,
 )
+from .enchant import _craft_plan
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
@@ -93,6 +94,7 @@ _FISH_LANDMARK_RADIUS = 96
 _FISH_WATER_LANDMARKS = "water|river|ocean"
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
+_FISH_BUCKET_EYE_REACH = 4.5
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
     n for w in _OVERWORLD_WOODS for n in (f"{w}_log", f"stripped_{w}_log", f"{w}_wood", f"stripped_{w}_wood")
@@ -215,7 +217,7 @@ def _stance_cells(pt, *, target_block=None):
 
 
 def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
-                    target_block=None, passable=_PASSABLE, terrain=None):
+                    target_block=None, passable=_PASSABLE, terrain=None, entity_passable=None):
     cells = list(_stance_cells(pt, target_block=target_block))
     if terrain is None:
         terrain = SkillTerrain(ex, standing_cells(cells))
@@ -230,6 +232,9 @@ def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
             cands.append(cand)
     if cands and terrain.used_section:
         card_hit("C-489", "主世界接近站位使用分节地形筛选")
+    if entity_passable is not None:
+        cands.sort(key=lambda p: math.dist(p, origin))
+        return next((p for p in cands if ray_clear_to_point(ex, eye_pos(p), pt, passable=entity_passable)), None)
     dest = min(cands, key=lambda p: math.dist(p, origin)) if cands else None
     if (dest is not None and target_block is not None and passable is _PASSABLE
             and os.getenv("MCAGENT_CARD_HITS")
@@ -246,10 +251,13 @@ def _approach_points(st, target_pos, reach, dist):
     yield target_pos, min(reach, ENTITY_EYE_REACH), False
 
 
-def _entity_stances(ex, st, rows, reach):
+def _entity_stances(ex, st, rows, reach, *, for_los=False):
     def cells():
         for row in rows:
             target = row["pos"]
+            if for_los:
+                yield from standing_cells(_stance_cells(target))
+                continue
             dist = eye_to_point_dist(st, target)
             if dist > reach:
                 for pt, _, _ in _approach_points(st, target, reach, dist):
@@ -258,7 +266,12 @@ def _entity_stances(ex, st, rows, reach):
     return SkillTerrain(ex, cells())
 
 
-def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=_PASSABLE, terrain=None):
+def _entity_in_reach(ex, st, pos, reach, passable):
+    return eye_to_point_dist(st, pos) <= reach and ray_clear_to_point(ex, eye_pos(st), pos, passable=passable)
+
+
+def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=_PASSABLE, terrain=None,
+                entity_passable=None):
     if is_block:
         if can_reach_block(ex, st, target_pos, reach=reach, passable=passable):
             if (passable is _PASSABLE and os.getenv("MCAGENT_CARD_HITS")
@@ -267,6 +280,11 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
             return False, None
         return True, _standable_near(ex, block_center(target_pos), st["pos"], min(reach, DIG_EYE_REACH),
                                      target_block=target_pos, passable=passable)
+    if entity_passable is not None:
+        if _entity_in_reach(ex, st, target_pos, reach, entity_passable):
+            return False, None
+        return True, _standable_near(ex, target_pos, st["pos"], reach, terrain=terrain,
+                                     entity_passable=entity_passable)
     dist = eye_to_point_dist(st, target_pos)
     if dist <= reach:
         return False, None
@@ -280,9 +298,10 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
 
 
 def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32,
-              is_block: bool = False, passable=_PASSABLE):
+              is_block: bool = False, passable=_PASSABLE, rng: float = 1, entity_passable=None):
     st = state.refresh_status(ex.client, max_age_s=0)
-    need, dest = _reach_dest(ex, st, target_pos, reach, is_block=is_block, passable=passable)
+    need, dest = _reach_dest(ex, st, target_pos, reach, is_block=is_block, passable=passable,
+                             entity_passable=entity_passable)
     if need:
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
@@ -295,13 +314,19 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
                 if distance > approach_move_limit(max_distance, reach=reach, cap=math.inf):
                     raise LocalMoveMiss("目标超出已观察实体的接近范围")
                 card_hit("C-1081", "宽扫实体超过近场移动上限，改走有界分段路线")
+
+                def reached(status):
+                    if entity_passable is not None:
+                        return _entity_in_reach(ex, status, target_pos, reach, entity_passable)
+                    return eye_to_point_dist(status, target_pos) <= reach
+
                 moved = yield from move_or_fallback(
                     ex, state, dest, purpose="overworld_entity_approach", rng=0.5, allow_edits=False,
-                    reached=lambda status: eye_to_point_dist(status, target_pos) <= reach,
+                    reached=reached,
                 )
                 if not moved["ok"]:
                     raise moved["error"]
-                if not _grounded(ex, state.st, force=True) or eye_to_point_dist(state.st, target_pos) > reach:
+                if not _grounded(ex, state.st, force=True) or not reached(state.st):
                     raise LocalMoveMiss("分段移动后未确认可触达实体的安全站位")
                 return
         move_limit = int(approach_move_limit(max_distance, reach=reach))
@@ -311,10 +336,11 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
                 if max_distance < math.dist(feet_pos(st), dest) <= move_limit:
                     card_hit("C-918", "局部距离闸放行原上限外的安全站位")
                     card_hit("C-939", "主世界接近使用共用裕度放行原半径外站位")
-        yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
+        yield from move_local(ex, state, dest, rng=rng, max_distance=move_limit, check_start=check_start)
 
 
-def _select_entity(ex, st, hits, radius, *, reach, filt, priority=None, entity_passable=None):
+def _select_entity(ex, st, hits, radius, *, reach, filt, priority=None, entity_passable=None,
+                   reposition_for_los=False):
     targets = sorted(
         (e for e in hits if not entity_dead(e) and (filt is None or filt(e))),
         key=lambda e: eye_to_point_dist(st, e["pos"]),
@@ -331,11 +357,13 @@ def _select_entity(ex, st, hits, radius, *, reach, filt, priority=None, entity_p
             and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
         )
 
-    if eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
-        return targets[0]
-    terrain = _entity_stances(ex, st, targets, reach)
+    for ent in targets if reposition_for_los else (targets[0],):
+        if eye_to_point_dist(st, ent["pos"]) <= reach and usable(st, ent):
+            return ent
+    terrain = _entity_stances(ex, st, targets, reach, for_los=reposition_for_los)
     for ent in targets:
-        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
+        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain,
+                                 entity_passable=entity_passable if reposition_for_los else None)
         if (stance := dest if need else st) is not None and usable(stance, ent):
             return ent
     return None
@@ -504,16 +532,20 @@ def _pick_water_cell(ex, state, hits: Sequence[dict]):
     return next((tuple(b["pos"]) for b in ordered if not (b["pos"][0] == ox and b["pos"][2] == oz and abs(b["pos"][1] - oy) <= 1)), None)
 
 
-def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved"):
+def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved", for_fishing=False):
     if state.count("water_bucket") >= 1:
         return
     if state.count("bucket") < 1:
         raise Replan("背包缺少水桶或空桶")
     hits = _scan_req(ex, state, "water", min(radius, 32), "附近未找到水源，无法装水桶",
                      "visible_block:water", wake_on=wake_on)
+    if for_fishing:
+        _require_fishing_stance(state, state.st)
     wpos = _pick_water_cell(ex, state, hits) or tuple(hits[0]["pos"])
     yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=min(radius, 32), is_block=True, passable=_WATER_PASSABLE)
     st = state.refresh_status(ex.client, max_age_s=0)
+    if for_fishing:
+        _require_fishing_stance(state, st)
     if not can_reach_block(ex, st, wpos, reach=DIG_EYE_REACH, passable=_WATER_PASSABLE):
         raise Replan("接近水源后仍超出眼距或视线受阻")
     before_wb = state.count("water_bucket")
@@ -553,18 +585,29 @@ def fishing_water_anchor_seen(state, st, memo):
 
 
 def fishing_stance_safe(state, st):
+    wading = st.get("in_water") is True and not st.get("submerged")
     if (bare(st.get("dimension") or "overworld") != "overworld"
             or st.get("ready") is not True or st.get("alive") is False
             or st.get("is_day") is not True or is_night_pickaxe_window(st)
-            or st.get("on_ground") is not True or type(st.get("health")) not in (int, float)
-            or not safe_for_night_work(state, st, clear_dist=12, min_hp=12)
+            or st.get("submerged") or (st.get("on_ground") is not True and not wading)
+            or type(st.get("health")) not in (int, float)
             or state.is_in_sealed_shelter() or state.safety_intent):
         return False
     try:
         origin = feet_pos(st)
     except Replan:
         return False
-    return not is_in_known_mine(state, origin)
+    if is_in_known_mine(state, origin):
+        return False
+    # Night work normally prohibits water contact. Exempt only surface wading here.
+    return safe_for_night_work(state, {**st, "in_water": False} if wading else st, clear_dist=12, min_hp=12)
+
+
+def _require_fishing_stance(state, st):
+    if not fishing_stance_safe(state, st):
+        raise Replan("捞鱼需要白天安全的干岸或未浸没水边站位")
+    if st.get("in_water") is True:
+        card_hit("C-1240", "白天在未浸没的水边继续捞鱼")
 
 
 def _can_spend_bucket_iron(state):
@@ -609,12 +652,12 @@ def bucket_fish_seen(terrain, status, rows, radius):
                 or (type(health) in (int, float) and health <= 0)
                 or math.dist(status["pos"], ent["pos"]) > radius):
             continue
-        if eye_to_point_dist(status, ent["pos"]) <= ENTITY_EYE_REACH:
+        if eye_to_point_dist(status, ent["pos"]) <= _FISH_BUCKET_EYE_REACH:
             return True
         targets.append(ent)
-    stances = _entity_stances(terrain, status, targets, ENTITY_EYE_REACH)
+    stances = _entity_stances(terrain, status, targets, _FISH_BUCKET_EYE_REACH)
     for ent in targets:
-        need, dest = _reach_dest(terrain, status, ent["pos"], ENTITY_EYE_REACH, terrain=stances)
+        need, dest = _reach_dest(terrain, status, ent["pos"], _FISH_BUCKET_EYE_REACH, terrain=stances)
         if not need or (dest is not None and math.dist(status["pos"], dest) <= radius):
             return True
     return False
@@ -1132,6 +1175,19 @@ class SummonIronGolem(_OverworldSkill):
         return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
 
     @classmethod
+    def carving_iron_shortfall(cls, state, memo=None):
+        if (state.count("shears") or state.count("carved_pumpkin") or cls._surplus_ingots(state) < 0
+                or _dim(state) != "overworld" or state.is_in_sealed_shelter()
+                or best_pickaxe(state) not in STONE_OR_BETTER_PICKS):
+            return 0
+        pumpkin = bool(state.count("pumpkin"))
+        for row in cls._pumpkin_targets(state, memo):
+            if row.block == "carved_pumpkin":
+                return 0
+            pumpkin |= row.block == "pumpkin"
+        return max(0, 2 - cls._surplus_ingots(state)) if pumpkin else 0
+
+    @classmethod
     def blocked(cls, state, *, memo=None) -> str:
         if _dim(state) != "overworld" or state.is_in_sealed_shelter():
             return "铁傀儡需要主世界开阔站位"
@@ -1352,11 +1408,20 @@ class SniperDuel(_OverworldSkill):
     _min_range = 51
     _max_range = 60
 
+    @staticmethod
+    def loadout_plan(state):
+        weapon = "crossbow" if state.count("crossbow") and not state.count("bow") else "bow"
+        required = {weapon: 1}
+        need = 4 - sum(state.count(item) for item in _ARROWS if item != "arrow")
+        if need > 0:
+            required["arrow"] = need
+        return _craft_plan(state, required, {"bow", "arrow"})
+
     @classmethod
     def blocked(cls, state) -> str:
-        if not (state.count("bow") or state.count("crossbow")):
-            return "背包缺少弓或弩"
-        return "" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支"
+        if state.count("crossbow") and not state.count("bow") and state.count("firework_rocket"):
+            return "无法确认弩的弹药选择，请移除烟花"
+        return "缺弓弩、四支箭或对应合成材料" if cls.loadout_plan(state).missing else ""
 
     def _step_back_site(self, ex, st, target_pos, *, short):
         px, py, pz = st["pos"]
@@ -1417,6 +1482,11 @@ class SniperDuel(_OverworldSkill):
             raise _blocked(f"半径 {radius} 格内没有射程内的活骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
         target = min(candidates, key=lambda e: (max(0, self._min_range - _hdist(st["pos"], e["pos"])),
                                                 abs(_hdist(st["pos"], e["pos"]) - 52)))
+        if (loadout := self.loadout_plan(state)).steps:
+            yield from loadout.run(ex, state)
+            card_hit("C-1254", "确认远处骷髅后就地补齐狙击弓箭")
+            st = state.refresh_status(ex.client, max_age_s=0)
+            self._check_safety(state, st, scope, hp, started)
         eid = target["id"]
         weapon = "bow" if state.count("bow") else "crossbow"
 
@@ -1591,25 +1661,103 @@ class CatchAquaticMob(_OverworldSkill):
         return _select_entity(ex, st, targets, radius, reach=ENTITY_EYE_REACH, filt=None)
 
     def _find_fish(self, ex, state, radius, msg, *, for_crafting=False):
-        def select(rows, scan_radius):
-            if for_crafting:
-                ent = _select_entity(ex, state.st, rows, min(radius, scan_radius),
-                                     reach=ENTITY_EYE_REACH, filt=live_fish, entity_passable=_WATER_PASSABLE)
-            else:
-                ent = self._select_aquatic(ex, state, rows, scan_radius, live_fish)
-            return [ent] if ent is not None else []
+        via_swim = False
 
-        def check_shore(status):
-            if not fishing_stance_safe(state, status):
-                raise Replan("前往水域捞鱼需要保持白天安全干岸站位")
+        def select(rows, scan_radius):
+            nonlocal via_swim
+            st = state.st
+            if for_crafting or fishing_stance_safe(state, st):
+                ent = _select_entity(
+                    ex, st, rows, min(radius, scan_radius) if for_crafting else scan_radius,
+                    reach=_FISH_BUCKET_EYE_REACH, filt=live_fish, entity_passable=_WATER_PASSABLE,
+                    reposition_for_los=not for_crafting,
+                )
+                if ent is not None or for_crafting:
+                    return [ent] if ent is not None else []
+            targets = sorted((row for row in rows if live_fish(row)), key=lambda row: eye_to_point_dist(st, row["pos"]))
+            # C-1252 already permits immediate dry-bank catches without the travel guard.
+            if st.get("on_ground") is True and not (st.get("in_water") or st.get("submerged")):
+                if ent := next((row for row in targets if shore_reachable(ex, st, row)), None):
+                    return [ent]
+            if ent := next((row for row in targets if swim_site(ex, state, st, row) is not None), None):
+                via_swim = True
+                return [ent]
+            return []
 
         hits = yield from search_entities(
             ex, state, _FISH_SPECIES, radius, msg, FISHING_TARGET_MISSING,
             landmarks=_FISH_WATER_LANDMARKS, select=select,
-            wake_on="entity_seen", before_travel=check_shore, max_distance=_FISH_LANDMARK_RADIUS,
-            empty_anchor_region=_fishing_anchor_region,
+            wake_on="entity_seen", before_travel=lambda st: _require_fishing_stance(state, st),
+            max_distance=_FISH_LANDMARK_RADIUS, empty_anchor_region=_fishing_anchor_region,
         )
-        return hits[0]
+        return hits[0], via_swim
+
+    def _approach_fish(self, ex, state, ent, radius):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (st.get("on_ground") is True
+                and not (st.get("in_water") or st.get("submerged")) and shore_reachable(ex, st, ent)):
+            return ent  # Existing C-1252 direct dry-bank catch.
+        _require_fishing_stance(state, st)
+        moved = not _entity_in_reach(ex, st, ent["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE)
+        if moved:
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            yield from _approach(ex, state, ent["pos"], reach=_FISH_BUCKET_EYE_REACH, max_distance=radius,
+                                 rng=0, entity_passable=_WATER_PASSABLE)
+            # Recheck the same fish after movement; its previous point is no longer evidence.
+            nearby = scan_entities(ex, state, bare(ent["name"]), radius=8)
+            st = state.st
+            if not nearby["ready"] or state.world_scope() != scope or ex._preempt_epoch != epoch:
+                raise Replan("靠近鱼时世界未就绪、已变化或被抢占")
+            _require_fishing_stance(state, st)
+            ent = next((row for row in nearby["entities"] if row["id"] == ent["id"]
+                        and row.get("alive") is not False and live_fish(row)), None)
+            if ent is None or not _entity_in_reach(ex, st, ent["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE):
+                raise Replan("鱼已离开当前站位的交互距离或视线")
+            card_hit("C-1240", "移动到安全岸边站位后复核同一条鱼可触达")
+        elif (eye_to_point_dist(st, ent["pos"]) > ENTITY_EYE_REACH
+              or (os.getenv("MCAGENT_CARD_HITS") and not ray_clear_to_point(ex, eye_pos(st), ent["pos"]))):
+            card_hit("C-1240", "按透水视线和 4.5 格眼距直接用桶捕捞")
+        return ent
+
+    def _find_bucket_fish(self, ex, state, radius, msg):
+        fill_radius = radius
+        if not (state.count("bucket") or state.count("water_bucket")):
+            # Do not spend iron on a landmark alone; require a fresh local fish after travel.
+            fill_radius = min(radius, TACTICAL_FISHING_RADIUS)
+            yield from self._find_fish(ex, state, fill_radius, msg, for_crafting=True)
+            yield from self._craft_fishing_bucket(ex, state)
+
+        def fill_bucket():
+            return _fill_water_bucket(ex, state, fill_radius, wake_on="site_seen", for_fishing=True)
+
+        if not state.count("water_bucket"):
+            try:
+                yield from fill_bucket()
+            except EnvBlocked as err:
+                if err.missing_predicate not in ("visible_block:water", "standable_approach"):
+                    raise
+                # No local fill stance: retain the landmark/wide search and verified swim fallback.
+            else:
+                card_hit("C-1240", "近场空桶先装水再搜索捕捞目标")
+
+        ent, via_swim = yield from self._find_fish(ex, state, radius, msg)
+        if not via_swim and not state.count("water_bucket"):
+            try:
+                yield from fill_bucket()
+            except EnvBlocked as err:
+                if (err.missing_predicate != "visible_block:water"
+                        or math.dist(feet_pos(state.st), ent["pos"]) <= min(fill_radius, 32)):
+                    raise
+                yield from self._approach_fish(ex, state, ent, radius)
+                yield from fill_bucket()
+            ent, via_swim = yield from self._find_fish(ex, state, radius, msg)
+        if via_swim:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if (site := swim_site(ex, state, st, ent)) is None:
+                raise Replan("没有已核验的安全捞鱼水路，请先回干岸")
+            yield from catch_from_water(ex, state, site, ent, _FISH_SPECIES, live_fish, _FISH_BUCKETS)
+            return None
+        return (yield from self._approach_fish(ex, state, ent, radius))
 
     def run(self, ex, state):
         target, radius = self.args["target"], self.args["radius"]
@@ -1619,15 +1767,20 @@ class CatchAquaticMob(_OverworldSkill):
         if not fish and not (state.count("water_bucket") or state.count("bucket")):
             raise Replan("捕捉美西螈需要已备好的水桶或空桶")
         buckets = _FISH_BUCKETS if fish else ("axolotl_bucket",)
-        species = _FISH_SPECIES if fish else ("axolotl",)
-        live = live_fish if fish else live_axolotl
         msg = f"未找到可达的 {target}"
-        water_wake = "site_seen" if fish else "chunk_moved"
-        fill_radius = radius
+        if fish:
+            ent = yield from self._find_bucket_fish(ex, state, radius, msg)
+        else:
+            ent = yield from self._find_bucket_axolotl(ex, state, radius, msg, buckets)
+        if ent is not None:
+            before_b = sum(state.count(b) for b in buckets)
+            yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
+        self._done = True
+
+    def _find_bucket_axolotl(self, ex, state, radius, msg, buckets):
+        species = ("axolotl",)
 
         def find_target():
-            if fish:
-                return (yield from self._find_fish(ex, state, radius, msg))
             hits = yield from search_entities(
                 ex, state, species, radius, msg, "visible_entity:axolotl",
                 landmarks="|".join(AXOLOTL_LANDMARKS),
@@ -1637,41 +1790,32 @@ class CatchAquaticMob(_OverworldSkill):
             )
             return hits[0]
 
-        if fish and not (state.count("bucket") or state.count("water_bucket")):
-            # Do not spend iron on a landmark alone; require a fresh local fish even after travel.
-            fill_radius = min(radius, TACTICAL_FISHING_RADIUS)
-            yield from self._find_fish(ex, state, fill_radius, msg, for_crafting=True)
-            yield from self._craft_fishing_bucket(ex, state)
-
         ent = yield from find_target()
         st = state.refresh_status(ex.client, max_age_s=0)
         shore_catch = (st.get("on_ground") is True and not (st.get("in_water") or st.get("submerged"))
                        and shore_reachable(ex, st, ent))
         if not shore_catch and (site := swim_site(ex, state, st, ent)) is not None:
-            yield from catch_from_water(ex, state, site, ent, species, live, buckets)
-            self._done = True
-            return
+            yield from catch_from_water(ex, state, site, ent, species, live_axolotl, buckets)
+            return None
         if st.get("in_water") or st.get("submerged"):
             raise Replan("没有已核验的安全捞鱼水路，请先回干岸")
         if state.count("water_bucket") < 1:
             try:
-                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+                yield from _fill_water_bucket(ex, state, radius)
             except EnvBlocked as err:
                 # A wide entity hit can be beside water outside the local block scan.
                 if (err.missing_predicate != "visible_block:water"
-                        or math.dist(feet_pos(state.st), ent["pos"]) <= min(fill_radius, 32)):
+                        or math.dist(feet_pos(state.st), ent["pos"]) <= min(radius, 32)):
                     raise
                 yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
-                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+                yield from _fill_water_bucket(ex, state, radius)
             ent = yield from find_target()
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         st = state.refresh_status(ex.client, max_age_s=0)
         if (st.get("on_ground") is not True or st.get("in_water") or st.get("submerged")
                 or eye_to_point_dist(st, ent["pos"]) > ENTITY_EYE_REACH):
             raise Replan("干岸上未能安全触及水生生物")
-        before_b = sum(state.count(b) for b in buckets)
-        yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
-        self._done = True
+        return ent
 
 
 _TAME_FOOD = {"wolf": ("bone",), "cat": ("cod", "salmon")}
@@ -2169,6 +2313,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 result = yield from craft_recipe(ex, state, "glass_bottle", table_pos=table)
                 if result["gained"] > 0:
                     card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
+                    card_hit("C-1254", "采蜜前把备料链回收的玻璃合成瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach_full_nest(ex, state, npos, radius)
             yield from _prepare_smoked_nest(ex, state, npos, radius)
@@ -2274,7 +2419,8 @@ class BiomeQuickAction(_OverworldSkill):
         if not _has_leather_boots(state):
             if state.count("leather") < 4:
                 raise Replan("背包缺少皮革靴或 4 块皮革")
-            yield from _craft_with_table(ex, state, "leather_boots", "合成皮革靴子未增加数量")
+            yield from craft_recipe(ex, state, "leather_boots")
+            card_hit("C-1254", "用备齐的四份皮革合成细雪皮靴")
         yield from equip_item(ex, state, "leather_boots", slot="feet")
         hits = yield from _scan_req_or_landmark(ex, state, "powder_snow", radius, "未找到细雪方块", "visible_block:powder_snow", landmark="powder_snow")
         memo_for(state).record_landmark("powder_snow", hits[0]["pos"], dimension=_dim(state))

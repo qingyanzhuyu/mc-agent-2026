@@ -42,7 +42,7 @@ def _crossbow_has_rockets(state, weapon):
     return weapon == "crossbow" and state.count(ROCKET) > 0
 
 
-def _shooting_plan(state):
+def _shooting_plan(state, *, include_missing=False):
     arrow = next((name for name in ARROWS if state.count(name)), "arrow")
     rockets = _crossbow_has_rockets(state, "crossbow")
     if state.count("bow"):
@@ -55,6 +55,11 @@ def _shooting_plan(state):
         plan = _craft_plan(state, {weapon: 1, arrow: 1}, _WEAPON_CRAFTS, prepare_wood=True)
         if not plan.missing:
             return weapon, plan
+    if include_missing:
+        # Report the preferred weapon's direct inputs to the bounded supply planner.
+        # A missing stick is a wood step there, not a shortage of one exact plank species.
+        weapon = weapons[0]
+        return weapon, _craft_plan(state, {weapon: 1, arrow: 1}, _WEAPON_CRAFTS)
     return None
 
 
@@ -371,6 +376,13 @@ class HitBullseye(Skill):
     description = "复用或放置标靶，在远端射位微调补射并查进度"
     goal = "adventure:bullseye"
     verified = "live"
+
+    @staticmethod
+    def assisted_shot_missing(state, memo):
+        _, shooting = _shooting_plan(state, include_missing=True)
+        if _reusable_target(state, state.st, memo):
+            return shooting.missing
+        return shooting.missing + _target_plan(state).missing
 
     @classmethod
     def blocked(cls, state):

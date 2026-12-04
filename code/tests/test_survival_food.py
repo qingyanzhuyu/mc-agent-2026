@@ -33,7 +33,7 @@ class BreedFlockSearchTests(unittest.TestCase):
     def test_all_empty_stops_after_three_clusters_and_leaves_unvisited_flock(self):
         anchors = [(x, 64, 0) for x in (8, 18, 28, 39)]
         alias = (9, 64, 0)
-        world = FoodWorld(items={"hay_block": 1}, blocks={(x, 63, 0): "stone" for x in range(40)})
+        world = FoodWorld(items={"hay_block": 1}, blocks={(x, 63, 0): "stone" for x in range(40)}, bred=False)
         ex, state = world.session()
         memo = memo_for(state)
         for anchor in anchors:
@@ -47,8 +47,9 @@ class BreedFlockSearchTests(unittest.TestCase):
             return get_entities(**kwargs)
 
         with patch.object(world, "get_entities", side_effect=observe):
-            with self.assertRaisesRegex(EnvBlocked, "羊群地标"):
+            with self.assertRaises(EnvBlocked) as stopped:
                 drive(make("breed_animal", {"animal": "sheep"}), ex, state)
+        self.assertEqual(stopped.exception.missing_predicate, "reachable_pair:sheep")
 
         self.assertEqual(scans, [0.5, 8.5, 8.5, 18.5, 18.5, 28.5, 28.5])
         self.assertEqual(memo.landmarks("sheep_flock"), [anchors[-1]])
@@ -58,7 +59,7 @@ class BreedFlockSearchTests(unittest.TestCase):
 
     def test_unready_second_scan_does_not_remove_the_flock(self):
         anchor = (8, 64, 0)
-        world = FoodWorld(items={"wheat": 2})
+        world = FoodWorld(items={"wheat": 2}, bred=False)
         ex, state = world.session()
         memo = memo_for(state)
         memo.record_landmark("sheep_flock", anchor)

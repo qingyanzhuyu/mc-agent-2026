@@ -34,6 +34,11 @@ class _ForageFoodWorld(GridWorld):
         self.entity_radii: list[int] = []
         self.moves: list[list[float]] = []
 
+    def session(self):
+        ex, state = super().session()
+        state.completed_advancements.add("minecraft:husbandry/breed_an_animal")
+        return ex, state
+
     def get_entities(self, radius=32, types=None):
         self.entity_radii.append(int(radius))
         px, py, pz = self.st["pos"]

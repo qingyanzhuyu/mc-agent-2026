@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import time
-from functools import partial
+from collections import deque
+from functools import cache, partial
 from itertools import chain, islice
 from math import dist
 
@@ -17,7 +18,7 @@ from .mining_terrain import mining_block, mining_blocks, mining_name
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
-    _neighbors, _pos, _standable, _walk, portal_igniter,
+    _neighbors, _pos, _standable, _step_head, _walk, portal_igniter,
 )
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
 from .water_source import is_water_source
@@ -130,9 +131,7 @@ def _step(ex, state, start, dest, health, *, aim=None):
     _guard(ex, state, start, health)
     if not _standable(ex, dest):
         raise Replan("铸门阶梯的下一格未确认干燥承重和净空")
-    # The head must clear the upper tread while stepping onto/off a one-block rise.
-    if start[1] != dest[1] and mining_name(ex, _above(_above(min(start, dest, key=lambda p: p[1]))),
-                                            force=True) not in AIR:
+    if (head := _step_head(start, dest)) is not None and mining_name(ex, head, force=True) not in AIR:
         raise Replan("铸门阶梯缺少跨层净空")
     yield rec("move_to", ex.move_to(pos=aim or _center(dest), rng=0, stop_on=_STOP),
               pos=list(dest), purpose="portal_cast_stair")
@@ -193,18 +192,67 @@ def _water(block):
     return bare(block.get("name")) == "water" and is_water_source(block)
 
 
+def dry_bank_routes(ex, start, goals, *, min_y, max_y, max_steps, reserved):
+    """Yield shortest dry routes first. Each step is reversible, including its headroom."""
+    goals = set(goals)
+    if not goals or start in reserved or _above(start) in reserved:
+        return
+
+    @cache
+    def standable(cell):
+        return cell not in reserved and _above(cell) not in reserved and _standable(ex, cell)
+
+    @cache
+    def head_clear(cell):
+        return cell not in reserved and mining_name(ex, cell) in AIR
+
+    frontier = deque([(start, 0)])
+    previous = {start: None}
+    while frontier and goals:
+        here, steps = frontier.popleft()
+        if here in goals:
+            goals.remove(here)
+            route = []
+            cell = here
+            while cell != start:
+                route.append(cell)
+                cell = previous[cell]
+            route.reverse()
+            yield here, route
+        remaining = max_steps - steps - 1
+        if remaining < 0 or not goals:
+            continue
+        for x, y, z in _neighbors(here):
+            for dy in (0, -1, 1):
+                there = (x, y + dy, z)
+                if (there in previous or not min_y <= there[1] <= max_y or not any(
+                        abs(x - gx) + abs(z - gz) <= remaining and abs(there[1] - gy) <= remaining
+                        for gx, gy, gz in goals
+                ) or not standable(there)):
+                    continue
+                if (head := _step_head(here, there)) is not None and not head_clear(head):
+                    continue
+                previous[there] = here
+                frontier.append((there, steps + 1))
+
+
 def _source_routes(ex, start, sources, status, reserved):
     """Select dry round trips, never a pathfinding target inside the pool."""
     for source in sources:
-        x, _, z = source
-        options = [(x + dx, start[1], z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+        x, y, z = source
+        offsets = [(x + dx, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
                    if 1 <= abs(dx) + abs(dz) <= 3]
-        options.sort(key=lambda p: abs(p[0] - start[0]) + abs(p[2] - start[2]))
-        for stand in options:
+        offsets.sort(key=lambda p: abs(p[0] - start[0]) + abs(p[1] - start[2]))
+        level = start[1]
+
+        def can_scoop(stand):
             stance = {**status, "pos": _center(stand)}
-            if (abs(stand[0] - start[0]) + abs(stand[2] - start[2]) > _RADIUS
-                    or stand in reserved or not _standable(ex, stand)
-                    or not _interact_here(stance, source) or not _reach(ex, stance, source)):
+            return (stand not in reserved and _interact_here(stance, source) and _standable(ex, stand)
+                    and _reach(ex, stance, source))
+
+        for sx, sz in offsets:
+            stand = (sx, level, sz)
+            if abs(sx - start[0]) + abs(sz - start[2]) > _RADIUS or not can_scoop(stand):
                 continue
             for axes in ((0, 2), (2, 0)):
                 route = _work_corridor(start, stand, axes)
@@ -214,6 +262,16 @@ def _source_routes(ex, start, sources, status, reserved):
                 continue
             yield source, route
             break
+        else:
+            levels = tuple(h for h in (y, y + 1) if 0 < abs(h - level) <= 2)
+            if not levels:
+                continue
+            goals = ((sx, h, sz) for h in (*levels, level) for sx, sz in offsets
+                     if abs(sx - start[0]) + abs(sz - start[2]) <= _RADIUS and can_scoop((sx, h, sz)))
+            path = next(dry_bank_routes(ex, start, goals, min_y=level - 2, max_y=level + 2,
+                                        max_steps=_RADIUS, reserved=reserved), None)
+            if path is not None:
+                yield source, path[1]
 
 
 def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
@@ -240,6 +298,13 @@ def _reservoir(ex, state, home, front, frame, rows, work, item, owned, health):
     """A closed ground-level well, accessed from the top of its near wall."""
     unavailable = set(frame.ring) | set(frame.inside)
     unavailable.update(cell for source, route in rows for cell in (source, *route))
+    for _, route in rows:
+        prev = home
+        for stand in route:
+            unavailable.add(_above(stand))
+            if (head := _step_head(prev, stand)) is not None:
+                unavailable.add(head)
+            prev = stand
     unavailable.update(cell for stairs, route in work for cell in (*stairs, *route))
     for side in ((front[1], -front[0]), (-front[1], front[0]), front, (-front[0], -front[1])):
         pos = _shift(home, side, 3)
@@ -283,14 +348,17 @@ def _collect_lava(ex, state, home, rows, health, *, required=True):
         if not _lava(_fresh(ex, source)):
             continue
         stand = route[-1] if route else home
-        yield from _walk(ex, state, route, "overworld")
+        slope = any(p[1] != home[1] for p in route)
+        if slope:
+            card_hit("C-1243", "沿干燥台阶换层往返取岩浆")
+        yield from _walk(ex, state, route, "overworld", allow_steps=slope)
         if not _interact_here(_guard(ex, state, stand, health), source):
             raise Replan("装岩浆前未确认不会触发自动寻路")
         yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava)
         memo = memo_for(state)
         memo.mark_depleted(source, category="lava_source")
         memo.forget_landmarks(("lava_source",), {source})
-        yield from _walk(ex, state, _reverse_route(home, route), "overworld")
+        yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=slope)
         return True
     if required:
         raise _blocked("可往返的静止岩浆源已耗尽", "portal_lava_sources")

@@ -194,7 +194,8 @@ def _sweep_entities(ex: Any, state: Any, dim: str) -> set[str]:
             return set()
         raise
     ents = (res.get("entities") or ()) if isinstance(res, Mapping) else (res if isinstance(res, list) else ())
-    memo, found = memo_for(state), set()
+    memo = memo_for(state)
+    found = memo.record_breeding_flocks(ents, dimension=dim)
     for ent in ents:
         if not isinstance(ent, Mapping) or ent.get("pos") is None:
             continue

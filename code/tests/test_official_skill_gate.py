@@ -21,10 +21,17 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "remedy_condition": "C-783 仅离线验证；由确定性失败补救派发，不进入模型选技菜单。",
     "bind_spawn_bed": "C-800 仅离线验证；待确认官方网关的白天绑定、迁床及跨段落点。",
     "night_mine_entry": "C-986 仅离线验证；夜间旧井接近及新井下阶待真机验收。",
+    "build_home_room": "C-1241 仅离线验证；待验收真机挖室、封口、方块摆放和返家寻路。",
     "night_mine_branch": "C-986 仅离线验证；同层支道、补封与原地顺采待真机验收。",
     "night_mine_materials": "C-986 仅离线验证；隔离凹槽桶交互及原地掉落拾取待真机验收。",
     "gather_enchant_book_material": "C-1021 仅离线验证；成年牛干地接近及甘蔗掉落需真机验收。",
     "gather_enchant_lapis": "C-1236 仅离线验证；待确认真机记忆矿点短距干路、采集及原路返回。",
+    "gather_sand": "C-1254 仅离线验证；需验收可达露面沙、干路与掉落。",
+    "smelt_glass": "C-1254 仅离线验证；需验收普通炉装料、续租与回收。",
+    "gather_leather": "C-1254 仅离线验证；需验收已知牛群重观测及干地狩猎。",
+    "gather_redstone": "C-1254 仅离线验证；需验收近场干路和红石掉落。",
+    "gather_coal": "C-1254 仅离线验证；需验收近场干路和煤炭掉落。",
+    "gather_raw_copper": "C-1254 仅离线验证；需验收近场干路和粗铜掉落。",
 }
 
 

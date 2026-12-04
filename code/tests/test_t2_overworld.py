@@ -64,6 +64,110 @@ class HoneycombPickupTests(unittest.TestCase):
 
 
 class TacticalFishingLandmarkTests(unittest.TestCase):
+    def test_empty_bucket_is_filled_before_selecting_a_fish(self):
+        source, fish_cell = (1, 64, 1), (4, 64, 0)
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [4.5, 64.0, 0.5], "health": 3}
+        world = OverworldTestWorld(blocks=_flat_floor() | {source: "water", fish_cell: "water"},
+                                   items={"bucket": 1}, entities=[dict(cod, id=10)])
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        interact = world.interact
+
+        def use(pos, entity_id, item, *, stop_on=None):
+            if item == "bucket":
+                self.assertFalse(any(op == "get_entities" for op, _ in world.calls))
+                world.entities = [cod]  # The original fish swam away while filling.
+            return interact(pos, entity_id, item, stop_on=stop_on)
+
+        with patch.object(world, "interact", side_effect=use):
+            drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual(ex.acts, ["interact", "interact"])
+        self.assertEqual(state.count("cod_bucket"), 1)
+
+    def test_fishing_from_shallow_water_but_not_submerged(self):
+        for submerged in (False, True):
+            with self.subTest(submerged=submerged):
+                cod = {"id": 11, "name": "cod", "type": "animal", "pos": [3.5, 64.0, 0.5]}
+                world = OverworldTestWorld(
+                    blocks=_flat_floor() | {(x, 64, 0): "water" for x in range(4)},
+                    items={"water_bucket": 1, "iron_pickaxe": 1}, entities=[cod],
+                )
+                world.st.update(is_day=True, time_of_day=6000, on_ground=False,
+                                in_water=True, submerged=submerged)
+                ex, state = world.session()
+                memo_for(state).record_landmark("river", (3, 64, 0))
+                self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo_for(state)) == "",
+                                 not submerged)
+                if submerged:
+                    with self.assertRaises(Replan):
+                        drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(state.count("water_bucket"), 1)
+                else:
+                    drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+                    self.assertEqual(ex.acts, ["interact"])
+                    self.assertEqual(state.count("cod_bucket"), 1)
+
+    def test_held_water_bucket_skips_fish_behind_rock_and_reaches_through_water(self):
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5]}
+        salmon = {"id": 12, "name": "salmon", "type": "animal", "pos": [0.5, 64.0, 4.5]}
+        blocks = _flat_floor() | {(1, 64, 0): "stone", (1, 65, 0): "stone",
+                                  (0, 64, 3): "water", (0, 64, 4): "water"}
+        world = OverworldTestWorld(blocks=blocks, items={"water_bucket": 1}, entities=[cod, salmon])
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+
+        drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("salmon_bucket"), 1)
+
+    def test_dry_bank_keeps_existing_direct_catch_through_seagrass(self):
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5]}
+        world = OverworldTestWorld(
+            blocks=_flat_floor() | {(1, 64, 0): "tall_seagrass", (1, 65, 0): "tall_seagrass"},
+            items={"water_bucket": 1}, entities=[cod],
+        )
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+
+        drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("cod_bucket"), 1)
+
+    def test_fishing_moves_to_dry_bank_and_rechecks_same_fish(self):
+        for drift in (False, True):
+            with self.subTest(drift=drift):
+                cod = {"id": 11, "name": "cod", "type": "animal", "pos": [7.5, 64.0, 0.5]}
+                blocks = {(x, 63, 0): "stone" for x in range(5)} | {(x, 64, 0): "water" for x in range(5, 10)}
+                world = OverworldTestWorld(blocks=blocks, items={"water_bucket": 1}, entities=[cod])
+                world.st.update(is_day=True, time_of_day=6000)
+                ex, state = world.session()
+                move_to = world.move_to
+
+                def move(*args, **kwargs):
+                    result = move_to(*args, **kwargs)
+                    x, y, z = (int(axis) for axis in result["pos"])
+                    self.assertEqual((world.blocks.get((x, y - 1, z)), world.blocks.get((x, y, z))),
+                                     ("stone", None))
+                    if drift:
+                        cod["pos"] = [9.5, 64.0, 0.5]
+                    return result
+
+                skill = CatchAquaticMob(target="fish", radius=20)
+                with patch.object(world, "move_to", side_effect=move):
+                    if drift:
+                        with self.assertRaisesRegex(Replan, "鱼已离开"):
+                            drive(skill, ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                        self.assertEqual(state.count("water_bucket"), 1)
+                    else:
+                        drive(skill, ex, state)
+                        self.assertEqual(ex.acts, ["move_to", "interact"])
+                        self.assertEqual(state.count("cod_bucket"), 1)
+
     def test_uncooled_nearby_river_opens_fishing_without_a_live_sighting(self):
         for x, day, eligible in ((95, True, True), (97, True, False), (24, False, False)):
             with self.subTest(x=x, day=day):

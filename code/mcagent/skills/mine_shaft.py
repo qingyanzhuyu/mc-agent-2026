@@ -54,14 +54,14 @@ from .sightline import (
     ray_clear_to_point, voxel_line_cells,
 )
 from .stronghold import STRONGHOLD_SCAN_BLOCKS
-from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 _LOG = logging.getLogger(__name__)
 
 Cell = tuple[int, int, int]
-SideOreSweep = Callable[[Cell, Collection[Cell], Sequence[Mapping[str, Any]]], Generator[dict, None, int]]
+SideOreSweep = Callable[..., Generator[dict, None, int]]
 IRON_LAYER_Y, DIAMOND_LAYER_Y = 16, -58
 DEEP_SHAFT_MAX_Y = 32
 DEEP_SHAFT_MIN_DROP = 12
@@ -101,6 +101,12 @@ _ENTRY_REPAIR_RUBBLE = frozenset({
     "snow", "snow_block", "grass_block", "dirt", "coarse_dirt", "podzol", "rooted_dirt",
     "stone", "cobblestone", "granite", "diorite", "andesite", "sand", "red_sand", "gravel",
 })
+
+
+def _face_neighbors(cell: Cell) -> Generator[Cell, None, None]:
+    x, y, z = cell
+    for dx, dy, dz in _FACES:
+        yield x + dx, y + dy, z + dz
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -1569,6 +1575,7 @@ def sweep_descent_side_ores(
     min_high_uses: int, blocks: Sequence[Mapping[str, Any]] | None = None,
     before_dig: BeforeMiningDig | None = None, skip_ore: Callable[[Cell], bool] | None = None,
     previous_tread: Cell | None = None,
+    dig_guard: Callable[[Cell, str], bool] | None = None,
 ) -> Generator[dict, None, int]:
     """Dig exposed ore from the landing; use the ledger's dry paths only for pickup."""
     def side_picks(name: str) -> tuple[str, ...]:
@@ -1599,7 +1606,26 @@ def sweep_descent_side_ores(
         excluded=protected, target_ores=target_ores, eligible_ores=eligible_ores, allowed_picks=allowed_picks,
         allow_step=False, pickup_origin=origin, max_mine=6, pick_order=side_picks,
         before_dig=before_dig, skip_ore=skip_ore, previous_tread=previous_tread,
+        dig_guard=dig_guard,
     ))
+
+
+def _enclosed_side_cut(ex: Executor, cell: Cell, *, known_air: Collection[Cell], dimension: str) -> bool:
+    """C-1259: only a dry, enclosed face can be removed from a fishbone."""
+    faces = tuple(_face_neighbors(cell))
+    snapshot = section_mining_blocks(ex, faces, dimension=dimension, force=True, opaque=faces)
+    blocks = mining_blocks(ex, faces, dimension=dimension, force=True, need_props=False, snapshot=snapshot)
+    has_tunnel_face = False
+    for neighbor in faces:
+        block = blocks.get(neighbor, {})
+        name = bare(block.get("name"))
+        if matches_fluid(block):
+            return False
+        if name == "air" and neighbor in known_air:
+            has_tunnel_face = True
+        elif name not in _SOLID_ENCLOSURE and name != OCCLUDED and ore_category(name) is None:
+            return False
+    return has_tunnel_face
 
 
 def _scan_and_collect_bonus(
@@ -1611,23 +1637,29 @@ def _scan_and_collect_bonus(
     excluded_bonus_ores: Collection[str],
     solid: frozenset[str], protected: Collection[Cell], before_dig: BeforeMiningDig | None,
     side_sweep: SideOreSweep | None,
+    local_blocks: list[dict] | None = None,
+    dig_guard: Callable[[Cell, str], bool] | None = None,
+    note_edit: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, tuple[list[list[int]], bool]]:
     """Return target hits and whether the bonus sweep changed the terrain."""
-    types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
-    if not types:
-        return [], False
-    overworld = bare(dimension) == "overworld"
-    if overworld:
-        types.extend(STRONGHOLD_SCAN_BLOCKS)
-    found = ex.client.find_blocks(types=types, radius=scan_radius, limit=64 if overworld else 32) or {}
+    if local_blocks is None:
+        types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
+        if not types:
+            return [], False
+        overworld = bare(dimension) == "overworld"
+        if overworld:
+            types.extend(STRONGHOLD_SCAN_BLOCKS)
+        found = ex.client.find_blocks(types=types, radius=scan_radius, limit=64 if overworld else 32) or {}
+        blocks_list = [
+            entry for entry in ((found.get("blocks") if isinstance(found, Mapping) else None) or ())
+            if isinstance(entry, Mapping)
+        ]
+    else:
+        blocks_list = local_blocks
+        found = {"blocks": local_blocks}
     cur_pos, stance = st.get("pos") or state.pos, (st if st.get("pos") is not None else state.pos)
     dim = str(st.get("dimension") or dimension)
-    blocks_list = [
-        entry for entry in ((found.get("blocks") if isinstance(found, Mapping) else None) or ())
-        if isinstance(entry, Mapping)
-    ]
-    memo = memo_for(state)
-    memo.ingest_find_blocks(found, dimension=dim, origin=stance)
+    memo_for(state).ingest_find_blocks(found, dimension=dim, origin=stance)
     record_ore_observations(state, blocks_list, dimension=dim, origin=stance)
     vc = voxel_cache_for(state)
     vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
@@ -1640,6 +1672,7 @@ def _scan_and_collect_bonus(
     if collect_bonus:
         x, y, z = cur_cell
         bonus_excluded.update((x, y + dy, z) for dy in (-1, 0, 1, 2))
+    local_bonus = []
     for entry in blocks_list:
         raw_pos = entry.get("pos")
         if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
@@ -1653,10 +1686,13 @@ def _scan_and_collect_bonus(
         if bname in target_set or (not bname and not bonus_set):
             if (before_dig is None or cell not in protected) and (skip_target is None or not skip_target(cell)):
                 target_hits.append(list(cell))
+        if (local_blocks is not None and collect_bonus and bname in bonus_set
+                and bname not in excluded_bonus_ores and cell not in bonus_excluded):
+            local_bonus.append((cell, bname, entry))
     if target_hits:
         return sorted(target_hits, key=lambda p: eye_to_block_dist(stance, p)), False
 
-    if not collect_bonus or not blocks_list:
+    if not collect_bonus or not (blocks_list if local_blocks is None else local_bonus):
         return [], False
     if (not _grounded_dry(st) or not dry_footing(ex, cur_cell, solid)
             or not safe_horizontal_cell(ex, cur_cell, solid=solid, force=True)):
@@ -1675,25 +1711,55 @@ def _scan_and_collect_bonus(
     edited = False
     missed_ore = miss_code = miss_error = None
     try:
-        flow = (side_sweep(cur_cell, bonus_excluded, blocks_list) if side_sweep is not None
-                else mine_reachable_ores_and_record(
-                    ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
-                    target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
-                    step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
-                    excluded_bonus_ores=excluded_bonus_ores,
-                ))
+        def sweep():
+            if local_blocks is None:
+                if side_sweep is not None:
+                    yield from side_sweep(cur_cell, bonus_excluded, blocks_list)
+                else:
+                    yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
+                        target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
+                        step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
+                        excluded_bonus_ores=excluded_bonus_ores,
+                    )
+                return
+            assert dig_guard is not None
+            for cell, name, entry in local_bonus:
+                def guard_candidate(cut: Cell, block_name: str) -> bool:
+                    return cut == cell and block_name == name and dig_guard(cut, block_name)
+
+                # Never give either sweeper a vein or a radius. Check the newly
+                # opened faces for targets before attempting the next bonus cut.
+                if side_sweep is not None:
+                    yield from side_sweep(cur_cell, bonus_excluded, (entry,), dig_guard=guard_candidate)
+                else:
+                    yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=(entry,), dimension=dim, excluded=bonus_excluded,
+                        target_ores=target_set, allowed_picks=allowed_picks, max_mine=1, pickup_origin=cur_cell,
+                        before_dig=guard if before_dig is not None else None, dig_guard=guard_candidate,
+                    )
+                if edited or vetoed or miss_code is not None:
+                    return
+
+        flow = sweep()
         for step in flow:
+            if note_edit is not None:
+                note_edit(step)
             swept = True
             if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
                 tried_bonus.add(block_cell(pos))
                 result = step.get("result")
-                if isinstance(result, Mapping) and bare(result.get("dug")) == step.get("item"):
+                if isinstance(result, Mapping) and (dug := bare(result.get("dug"))) and (
+                    dug == step.get("item") or (local_blocks is not None and dug not in AIR)
+                ):
                     edited = True
                     if not result.get("warning"):
                         if side_sweep is not None:
                             card_hit("C-593", "支道从落脚格顺采伴生矿")
                         else:
                             card_hit("C-237", "沿已核验短路顺采支道伴生矿")
+                elif local_blocks is not None and step.get("error_code") == "dig_unconfirmed":
+                    edited = True  # A possibly opened face must be checked before the next cut.
             elif step.get("op") == "place":
                 edited = True
             elif (ore_pos := step.get("ore_pos")) is not None:
@@ -1750,6 +1816,7 @@ def branch_mine_level(
     dimension: str = "overworld", excluded: Collection[tuple[int, int, int]] = (),
     solid: frozenset[str] = SOLID_SUPPORT,
     rib_spacing: int = HERRINGBONE_RIB_SPACING,
+    local_faces_only: bool = False,
     rib_groups: int = 1,
     collect_bonus: bool = True,
     skip_target: Callable[[Cell], bool] | None = None,
@@ -1770,6 +1837,7 @@ def branch_mine_level(
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
+    local_faces_only 逐格观察钻石鱼骨当前矿面；顺采回调必须支持并在每次开凿前执行 dig_guard(cell, name)。
     每组两翼完成后从下一脊柱节点续挖；无法安全推进时不重复同一组。
     excluded_bonus_ores 只过滤顺手采掘，不影响观察记账或主目标。
     提供 prepare_picks 时由调用方检查具体开凿格；批量复用已挖通的空巷不需备镐。
@@ -1807,11 +1875,12 @@ def branch_mine_level(
             pc = block_cell(raw_p)
             known_air_cells.add(pc)
             known_air_cells.add((pc[0], pc[1] + 1, pc[2]))
-    back_cells = [(spine_node[0] - hx, spine_node[1] + dy, spine_node[2] - hz) for dy in (0, 1, 2)]
-    back_names = mining_names(ex, back_cells, state=state, dimension=dimension, opaque=back_cells)
-    for bc in back_cells:
-        if back_names.get(bc) in AIR:
-            known_air_cells.add(bc)
+    if not local_faces_only:
+        back_cells = [(spine_node[0] - hx, spine_node[1] + dy, spine_node[2] - hz) for dy in (0, 1, 2)]
+        back_names = mining_names(ex, back_cells, state=state, dimension=dimension, opaque=back_cells)
+        for bc in back_cells:
+            if back_names.get(bc) in AIR:
+                known_air_cells.add(bc)
 
     excluded_set = {(int(e[0]), int(e[1]), int(e[2])) for e in excluded}
     target_set = {bare(t) for t in target_ores}
@@ -1828,32 +1897,101 @@ def branch_mine_level(
     ignored_faces = excluded_set | protected_shaft if before_dig is not None else excluded_set
     strict_walk = any(hook is not None for hook in (observe_stance, before_dig, on_landing, progress))
     last_empty_scan = None
+    face_names: dict[Cell, str] = {}
+    fresh_cuts: set[Cell] = set()
+    if local_faces_only:
+        face_types = target_set | {bare(b) for b in bonus_ores} | set(ores_for_dimension(dimension))
+        if bare(dimension) == "overworld":
+            face_types.update(STRONGHOLD_SCAN_BLOCKS)
+
+    def _note_face_edit(step: dict, *, opens_corridor: bool = True) -> None:
+        pos = step.get("pos")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+            return
+        op = step.get("op")
+        dug = bare((step.get("result") or {}).get("dug")) if op == "dig" else ""
+        uncertain = op == "dig" and step.get("error_code") == "dig_unconfirmed"
+        if op != "place" and not uncertain and (not dug or dug in AIR):
+            return
+        cell = block_cell(pos)
+        face_names.pop(cell, None)
+        for neighbor in _face_neighbors(cell):
+            face_names.pop(neighbor, None)
+        if op == "place":
+            fresh_cuts.discard(cell)
+        elif opens_corridor:
+            fresh_cuts.add(cell)
+
+    def _local_face_rows(apertures: set[Cell]) -> list[dict]:
+        # Only use freshly opened apertures, never follow natural air beyond them.
+        if fresh_cuts:
+            cells = fresh_cuts - apertures
+            opened = mining_names(ex, cells, dimension=dimension, opaque=cells, max_age_s=MINING_PROBE_MAX_AGE_S)
+            for cell, name in opened.items():
+                if name == "air":
+                    apertures.add(cell)
+                    known_air_cells.add(cell)
+                    face_names[cell] = name
+            fresh_cuts.clear()
+        faces = sorted({face for cell in apertures for face in _face_neighbors(cell)} - apertures)
+        unchecked = [cell for cell in faces if cell not in face_names]
+        if unchecked:
+            # Accept a masked negative without a point probe. Only missing
+            # current faces use the standard fallback.
+            names = mining_names(
+                ex, unchecked, dimension=dimension, opaque=True, max_age_s=MINING_PROBE_MAX_AGE_S,
+            )
+            face_names.update((cell, name) for cell, name in names.items() if name)
+            card_hit("C-1259", "逐格核验当前钻石鱼骨新露矿面，不做半径扫矿")
+        return [{"pos": cell, "name": name} for cell in faces if (name := face_names.get(cell)) in face_types]
 
     def _scan() -> Generator[dict, None, list[list[int]]]:
         nonlocal last_empty_scan
         if on_scan is not None:
             for step in on_scan():
                 last_empty_scan = None
+                if local_faces_only:
+                    _note_face_edit(step, opens_corridor=False)
                 yield step
         st, cur_cell = _cur_cell(ex, state)
         key = (cur_cell, state.world_scope(), ex._preempt_epoch)
         if key == last_empty_scan and _grounded_dry(st) and st.get("alive") is not False:
             card_hit("C-715", "站位与地形未变，跳过重复扫矿及矿面核验")
             return []
-        hits, edited = yield from _scan_and_collect_bonus(
-            ex, state, st, cur_cell, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
-            scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
-            collect_bonus=collect_bonus, skip_target=skip_target,
-            excluded_bonus_ores=excluded_bonus_ores,
-            solid=solid, before_dig=before_dig,
-            side_sweep=side_sweep,
-            protected=protected_shaft | {
-                (x, y + dy, z) for x, y, z in known_air_cells for dy in (-1, 0, 1)
-            } if collect_bonus else protected_shaft,
-        )
-        # The last scan's negative result covers all three headings until the stance or terrain changes.
-        last_empty_scan = key if not (hits or edited) and _grounded_dry(st) else None
-        return hits
+        apertures: set[Cell] = set()
+        if local_faces_only:
+            stance_air = (cur_cell, (cur_cell[0], cur_cell[1] + 1, cur_cell[2]))
+            names = mining_names(ex, stance_air, dimension=dimension, opaque=stance_air,
+                                 max_age_s=MINING_PROBE_MAX_AGE_S)
+            for cell, name in names.items():
+                if name in {"air", "cave_air"}:
+                    apertures.add(cell)
+                    face_names[cell] = name
+
+        def guard_side(cell: Cell, _name: str) -> bool:
+            return _enclosed_side_cut(ex, cell, known_air=known_air_cells | apertures, dimension=dimension)
+
+        while True:
+            hits, edited = [], False
+            rows = _local_face_rows(apertures) if local_faces_only else None
+            if rows != []:
+                hits, edited = yield from _scan_and_collect_bonus(
+                    ex, state, st, cur_cell, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
+                    scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
+                    collect_bonus=collect_bonus, skip_target=skip_target,
+                    excluded_bonus_ores=excluded_bonus_ores,
+                    solid=solid, before_dig=before_dig,
+                    side_sweep=side_sweep, local_blocks=rows, dig_guard=guard_side if local_faces_only else None,
+                    note_edit=_note_face_edit if local_faces_only else None,
+                    protected=protected_shaft | {
+                        (x, y + dy, z) for x, y, z in known_air_cells for dy in (-1, 0, 1)
+                    } if collect_bonus else protected_shaft,
+                )
+            if hits or not (local_faces_only and edited):
+                # The negative result covers all headings at an unchanged stance.
+                last_empty_scan = key if not (hits or edited) and _grounded_dry(st) else None
+                return hits
+            st = state.st
 
     def _dig_straight_corridor(direction: tuple[int, int], steps_budget: int) -> Generator[dict, None, list[list[int]]]:
         """沿单一水平方向笔直掘进至多 `steps_budget` 格；遇矿即返，遇矿洞/流体安全止步不串道。"""
@@ -1862,7 +2000,7 @@ def branch_mine_level(
         corridor_visited: set[tuple[int, int]] = set()
         scan_after_walk = False
         while steps_done < steps_budget:
-            scanned_here = scan_after_walk or steps_done % stride == 0
+            scanned_here = local_faces_only or scan_after_walk or steps_done % stride == 0
             if scanned_here:
                 last_scanned = steps_done
                 scan_after_walk = False
@@ -1876,8 +2014,14 @@ def branch_mine_level(
             if (next_cell[0], next_cell[2]) in corridor_visited:
                 break
             ahead_cells = (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2]))
+            # The stance scan already handled eligible targets. A rejected
+            # target or an unconfirmed face must not become a terrain cut.
+            if local_faces_only and any(
+                (name := face_names.get(cell)) in (None, OCCLUDED) or name in target_set for cell in ahead_cells
+            ):
+                break
             remaining = steps_budget - steps_done
-            if (before_move is None and scanned_here and remaining >= 3
+            if (not local_faces_only and before_move is None and scanned_here and remaining >= 3
                     and start.get("alive") is not False and _grounded_dry(start)):
                 # Prove the whole segment after _scan, whose optional side work may move or dig.
                 scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -1929,6 +2073,8 @@ def branch_mine_level(
             if not safe_horizontal_cell(
                 ex, next_cell, solid=solid, avoid_caves=True, known_air=known_air_cells, player_cell=cur_cell,
             ):
+                if local_faces_only:
+                    break
                 recovered_straight = False
                 if column_has_water(ex, [next_cell[0], next_cell[1] - 1, next_cell[2]]):
                     if prepare_picks is not None or before_dig is not None or progress is not None:
@@ -1954,15 +2100,16 @@ def branch_mine_level(
                 if not recovered_straight:
                     break
                 ahead_cells = (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2]))
-            ahead = [cell for cell in ahead_cells if cell not in ignored_faces]
-            names = section_mining_blocks(ex, ahead, dimension=dimension, need_props=False)
-            ahead_hits = [
-                list(cell) for cell in ahead
-                if mining_name(ex, cell, dimension=dimension, strict=True, snapshot=names) in target_set
-                and (skip_target is None or not skip_target(cell))
-            ]
-            if ahead_hits:
-                return ahead_hits
+            if not local_faces_only:
+                ahead = [cell for cell in ahead_cells if cell not in ignored_faces]
+                names = section_mining_blocks(ex, ahead, dimension=dimension, need_props=False)
+                ahead_hits = [
+                    list(cell) for cell in ahead
+                    if mining_name(ex, cell, dimension=dimension, strict=True, snapshot=names) in target_set
+                    and (skip_target is None or not skip_target(cell))
+                ]
+                if ahead_hits:
+                    return ahead_hits
             corridor_visited.add((next_cell[0], next_cell[2]))
             picks = allowed_picks
             if prepare_picks is not None:
@@ -1985,6 +2132,8 @@ def branch_mine_level(
                     spare_pick_reserved=corridor_visited if prepare_picks is None else None,
                     dig_resync_stances=dig_resync_stances,
                 ):
+                    if local_faces_only:
+                        _note_face_edit(step)
                     if step["op"] == "dig" and (dug := bare((step.get("result") or {}).get("dug"))) and dug not in AIR:
                         last_empty_scan = None
                         cut |= dug in solid
@@ -2018,7 +2167,7 @@ def branch_mine_level(
                 on_landing(cur_cell, next_cell)
             if observe_stance is not None:
                 observe_stance()
-        if steps_done > 0 and last_scanned != steps_done:
+        if (steps_done > 0 and last_scanned != steps_done) or fresh_cuts:
             if (hits := (yield from _scan())):
                 return hits
         return []

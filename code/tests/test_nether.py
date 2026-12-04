@@ -16,10 +16,10 @@ from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
-from mcagent.skills.nether_cast import _cool
+from mcagent.skills.nether_cast import _collect_lava, _cool, _source_routes
 from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
-from mcagent.skills.nether_portal import Frame, nether_preflight_ready
+from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -2372,6 +2372,106 @@ class PortalTests(unittest.TestCase):
 
 
 class PoolPortalTests(unittest.TestCase):
+    def test_casts_ten_block_frame_below_a_high_pool_bank(self):
+        start = (4, 64, 3)
+        frame = Frame((-1, 62, 3), "x")
+        sills = frame.ring[:2]
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                pool = {(x, 62, z) for x in range(2) for z in range(3, 7)}
+                floor_blocks = {(x, 62, z): "stone" for x in range(-9, 10) for z in range(-6, 9)}
+                floor_blocks.update({(4, 63, 3): "stone"})
+                floor_blocks.update({(x, y, z): "stone" for x, z in ((3, 3), (5, 3), (4, 4))
+                                     for y in (63, 64, 65)})
+                world = NetherWorld(items={"water_bucket": 1, "lava_bucket": 8,
+                                           "cobblestone": 32, "iron_pickaxe": 1},
+                                    observed=(*sills, *sorted(pool - set(sills))))
+                world.blocks = {**floor_blocks, **dict.fromkeys(pool, "lava")}
+                world.properties.update(dict.fromkeys(pool, {"level": 0}))
+                world.st.update(pos=[4.5, 64, 3.5], is_day=True)
+                if blocked:
+                    world.blocks[4, 65, 2] = "stone"  # Leaves two clear cells on the lower tread only.
+                ex, state = world.session()
+
+                def move(x=None, z=None, *, pos, **kwargs):
+                    before, dest = (tuple(map(floor, p)) for p in (world.st["pos"], pos))
+                    self.assertEqual(abs(before[0] - dest[0]) + abs(before[2] - dest[2]),
+                                     int(before != dest))
+                    self.assertLessEqual(abs(before[1] - dest[1]), 1)
+                    px, py, pz = dest
+                    self.assertIn(world.blocks.get((px, py - 1, pz)), ("stone", "cobblestone", "obsidian"))
+                    self.assertNotIn(dest, world.blocks)
+                    self.assertNotIn((px, py + 1, pz), world.blocks)
+                    return _move(world, pos=pos, **kwargs)
+
+                def mold_bucket(w, *, pos, item, **kwargs):
+                    cell = tuple(pos)
+                    if item == "lava_bucket":
+                        self.assertIn(cell, frame.ring[2:])
+                        self.assertEqual(_gateway_pour_target(w, cell), cell)
+                        self.assertNotIn(cell, w.blocks)
+                        old, new, target = item, "bucket", cell
+                        w.blocks[cell], w.properties[cell] = "lava", {"level": 0}
+                    elif item == "water_bucket":
+                        target = _gateway_pour_target(w, cell)
+                        tx, ty, tz = target
+                        lava = tx, ty - 2, tz
+                        self.assertIn(lava, frame.ring[2:])
+                        self.assertEqual(w.blocks[lava], "lava")
+                        w.blocks[lava] = "obsidian"
+                        w.properties.pop(lava)
+                        self.assertNotIn(target, w.blocks)
+                        w.blocks[target], w.properties[target] = "water", {"level": 0}
+                        old, new = item, "bucket"
+                    else:
+                        self.assertEqual(w.blocks.pop(cell), "water")
+                        w.properties.pop(cell)
+                        old, new, target = "bucket", "water_bucket", cell
+                    w.items[old] -= 1
+                    w.items[new] = w.items.get(new, 0) + 1
+                    return {"target": list(target), "changed": True}
+
+                world.move_to = move
+                world.place = lambda item, pos, **kw: _place(world, item=item, pos=pos, **kw)
+                world.dig = lambda pos, **kw: _dig(world, pos=pos, **kw)
+                self._script_sill_water(world, sills, then=(mold_bucket,) * 24)
+                flow = _cast_portal_frame_from_lava(ex, state, start)
+                if blocked:
+                    with self.assertRaisesRegex(EnvBlocked, "铸门位置"):
+                        drive(flow, ex)
+                    self.assertEqual(ex.acts, [])
+                    continue
+                steps = drive(flow, ex, max_steps=600)
+                self.assertEqual(steps[0]["pos"], [4, 63, 2])
+                self.assertEqual({p for p, name in world.blocks.items() if name == "obsidian"}, set(frame.ring))
+                self.assertEqual(state.count("water_bucket"), 1)
+                self.assertEqual(world.items["cobblestone"], 32)
+                world.assert_exhausted()
+
+    def test_collects_lava_via_a_dry_slope_and_returns_to_work_height(self):
+        home, tread, bank, source = (0, 64, 0), (1, 63, 0), (2, 62, 0), (5, 62, 0)
+        world = NetherWorld(items={"bucket": 1})
+        world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", (2, 61, 0): "stone", source: "lava"}
+        world.properties[source] = {"level": 0}
+
+        def scoop(w, *, pos, item, **kwargs):
+            self.assertEqual(w.st["pos"], [2.5, 62, 0.5])
+            self.assertEqual((pos, item), (list(source), "bucket"))
+            del w.blocks[source], w.properties[source]
+            w.items.update(bucket=0, lava_bucket=1)
+            return {"target": pos, "changed": True}
+
+        world.queue("move_to", *([_move] * 4))
+        world.queue("interact", scoop)
+        ex, state = world.session()
+        self.assertEqual(list(_source_routes(ex, home, [source], state.st, {bank})), [])
+        rows = list(_source_routes(ex, home, [source], state.st, set()))
+        steps = drive(_collect_lava(ex, state, home, rows, 20), ex)
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "move_to"],
+                         [tread, bank, tread, home])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
     def test_underground_pool_uses_recorded_dry_tread(self):
         start, bank, source = (0, -19, 0), (1, -19, 0), (4, -20, 0)
         floor_blocks = {(x, -20, 0): "stone" for x in range(4)}

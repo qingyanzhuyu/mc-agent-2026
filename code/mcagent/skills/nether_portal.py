@@ -13,7 +13,7 @@ from .base import failure, rec
 from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_name
-from .nether_cast import cast_frame_cells, plan_cast_access
+from .nether_cast import cast_frame_cells, dry_bank_routes, plan_cast_access
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
@@ -23,7 +23,7 @@ from .nether_portal_site import (
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk, portal_igniter,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head, _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .survival_food import cooked_food_count, raw_meat_count
@@ -244,6 +244,37 @@ def cast_scaffold(state):
     return next((item for item in PLACEABLE_BLOCKS if item in SCAFFOLDS and state.count(item) >= 24), None)
 
 
+def _cast_entries(ex, start, frame, ring, *, pool):
+    y = frame.base[1]
+    feet = (frame.at(1, 1), frame.at(2, 1))
+    if start in ring:
+        return
+    if start[1] in (y, y + 1):
+        entries = [entry for foot in feet for entry in _entry_options(ex, start, foot, frame.axis)
+                   if entry.foot != start and ring.keys().isdisjoint(entry.route)]
+        for entry in sorted(entries, key=lambda entry: len(entry.route)):
+            yield start, (), entry
+    if not pool:
+        return
+
+    # The sill isn't solid yet. End the bank route beside the prospective doorway.
+    goals = {}
+    for foot in feet:
+        for x, _, z in _neighbors(foot):
+            if (frame.axis == "x" and x != foot[0]) or (frame.axis == "z" and z != foot[2]):
+                continue
+            for level in (y + 1, y):
+                stand = (x, level, z)
+                if level == start[1]:
+                    continue
+                if (head := _step_head(stand, foot)) is None or _name(ex, head) in AIR:
+                    goals[stand] = foot
+    reserved = ring.keys() | set(frame.inside)
+    for stand, route in dry_bank_routes(ex, start, goals, min_y=min(start[1], y),
+                                        max_y=max(start[1], y + 1), max_steps=6, reserved=reserved):
+        yield stand, route, Entry(goals[stand], ())
+
+
 def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
     """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
     underground = _obsidian_underground(ex, state)
@@ -256,7 +287,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
         sources = dict.fromkeys((*[tuple(row["pos"]) for row in lava["blocks"]],
                                 *(p for p in lava_anchors(state) if _near(state.st, p, radius=8))))
         pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
-                                    if base[1] in (start[1], start[1] - 1))
+                                    if start[1] - 3 <= base[1] <= start[1] + 1)
     observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
     ruins = tuple(_frame_candidates(tuple(row["pos"]) for row in observed))
     frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))
@@ -265,7 +296,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
         if site_cooling(state, kind, frame) or (kind == "nearby" and site_cooling(state, "self", frame)):
             continue
         direct = frame.ring[:2] if frame in pool_frames else ()
-        if start[1] not in (frame.base[1], frame.base[1] + 1):
+        if not direct and start[1] not in (frame.base[1], frame.base[1] + 1):
             continue
         ring = {p: mining_name(ex, p, force=True) for p in frame.ring}
         missing = [p for p, name in ring.items() if name != OBSIDIAN and p not in direct]
@@ -276,28 +307,29 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
             or any(mining_name(ex, _above(p), force=True) not in AIR for p in missing)
         ):
             continue
-        entries = [entry for u in (1, 2) for entry in _entry_options(ex, start, frame.at(u, 1), frame.axis)
-                   if entry.foot != start and not ring.keys() & {start, *entry.route}]
-        for entry in sorted(entries, key=lambda entry: len(entry.route)):
-            stand = entry.route[-1] if entry.route else start
+        for home, bank_route, entry in _cast_entries(ex, start, frame, ring, pool=bool(direct)):
+            stand = entry.route[-1] if entry.route else home
             front = (stand[0] - entry.foot[0], stand[2] - entry.foot[2])
             if abs(front[0]) + abs(front[1]) != 1:
                 continue
             if underground and (not best_pickaxe(state) or not wall_backing(ex, frame, front, direct)):
                 continue
             item = wall_item if underground else scaffold
-            access = plan_cast_access(ex, state, start, front, missing, wall_stand=stand if underground else None,
+            access = plan_cast_access(ex, state, home, front, missing, wall_stand=stand if underground else None,
                                       item=item, direct=direct) if missing else None
             if missing and access is None:
                 continue
-            pool_work = plan_pool_bottom(ex, state, start, direct, item) if direct else ()
+            pool_work = plan_pool_bottom(ex, state, home, direct, item) if direct else ()
             if pool_work is None:
                 continue
             health = state.st.get("health", 20)
             snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, health
             try:
+                if bank_route:
+                    card_hit("C-1243", "沿干燥台阶到落差池岸的铸门站位")
+                    yield from _walk(ex, state, bank_route, "overworld", allow_steps=True)
                 if missing or pool_work:
-                    yield from cast_frame_cells(ex, state, frame, start, front, item, missing, access,
+                    yield from cast_frame_cells(ex, state, frame, home, front, item, missing, access,
                                                 wall=underground, pool_work=pool_work)
                 if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
                     raise Replan("铸门后未确认十格黑曜石框架")

@@ -433,6 +433,7 @@ class AggressiveDeclutterTests(unittest.TestCase):
                                  drops=[sheep])
                 world.st["is_day"] = True
                 ex, state = world.session()
+                state.completed_advancements.add("minecraft:husbandry/breed_an_animal")
                 before = state.count("mutton")
 
                 def attack(entity_id, *_args, **_kwargs):

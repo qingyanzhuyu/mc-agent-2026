@@ -10,7 +10,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .block_table import BLOCK_TABLE
-from .camp_access import camp_chests, withdraw_on_backoff, withdraw_route_allowed
+from .camp_access import camp_chests, home_storage_room, withdraw_on_backoff, withdraw_route_allowed
 from .camp_plan import (
     INTERACT_EYE_REACH, PLANK_ITEMS, _reserved_item_counts, compute_field_deposit_plan,
     deposit_chest_fused, empty_slot_count, has_chest_or_materials, is_protected_cell, state_snap,
@@ -63,12 +63,13 @@ def inventory_pressure(state):
     return (slots is not None and slots <= PRESSURE_SLOTS) or inventory_full_recent(state)
 
 
-def field_work_blocker(state, status):
+def field_work_blocker(state, status, *, home=None):
     from ..loop.context import is_daytime
 
     if not hostile_clear(status, 10.0):
         return "10 格内有敌对或敌情未确认"
-    if not state.is_in_sealed_shelter() and (is_daytime(state) is not True or is_night_shelter_window(status)):
+    if (not state.is_in_sealed_shelter() and not (home and home.contains(status.get("pos")))
+            and (is_daytime(state) is not True or is_night_shelter_window(status))):
         return "非白天且不在封口避难所"
     if (state.in_safe_mode or state.active_escape_intent or (state.safety_intent or {}).get("severity") == "urgent"
             or status.get("on_ground") is not True or status.get("sleeping")
@@ -81,9 +82,9 @@ def field_work_blocker(state, status):
     return ""
 
 
-def require_field_work(ex, state):
+def require_field_work(ex, state, *, home=None):
     status = state.refresh_status(ex.client, max_age_s=0)
-    if reason := field_work_blocker(state, status):
+    if reason := field_work_blocker(state, status, home=home):
         raise Replan(reason)
     return status
 
@@ -98,40 +99,66 @@ def field_plank_goal(state, plank, target):
 
 def pressure_chests(state, status, *, full=()):
     """Nearby registered candidates; execution verifies the route, lid and actual room."""
-    if field_work_blocker(state, status):
-        return []
-    dim, origin = state.world_scope()[0], feet_pos(status)
+    dim = state.world_scope()[0]
     memo = memo_for(state)
-    camp = camp_chests(memo.get_camp(dimension=dim) or {})
+    camp_doc = memo.get_camp(dimension=dim) or {}
+    camp = camp_chests(camp_doc)
+    home = home_storage_room(state, status) if "home_room" in camp_doc else None
+    home_cell = home.chest if home is not None and home.chest in camp.values() else None
+    if blocked := field_work_blocker(state, status):
+        if home_cell is None or field_work_blocker(state, status, home=home):
+            return []
+    origin = feet_pos(status)
     candidates = {cell: None for cell in memo.stations("chest", dimension=dim)}
     candidates.update((cell, role) for role, cell in camp.items())
+    fixed = camp.get("kit") if "home_room" in camp_doc else None
+    if fixed is not None and home_cell is None:
+        candidates.pop(fixed, None)
     for row in memo.chest_records(dimension=dim, include_invalid=True):
         if row["invalid_reason"] == "missing_block":
             for half in row["cells"]:
                 candidates.pop(tuple(half), None)
         elif len(row["cells"]) == 2:
             a, b = map(tuple, row["cells"])
+            if fixed in (a, b):
+                candidates.pop(b if a == fixed else a, None)
+                continue
             farther = b if eye_to_block_dist(status, a) <= eye_to_block_dist(status, b) else a
             candidates.pop(farther, None)
     local_only = state.is_in_sealed_shelter()
     return sorted(
         ((role, cell) for cell, role in candidates.items()
-         if dist(origin, (cell[0] + .5, cell[1] + .5, cell[2] + .5)) <= FIELD_RADIUS
+         if (cell == home_cell or dist(origin, (cell[0] + .5, cell[1] + .5, cell[2] + .5)) <= FIELD_RADIUS)
+         and (not blocked or cell == home_cell)
          and (not local_only or eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
          and cell not in full and not deposit_chest_fused(state, cell)
          and not memo.is_blocked(cell, dimension=dim, category="station")
          and withdraw_route_allowed(state, status, dim, cell, origin)
          and not withdraw_on_backoff(state, dim, cell, origin)),
-        key=lambda candidate: eye_to_block_dist(status, candidate[1]),
+        key=lambda candidate: (candidate[1] != home_cell, eye_to_block_dist(status, candidate[1])),
     )
 
 
 def field_stash_blocker(state, status=None, *, full=()):
+    from .home_room import active_home
+
     if not inventory_pressure(state):
         return ""
     status = state_snap(state) if status is None else status
-    if reason := field_work_blocker(state, status):
+    home = home_storage_room(state, status)
+    if reason := field_work_blocker(state, status, home=home):
         return reason
+    if home is not None:
+        dim = state.world_scope()[0]
+        memo = memo_for(state)
+        if home.chest in camp_chests(memo.get_camp(dimension=dim) or {}).values():
+            return "室内固定箱已登记，不在附近另放野外箱"
+        return (("缺箱子或 8 份木板等价木料" if not has_chest_or_materials(state) else "")
+                or ("固定箱返程正在退避" if withdraw_on_backoff(state, dim, home.chest, feet_pos(status)) else "")
+                or ("满包且不能通过固定工位或合并原木腾出合成槽" if not _can_open_craft_slot(state, home=True) else "")
+                or ("无可存的未预留富余物资" if not compute_field_deposit_plan(state) else ""))
+    if active_home(state, status) is not None:
+        return "在室内据点服务范围内，返家路线暂不安全可用，不放野外箱"
     dim, origin = state.world_scope()[0], feet_pos(status)
     foot = block_cell(origin)
     if voxel_cache_for(state).is_unreachable(_FIELD_STASH_MISS_KEY, foot, dimension=dim, stance_cell=foot):
@@ -249,6 +276,10 @@ def _field_sites(ex, state, st, item, origin, route, *, expanded=False, repair=F
 def place_field_fixture(ex, state, item, *, on_confirmed=None):
     """Prefer an in-place dry spot, then a single terrain edit or a dry approach."""
     status = require_field_work(ex, state)
+    from .home_room import active_home
+
+    if active_home(state, status) is not None:
+        raise Replan("在室内据点服务范围内只使用预留工位，不放置野外设施")
     scope, epoch, hp, hurt_at = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
     origin = feet_pos(status)
     sealed = state.is_in_sealed_shelter()
@@ -345,30 +376,37 @@ def _mergeable_planks(state, reserved):
             yield plank, qty * 4
 
 
-def _slot_fixtures(state, reserved):
-    return (item for item in _SLOT_FIXTURES if state.count(item) == 1 and not reserved.get(item))
+def _slot_fixtures(state, reserved, *, home=False):
+    fixtures = ("crafting_table", "furnace") if home else _SLOT_FIXTURES
+    return (item for item in fixtures if state.count(item) == 1 and not reserved.get(item))
 
 
-def _can_open_craft_slot(state):
+def _can_open_craft_slot(state, *, home=False):
     if empty_slot_count(state) != 0 or state.count("chest"):
         return True
     reserved = _reserved_item_counts(state, None)
-    return next(_slot_fixtures(state, reserved), None) is not None or next(_mergeable_planks(state, reserved), None) is not None
+    return (next(_slot_fixtures(state, reserved, home=home), None) is not None
+            or next(_mergeable_planks(state, reserved), None) is not None)
 
 
-def open_craft_slot(ex, state):
+def open_craft_slot(ex, state, *, room=None):
+    from .home_room import ensure_home_fixture
+
     if empty_slot_count(state) != 0 or state.count("chest"):
         return
     reserved = _reserved_item_counts(state, None)
     for plank, qty in _mergeable_planks(state, reserved):
         yield from craft_recipe(
             ex, state, plank, goal_qty=state.count(plank) + qty, allow_slot_clear=False,
-            check_request=lambda: require_field_work(ex, state),
+            check_request=lambda: require_field_work(ex, state, home=room),
         )
         if empty_slot_count(state) != 0:
             return
-    for item in _slot_fixtures(state, reserved):
-        yield from place_field_fixture(ex, state, item)
+    for item in _slot_fixtures(state, reserved, home=room is not None):
+        if room is None:
+            yield from place_field_fixture(ex, state, item)
+        else:
+            yield from ensure_home_fixture(ex, state, room, item)
         state.refresh_inventory(ex.client)
         if empty_slot_count(state) != 0:
             return

@@ -84,21 +84,21 @@ class BreedAnimalMenuTests(unittest.TestCase):
 class BreedFlockRescanTests(unittest.TestCase):
     def test_rescans_from_twelve_blocks_and_only_prunes_an_empty_flock(self):
         first, second = (16, 64, 0), (26, 64, 0)
-        for cow_present in (False, True):
-            with self.subTest(cow_present=cow_present):
+        for sheep_present in (False, True):
+            with self.subTest(sheep_present=sheep_present):
                 world = ScriptedWorld(
                     blocks=dict.fromkeys(((x, 63, 0) for x in (0, 4, 26)), "stone"),
                     items={"wheat": 2},
                 )
                 world.st.update(dimension="overworld", is_day=True, time_of_day=6000)
-                cow = _animal("cow", 21, (-7.5, 64, 0.5))
+                sheep = _animal("sheep", 21, (17.5, 64, 0.5))
                 scans = []
 
                 def observe_animals(world, *, types, radius):
                     x = world.st["pos"][0]
                     scans.append(x)
-                    seen = cow_present and "animal" in types and abs(x - cow["pos"][0]) <= radius
-                    return {"entities": [cow] if seen else []}
+                    seen = sheep_present and "sheep" in types and abs(x - sheep["pos"][0]) <= radius
+                    return {"entities": [sheep] if seen else []}
 
                 world.queue("advancements", {"ready": True, "advancements": []})
                 world.queue("get_entities", *([observe_animals] * 5))
@@ -108,14 +108,15 @@ class BreedFlockRescanTests(unittest.TestCase):
                 for anchor in (first, second):
                     memo.record_landmark("sheep_flock", anchor)
 
-                with self.assertRaisesRegex(EnvBlocked, "羊群地标"):
+                with self.assertRaises(EnvBlocked) as stopped:
                     drive(BreedAnimal(animal="sheep"), ex, state)
+                self.assertEqual(stopped.exception.missing_predicate, "reachable_pair:sheep")
 
                 self.assertEqual(scans, [0.5, 4.5, 4.5, 26.5, 26.5])
                 self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
                                  [(16.5, 64, 0.5), (26.5, 64, 0.5)])
-                self.assertEqual(memo.landmarks("sheep_flock"), [first] if cow_present else [])
-                self.assertEqual(memo.is_blocked(first, category="landmark"), not cow_present)
+                self.assertEqual(memo.landmarks("sheep_flock"), [first] if sheep_present else [])
+                self.assertTrue(memo.is_blocked(first, category="landmark", error_code="empty_flock_anchor"))
                 self.assertTrue(memo.is_blocked(second, category="landmark", error_code="empty_flock_anchor"))
 
 

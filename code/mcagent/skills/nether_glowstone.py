@@ -10,6 +10,7 @@ from .field import _cell, _drop_name, _observed_block, scan_blocks, scan_entitie
 from .items import AIR, SkillTerrain, bare
 from .nether_site import CARDINAL, FLUID, GRAVITY, SOLID, _approach, _center, _dimension, _stable, _standing, _walk
 from .observations import refresh_inventory
+from .ore_ledger import _dry_edge, _walk_edge
 from .recipes import craft_recipe
 from .shelter_repair import local_failure
 from .sightline import can_reach_block, eye_to_block_dist
@@ -27,7 +28,7 @@ _REACH = 4.2  # Stay inside even the local bridge's dig auto-approach threshold.
 _STOP_ON = ("hurt", "death")
 
 
-def _dry_landing_area(terrain, x, y, z):
+def _dry_landing_area(terrain, x, y, z, top):
     for dx, dz in CARDINAL:
         nx, nz = x + dx, z + dz
         # A one-block step beside the drop is fine; a cliff or fluid is not.
@@ -36,7 +37,7 @@ def _dry_landing_area(terrain, x, y, z):
             floor = terrain.geometry_name((nx, y - 2, nz))
         if floor != OCCLUDED and floor not in SOLID and not floor.endswith("_ore"):
             return False
-        if any(terrain.geometry_name((nx, h, nz)) in _HAZARDS for h in (y, y + 1)):
+        if any(terrain.geometry_name((nx, h, nz)) in _HAZARDS for h in range(y, top + 1)):
             return False
     return True
 
@@ -45,14 +46,14 @@ def _safe_drop_site(ex, pos, y):
     x, by, z = pos
     if not 0 <= by - y <= 4 or not _stable(ex, (x, y - 1, z)):
         return False
-    sides = [(x + dx, h, z + dz) for dx, dz in CARDINAL for h in range(y - 2, max(y + 1, by) + 1)]
+    top = max(y + 1, by)
+    sides = [(x + dx, h, z + dz) for dx, dz in CARDINAL for h in range(y - 2, top + 1)]
     vertical = [(x, h, z) for h in range(y, by)]
     above = (x, by + 1, z)
     terrain = SkillTerrain(ex, (*sides, *vertical, above), fresh=True)
     return (terrain.geometry_name(above) not in _OVERHEAD_HAZARDS
             and all(terrain.name(cell) in _DRY_COLUMN for cell in vertical)
-            and all(terrain.geometry_name((x + dx, by, z + dz)) not in _HAZARDS for dx, dz in CARDINAL)
-            and _dry_landing_area(terrain, x, y, z))
+            and _dry_landing_area(terrain, x, y, z, top))
 
 
 def _safe_stance(ex, state, check_status):
@@ -61,6 +62,31 @@ def _safe_stance(ex, state, check_status):
     if not _standing(ex, st):
         raise Replan("采萤石前未确认干燥落脚和承重")
     return st
+
+
+def _lower_route(ex, st, pos):
+    """Reach a dry pickup tier by at most two cardinal, single-block descents."""
+    start = st["pos"]
+    y = _cell(start)[1]
+    tiers = {h for h in (y - 1, y - 2) if _safe_drop_site(ex, pos, h)}
+    if not tiers:
+        return None
+
+    def descend(src):
+        x, h, z = _cell(src)
+        h -= 1
+        for dx, dz in CARDINAL:
+            dest = tuple(_center((x + dx, h, z + dz)))
+            if _dry_edge(ex, src, dest, {}, single_step=True) is None:
+                continue
+            if h in tiers and can_reach_block(ex, {**st, "pos": dest}, pos, reach=_REACH,
+                                              passable=_AIR, reject_waterlogged=True):
+                return (dest,)
+            if h - 1 in tiers and (route := descend(dest)):
+                return (dest, *route)
+        return None
+
+    return descend(start)
 
 
 def _pick_up(ex, state, check_status, available):
@@ -119,12 +145,27 @@ def supply_glowstone(ex, state, goal, *, check_status):
     if not scan["ready"]:
         raise Replan("下界未就绪，停止寻找萤石")
     st = _safe_stance(ex, state, check_status)
-    y = _cell(st["pos"])[1]
     for block in sorted(scan["blocks"], key=lambda block: eye_to_block_dist(st, block["pos"])):
         pos = _cell(block["pos"])
+        st = _safe_stance(ex, state, check_status)
+        y = _cell(st["pos"])[1]
+        if -2 <= pos[1] - y < 0:
+            route = _lower_route(ex, st, pos)
+            if route is None:
+                continue
+            src = tuple(st["pos"])
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            dim = bare(st.get("dimension"))
+            for dest in route:
+                if (yield from _walk_edge(ex, state, src, dest, dim=dim, scope=scope, epoch=epoch,
+                                          single_step=True, reason="glowstone_lower_ledge")) is None:
+                    raise Replan("未能走到已核验的萤石下阶")
+                card_hit("C-618", "沿已核验干燥下阶接近低位萤石")
+                src = dest
+            st = _safe_stance(ex, state, check_status)
+            y = _cell(st["pos"])[1]
         if not _safe_drop_site(ex, pos, y):
             continue
-        st = _safe_stance(ex, state, check_status)
         if not can_reach_block(ex, st, pos, reach=_REACH, passable=_AIR, reject_waterlogged=True):
             start = _cell(st["pos"])
             for dx, dz in CARDINAL:

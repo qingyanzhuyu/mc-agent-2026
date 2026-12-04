@@ -415,6 +415,13 @@ def recorded_mine_waypoints(state: State, *, shelter: bool = False) -> Iterator[
                 yield trail.waypoints
 
 
+def recorded_dry_surface_entry(state: State, entry: Cell) -> bool:
+    log = _trail_log(state)
+    return log is not None and any(
+        trail.dry_reentry and block_cell(trail.waypoints[0]) == entry for trail in log.trails
+    )
+
+
 def death_mine_route(state: State, pos: Sequence[float], dim: str) -> tuple[Cell, ...]:
     """Snapshot a walked entrance-to-death route before the old life is retired."""
     log = MINE_TRAILS.get(state)
@@ -728,6 +735,7 @@ def _surface_reached(
 
 def is_underground_in_mine(ex: Executor, state: State) -> bool:
     """以已知避难所、矿道记录和头顶岩土区分地下矿道与地表。"""
+    from .home_room import active_home
     from .surface_return import confirmed_surface
 
     st = state.st if isinstance(state.st, Mapping) and state.st.get("pos") is not None else state.refresh_status(ex.client, max_age_s=0)
@@ -737,6 +745,8 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
     if not isinstance(pos, (list, tuple)) or len(pos) < 3:
         return False
     if state.is_in_sealed_shelter():
+        return False
+    if (room := active_home(state, st)) is not None and room.contains(pos):
         return False
     cell = block_cell(pos)
     cx, cy, cz = cell
@@ -1317,21 +1327,13 @@ def _can_spend_planks(stock: tuple[int, ...], costs: tuple[int, ...]) -> bool:
     )
 
 
-def _exit_recipe(state: State, ore: str = "", *, allow_iron: bool = False) -> tuple[str | None, tuple[int, ...], bool, str]:
+def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ...], bool, str]:
     allowed = required_picks_for_ore(ore) if ore else PICKAXE_ORDER
-    stone_allowed = "stone_pickaxe" in allowed
-    iron_allowed = allow_iron and "iron_pickaxe" in allowed
-    if not (stone_allowed or iron_allowed):
+    if "stone_pickaxe" not in allowed:
         return None, (), False, "阶梯所需镐等级高于可就地补造的石镐"
     stone_tag, stone_needed = RECIPES["stone_pickaxe"].ingredients[0]
-    iron_item, iron_needed = RECIPES["iron_pickaxe"].ingredients[0]
-    if stone_allowed and sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed:
-        pick = "stone_pickaxe"
-    elif iron_allowed and state.count(iron_item) >= iron_needed:
-        pick = "iron_pickaxe"
-    elif "wooden_pickaxe" in allowed:
-        pick = "wooden_pickaxe"
-    else:
+    stone = sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed
+    if not stone and "wooden_pickaxe" not in allowed:
         return None, (), False, "无足够石料造所需石镐（也缺更高等级的镐）"
     stock = _plank_types(state)
     # If both 2×2 recipes are available, §4.8 leaves the choice to the server.
@@ -1339,11 +1341,11 @@ def _exit_recipe(state: State, ore: str = "", *, allow_iron: bool = False) -> tu
     stick_planks = sticks < 2 and (
         state.count("bamboo") < 2 * (2 - sticks) or any(n >= 2 for n in stock)
     )
-    costs = ((2,) if stick_planks else ()) + ((3,) if pick == "wooden_pickaxe" else ())
+    costs = ((2,) if stick_planks else ()) + (() if stone else (3,))
     if not _can_spend_planks(stock, costs):
         return None, (), False, "无足够木料造镐"
     can_supply = bool(state.count("crafting_table")) or _can_spend_planks(stock, (4, *costs))
-    return pick, costs, can_supply, ""
+    return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
 
 
 def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
@@ -3170,6 +3172,7 @@ def _nearby_exit_tables(ex: Executor) -> list[list[int]]:
 def _existing_local_crafting_table(
     ex: Executor, state: State, st: dict, *, budget: _ExitWalkBudget | None = None,
     skip_scan: bool = False, allow_walk: bool = True,
+    skip_table: Cell | None = None,
     check_local_setup: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, tuple[list[int] | None, dict, str]]:
     from .workstations import TEMP_STATION_PASSABLE
@@ -3181,6 +3184,8 @@ def _existing_local_crafting_table(
         return None, st, "当前不是安全干燥的工作站位"
     vc = voxel_cache_for(state)
     tables = [] if skip_scan else sorted(_nearby_exit_tables(ex), key=lambda p: eye_to_block_dist(st, p))
+    if skip_table is not None:
+        tables = [pos for pos in tables if block_cell(pos) != skip_table]
     available = [pos for pos in tables if not craft_table_cooling(state, pos)]
     if len(available) != len(tables):
         card_hit("C-307", "矿道补镐找台跳过仍在冷却的工作台")
@@ -3226,6 +3231,7 @@ def _existing_local_crafting_table(
 def _local_crafting_table(
     ex: Executor, state: State, *, can_supply: bool, budget: _ExitWalkBudget | None = None,
     skip_scan: bool = False, allow_walk: bool = True,
+    skip_table: Cell | None = None,
     placement_pos: Cell | None = None,
     check_local_setup: Callable[[dict], None] | None = None,
     on_placed: Callable[[list[int]], None] | None = None,
@@ -3234,7 +3240,8 @@ def _local_crafting_table(
     st, _, _ = _cur_status(ex, state)
     scope = state.world_scope()
     pos, st, reason = yield from _existing_local_crafting_table(
-        ex, state, st, budget=budget, skip_scan=skip_scan, allow_walk=allow_walk, check_local_setup=check_local_setup,
+        ex, state, st, budget=budget, skip_scan=skip_scan, allow_walk=allow_walk, skip_table=skip_table,
+        check_local_setup=check_local_setup,
     )
     if pos is not None:
         return pos, ""
@@ -3278,27 +3285,63 @@ def ensure_crafting_table_ready(
     ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
     existing_only: bool = False,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """就地模式不返表；若指定 placement_pos，新放的工作台不得占用其他格。"""
-    if local_only:
-        state.refresh_inventory(ex.client)
-        stock = _plank_types(state)
-        can_supply = bool(state.count("crafting_table")) or (
-            sum(stock) >= 4 + max(0, int(reserve_planks)) and max(stock) >= 4
-        )
+    """优先使用固定居所的工作台；就地模式不返表或移往居所。"""
+    from .home_room import active_home, ensure_home_fixture
+
+    st, cur, dim = _cur_status(ex, state)
+    room = active_home(state, st)
+    sheltered = room is not None and shelter_at_stance(state, st) is not None
+    stationary = local_only or sheltered
+    if (room is not None and (not stationary or room.contains(cur))
+            and not craft_table_cooling(state, room.crafting_table)):
+        if check_local_setup is not None:
+            check_local_setup(st)
+        if not stationary:
+            pos = yield from ensure_home_fixture(
+                ex, state, room, "crafting_table", existing_only=existing_only, reserve_planks=reserve_planks,
+            )
+            if pos is None:
+                st, _, dim = _cur_status(ex, state)
+        elif not _dry_stance(st):
+            pos = None
+        elif (not sheltered and block_cell(cur) == room.stand and placement_pos is None
+              and check_local_setup is None and ensure_table_space is None and on_placed is None):
+            # At the designated tread the helper never walks or opens the entrance.
+            pos = yield from ensure_home_fixture(
+                ex, state, room, "crafting_table", existing_only=existing_only, reserve_planks=reserve_planks,
+            )
+        else:
+            cell = room.crafting_table
+            pos = (cell if can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, reject_waterlogged=True)
+                   and _probe_name(ex, cell, force=True) == "crafting_table" else None)
+        if pos is not None:
+            card_hit("C-1241", "复用固定居所工作台")
+            return list(pos)
+
+    if stationary:
+        can_supply = False
+        if not existing_only and room is None and not sheltered:
+            state.refresh_inventory(ex.client)
+            stock = _plank_types(state)
+            can_supply = bool(state.count("crafting_table")) or (
+                sum(stock) >= 4 + max(0, int(reserve_planks)) and max(stock) >= 4
+            )
         pos, _ = yield from _local_crafting_table(
-            ex, state, can_supply=can_supply and not existing_only, skip_scan=skip_nearby_scan,
+            ex, state, can_supply=can_supply, skip_scan=skip_nearby_scan,
+            allow_walk=not sheltered and room is None, skip_table=room.crafting_table if room is not None else None,
             placement_pos=placement_pos,
             check_local_setup=check_local_setup, on_placed=on_placed, ensure_table_space=ensure_table_space,
         )
         return pos
-    st, _, dim = _cur_status(ex, state)
     observed = {}
     if not skip_nearby_scan:
         observed = ex.client.find_blocks(types=["crafting_table"], radius=16, limit=5) or {}
     routes = _table_route_failures(state)
     _require_table_route_scope(state, st, routes)
-    nearby = [block_cell(pos) for block in observed.get("blocks") or ()
-              if isinstance(pos := block.get("pos"), list) and len(pos) == 3]
+    home_table = room.crafting_table if room is not None else None
+    nearby = [cell for block in observed.get("blocks") or ()
+              if isinstance(pos := block.get("pos"), list) and len(pos) == 3
+              and (cell := block_cell(pos)) != home_table]
     if nearby:
         pos = yield from _approach_crafting_tables(ex, state, st, nearby, routes)
         if pos is not None:
@@ -3310,14 +3353,16 @@ def ensure_crafting_table_ready(
     known_tables = set(memo.stations("crafting_table", dimension=dim))
     if isinstance(camp, Mapping) and isinstance(camp.get("crafting_table"), (list, tuple)) and len(camp["crafting_table"]) >= 3:
         known_tables.add(block_cell(camp["crafting_table"]))
+    if room is not None:
+        known_tables.discard(room.crafting_table)
 
     # 1. 若背包已有工作台，或扣除目标配方所需木板后仍有 >=4 木板等价木材，优先就地合成并放置登记
     state.refresh_inventory(ex.client)
     table_planks = 4 + max(0, int(reserve_planks))
-    can_make_local = not existing_only and (
+    can_make_local = room is None and not existing_only and (
         state.count("crafting_table") >= 1 or _plank_stock(state, include_inputs=True) >= table_planks
     )
-    if not underground and not known_tables and not can_make_local:
+    if not known_tables and (room is not None or not underground and not can_make_local):
         return None
     if can_make_local:
         if state.count("crafting_table") < 1:

@@ -5,6 +5,7 @@ from ..runtime import EnvBlocked, State
 from ..skills.items import bare
 from ..skills.t4_quick_exploits import CrafterChain
 from ..skills.world_memo import STRUCTURE_FINGERPRINTS, GoalEnvRank, GoalEnvScope, WorldResourceMemo, memo_for
+from .side_goal_prep import CRAFTER, dynamic_supplies
 
 _ABSENCE_PREFIXES = {"visible_block", "visible_entity", "landmark", "biome", "structure"}
 # Older skills report some scan misses as bare predicates, rather than visible_block/entity.
@@ -44,7 +45,10 @@ def absence_kinds(error: EnvBlocked) -> tuple[str, ...]:
 
 def goal_env_rank(memo: WorldResourceMemo, scope: GoalEnvScope, goal_id: str, state: State) -> GoalEnvRank:
     return memo.goal_env_rank(scope, goal_id, supplied=lambda: (
-        not state.inventory_dirty and not CrafterChain.blocked(state)
+        not state.inventory_dirty and (
+            not CrafterChain.blocked(state)
+            or goal_id == CRAFTER and bool(dynamic_supplies(goal_id, state, memo))
+        )
     ))
 
 

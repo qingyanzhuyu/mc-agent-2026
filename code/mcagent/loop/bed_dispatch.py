@@ -7,6 +7,9 @@ from time import time
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, State, _move_position
+from ..skills.home_room import active_home, pending_home_open
+from ..skills.home_room_bed import home_bed_ready
+from ..skills.home_room_build import BuildHomeRoom
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.sightline import Cell, Point3, block_cell, block_center, feet_pos
 from ..skills.sleep_safety import WakeTimedOutSleeper
@@ -227,6 +230,15 @@ def choose_sleep_priority(
     memo = memo_for(state)
     bound = memo.get_respawn_bed()
     sheltered = sealed_stance or state.is_in_sealed_shelter()
+    if (room := active_home(state, st)) is not None and not sheltered:
+        if _can_sleep_now(st) is not True or not home_bed_ready(state, room):
+            return None
+        if repeat and bound is not None and rules._sleep_wait.repeat_skip_reason(state, st, bound):
+            return None
+        if skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state):
+            rules._last_selected_goal_id = None if repeat else goal.id
+            return PlanDecision(skill, "rule", "返回矿井旁室内据点封门睡觉")
+        return None
     held = _held_bed(state)
     local_only = held is None and (sheltered or _local_sleep_beds_only(state, st.get("pos")))
     if bound is not None:
@@ -281,6 +293,25 @@ def choose_sleep_priority(
                     card_hit("C-258", "夜间派发借用村内登记床位")
                     return PlanDecision(skill, "rule", "借用附近村庄的已登记床位")
                 return PlanDecision(skill, "rule", "安全入睡跳过黑夜并绑定重生点")
+    return None
+
+
+def choose_home_priority(rules, state, st):
+    from .policy import PlanDecision
+
+    room = active_home(state, st)
+    if room is not None and not state.is_in_sealed_shelter():
+        if (sleep := choose_sleep_priority(rules, state, st)) is not None:
+            return sleep
+        if room.contains(st["pos"]):
+            if pending_home_open(state, room, read_block=rules._read_block):
+                if skill := rules._try_make(BuildHomeRoom.name, {}, state, ignore_cooldown=True, ignore_environment=True):
+                    return PlanDecision(skill, "rule", "醒后从内侧拆开据点封门")
+            elif _can_sleep_now(st) is False:
+                if skill := rules._try_make(BindSpawnBed.name, {}, state):
+                    return PlanDecision(skill, "rule", "在自家地下据点设置重生点")
+    elif room is None and (skill := rules._try_make(BuildHomeRoom.name, {}, state)):
+        return PlanDecision(skill, "rule", "矿井侧壁开凿室内据点", work_budget_s=130.0)
     return None
 
 

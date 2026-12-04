@@ -349,6 +349,42 @@ class NetherCoreTests(unittest.TestCase):
         self.assertEqual((world.items["glowstone_dust"], world.items["glowstone"]), (0, 0))
         self.assertEqual([args["item"] for op, args in world.calls if op == "interact"], ["glowstone"] * 4)
 
+    def test_charge_respawn_anchor_harvests_on_two_verified_lower_steps(self):
+        glow = (3, 62, 0)
+        unsafe = (2, 62, 2)
+        terrace = {
+            (x, y, z): "netherrack" if y == (62 if x == 1 else 61) else "air"
+            for x in range(1, 5) for y in (61, 62, 63) for z in range(-2, 4)
+        }
+        world = NetherWorld(
+            blocks={**terrace, glow: "glowstone", unsafe: "glowstone", (2, 61, 2): "lava"},
+            items={"respawn_anchor": 1, "glowstone_dust": 12},
+        )
+        ex, st = world.session()
+        drive(ChargeRespawnAnchor(), ex, st)
+        self._assert_anchor_full(world)
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"], [glow])
+        before_dig = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        self.assertEqual([args["pos"][1] for op, args in world.calls[:before_dig] if op == "move_to"], [63, 62])
+
+    def test_charge_respawn_anchor_does_not_replay_click_after_dimension_changes(self):
+        anchor = (1, 64, 0)
+        world = NetherWorld(blocks={anchor: "respawn_anchor"}, block_props={anchor: {"charges": 3}},
+                            items={"glowstone": 1})
+
+        def busy_or_explode(*args, **kwargs):
+            world.calls.append(("interact", kwargs))
+            if world.st["dimension"] == "overworld":
+                self.fail("重生锚交互在切到主世界后被重发")
+            world.st["dimension"] = "overworld"
+            raise ApiError("busy")
+
+        world.interact = busy_or_explode
+        ex, st = world.session()
+        with self.assertRaises(Replan):
+            drive(ChargeRespawnAnchor(), ex, st)
+        self.assertEqual(world.block_props[anchor]["charges"], 3)
+
     def test_charge_respawn_anchor_compacts_inventory_only_in_both_nether_dimensions(self):
         for dim in ("nether", "the_nether"):
             with self.subTest(dimension=dim):
