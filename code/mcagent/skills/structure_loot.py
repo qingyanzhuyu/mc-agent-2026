@@ -12,7 +12,7 @@ from ..client import ApiError
 from ..runtime import CONTACT_FIRE_BLOCKS, Replan
 from . import nav, sightline
 from .base import Skill, failure, rec
-from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
+from .camp_plan import empty_slot_count
 from .combat_control import check_interrupted
 from .declutter import drop_junk_in_place
 from .field import LocalMoveMiss, _drop_name, _has_silk_touch, equip_item, scan_blocks, settle_local_status
@@ -47,13 +47,6 @@ _VALUABLES = (
 )
 _TREASURE = frozenset({"obsidian", "diamond", "emerald", "flint_and_steel", "enchanted_book"})
 _GEAR = ("_helmet", "_chestplate", "_leggings", "_boots", "_sword", "_axe", "_pickaxe", "_shovel", "_hoe")
-_NONSTACKABLE_LOOT = {
-    "flint_and_steel", "enchanted_book", "saddle", "shield", "bow", "crossbow",
-    "iron_horse_armor", "golden_horse_armor", "diamond_horse_armor",
-}
-_LOOT_STACK_LIMITS = {item: 16 if item == "bucket" else 64
-                      for item in _VALUABLES if item not in _NONSTACKABLE_LOOT}
-_NO_LOOT_ROOM = "背包装不下结构物资"
 
 
 def _is_treasure(item):
@@ -112,18 +105,6 @@ def _available_site(state, st):
             ):
                 best, nearest = site, distance
     return best
-
-
-def _can_receive_loot(state):
-    if empty_slot_count(state) != 0:
-        return True
-    # A full bag can still accept a vanilla chest item into a compatible stack (§4.9).
-    return any(
-        isinstance(stack, dict) and stack.keys() <= _PLAIN_STACK_FIELDS
-        and type(count := stack.get("count")) is int
-        and 0 < count < _LOOT_STACK_LIMITS.get(bare(stack.get("name")), 0)
-        for stack in state.inventory.get("items") or ()
-    )
 
 
 def _safe(state, st, *, grounded=True, min_hp=14):
@@ -486,12 +467,7 @@ class LootStructure(Skill):
         st = state.snapshot()
         if not _surface(state, st):
             return "搜刮只在白天安全地表进行"
-        if _available_site(state, st) is None:
-            return "无可搜刮的近场结构"
-        if not _can_receive_loot(state):
-            card_hit("C-1116", "满包且无可合并物资堆，跳过结构搜刮派发")
-            return _NO_LOOT_ROOM
-        return ""
+        return "" if _available_site(state, st) else "无可搜刮的近场结构"
 
     @property
     def attempted_scope(self):
@@ -508,11 +484,8 @@ class LootStructure(Skill):
             st = state.refresh_status(ex.client, max_age_s=0)
             if not _surface(state, st) or _available_site(state, st) != site:
                 raise Replan("结构搜刮起步条件变化")
-            refresh_inventory(ex, state)
-            if not _can_receive_loot(state):
-                card_hit("C-1116", "起步重读发现满包，未扫描即冷却结构")
-                raise Replan(_NO_LOOT_ROOM)
             trip = _LootTrip(ex, state, site, st)
+            refresh_inventory(ex, state)
             chests = (cell for cell in trip.scan(("chest",), 24) if not trip.owned(cell, "chest"))
             for cell, _ in zip(chests, range(6)):
                 try:
@@ -520,7 +493,7 @@ class LootStructure(Skill):
                     if full:
                         if trip.gained:
                             return
-                        raise Replan(_NO_LOOT_ROOM)
+                        raise Replan("背包装不下结构物资")
                 except (ApiError, Replan) as exc:
                     if not _local_miss(exc):
                         raise
