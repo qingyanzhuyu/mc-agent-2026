@@ -362,6 +362,71 @@ class LavaExpeditionTests(unittest.TestCase):
         self.assertFalse(memo.lava_cooling(usable))
         self.assertEqual(state.count("lava_bucket"), 1)
 
+    def _surface_bank_world(self, *banks, night=False):
+        start = (0, 64, 0)
+        world = ExpeditionWorld(start, banks[-1][1], night=night, rock=False, bucket=1)
+        for x in range(max(stance[0] for stance, _ in banks) + 1):
+            world.open_stance((x, 64, 0))
+        ex, state = world.session()
+        memo = memo_for(state)
+        for index, (stance, source) in enumerate(banks):
+            world.blocks[source] = "lava"
+            # Prefer the last pool in the ledger's status ranking, independent of distance.
+            memo.observe_lava(source, world.get_block(source), fresh=index == len(banks) - 1)
+            memo.record_lava_stance(source, stance, route_kind="surface", sky=True)
+        return world, ex, state
+
+    def test_day_surface_bucket_uses_verified_bank_35_blocks_away_before_wide_scan(self):
+        stance, source = (35, 64, 0), (35, 64, 2)
+        world, ex, state = self._surface_bank_world((stance, source))
+        world.find_blocks = lambda **_: self.fail("已核验的地表岸位应先于岩浆宽扫")
+
+        drive(FillLavaBucket()._fill(ex, state), ex, state)
+
+        moves = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+        self.assertEqual(moves[-1], stance)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [source])
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_day_surface_bucket_cools_spent_source_and_tries_next_verified_bank(self):
+        near, spent = (35, 64, 0), (35, 64, 2)
+        far, source = (54, 64, 0), (54, 64, 2)
+        world, ex, state = self._surface_bank_world((near, spent), (far, source))
+        world.blocks[spent] = "air"
+        world.find_blocks = lambda **_: self.fail("第二处已核验的岸位应先于岩浆宽扫")
+
+        drive(FillLavaBucket()._fill(ex, state), ex, state)
+
+        moves = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+        self.assertLess(moves.index(near), moves.index(far))
+        self.assertTrue(memo_for(state).lava_cooling(spent))
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [source])
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_night_surface_bucket_does_not_visit_distant_verified_bank(self):
+        stance, source = (35, 64, 0), (35, 64, 2)
+        _, ex, state = self._surface_bank_world((stance, source), night=True)
+        # A stale nearby lead lets dispatch start the skill, but cannot supply a bucket.
+        memo_for(state).record_seen("lava_source", "lava", (2, 64, 0))
+
+        with self.assertRaises(EnvBlocked):
+            drive(FillLavaBucket()._fill(ex, state), ex, state)
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("bucket"), 1)
+
+    def test_day_surface_bucket_does_not_prioritize_verified_bank_beyond_64_blocks(self):
+        stance, source = (65, 64, 0), (65, 64, 2)
+        world, ex, state = self._surface_bank_world((stance, source))
+        nearby = (2, 64, 2)
+        world.blocks[nearby] = "lava"
+        world.find_blocks = lambda **_: {"blocks": [{**world.get_block(nearby), "pos": nearby}]}
+
+        drive(FillLavaBucket()._fill(ex, state), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(tuple(world.calls[-1][1]["pos"]), nearby)
+
     def test_visible_surface_source_keeps_near_field_priority(self):
         start, source, deep = (0, 64, 0), (2, 63, 0), (70, -60, 0)
         world = ExpeditionWorld(start, source, rock=False, bucket=1, iron_pickaxe=1)
