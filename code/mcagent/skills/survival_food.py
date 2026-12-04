@@ -358,7 +358,7 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     except Replan:
         feet = None
     now = monotonic()
-    cache = voxel_cache_for(state) if ready_only else None
+    cache = voxel_cache_for(state)
     for lease in leases:
         if shelter is not None:
             if (lease.consumer != "gather_food" or lease.station_kind not in _FOOD_STATIONS
@@ -367,25 +367,29 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
         else:
             if lease.expected_output not in COOKED_FOODS and lease.consumer != "gather_food":
                 continue
-            if ready_only and (feet is None or abs(feet[1] - lease.pos[1]) > _MAX_FOOD_LEASE_ELEVATION_DELTA
-                               or eye_to_block_dist(st, lease.pos) > _MAX_FOOD_LEASE_DIST):
+            if (feet is None or abs(feet[1] - lease.pos[1]) > _MAX_FOOD_LEASE_ELEVATION_DELTA
+                    or eye_to_block_dist(st, lease.pos) > _MAX_FOOD_LEASE_DIST):
+                if not ready_only and not _food_approach_deferred(lease, feet, now):
+                    card_hit("C-1057", "站位未知或熟食炉超距、超高差，不计入有效底仓")
                 continue
         if _food_approach_deferred(lease, feet, now):
             if ready_only:
                 card_hit("C-300", "冷却中的熟食炉跳过优先派发和回炉尝试")
             continue
-        if cache is not None and cache.is_unreachable(_FOOD_WINDOW_KEY, lease.pos, dimension=dim):
+        if cache.is_unreachable(_FOOD_WINDOW_KEY, lease.pos, dimension=dim):
+            if not ready_only:
+                card_hit("C-1057", "熟食炉开窗暂不可达，不计入有效底仓")
             continue
         yield lease
 
 
 def leased_food_restore(state) -> int:
-    """当前维度活动熔炉租约中的熟食回复量，不计当前仍在可达性退避中的炉子。"""
+    """当前维度、取炉范围内且未处于接近或开窗退避的活动熟食租约回复量。"""
     return sum(lease.count * FOOD_RESTORE.get(lease.expected_output, 6)
                for lease in _food_leases(state, ready_only=False))
 
 def effective_food_restore(state) -> int:
-    """有效食物底仓（点）：背包即食 + 生肉按烤熟后折算 + 当前维度熔炉在烤熟食租约。"""
+    """有效食物底仓（点）：背包即食 + 生肉按烤熟折算 + 当前可计入的熟食租约。"""
     total = 0
     for item, pts in FOOD_RESTORE.items():
         cnt = state.count(item)
@@ -730,7 +734,7 @@ class GatherFood(Skill):
         elif self.args["for_wool"]:
             self.goal = WOOL_GATHER_GOAL
         self._before_wool = 0
-        self._before_restore, self._before_effective, self._before_cooked, self._loaded_furnace = 0, 0, 0, False
+        self._before_restore, self._before_cooked, self._loaded_furnace = 0, 0, False
         self._planted_wheat = False
         self._before_hay_restore = 0
         self._temp_furnace_miss: TempStationUnavailable | None = None
@@ -882,10 +886,9 @@ class GatherFood(Skill):
             return True
         if self._loaded_furnace or cooked_food_count(state) > self._before_cooked:
             return True
-        return (not self.args["cook"] or self.args["hunt"]) and (
-            inventory_food_restore(state) > self._before_restore
-            or effective_food_restore(state) > self._before_effective
-        )
+        # Moving into range can raise effective stock without acquiring any food.
+        return ((not self.args["cook"] or self.args["hunt"])
+                and inventory_food_restore(state) > self._before_restore)
 
     def _raise_cooking_blocked(self):
         predicate = "station_ready:furnace"
@@ -2095,7 +2098,6 @@ class GatherFood(Skill):
             return
         if not self.args["cook"] or self.args["hunt"]:
             self._before_restore = inventory_food_restore(state)
-            self._before_effective = effective_food_restore(state)
         before_direct_food = _direct_food_restore(state) if self.args["cook"] and self.args["hunt"] else 0
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._planted_wheat = False

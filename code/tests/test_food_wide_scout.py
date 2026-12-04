@@ -12,7 +12,9 @@ from mcagent.skills.food_forage import food_source_cooling
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.reach_check import move_or_fallback
-from mcagent.skills.survival_food import _FOOD_LANDMARK_KEY, _FOOD_WINDOW_KEY, FoodSourceBlocked, GatherFood
+from mcagent.skills.survival_food import (
+    _FOOD_LANDMARK_KEY, _FOOD_WINDOW_KEY, FoodSourceBlocked, GatherFood, effective_food_restore,
+)
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -25,6 +27,23 @@ from test_survival import PLANT
 
 
 class WideFoodTests(unittest.TestCase):
+    def test_wide_search_ignores_out_of_range_food_lease_until_return(self):
+        _, state = FoodWorld(food=17, health=8.63).session()
+        oven = (2, 64, 0)
+        lease_book_for(state).register_lease(
+            oven, input_item="beef", count=1, ready_at=0, consumer="gather_food",
+        )
+        skill = GatherFood.for_wide_search()
+        home = state.snapshot()
+        for pos in ([82.5, 64.0, 0.5], [2.5, 45.0, 0.5]):
+            with self.subTest(pos=pos):
+                state.set_status({**home, "pos": pos})
+                self.assertEqual(effective_food_restore(state), 0)
+                self.assertTrue(skill.can_start(state))
+
+        state.set_status(home)
+        self.assertEqual(effective_food_restore(state), 8)
+
     def test_remembered_flock_at_ninety_blocks_beats_local_fishing(self):
         world = ProvisionWorld(
             food=16, items={"stone_sword": 1, "fishing_rod": 1},
@@ -220,6 +239,7 @@ class WideFoodTests(unittest.TestCase):
                 if window_blocked:
                     voxel_cache_for(state).mark_unreachable(_FOOD_WINDOW_KEY, furnace, dimension="overworld", ttl_s=60)
 
+                self.assertEqual(effective_food_restore(state), 0)
                 self.assertTrue(GatherFood.for_wide_search().can_start(state))
                 choice = choose_day_food(CampaignPlanner().rules, state, state.snapshot())
                 self.assertIsNotNone(choice)
