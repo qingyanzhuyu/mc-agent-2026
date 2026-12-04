@@ -2,9 +2,10 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.bed_dispatch import choose_spawn_bed_priority
 from mcagent.loop.goals import GOAL_MAP, is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
-from mcagent.loop.policy import RulePlanner
-from mcagent.planner.objective import collect_objective_candidates
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.planner.objective import Objective, collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -160,6 +161,37 @@ class PostIronFastTrackTests(unittest.TestCase):
                 else:
                     skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
                     self.assertEqual(skill.args["target"], "fish")
+
+    def test_spawn_bed_yields_only_to_a_ready_selected_fishing_goal(self):
+        gid = "tactical_fishing"
+        rules = self.planner(gid, completed=(_IRON_TOOLS,)).for_objective(gid)
+        rules.min_verified = "offline"  # Include the routine bed skill.
+        items = {**_SPARE_PICKS, "bucket": 1, "white_bed": 1}
+        _, state = self.world(items, fish_nearby=True).session()
+        self.assertIsNone(choose_spawn_bed_priority(rules, state))
+
+        memo_for(state).record_objective_entities(state.world_scope(), [
+            dict(id=1, name="cod", type="other", pos=[21, 64, 0], health=3),
+        ])
+        self.assertEqual(choose_spawn_bed_priority(rules, state).skill.name, "bind_spawn_bed")
+
+        _, state = self.world(items, fish_nearby=True).session()
+        rules.completed_advancements.update(GOAL_MAP[gid].done_advancements)
+        self.assertEqual(choose_spawn_bed_priority(rules, state).skill.name, "bind_spawn_bed")
+
+    def test_campaign_executes_selected_fish_before_routine_bed_binding(self):
+        gid = "tactical_fishing"
+        planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"], GOAL_MAP[gid]))
+        planner.rules.completed_advancements.update((_SMELTED, _IRON_TOOLS))
+        planner.set_objective(Objective(gid, 120))
+        _, state = self.world({
+            **_SPARE_PICKS, "bucket": 1, "white_bed": 1, "cooked_beef": 6,
+        }, fish_nearby=True).session()
+
+        decision = planner.select(state, [])
+
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual((decision.skill.name, decision.skill.args["target"]), ("catch_aquatic_mob", "fish"))
 
     def test_fishing_preserves_iron_for_first_pick_and_spare(self):
         planner = self.planner("iron_tools", "tactical_fishing")

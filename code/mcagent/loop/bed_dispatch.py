@@ -18,7 +18,9 @@ from ..skills.survival_camp import (
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
-from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
+from .diamond_push import IMMEDIATE_OPPORTUNITY_GOALS
+from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied
+from .objective_opportunities import immediate_opportunity_ready
 
 
 _MAX_SLEEP_WAIT_S = 20.0
@@ -228,9 +230,29 @@ def choose_sleep_priority(
 def choose_spawn_bed_priority(rules, state):
     from .policy import PlanDecision
 
-    if (skill := rules._try_make(BindSpawnBed.name, {}, state)) is not None:
-        return PlanDecision(skill, "rule", "下矿前在安全工作点安放或搬迁重生床")
-    return None
+    skill = rules._try_make(BindSpawnBed.name, {}, state)
+    if skill is None:
+        return None
+    st = state.snapshot()
+    if st.get("is_day") is True and BedWindowPause.phase(st) == "day" and not state.safety_intent:
+        # This existing accessor includes both the explicit focus and the live campaign objective.
+        for gid in rules.copper_target_goals():
+            if gid not in IMMEDIATE_OPPORTUNITY_GOALS:
+                continue
+            goal = rules.ledger_map.get(gid)
+            if (goal is None or goal not in rules.active_goals or gid in rules._abandoned_goals
+                    or is_goal_achieved(goal, state, rules.completed_advancements)
+                    or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
+                continue
+            args = goal.for_state(state).args_dict
+            if (immediate_opportunity_ready(gid, state, st, memo_for(state), animal=args.get("animal", "auto"))
+                    and not rules.blocked_targets(state, gid, refresh=False)
+                    and all(is_prereq_satisfied(parent, state, rules.completed_advancements)
+                            for pid in goal.active_prereqs(state) if (parent := rules.ledger_map.get(pid)) is not None)
+                    and rules._diagnose_goal_skill(goal, args, state)[0] is not None):
+                card_hit("C-944", f"白天近场 {gid} 可立即执行，暂缓绑定或搬迁重生床")
+                return None
+    return PlanDecision(skill, "rule", "下矿前在安全工作点安放或搬迁重生床")
 
 
 def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=False):

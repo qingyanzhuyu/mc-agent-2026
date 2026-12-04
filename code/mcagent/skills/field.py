@@ -29,7 +29,7 @@ _WINTER_SUPPORT = frozenset({"snow_block", "packed_ice", "blue_ice"})
 _FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | _WINTER_SUPPORT | {
     "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "bedrock", "obsidian",
     "sand", "red_sand", "gravel", "clay", "mud", "stone_bricks", "deepslate", "end_stone", "blackstone", "basalt", "soul_soil",
-    "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks",
+    "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks", "moss_block",
 }
 _KNOWN_SUPPORT = _FIELD_SUPPORT | SOLID_SUPPORT
 # 矿石后缀原本已放行，不算本次新增的站位。

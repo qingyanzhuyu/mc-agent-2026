@@ -215,6 +215,49 @@ class SpawnBedTests(unittest.TestCase):
         self.assertIsNotNone(resumed.skill, resumed.reason)
         self.assertEqual(resumed.skill.name, "mine_stone")
 
+    def test_binds_existing_raised_bed_from_lower_safe_stance(self):
+        foot, head = (4, 71, 0), (5, 71, 0)
+        for support, landing, clicked in (
+            ("moss_block", (3, 70, 0), foot),
+            ("stone", (5, 70, 1), head),
+        ):
+            with self.subTest(clicked=clicked):
+                world = SpawnBedWorld(pos=(0.5, 70, 0.5), blocks={
+                    (0, 69, 0): "stone",
+                    (4, 70, 0): "stone",
+                    (5, 70, 0): "stone",
+                    (landing[0], 69, landing[2]): support,
+                })
+                world.install_bed(foot, head)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_station(BED, foot)
+
+                drive(make(BIND, {}), ex, state)
+
+                self.assertEqual(ex.acts, ["move_to", "interact"])
+                self.assertEqual(tuple(world.st["pos"]), (landing[0] + 0.5, 70, landing[2] + 0.5))
+                self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"], [clicked])
+                record = memo.get_respawn_bed()
+                self.assertEqual((record["foot"], record["pos"]), (foot, head))
+
+    def test_lower_stance_does_not_allow_water_next_to_raised_bed(self):
+        foot, head = (4, 71, 0), (5, 71, 0)
+        world = SpawnBedWorld(pos=(0.5, 70, 0.5), blocks={
+            (0, 69, 0): "stone", (4, 70, 0): "stone", (5, 70, 0): "stone",
+            (3, 69, 0): "stone", (3, 70, 0): "water",
+        })
+        world.install_bed(foot, head)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_station(BED, foot)
+
+        with self.assertRaisesRegex(Replan, "未确认安全交互站位"):
+            drive(make(BIND, {}), ex, state)
+
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(memo.get_respawn_bed())
+
     def test_bootstraps_workbench_and_bed_from_logs(self):
         world = SpawnBedWorld(items={"white_wool": 3, "oak_log": 2})
         ex, state = world.session()

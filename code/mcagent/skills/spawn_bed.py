@@ -17,7 +17,7 @@ from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import crafting_table_unavailable
 from .registry import register
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, feet_pos
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .surface_return import is_underground
 from .survival import _SUPPORT, _above, _center, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
 from .survival_camp import (
@@ -285,17 +285,28 @@ class BindSpawnBed(Skill):
             bed, foot, head = pair
 
         st = status()
-        stand = _stand_for(ex, st, block_pos=foot)
+        max_distance = 24 if eye_to_block_dist(st, foot) > 4 else 16
+        click, other = foot, head
+        stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
+        if stand is None:
+            click, other = head, foot
+            stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
         if stand is None:
             raise Replan("重生床旁未确认安全交互站位")
         if stand != tuple(st["pos"]):
-            yield from move_local(ex, state, stand, rng=0, retries=0, check_start=check, stop_on=_STOP)
+            if math.dist(st["pos"], stand) > 16:
+                card_hit("C-944", "走向 16 至 24 格内已核验的重生床交互站位")
+            yield from move_local(
+                ex, state, stand, rng=0, max_distance=max_distance, retries=0, check_start=check, stop_on=_STOP,
+            )
             st = status()
-        block = observe_block(ex, foot, force=True)
-        if (_village_bed_pair(ex, foot, bed, block) != head
-                or not can_reach_block(ex, st, foot, reach=STATION_EYE_REACH)):
+        block = observe_block(ex, click, force=True)
+        if (_village_bed_pair(ex, click, bed, block) != other
+                or not can_reach_block(ex, st, click, reach=STATION_EYE_REACH)):
             raise Replan("点床前未确认两格床体、承重、净空或视线")
-        receipt = ex.interact(pos=list(foot), stop_on=_STOP)
+        if click == head:
+            card_hit("C-944", "床脚无安全站位，改从核验的站位点床头")
+        receipt = ex.interact(pos=list(click), stop_on=_STOP)
         try:
             _check_receipt(receipt)
             after = state.refresh_status(ex.client, max_age_s=0)
@@ -317,4 +328,4 @@ class BindSpawnBed(Skill):
             if moved:
                 card_hit("C-800", "工作点搬远后拆床重放重绑")
         finally:
-            yield rec("interact", receipt, pos=list(foot), reason="bind_respawn_bed")
+            yield rec("interact", receipt, pos=list(click), reason="bind_respawn_bed")
