@@ -112,12 +112,25 @@ class VillageRun(VillageSupplies):
         paths = self._cells("dirt_path", 24)
         for _ in range(3):
             here = feet_pos(self._status())
-            nearby = [cell for cell in paths if 4 <= math.dist(here, block_center(cell)) <= 12]
-            for cell in sorted(nearby, key=lambda cell: -math.dist(here, block_center(cell)))[:3]:
+
+            def distance(cell):
+                return math.dist(here, block_center(cell))
+
+            nearby = [cell for cell in paths if 4 <= distance(cell) <= 12]
+            if nearby:
+                candidates = sorted(nearby, key=distance, reverse=True)
+                max_step = None
+            else:
+                candidates = sorted((cell for cell in paths if 12 < distance(cell) <= self.radius), key=distance)
+                max_step = self.radius
+            for cell in candidates[:3]:
                 paths.remove(cell)
                 if bare(observe_block(ex, cell, force=True).get("name")) != "dirt_path":
                     continue
-                if (yield from self._reach(cell, STATION_EYE_REACH, clear=lambda pos: math.dist(here, pos) >= 4)):
+                if (yield from self._reach(cell, STATION_EYE_REACH, max_step=max_step,
+                                           clear=lambda pos: math.dist(here, pos) >= 4)):
+                    if max_step is not None:
+                        card_hit("C-1095", "沿 12 格外村路走到安全站位，复扫村民")
                     if rows := scan():
                         return rows, True
                     break

@@ -121,19 +121,20 @@ class VillageSupplies:
         finally:
             flow.close()
 
-    def _reach(self, pos, reach, *, clear=None):
+    def _reach(self, pos, reach, *, clear=None, max_step=None):
         if self.expired():
             return False
         ex, state, status = self.ex, self.state, self._status()
-        stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=clear, max_distance=self.max_step)
+        step_limit = self.max_step if max_step is None else max_step
+        stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=clear, max_distance=step_limit)
         if stand is None or math.dist(self.origin, stand) > self.radius + DIG_EYE_REACH or self.expired():
             return False
         if stand != tuple(status["pos"]):
-            move_limit = int(approach_move_limit(self.max_step, reach=DIG_EYE_REACH))
+            move_limit = int(approach_move_limit(step_limit, reach=DIG_EYE_REACH))
 
             def check_start(start):
                 self._check(start)
-                if os.getenv("MCAGENT_CARD_HITS") and self.max_step < math.dist(feet_pos(start), stand) <= move_limit:
+                if os.getenv("MCAGENT_CARD_HITS") and step_limit < math.dist(feet_pos(start), stand) <= move_limit:
                     card_hit("C-939", "共用裕度放行原半径外的村庄补给站位")
 
             try:
