@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked
 from ..skills.brake_remedies import can_remedy_locally, canopy_landing_failed
-from ..skills.camp_field import field_work_blocker, pressure_chests, record_inventory_full
-from ..skills.camp_plan import compute_field_deposit_plan, has_chest_or_materials
 from ..skills.declutter import select_junk
 from ..skills.iron import iron_shaft_exhausted
 from ..skills.mine_return import recorded_workings
@@ -283,15 +281,11 @@ def record_failure(
 
     remedy = None
     if code == "inventory_full":
-        record_inventory_full(state)
-        field_option = (not field_work_blocker(state, status)
-                        and (has_chest_or_materials(state) or pressure_chests(state, status))
-                        and compute_field_deposit_plan(state))
-        if not field_option and (n > 2 or not select_junk(state)):
+        if n > 2 or not select_junk(state):
             card_hit("C-835", "背包满不是地形失败，不换井、不禁区、不外迁")
             return None
         remedy = ("drop_junk", {})
-        card_hit("C-835", "记录本地库存补救请求，不按地形失败外迁")
+        card_hit("C-835", "背包满且有可丢杂物，就地清包而不外迁")
     elif n == 2:
         remedy = remedy_for(name, message, error, state=state, is_night=is_night_shelter_window(status))
     if remedy is not None:
