@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, sleep
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -14,7 +14,7 @@ from .camp_plan import empty_slot_count
 from .copper_furnace import (
     COPPER_BATCH, COPPER_LEASE_RADIUS, _MAX_INDEPENDENT_BATCH, _WINDOW_ERRORS, _can_load, _can_work,
     _check_receipt, _copper_deficit, _fresh_stance, _fuel_plan, _inspect, _iron_pending, _load, _load_deficit,
-    _reachable, _recoverable, _require_current_stance, nearby_copper_lease,
+    _outgrown_copper_blocks, _reachable, _recoverable, _require_current_stance, nearby_copper_lease,
 )
 from .field import _fresh_block, _is_safe_support, _support_cells, place_block
 from .furnace_lease import FurnaceLease, collect_leased, lease_book_for
@@ -28,7 +28,7 @@ from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Cell, block_cell, can_reach_block, eye_to_block_dist
 from .t2_workstations import _find_adjacent_stand
-from .windows import window_amount
+from .windows import window_amount, window_section
 from .workstations import reclaim_field_station, record_placed_station
 from .world_memo import memo_for
 
@@ -48,6 +48,11 @@ _TABLE_MISS_RADIUS = 16  # Match the worktable search in mine_return.
 _TABLE_ROUTE_MISS_RADIUS = 12
 _REPEATED_FAILURE_PAUSE = 180
 _MIN_BATCH = 3
+_SPYGLASS_INGOTS = 2
+_DIRECTED_PICKUP_GRACE_S = 5
+_DIRECTED_PICKUP_LEAD_S = 25
+_DIRECTED_PICKUP_POLL_S = 2
+_SPYGLASS_GOALS = frozenset({"prep_spyglass", "spyglass_at_ghast", "spyglass_at_parrot"})
 _MOVE_ERRORS = (*NAV_FAIL_CODES, "stalled_early", "timeout", "read_timeout")
 _TABLE_ERRORS = (*_MOVE_ERRORS, "need_crafting_table", "out_of_reach", "no_window")
 _POST_IRON_GOALS = frozenset({
@@ -109,7 +114,21 @@ class CopperLoadSiteBlocked(EnvBlocked):
     """The copper rule owns its stance/stock wake, not the general planner."""
 
 
+def _can_store_copper(state):
+    return empty_slot_count(state) != 0 or state.count("copper_ingot") > 0
+
+
 def copper_work_candidates(state, st, *, target_goals=()):
+    if target_goals:
+        directed_focus = not _SPYGLASS_GOALS.isdisjoint(target_goals) and _POST_IRON_GOALS.isdisjoint(target_goals)
+    else:
+        yield from copper_gear_candidates(state, st)
+        directed_focus = has_outgrown_copper(state)
+    if directed_focus and not state.count("spyglass") and _can_store_copper(state):
+        lease, _ = _work(state, st, local_pickup_only=True, target_ingots=_SPYGLASS_INGOTS)
+        if lease is not None:
+            yield COPPER_BATCH, {"local_pickup_only": True, "target_ingots": _SPYGLASS_INGOTS}
+            return
     if target_goals:
         if _POST_IRON_GOALS.isdisjoint(target_goals):
             lease, _ = _work(state, st, local_pickup_only=True)
@@ -119,7 +138,6 @@ def copper_work_candidates(state, st, *, target_goals=()):
         if next(copper_gear_candidates(state, st), None) is not None or any(_work(state, st)):
             card_hit("C-473", f"目标 {', '.join(target_goals)} 推进中，跳过非顺手收铜的铜作业")
         return
-    yield from copper_gear_candidates(state, st)
     lease, raw = _work(state, st, mark_remote_gate=True)
     if lease is not None or raw:
         yield COPPER_BATCH, {}
@@ -183,17 +201,20 @@ def _defer_shelter_pickup(state, scope, lease, origin, shelter):
     raise Replan("避难所内铜炉不可原地交互")
 
 
-def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
+def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False, target_ingots=0):
     shelter = shelter_at_stance(state, st)
     if shelter is None:
         _shelter_pickup_backoffs.pop(state, None)
     if state.inventory_dirty or not copper_work_safe(state, st):
         return None, 0
-    if has_outgrown_copper(state):
+    if _outgrown_copper_blocks(state, target_ingots):
         if state.count("raw_copper") or any(
             lease.consumer == COPPER_BATCH for lease in lease_book_for(state).ready_leases(dimension=state.world_scope()[0])
         ):
             card_hit("C-473", "已有铁镐或铁甲，跳过独立铜炉作业")
+        return None, 0
+    deficit = _copper_deficit(state, target_ingots)
+    if target_ingots and (not deficit or (local_pickup_only and not _can_store_copper(state))):
         return None, 0
     scope = state.world_scope()
     dim = scope[0]
@@ -202,10 +223,10 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
     now = monotonic()
     delays = _pickup_backoffs.get(state, {})
     shelter_delays = _shelter_pickup_delays(state, scope, origin, shelter)
-    deficit = _copper_deficit(state)
     denied_remote = ""
-    remote = None
-    for lease in book.ready_leases(dimension=dim):
+    remote = pending = None
+    lead_s = _DIRECTED_PICKUP_LEAD_S if target_ingots and not local_pickup_only else 0
+    for lease in book.ready_leases(dimension=dim, now=now, lead_s=lead_s):
         if (lease.consumer != COPPER_BATCH or delays.get((scope, lease.pos, None), 0) > now
                 or delays.get((scope, lease.pos, origin), 0) > now):
             continue
@@ -214,19 +235,28 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
             card_hit("C-587", "同一避难站位跳过已确认不可原地交互的墙外铜炉")
             continue
         distance = eye_to_block_dist(st, lease.pos)
+        immature = lease.ready_at > now
         if distance <= STATION_EYE_REACH:
-            return lease, 0  # Unload in place even if raw iron or another iron batch is pending.
-        if local_pickup_only:
+            if not immature:
+                return lease, 0  # Unload in place even if raw iron or another iron batch is pending.
+            pending = lease
+            break  # Due leases were sorted first; prefer a nearby waiting stance over traveling.
+        if local_pickup_only or (pending if immature else remote) is not None:
             continue
-        if remote is None and shelter is None and distance <= _PICKUP_RADIUS:
+        if shelter is None and distance <= _PICKUP_RADIUS:
             if not (denied_remote := _remote_pickup_block(st, deficit)):
-                remote = lease
+                if immature:
+                    pending = lease
+                else:
+                    remote = lease
     if local_pickup_only:
         return None, 0
     if _iron_pending(state, dim, st["pos"]):
         return None, 0  # Only moving for copper or loading a new batch competes with iron.
     if remote is not None:
         return remote, 0
+    if pending is not None:
+        return pending, 0
     if mark_remote_gate and denied_remote:
         card_hit("C-048", f"{denied_remote}，跳过远处到期铜炉")
     if nearby_copper_lease(state, dim, origin):
@@ -321,14 +351,14 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
                                 searched_volume="半径 8 格和相邻三层台阶", wake_on="cell_or_inventory_changed")
 
 
-def _load_existing(ex, state, st, scope, epoch, source):
+def _load_existing(ex, state, st, scope, epoch, source, *, target_ingots):
     dim = scope[0]
     book = lease_book_for(state)
     stations = ex.client.find_blocks(types=list(_STATIONS), radius=_REUSE_RADIUS, limit=8).get("blocks") or ()
     distant = []
 
     def load(pos, kind):
-        if not _can_load(ex, state, state.snapshot(), pos, dim):
+        if not _can_load(ex, state, state.snapshot(), pos, dim, target_ingots=target_ingots):
             return None
         try:
             view = yield from _inspect(ex, state, pos, kind, dim)
@@ -337,7 +367,8 @@ def _load_existing(ex, state, st, scope, epoch, source):
                 raise
             yield rec("window_view", target={"pos": list(pos)}, error_code=failure(err)[0])
             return None
-        return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH, source=source))
+        return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH,
+                                 source=source, target_ingots=target_ingots))
 
     for row in stations:
         pos, kind = row.get("pos"), bare(row.get("name"))
@@ -348,7 +379,7 @@ def _load_existing(ex, state, st, scope, epoch, source):
         if not _reachable(ex, state.snapshot(), pos):
             distant.append((eye_to_block_dist(st, pos), tuple(pos), kind))
             continue
-        if (lease := (yield from load(pos, kind))) is not None or not _copper_deficit(state):
+        if (lease := (yield from load(pos, kind))) is not None or not _copper_deficit(state, target_ingots):
             return lease
 
     if not distant:
@@ -356,7 +387,8 @@ def _load_existing(ex, state, st, scope, epoch, source):
     deadline = monotonic() + 5
     for _, pos, kind in sorted(distant):
         now = state.snapshot()
-        if (shelter_at_stance(state, now) is not None or _remote_pickup_block(now, _copper_deficit(state))
+        if (shelter_at_stance(state, now) is not None
+                or _remote_pickup_block(now, _copper_deficit(state, target_ingots))
                 or not _can_work(state, now, dim)):
             return None
         if book.get_lease(pos, dimension=dim) is not None or nearby_copper_lease(state, dim, pos):
@@ -399,15 +431,16 @@ def _reclaim_load_table(ex, state, pos, scope, epoch):
             card_hit("C-767", "收回合铜炉使用的临时工作台")
 
 
-def _load_at_stance(ex, state, st, scope, epoch):
+def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
     dim = scope[0]
     source = "无待炼铁料，独立装炉"
-    if (lease := (yield from _load_existing(ex, state, st, scope, epoch, source))) is not None:
+    lease = yield from _load_existing(ex, state, st, scope, epoch, source, target_ingots=target_ingots)
+    if lease is not None:
         return lease
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
-            or not _load_deficit(state, source)):
+    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+            or not _load_deficit(state, source, target_ingots)):
         return None
     if shelter_at_stance(state, st) is not None:
         _defer_load(state, st, scope)
@@ -469,9 +502,9 @@ def _load_at_stance(ex, state, st, scope, epoch):
                 st = _fresh_stance(ex, state, scope, epoch, settle=True)
                 state.refresh_inventory(ex.client)
                 portable, craftable = _load_site_stock(state)
-                if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
-                        or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)
-                        or portable + craftable < 2):
+                if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots)
+                        or not _can_work(state, st, dim) or shelter_at_stance(state, st) is not None
+                        or not _load_deficit(state, source, target_ingots) or portable + craftable < 2):
                     return None
                 if not _allow_place(portable):
                     # The temporary table may occupy the only furnace cell until cleanup.
@@ -497,9 +530,8 @@ def _load_at_stance(ex, state, st, scope, epoch):
                           or not (entry.without_table_supplies or entry.matches(origin))]
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
-            or shelter_at_stance(state, st) is not None
-            or not _load_deficit(state, source)):
+    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+            or shelter_at_stance(state, st) is not None or not _load_deficit(state, source, target_ingots)):
         return None
     if not _allow_place(_portable_furnaces(state)):
         _defer_load(state, st, scope, reserve_furnace=True)
@@ -524,8 +556,8 @@ def _load_at_stance(ex, state, st, scope, epoch):
             st = _fresh_stance(ex, state, scope, epoch)
             state.refresh_inventory(ex.client)
             if (st["pos"] != origin or state.hp < health or state.inventory_dirty
-                    or has_outgrown_copper(state) or not _can_work(state, st, dim)
-                    or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)):
+                    or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+                    or shelter_at_stance(state, st) is not None or not _load_deficit(state, source, target_ingots)):
                 raise
             # §4.3 / §5: a missed receipt is not proof that the furnace was not placed.
             observed = bare(_fresh_block(ex, pos).get("name"))
@@ -554,10 +586,11 @@ def _load_at_stance(ex, state, st, scope, epoch):
     lease = None
     try:
         st = _fresh_stance(ex, state, scope, epoch)
-        if _can_load(ex, state, st, pos, dim):
+        if _can_load(ex, state, st, pos, dim, target_ingots=target_ingots):
             view = yield from _inspect(ex, state, pos, kind, dim)
             lease = yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch,
-                                     minimum=_MIN_BATCH, source=source, newly_placed=newly_placed)
+                                     minimum=_MIN_BATCH, source=source, newly_placed=newly_placed,
+                                     target_ingots=target_ingots)
     except Replan:
         if state.world_scope() == scope and ex._preempt_epoch == epoch:
             yield from reclaim_own_station(ex, state, kind, pos)
@@ -627,9 +660,10 @@ def _reclaim_copper_furnace(ex, state, lease, scope, epoch):
             card_hit("C-602", "取铜后收回已熄火且三槽清空的便携炉")
 
 
-def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
+def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only, target_ingots):
     book = lease_book_for(state)
     origin = block_cell(st["pos"])
+    wait_for_target = bool(target_ingots and not local_pickup_only)
     stationary = _reachable(ex, st, lease.pos)
     if not stationary:
         if (shelter := shelter_at_stance(state, st)) is not None:
@@ -638,7 +672,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             _defer_pickup(state, scope, lease, origin)
             card_hit("C-473", "主目标期间近场铜炉被挡，不为收铜移动")
             raise Replan("近场铜炉不能原地交互，不打断主目标绕路")
-        if reason := _remote_pickup_block(st, _copper_deficit(state)):
+        if reason := _remote_pickup_block(st, _copper_deficit(state, target_ingots)):
             _defer_pickup(state, scope, lease, origin)
             raise Replan(f"{reason}，不绕路回收铜炉")
         if not _can_work(state, st, lease.dimension):
@@ -657,9 +691,10 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             raise Replan("铜炉背包或租约已变化，不开始移动")
         if (shelter := shelter_at_stance(state, st)) is not None:
             _defer_shelter_pickup(state, scope, lease, origin, shelter)
-        if reason := _remote_pickup_block(st, _copper_deficit(state)):
+        if reason := _remote_pickup_block(st, _copper_deficit(state, target_ingots)):
             raise Replan(f"{reason}，不去远处回收铜炉")
-        if distance > _PICKUP_RADIUS or has_outgrown_copper(state) or not _can_work(state, st, lease.dimension):
+        if (distance > _PICKUP_RADIUS or _outgrown_copper_blocks(state, target_ingots)
+                or not _can_work(state, st, lease.dimension)):
             raise Replan("铜炉超出回收范围或不再适合移动")
         if stand is None:
             _defer_pickup(state, scope, lease, route_failure=True)
@@ -686,28 +721,51 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
     def check_pickup():
         now = _fresh_stance(ex, state, scope, epoch)
         state.refresh_inventory(ex.client)
+        _require_current_stance(ex, state, now, scope, epoch)
+        route_failure = False
         if book.get_lease(lease.pos, dimension=lease.dimension) is not lease:
             reason = "租约已失效或被替换"
         elif state.inventory_dirty:
             reason = "回收前背包状态未确认"
-        elif has_outgrown_copper(state):
+        elif _outgrown_copper_blocks(state, target_ingots):
             reason = "回收取消：已有铁镐或铁甲"
         elif not copper_work_safe(state, now):
             reason = "回收站位不安全"
         elif not _reachable(ex, now, lease.pos):
             reason = "不再可从当前站位交互"
+            route_failure = True
         else:
             return now
+        if wait_for_target and not route_failure:
+            # A safety or inventory interruption is not a failed furnace route.
+            raise Replan(f"铜炉{reason}")
         _defer_pickup(state, scope, lease, route_failure=True)
         card_hit("C-498", f"铜炉{reason}，触发回收退避")
         raise Replan(f"铜炉{reason}")
 
     try:
-        check_pickup()
-        view = yield from _inspect(ex, state, lease.pos, lease.station_kind, lease.dimension)
-        state.invalidate_inventory()
-        st = check_pickup()
-        output = window_amount(view, "output", "copper_ingot")
+        deadline = (
+            max(monotonic() + _DIRECTED_PICKUP_LEAD_S, lease.ready_at + _DIRECTED_PICKUP_GRACE_S)
+            if wait_for_target else 0
+        )
+        while True:
+            check_pickup()
+            view = yield from _inspect(ex, state, lease.pos, lease.station_kind, lease.dimension)
+            state.invalidate_inventory()
+            st = check_pickup()
+            output = window_amount(view, "output", "copper_ingot")
+            if not wait_for_target:
+                break
+            now = monotonic()
+            if (output >= _copper_deficit(state, target_ingots) or not window_section(view, "input")
+                    or now >= deadline):
+                break
+            if _iron_pending(state, lease.dimension, st["pos"]):
+                raise Replan("铁料待处理，不等铜炉")
+            until_ready = lease.ready_at - now if lease.ready_at > now else math.inf
+            # Yield between short waits and check the stance and lease again before reopening.
+            sleep(min(_DIRECTED_PICKUP_POLL_S, deadline - now, until_ready))
+            yield rec("wait_copper", pos=list(lease.pos))
         if output and empty_slot_count(state) == 0 and not state.count("copper_ingot"):
             stack = None if local_pickup_only else _disposable_stack(state)
             if stack is None:
@@ -740,6 +798,8 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         if stationary_iron_pending and not lease_pending:
             card_hit("C-048", "铁料待处理时原地收铜，已释放炉位")
         card_hit("C-048", f"从异步铜炉领取 {collected} 铜锭")
+        if target_ingots:
+            card_hit("C-670", f"望远镜定向铜炉已取回 {collected} 铜锭")
     if lease_pending:
         _defer_pickup(state, scope, lease, origin, block_cell(state.pos))
     elif collected and not local_pickup_only:
@@ -748,29 +808,37 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
                 yield from reclaim_own_station(ex, state, lease.station_kind, lease.pos)
         else:
             yield from _reclaim_copper_furnace(ex, state, lease, scope, epoch)
+    return collected
 
 
 @register
 class SmeltCopper(Skill):
     name = COPPER_BATCH
-    description = "安全时异步熔炼粗铜或取回铜锭，优先让位给铁矿"
-    params = {"local_pickup_only": Param(bool, "只在原站位领取已到期的铜锭", default=False)}
+    description = "安全时异步熔炼粗铜或取回铜锭，也可定向补足望远镜用铜，优先让位给铁矿"
+    params = {
+        "local_pickup_only": Param(bool, "只在原站位领取已到期的铜锭", default=False),
+        "target_ingots": Param(int, "铜锭目标：0 为默认铜器需求，2 为望远镜补料",
+                               default=0, choices=(0, _SPYGLASS_INGOTS)),
+    }
     goal = "acq:copper_ingot"
 
     @classmethod
     def blocked(cls, state):
-        lease, raw = _work(state, state.snapshot())
-        return "" if lease or raw else "没有安全可装炉的粗铜或附近到期铜锭"
+        st = state.snapshot()
+        if any(_work(state, st)) or any(_work(state, st, target_ingots=_SPYGLASS_INGOTS)):
+            return ""
+        return "没有安全可装炉的粗铜或附近可取回的铜锭"
 
     def can_start(self, state):
-        lease, raw = _work(state, state.snapshot(), local_pickup_only=self.args["local_pickup_only"])
+        lease, raw = _work(state, state.snapshot(), local_pickup_only=self.args["local_pickup_only"],
+                           target_ingots=self.args["target_ingots"])
         return bool(lease or raw)
 
     @classmethod
     def material_plan(cls, args, state):
         if args["local_pickup_only"]:
             return ()
-        _, raw = _work(state, state.snapshot())
+        _, raw = _work(state, state.snapshot(), target_ingots=args.get("target_ingots", 0))
         if not raw:
             return ()
         count, fuel, qty = _fuel_plan(state, raw, {})
@@ -783,17 +851,40 @@ class SmeltCopper(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         scope, epoch = state.world_scope(), ex._preempt_epoch
         local_only = self.args["local_pickup_only"]
-        lease, raw = _work(state, st, local_pickup_only=local_only)
+        target_ingots = self.args["target_ingots"]
+        lease, raw = _work(state, st, local_pickup_only=local_only, target_ingots=target_ingots)
         if lease is not None:
-            yield from _pickup(ex, state, st, lease, scope, epoch, local_pickup_only=local_only)
-            return
-        if not raw:
-            raise Replan("没有可安全开始的铜炉任务")
-        self._lease = yield from _load_at_stance(ex, state, st, scope, epoch)
-        if self._lease is None:
-            raise Replan("铜炉不再空闲、安全可达，或燃料不足")
+            if target_ingots:
+                if local_only:
+                    card_hit("C-670", "两锭铜未齐，执行原地领取到期望远镜铜料")
+                else:
+                    card_hit("C-670", "继续望远镜定向铜炉租约，不另装炉")
+        else:
+            if not raw:
+                raise Replan("没有可安全开始的铜炉任务")
+            lease = yield from _load_at_stance(ex, state, st, scope, epoch, target_ingots=target_ingots)
+            if lease is None:
+                raise Replan("铜炉不再空闲、安全可达，或燃料不足")
+            if not target_ingots:
+                self._lease = lease
+                return
+            st = _fresh_stance(ex, state, scope, epoch)
+        collected = yield from _pickup(ex, state, st, lease, scope, epoch,
+                                       local_pickup_only=local_only, target_ingots=target_ingots)
+        if target_ingots and not local_only:
+            _fresh_stance(ex, state, scope, epoch)
+            state.refresh_inventory(ex.client)
+            if not collected or state.inventory_dirty or state.count("copper_ingot") < target_ingots:
+                raise Replan("未确认从铜炉取回足量铜锭")
 
     def verify_done(self, state, before_counts):
+        target_ingots = self.args["target_ingots"]
+        if target_ingots and not self.args["local_pickup_only"]:
+            if (not state.inventory_dirty
+                    and state.count("copper_ingot") >= target_ingots
+                    and state.count("copper_ingot") > before_counts.get("copper_ingot", 0)):
+                return ""
+            return "未从铜炉取回足量铜锭"
         if state.count("copper_ingot") > before_counts.get("copper_ingot", 0):
             return ""
         lease = getattr(self, "_lease", None)

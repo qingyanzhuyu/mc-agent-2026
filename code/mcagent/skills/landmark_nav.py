@@ -17,7 +17,7 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .buried_landmark import (
-    BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS,
+    BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS, GEODE_UNDERGROUND_Y,
     access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
@@ -36,6 +36,8 @@ _ROUTE_COOLDOWN_S = 120.0
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
 _BURIED_ENTRY_RADIUS = 8
 SURFACE_LAVA_MIN_Y = 50  # Matches passive surface_lava registration in world_memo.
+_GEODE_DESCENT_RADIUS = 48
+_GEODE_INTERRUPTION_COOLDOWN_S = 180.0
 
 
 class LandmarkRouteBlocked(EnvBlocked):
@@ -115,6 +117,8 @@ def _landmark_leg(ex: Executor, dest: Point3, *, rng: int, timeout: float, label
         raise
     yield rec("move_to", receipt, pos=pos, landmark=label, timeout=timeout)
     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        if label == "amethyst_geode":
+            raise Replan("晶洞导航被打断或切换维度") from ApiError("interrupted", extra=receipt)
         raise Replan("地标导航被打断或切换维度")
 
 
@@ -394,20 +398,27 @@ def approach_buried_structure(
         return None
     current = block_cell(feet_pos(st))
     access = access_route(state, current, kind, target, partial=excavate)
-    if not is_buried(kind, st, target) and not (access and current in access[1]):
+    local_geode_descent = (
+        excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
+        and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
+    )
+    if not (local_geode_descent or is_buried(kind, st, target) or (access and current in access[1])):
         return None
     travel = BuriedTravel(ex, state, kind, st, target=target, check_now=False)
     if not access and not excavate:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
         raise travel.blocked("地下地标尚未登记可安全通行的入口", route_failed=False)
     travel.check(st)
+    shaft = nearby_shaft_route(state, kind, target) if not access else ()
+    path = access[1] if access else shaft
+    if local_geode_descent and current not in path:
+        # Reuse known stairs we are already on, not a remote entrance above or behind us.
+        access, shaft, path = None, (), ()
     complete = access is not None and access[2]
     if not complete:
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
             raise travel.blocked("开凿地下结构入口需要石镐或更好的镐", route_failed=False)
-    shaft = nearby_shaft_route(state, kind, target) if not access else ()
-    path = access[1] if access else shaft
     try:
         if path:
             approached = current not in path
@@ -421,6 +432,10 @@ def approach_buried_structure(
             route = list(path)
             if shaft:
                 card_hit("C-415", f"{kind} 复用相近同层主矿井，改走水平掘进")
+        elif local_geode_descent:
+            travel.require_dry_entry(current)
+            route = [current]
+            card_hit("C-670", f"晶洞从当前地下干燥站位 {current} 开始斜掘")
         else:
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
             yield from walk_to_landmark_anchor(
@@ -488,6 +503,10 @@ def goto_known_landmark_or_biome(
     while (anchor := select_landmark_anchor(state, st, kinds, min_dist=min_dist, excluded=tried)) is not None:
         if blocked is not None:
             card_hit("C-414", f"绕过受阻地标，改试 {label_check} 备选锚点")
+        geode_attempt = allow_excavate and label_check == "amethyst_geode" and anchor[0] == "overworld"
+        if geode_attempt:
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            hp, hurt_at = st.get("health", 20.0), state.last_hurt_at
         try:
             if anchor[0] == "overworld":
                 for req in label_check.replace("|", ",").split(","):
@@ -514,6 +533,27 @@ def goto_known_landmark_or_biome(
             blocked = err
             tried.add(anchor[1])
             st = state.st
+        except (Replan, GeneratorExit) as err:
+            if geode_attempt and scope == state.world_scope():
+                code, extra = failure(err)
+                interrupted_by = extra.get("interrupted_by") or extra.get("cause")
+                after_hp = state.st.get("health", 20.0)
+                if (code != "dead" and interrupted_by != "death" and not extra.get("dimension_changed")
+                        and (interrupted_by == "hurt" or ex._preempt_epoch != epoch or state.safety_intent
+                             or state.last_hurt_at > hurt_at
+                             or (type(hp) in (int, float) and type(after_hp) in (int, float) and after_hp < hp))):
+                    memo_for(state).mark_unreachable(
+                        anchor[1], dimension=anchor[0], category="landmark",
+                        error_code="geode_safety_interrupted", cooldown_s=_GEODE_INTERRUPTION_COOLDOWN_S,
+                    )
+                    card_hit("C-670", f"晶洞导航遇险，冷却当前锚点 {_GEODE_INTERRUPTION_COOLDOWN_S:g} 秒并交回安全层")
+                    if isinstance(err, Replan):
+                        raise EnvBlocked(
+                            "晶洞导航遇险，已冷却当前锚点", missing_predicate="reachable_landmark:amethyst_geode",
+                            searched_volume="晶洞导航路线", wake_on="cooldown",
+                            retry_after_s=_GEODE_INTERRUPTION_COOLDOWN_S,
+                        ) from err
+            raise
         else:
             return True
     if blocked is not None:

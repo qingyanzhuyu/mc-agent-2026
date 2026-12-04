@@ -4,24 +4,32 @@ from __future__ import annotations
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
 from functools import partial
+from time import monotonic
 
 from ..client import ApiError
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .base import Param, Skill, rec
-from .buried_landmark import filter_buried_hits
+from .buried_landmark import BuriedTravel, filter_buried_hits
+from .camp_plan import empty_slot_count
+from .declutter import drop_junk_in_place
 from .encounter import _ARROWS, combat_melee, shoot_projectile
-from .field import _grounded, equip_item, place_block, scan_blocks, scan_entities
+from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
+                    move_local, place_block, scan_blocks, scan_entities)
 from .interaction import _clear_posture, use_item_on
-from .items import SkillTerrain, bare, standing_cells
+from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
+from .mine_return import ensure_crafting_table_ready
 from .observations import refresh_inventory
+from .reach_check import _protected
+from .recipes import RECIPES, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
 from .t2_overworld import _find_level_retreat
 from .t_common import (
+    _block_approach_cells,
     approach_entity,
     approach_interaction_block as _approach_block,
     cell_overlaps as _overlaps,
@@ -29,12 +37,14 @@ from .t_common import (
     chunk_env_blocked as _env_blocked,
     find_place_cell as _find_place_cell,
     inv_dict_entries as _inv_entries,
+    normalized_skill_dim,
     raw_skill_dim as _dim,
     require_scan_ready as _ready,
     standable_near as _standable_near,
 )
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
+from .world_memo import WorldResourceMemo, memo_for
 
 _approach_ent = partial(approach_entity, stand_radius=2)
 
@@ -44,6 +54,11 @@ _BOAT_WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangro
 _BOATS = tuple(f"{w}_boat" for w in _BOAT_WOODS) + ("bamboo_raft",)
 _ALLAY_PREF = ("cobblestone", "dirt", "oak_planks", "stick", "apple", "cookie")
 _NON_KILLABLE = frozenset({"player", "item", "experience_orb", "boat", "chest_boat", "minecart", "armor_stand", "allay", "villager", "iron_golem", "wolf", "cat", "axolotl"})
+_GEODE = "amethyst_geode"
+_CLUSTER = "amethyst_cluster"
+_CLUSTER_RADIUS = 24
+_GEODE_PREP_MAX_Y = 40
+_GEODE_PREP_RADIUS = 64
 
 def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready:
@@ -71,13 +86,26 @@ def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
         return _req_ents(ex, state, types, radius, msg, pred)
 def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str,
                           landmark: str, skill: str = "", *, allow_excavate: bool = False) -> Generator[dict, None, list[dict]]:
+    geode = allow_excavate and landmark == _GEODE and types == _CLUSTER
     buried_kind = landmark if allow_excavate else None
+
+    def nearby() -> list[dict]:
+        hits = _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+        if not geode:
+            return hits
+        harvestable = [hit for hit in hits if _cluster_candidate(state, block_cell(hit["pos"]))]
+        if not harvestable:
+            raise _env_blocked(msg, pred, f"半径 {radius} 格内可采的成熟簇")
+        return harvestable
+
     try:
-        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+        return nearby()
     except EnvBlocked:
-        if not (yield from goto_known_landmark_or_biome(ex, state, landmark, allow_excavate=allow_excavate)):
+        if not (yield from goto_known_landmark_or_biome(
+            ex, state, landmark, allow_excavate=allow_excavate, min_dist=0.0 if geode else 8.0,
+        )):
             raise
-        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+        return nearby()
 def _pick_melee(state: State, *, allow_trident: bool = False) -> str | None:
     return next((w for w in (("trident", *_MELEE) if allow_trident else _MELEE) if state.count(w) >= 1), None) or next(
         (n for r in _inv_entries(state) if (n := bare(r.get("name"))) and state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace" or (allow_trident and n == "trident"))), None)
@@ -101,7 +129,86 @@ def _boat_craft_plan(state: State) -> tuple[str, str] | None:
     return None
 def _can_craft_shears(state: State) -> bool: return state.count("iron_ingot") >= 2
 def _can_craft_wolf_armor(state: State) -> bool: return state.count("armadillo_scute") >= 6
-def _can_craft_spyglass(state: State) -> bool: return state.count("copper_ingot") >= 2 and state.count("amethyst_shard") >= 1
+def _can_craft_spyglass(state: State) -> bool:
+    return all(state.count(item) >= count for item, count in RECIPES["spyglass"].ingredients)
+
+
+def _cluster_candidate(state: State, cell: tuple[int, int, int]) -> bool:
+    feet = block_cell(state.pos)
+    return (not _overlaps(cell, state.pos) and not (cell[::2] == feet[::2] and cell[1] < feet[1])
+            and not _protected(state, cell))
+
+
+def _has_geode_opportunity(
+    state: State, *, memo: WorldResourceMemo | None = None, anchor_radius: int | None = None,
+) -> bool:
+    if normalized_skill_dim(state) != "overworld" or not (pos := state.st.get("pos")):
+        return False
+    memo = memo_for(state) if memo is None else memo
+    x, _, z = block_cell(pos)
+    if any(
+        (anchor_radius is None or (ax - x) ** 2 + (az - z) ** 2 <= anchor_radius ** 2)
+        and not memo.is_blocked((ax, ay, az), dimension="overworld", category="landmark")
+        for ax, ay, az in memo.landmarks(_GEODE, dimension="overworld")
+    ):
+        return True
+    return any(_cluster_candidate(state, cell) for cell in voxel_cache_for(state).observed_positions(
+        {_CLUSTER}, dimension="overworld", origin=pos, radius=_CLUSTER_RADIUS, after=monotonic() - 15.0,
+    ))
+
+
+def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, None]:
+    travel = BuriedTravel(ex, state, _GEODE, state.st)
+    clusters = yield from _req_blks_or_landmark(
+        ex, state, _CLUSTER, _CLUSTER_RADIUS, "附近未发现成熟紫水晶簇",
+        f"visible_block:{_CLUSTER}", _GEODE, "spyglass_observe", allow_excavate=True,
+    )
+    st = state.refresh_status(ex.client, max_age_s=0)
+    travel.require_dry_entry(travel.check(st))
+    cells = sorted((block_cell(hit["pos"]) for hit in clusters), key=lambda cell: eye_to_block_dist(st, cell))
+
+    def reachable(cell) -> bool:
+        return _cluster_candidate(state, cell) and can_reach_block(
+            ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True, face_fallback=True,
+        )
+
+    cell = next((cell for cell in cells if reachable(cell)), None)
+    if cell is None:
+        for cell in cells:
+            stands = _block_approach_cells(ex, cell, reach=DIG_EYE_REACH, section_hit="区块段筛选紫水晶簇接近站位")
+            stand = min((c for c in stands if not (c[::2] == cell[::2] and c[1] > cell[1])),
+                        key=lambda c: math.dist(_pt(c), st["pos"]), default=None)
+            if stand is not None:
+                break
+        else:
+            raise _env_blocked("成熟紫水晶簇旁没有安全落脚格", "standable_approach", "成熟簇附近 3 格")
+        st = yield from move_local(ex, state, _pt(stand), rng=0, max_distance=_CLUSTER_RADIUS + 4,
+                                   retries=0, stop_on=("hurt", "death"), check_start=travel.check)
+        travel.require_dry_entry(travel.check(st))
+        if not reachable(cell):
+            raise Replan("接近后仍不能安全触达紫水晶簇")
+    state.refresh_inventory(ex.client)
+    if empty_slot_count(state) == 0:
+        yield from drop_junk_in_place(ex, state, target_slots=1)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        travel.require_dry_entry(travel.check(st))
+        if empty_slot_count(state) == 0 or not reachable(cell):
+            raise Replan("采紫水晶簇前未确认可达且有空背包格，保留成熟簇")
+        card_hit("C-670", "满包就地腾出碎片空格后继续采成熟簇")
+    pick = _geode_pick(state)
+    if pick is None:
+        raise Replan("开路后没有无精准采集的石级或更好的镐，停止采紫水晶簇")
+    try:
+        yield from mine_block_batch(ex, state, (cell,), block_types=_CLUSTER, drop="amethyst_shard",
+                                    tool=pick, keep_equipped_tool=True)
+    except DropNotCollected:
+        travel.require_dry_entry(travel.check(state.refresh_status(ex.client, max_age_s=0)))
+        refresh_inventory(ex, state)
+        if not state.count("amethyst_shard"):
+            yield from collect_drops(ex, state, "amethyst_shard", max_targets=1)
+    card_hit("C-670", "用镐开采成熟簇并确认紫水晶碎片入包")
+
+
 def _wolf_has_armor(wolf: Mapping) -> bool: return bool(wolf.get("has_armor") or wolf.get("armor") or wolf.get("wolf_armor"))
 def _wolf_armor_full_durability(wolf: Mapping) -> bool:
     if wolf.get("armor_damaged") is False: return True
@@ -135,6 +242,17 @@ def _has_silk_val(obj: object) -> bool:
 def _find_silk_tool(state: State) -> str | None:
     return next((n for r in _inv_entries(state) if (n := bare(r.get("name"))) and n not in ("book", "enchanted_book")
                  and state.count(n) >= 1 and (_has_silk_val(r.get("enchantments")) or _has_silk_val(r.get("components")))), None)
+
+
+def _geode_pick(state: State) -> str | None:
+    # Equip-by-name cannot distinguish two stacks of the same pickaxe type.
+    silk = {name for row in _inv_entries(state)
+            if (name := bare(row.get("name"))) in STONE_OR_BETTER_PICKS
+            and (_has_silk_val(row.get("enchantments")) or _has_silk_val(row.get("components")))}
+    return next((pick for pick in PICKAXE_ORDER
+                 if pick in STONE_OR_BETTER_PICKS and pick not in silk and state.count(pick)), None)
+
+
 def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = True, err_msg: str | None = None) -> Generator[dict, None, None]:
     tpos: tuple[int, int, int] | None = None
     newly_placed = False
@@ -533,21 +651,44 @@ class CatchTadpole(_BiomeSkill):
 
 @register
 class SpyglassObserve(_BiomeSkill):
-    name, goal, description = "spyglass_observe", "t3:spyglass_{target}", "备齐或合成望远镜后瞄准并观察恶魂或鹦鹉"
+    name, goal, description = "spyglass_observe", "t3:spyglass_{target}", "采料制望远镜，或用它观察恶魂或鹦鹉"
     verified = "live"
-    params = {"target": Param(str, "观察目标", default="parrot", choices=("ghast", "parrot")), "radius": Param(int, "搜索目标半径", default=48, min=8, max=64)}
+    params = {
+        "target": Param(str, "观察恶魂或鹦鹉；prepare 只备望远镜", default="parrot", choices=("ghast", "parrot", "prepare")),
+        "radius": Param(int, "搜索目标半径", default=48, min=8, max=64),
+    }
     _done_msg = "未确认望远镜观察目标生物"
+
+    @staticmethod
+    def preparation_opportunity(state: State, memo: WorldResourceMemo | None = None) -> bool:
+        if state.count("spyglass") or state.count("amethyst_shard"):
+            return True
+        return bool((pos := state.st.get("pos")) and pos[1] < _GEODE_PREP_MAX_Y and _geode_pick(state)
+                    and _has_geode_opportunity(state, memo=memo, anchor_radius=_GEODE_PREP_RADIUS))
+
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, state.count("spyglass") >= 1 or _can_craft_spyglass(state),
-                     "背包缺少望远镜（spyglass）及合成材料（2 铜锭 + 1 紫水晶碎片）")
+        return _gate(
+            state, bool(state.count("spyglass") or _can_craft_spyglass(state)
+                        or (state.count("copper_ingot") >= 2 and _geode_pick(state) and _has_geode_opportunity(state))),
+            "背包缺少望远镜；需 2 铜锭和 1 紫水晶碎片，或持石级镐在主世界找到晶洞",
+        )
     def _run(self, ex: Executor, state: State):
         st, target, radius = self._begin(ex, state), self.args["target"], self.args["radius"]
         if state.count("spyglass") < 1:
+            if not state.count("amethyst_shard"):
+                yield from _gather_spyglass_shard(ex, state)
             if not _can_craft_spyglass(state):
-                raise Replan("背包缺少望远镜及合成材料（2 铜锭 + 1 紫水晶碎片）")
-            yield from _craft_item(ex, state, "spyglass", need_table=True, err_msg="合成望远镜后背包未确认增加 spyglass")
+                raise Replan("采集后未确认备齐 2 铜锭和 1 紫水晶碎片")
+            table = yield from ensure_crafting_table_ready(ex, state)
+            if table is None:
+                raise crafting_table_unavailable(supplies_can_wake=True)
+            yield from craft_recipe(ex, state, "spyglass", table_pos=table)
+            card_hit("C-670", "制成望远镜并确认入包")
             st = state.refresh_status(ex.client, max_age_s=0)
+        if target == "prepare":
+            self._done = True
+            return
         if target == "parrot":
             ents = yield from _req_ents_or_landmark(ex, state, target, radius, f"半径 {radius} 格内未发现 {target}", f"visible_entity:{target}", "jungle")
             st = state.refresh_status(ex.client, max_age_s=0)

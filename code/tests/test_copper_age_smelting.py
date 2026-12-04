@@ -12,7 +12,7 @@ from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.copper_furnace import COPPER_BATCH, _fuel_plan
-from mcagent.skills.copper_smelt import CopperLoadSiteBlocked, SmeltCopper, _work
+from mcagent.skills.copper_smelt import CopperLoadSiteBlocked, SmeltCopper, _work, copper_work_candidates
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import LONG_TRIP_COUNT, SmeltIron
 from mcagent.skills.iron_gear import CraftCopperGear, copper_gear_candidates
@@ -109,6 +109,53 @@ class CopperFurnaceWorld(GridWorld):
         return {"done": done, "window": self.window_view(target)}
 
 
+class TimedCopperWorld(CopperFurnaceWorld):
+    furnace = (0, 19, 2)
+
+    def __init__(self, *, smelt_after=20, portable=False, **stock):
+        blocks = {(0, 18, 0): "stone", (0, 18, 1): "stone"}
+        if portable:
+            stock.update(furnace=2, stone_pickaxe=1)
+        else:
+            blocks[self.furnace] = "furnace"
+        super().__init__({"iron_pickaxe": 1, "raw_copper": 8, "leaf_litter": 16, **stock},
+                         blocks=blocks, pos=(0.5, 19, 0.5))
+        self.now = 100.0
+        self.smelt_after = smelt_after
+        self.input_at = None
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert 0 < seconds <= 2
+        self.now += seconds
+
+    def session(self):
+        ex, state = super().session()
+        if self.furnace in self.blocks:
+            memo_for(state).record_station("furnace", self.furnace)
+        lease_book_for(state)._clock = self.clock
+        return ex, state
+
+    def window_act(self, target, ops, *, stop_on=None):
+        result = super().window_act(target, ops, stop_on=stop_on)
+        if any(op.get("item") == "raw_copper" and op["op"] == "put" for op in ops):
+            self.input_at = self.now
+        return result
+
+    def window_view(self, target, *, stop_on=None):
+        if self.input_at is not None and self.now >= self.input_at + self.smelt_after:
+            count = self.sections["input"][0]["count"]
+            self.sections.update(input=[], fuel=[], output=[{"name": "copper_ingot", "count": count}])
+            self.info["burning"] = False
+            self.input_at = None
+        return super().window_view(target, stop_on=stop_on)
+
+    def copper_clock(self):
+        return patch.multiple("mcagent.skills.copper_smelt", monotonic=self.clock, sleep=self.sleep)
+
+
 def ready_copper(world, state, count=3):
     world.sections["output"] = [{"name": "copper_ingot", "count": count}]
     return lease_book_for(state).register_lease(FURNACE, input_item="raw_copper", count=count,
@@ -134,6 +181,228 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(world.sections["fuel"], [{"name": "leaf_litter", "count": 2 * expected}])
                 self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": expected}])
                 self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, expected)
+
+    def test_directed_copper_loads_waits_and_collects_in_one_drive(self):
+        for stock, portable, seconds in ((0, True, 20), (1, False, 8), (0, False, 23)):
+            with self.subTest(stock=stock, portable=portable, smelt_seconds=seconds):
+                world = TimedCopperWorld(smelt_after=seconds, portable=portable, copper_ingot=stock)
+                ex, state = world.session()
+                directed = SmeltCopper(target_ingots=2)
+                self.assertFalse(SmeltCopper().can_start(state))
+                self.assertFalse(SmeltCopper(local_pickup_only=True, target_ingots=2).can_start(state))
+                self.assertEqual(SmeltCopper.blocked(state), "")
+                self.assertTrue(directed.can_start(state))
+                missing = 2 - stock
+                self.assertEqual(directed.material_plan(directed.args, state),
+                                 (("raw_copper", missing, "consume"), ("leaf_litter", 2 * missing, "consume")))
+
+                with world.copper_clock():
+                    steps = drive(directed, ex, state)
+
+                self.assertIn("wait_copper", [step["op"] for step in steps])
+                self.assertGreaterEqual(world.now, 100 + seconds)
+                self.assertLessEqual(world.now, 102 + seconds)
+                pos = world.ops[0][2]
+                self.assertEqual(world.ops, [("put", "leaf_litter", pos), ("put", "raw_copper", pos),
+                                             ("take", "copper_ingot", pos)])
+                self.assertEqual(state.count("raw_copper"), 8 - missing)
+                self.assertEqual(state.count("copper_ingot"), 2)
+                self.assertEqual(directed.verify_done(state, {"copper_ingot": stock}), "")
+                self.assertFalse(directed.can_start(state))
+                self.assertEqual(lease_book_for(state).active_leases(), [])
+                # C-805 also reclaims the reused field furnace once the lease is cleared.
+                self.assertEqual([step["pos"] for step in steps if step["op"] == "dig"], [list(pos)])
+                self.assertEqual(state.count("furnace"), 2 if portable else 1)
+
+    def test_interrupted_directed_copper_resumes_the_same_immature_lease(self):
+        for interruption in ("abort_after_load", "preempt_while_waiting", "unsafe_while_waiting"):
+            with self.subTest(interruption=interruption):
+                world = TimedCopperWorld(amethyst_shard=1)
+                ex, state = world.session()
+                skill = SmeltCopper(target_ingots=2)
+                book = lease_book_for(state)
+                with world.copper_clock():
+                    for _ in range(5):
+                        self.assertFalse(skill.step(ex, state))
+                        if book.get_lease(world.furnace) is not None:
+                            break
+                    lease = book.get_lease(world.furnace)
+                    self.assertIsNotNone(lease)
+                    self.assertEqual(skill.last["op"], "window_act")
+                    self.assertTrue(skill.verify_done(state, {}))
+                    if interruption == "abort_after_load":
+                        skill.abort()
+                    else:
+                        for _ in range(4):
+                            self.assertFalse(skill.step(ex, state))
+                            if skill.last["op"] == "wait_copper":
+                                break
+                        self.assertEqual(skill.last["op"], "wait_copper")
+                        if interruption == "preempt_while_waiting":
+                            ex._preempt_epoch += 1
+                        else:
+                            world.st["in_water"] = True
+                        act_count = len(ex.acts)
+                        with self.assertRaises(Replan):
+                            skill.step(ex, state)
+                        self.assertEqual(len(ex.acts), act_count)
+                        if interruption == "unsafe_while_waiting":
+                            self.assertFalse(SmeltCopper(target_ingots=2).can_start(state))
+                            world.st["in_water"] = False
+                            state.set_status(world.status())
+
+                    self.assertIs(book.get_lease(world.furnace), lease)
+                    self.assertGreater(lease.ready_at, world.now)
+                    self.assertEqual(state.count("copper_ingot"), 0)
+                    self.assertEqual([op for op, *_ in world.ops], ["put", "put"])
+                    self.assertFalse(SmeltCopper().can_start(state))
+                    self.assertFalse(SmeltCopper(local_pickup_only=True, target_ingots=2).can_start(state))
+                    resumed = SmeltCopper(target_ingots=2)
+                    self.assertTrue(resumed.can_start(state))
+                    self.assertEqual(resumed.material_plan(resumed.args, state), ())
+                    if interruption == "preempt_while_waiting":
+                        resume_plan, why = RulePlanner(target_goal="prep_spyglass").expand_objective_skill(state)
+                        self.assertIsNotNone(resume_plan, why)
+                        self.assertEqual(resume_plan.name, COPPER_BATCH)
+                        self.assertEqual(resume_plan.args, resumed.args)
+                        resumed = resume_plan
+                    drive(resumed, ex, state)
+
+                self.assertEqual([op for op, *_ in world.ops], ["put", "put", "take"])
+                self.assertEqual(state.count("copper_ingot"), 2)
+                self.assertIsNone(book.get_lease(world.furnace))
+
+    def test_directed_copper_wait_is_bounded_and_does_not_acknowledge_an_empty_pickup(self):
+        world = TimedCopperWorld(smelt_after=math.inf)
+        ex, state = world.session()
+        skill = SmeltCopper(target_ingots=2)
+        with world.copper_clock(), self.assertRaises(Replan):
+            drive(skill, ex, state)
+
+        self.assertEqual(world.now, 125)
+        self.assertEqual([op for op, *_ in world.ops], ["put", "put"])
+        self.assertTrue(skill.verify_done(state, {}))
+        self.assertIsNotNone(lease_book_for(state).get_lease(world.furnace))
+
+    def test_directed_pickup_does_not_succeed_with_only_one_of_two_ingots(self):
+        world = CopperFurnaceWorld({"iron_pickaxe": 1})
+        ex, state = world.session()
+        ready_copper(world, state, 1)
+        skill = SmeltCopper(target_ingots=2)
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual(state.count("copper_ingot"), 1)
+        self.assertTrue(skill.verify_done(state, {}))
+
+    def test_directed_work_prefers_due_leases_and_filters_out_ineligible_immature_leases(self):
+        world = TimedCopperWorld(raw_copper=0)
+        _, state = world.session()
+        book = lease_book_for(state)
+
+        def register(pos, delay, *, dimension="overworld"):
+            return book.register_lease(pos, input_item="raw_copper", count=2, consumer=COPPER_BATCH,
+                                       ready_at=world.now + delay, dimension=dimension)
+
+        with world.copper_clock():
+            local = register(world.furnace, 25)
+            remote = register((24, 19, 0), 0)
+            self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (remote, 0))
+            book.complete_lease(remote.pos)
+            self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (local, 0))
+            local.ready_at = world.now + 26
+            register((49, 19, 0), 15)
+            register((0, 19, 1), 10, dimension="the_nether")
+            self.assertFalse(SmeltCopper(target_ingots=2).can_start(state))
+            remote = register(remote.pos, 20)
+            self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (remote, 0))
+            world.st.update(is_day=False, time_of_day=13000)
+            state.set_status(world.status())
+            self.assertFalse(SmeltCopper(target_ingots=2).can_start(state))
+            local.ready_at = world.now + 25
+            self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (local, 0))
+            world.items["raw_iron"] = 1
+            state.invalidate_inventory()
+            state.refresh_inventory(world)
+            self.assertFalse(SmeltCopper(target_ingots=2).can_start(state))
+
+    def test_directed_local_candidate_is_ready_nearby_and_respects_focus(self):
+        spyglass_goals = ("prep_spyglass", "spyglass_at_ghast", "spyglass_at_parrot")
+        for goals in ((), *((goal,) for goal in spyglass_goals), ("smelt_iron",), ("mine_diamond",),
+                      ("prep_spyglass", "mine_diamond")):
+            with self.subTest(goals=goals):
+                world = CopperFurnaceWorld({"iron_pickaxe": 1})
+                ex, state = world.session()
+                ready = ready_copper(world, state, 2)
+                ready.ready_at = math.inf
+                self.assertEqual(list(copper_work_candidates(state, state.snapshot(), target_goals=goals)), [])
+                ready.ready_at = 0
+                expected = [(COPPER_BATCH, {"local_pickup_only": True, "target_ingots": 2})]
+                with patch("mcagent.skills.copper_smelt.card_hit") as hit:
+                    candidates = list(copper_work_candidates(state, state.snapshot(), target_goals=goals))
+                    self.assertFalse(any(call.args[0] == "C-670" for call in hit.call_args_list))
+                    self.assertEqual(candidates, expected if not goals or (
+                        len(goals) == 1 and goals[0] in spyglass_goals) else [])
+                    if candidates:
+                        drive(SmeltCopper(**candidates[0][1]), ex, state)
+                        self.assertTrue(any(call.args[0] == "C-670" for call in hit.call_args_list))
+                        self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+                        self.assertEqual(list(copper_work_candidates(state, state.snapshot(),
+                                                                     target_goals=goals)), [])
+
+    def test_directed_candidate_with_full_bag_requires_an_existing_copper_stack(self):
+        for ingots in (0, 1):
+            with self.subTest(ingots=ingots):
+                world = CopperFurnaceWorld({"iron_pickaxe": 1, "copper_ingot": ingots,
+                                            "paper": (35 - ingots) * 64})
+                ex, state = world.session()
+                self.assertEqual(world.inventory()["empty_slots"], 0)
+                ready_copper(world, state, 1)
+                for goals in ((), ("prep_spyglass",)):
+                    candidates = list(copper_work_candidates(state, state.snapshot(), target_goals=goals))
+                    self.assertEqual(candidates, [(COPPER_BATCH, {"local_pickup_only": True, "target_ingots": 2})]
+                                     if ingots else [])
+                if ingots:
+                    drive(SmeltCopper(**candidates[0][1]), ex, state)
+                    self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+                    self.assertEqual(state.count("copper_ingot"), 2)
+
+    def test_directed_local_pickup_does_not_record_a_hit_if_bag_fills_before_run(self):
+        world = CopperFurnaceWorld({"iron_pickaxe": 1, "paper": 34 * 64})
+        ex, state = world.session()
+        ready_copper(world, state, 2)
+        (candidate,) = copper_work_candidates(state, state.snapshot())
+        self.assertEqual(candidate, (COPPER_BATCH, {"local_pickup_only": True, "target_ingots": 2}))
+        world.items["paper"] += 64
+        with patch("mcagent.skills.copper_smelt.card_hit") as hit, self.assertRaises(Replan):
+            drive(SmeltCopper(**candidate[1]), ex, state)
+        self.assertFalse(any(call.args[0] == "C-670" for call in hit.call_args_list))
+        self.assertEqual(world.ops, [])
+
+    def test_unfocused_pre_iron_full_bag_uses_normal_pickup_and_clears_disposable_stack(self):
+        world = CopperFurnaceWorld({"cobblestone": 320, "paper": 30 * 64})
+        ex, state = world.session()
+        self.assertEqual(world.inventory()["empty_slots"], 1)
+        ready_copper(world, state, 2)
+        self.assertEqual(list(copper_work_candidates(state, state.snapshot())), [(COPPER_BATCH, {})])
+        world.items["paper"] += 64
+        state.invalidate_inventory()
+        state.refresh_inventory(world)
+        self.assertEqual(world.inventory()["empty_slots"], 0)
+        candidates = list(copper_work_candidates(state, state.snapshot()))
+        self.assertEqual(candidates, [(COPPER_BATCH, {})])
+        with patch("mcagent.skills.copper_smelt.card_hit") as hit:
+            drive(SmeltCopper(**candidates[0][1]), ex, state)
+        self.assertFalse(any(call.args[0] == "C-670" for call in hit.call_args_list))
+        self.assertEqual(world.ops, [("drop", "cobblestone", 64), ("take", "copper_ingot", FURNACE)])
+        self.assertEqual(state.count("copper_ingot"), 2)
+
+    def test_held_spyglass_blocks_directed_copper_pickup_and_loading(self):
+        world = CopperFurnaceWorld({"iron_pickaxe": 1, "spyglass": 1, "raw_copper": 8, "coal": 1})
+        _, state = world.session()
+        self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (None, 0))
+        ready_copper(world, state, 2)
+        self.assertEqual(_work(state, state.snapshot(), target_ingots=2), (None, 0))
+        self.assertEqual(_work(state, state.snapshot(), local_pickup_only=True, target_ingots=2), (None, 0))
 
     def test_preserves_last_portable_furnace_without_local_table_or_spare_materials(self):
         site = {(0, 63, 0): "stone", (0, 63, 1): "stone"}
@@ -623,7 +892,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertEqual(choice.objective.goal_id, "smelt_iron")
         self.assertEqual(choice.skill.name, "smelt_iron")
 
-    def test_core_targets_and_iron_equipment_skip_even_a_ready_copper_lease(self):
+    def test_core_targets_and_iron_equipment_skip_general_copper_work(self):
         for target, piece in (("mine_diamond", None), ("shiny_gear", None), (None, "iron_pickaxe"),
                               (None, "iron_boots")):
             with self.subTest(target=target, piece=piece):
@@ -634,7 +903,11 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 planner = RulePlanner(target_goal=target)
                 self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
                 ready_copper(world, state)
-                self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+                choice = planner._choose_copper_work(state, state.snapshot())
+                if target:
+                    self.assertIsNone(choice)
+                else:
+                    self.assertEqual(choice.skill.args, {"local_pickup_only": True, "target_ingots": 2})
 
     def test_focused_iron_pickup_does_not_handoff_to_a_new_copper_batch(self):
         world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1})

@@ -15,11 +15,12 @@ from .mine_return import record_mine_trail
 from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
 from .mining import (
     SURFACE_MINE_COVER, MineStepUnsafe, MiningToolUnavailable, _CLEAR_WITH_COVER, _footing,
-    _safe_footing, dry_footing, mine_step, safe_mine_column,
+    _safe_footing, dry_footing, matches_fluid, mine_step, safe_mine_column,
 )
 from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
+from .observations import observe_block
 from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
@@ -57,6 +58,9 @@ _MAX_ROOF_BYPASS = 8
 _MIN_BURIED_DEPTH = 12
 _FINGERPRINT_SCAN_HEIGHT = 14
 _ACCESS_RETRY_S = (90.0, 300.0, 600.0)
+GEODE_UNDERGROUND_Y = 55
+_GEODE_CLUSTER = "amethyst_cluster"
+_GEODE_NO_CUT = frozenset({"budding_amethyst", _GEODE_CLUSTER})
 
 
 class BuriedRouteBlocked(EnvBlocked):
@@ -147,6 +151,20 @@ def _room_at(
     shell = _ROOM_SHELL[kind]
     return (any(bare(block.get("name")) in shell for block in mining_blocks(ex, around, need_props=False).values())
             and any(other not in visited and dry_footing(ex, other, solid) for other in adjacent))
+
+
+def _reachable_geode_cluster(ex: Executor, state: State, st: dict, here: Cell, hits: list[dict]) -> bool:
+    for hit in hits:
+        p = block_cell(hit["pos"])
+        if ((p[0], p[2]) == (here[0], here[2]) and p[1] <= here[1] + 1
+                or _protected(state, p)
+                or not can_reach_block(ex, st, p, reject_waterlogged=True)):
+            continue
+        block = observe_block(ex, p, force=True)
+        if (bare(block.get("name")) == _GEODE_CLUSTER
+                and block.get("diggable") is not False and not matches_fluid(block)):
+            return True
+    return False
 
 
 def _safe_descent(
@@ -274,6 +292,7 @@ class BuriedTravel:
         self, route: list[Cell], target: Cell | None = None, *, horizontal_only: bool = False,
     ) -> Generator[dict, None, None]:
         ex, state, kind = self.ex, self.state, self.kind
+        geode = kind == "amethyst_geode"
         if target is None:
             target = self.target
             if target is None:
@@ -297,6 +316,13 @@ class BuriedTravel:
                                     or not can_reach_block(ex, st, cut, reject_waterlogged=True,
                                                            passable=_CLEAR_WITH_COVER if surface else AIR)):
                 raise MineStepUnsafe("cut", "开凿会破坏既有台阶承重，或切点受保护、不可达")
+            if geode and cut is not None:
+                name = bare(observe_block(ex, cut, force=True).get("name"))
+                if name in _GEODE_NO_CUT:
+                    card_hit("C-670", "晶洞开路绕开紫水晶母岩或待采成熟簇")
+                    raise MineStepUnsafe("cut", "晶洞开凿不能破坏紫水晶母岩或成熟簇")
+                if name not in self.solid and not (surface and name in SURFACE_MINE_COVER):
+                    raise MineStepUnsafe("cut", "晶洞开凿切点不再是已确认的安全岩体")
 
         def trace_steps(steps: Generator[dict, None, object], *, surface_cut: bool = False) -> Generator[dict, None, None]:
             with closing(steps):
@@ -309,10 +335,23 @@ class BuriedTravel:
 
         try:
             while len(route) < _MAX_ROUTE_CELLS:
+                here = route[-1]
+                if geode:
+                    # Shell fingerprints can crowd reachable clusters out of a mixed scan.
+                    clusters = scan_blocks(ex, state, types=_GEODE_CLUSTER, radius=7, verify=False)["blocks"]
+                    st = state.st
+                    if self.check(st) != here:
+                        raise self.blocked("未在已确认的阶梯末端落地")
+                    if _reachable_geode_cluster(ex, state, st, here, clusters):
+                        self.require_dry_entry(here)
+                        complete = True
+                        card_hit("C-670", "阶梯上已能安全触达成熟簇，停止开路")
+                        return
                 hits = []
-                if horizontal_only or route[-1][1] <= target[1] + _FINGERPRINT_SCAN_HEIGHT:
+                scan_in_range = horizontal_only or here[1] <= target[1] + _FINGERPRINT_SCAN_HEIGHT
+                if scan_in_range and (not geode or here[1] <= target[1] + 2):
                     hits = scan_blocks(ex, state, types=FINGERPRINTS[kind], radius=10, verify=False)["blocks"]
-                elif not skipped_scan:
+                elif not scan_in_range and not skipped_scan:
                     card_hit("C-803", f"{kind} 高处下掘跳过远离目标层的指纹扫描")
                     skipped_scan = True
                 st = state.st
@@ -398,7 +437,10 @@ class BuriedTravel:
             raise
         finally:
             if state.world_scope() == self.scope and _connected(route):
-                record_mine_trail(state, route, scope=self.scope, dry_descent=True, surface_entry=True)
+                # A geode branch can extend a known exit, but never asserts a new surface entry underground.
+                surface_entry = not geode or route[0][1] >= GEODE_UNDERGROUND_Y
+                record_mine_trail(state, route, scope=self.scope, dry_descent=True, surface_entry=surface_entry,
+                                  extend=not surface_entry, allow_level=not surface_entry)
                 if resumable:
                     memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})
                 else:

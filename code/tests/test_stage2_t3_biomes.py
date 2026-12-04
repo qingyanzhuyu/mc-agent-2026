@@ -8,11 +8,13 @@ from itertools import takewhile
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, check_item_expr
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
 from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
 from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, is_buried
+from mcagent.skills.field import scan_blocks
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
+from mcagent.skills.recipes import RECIPES
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.t2_overworld import BiomeQuickAction, CatchAquaticMob
@@ -172,11 +174,17 @@ class BiomeWorld(ScriptedWorld):
             self.on_move(self, res["pos"])
         return res
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         self.calls.append(("dig", {"pos": list(pos)}))
         dug = self.blocks.pop(tuple(int(v) for v in pos), "air")
         if dug == "bee_nest" and collect and self.dig_grants_nest:
             self.items["bee_nest"] = self.items.get("bee_nest", 0) + 1
+        elif dug == "amethyst_cluster":
+            pick = (self.held or {}).get("name") if tool == "hand" else tool
+            if tool in (None, "auto"):
+                pick = "diamond_pickaxe" if self.items.get("diamond_pickaxe") else "stone_pickaxe"
+            if collect and pick == "stone_pickaxe":
+                self.items["amethyst_shard"] = self.items.get("amethyst_shard", 0) + 4
         elif dug not in ("air", "bee_nest") and collect:
             self.items[dug] = self.items.get(dug, 0) + 1
         return {"dug": dug}
@@ -208,6 +216,8 @@ class BiomeWorld(ScriptedWorld):
         }
         if item not in recipes:
             raise ApiError("missing_recipe", f"未知测试配方 {item}")
+        if item == "spyglass" and not self.find_blocks(types=["crafting_table"], radius=5, limit=1)["blocks"]:
+            raise ApiError("need_crafting_table", "望远镜需要工作台")
         ings, out_qty = recipes[item]
         for ing, need in ings:
             if self.items.get(ing, 0) < need * count:
@@ -1335,16 +1345,91 @@ class SpyglassObserveTests(unittest.TestCase):
         self.assertEqual(state.count("spyglass"), 1)
         self.assertEqual(skill.verify_done(state), "")
 
-        # 核查 goals.py 中 spyglass_at_parrot 的防徒劳解锁门控
-        spec = GOAL_MAP["spyglass_at_parrot"]
-        self.assertEqual(spec.requires_landmarks, ("jungle",))
-        self.assertTrue(spec.prereq_items)
-        empty = State()
-        empty.set_inventory({"items": []})
-        self.assertFalse(all(check_item_expr(empty, expr) for expr in spec.prereq_items))
-        has_shard = State()
-        has_shard.set_inventory({"items": [{"name": "amethyst_shard", "count": 1}]})
-        self.assertTrue(all(check_item_expr(has_shard, expr) for expr in spec.prereq_items))
+    def test_mines_one_mature_cluster_then_crafts_and_observes_parrot(self):
+        recipe = RECIPES["spyglass"]
+        self.assertTrue(recipe.requires_table)
+        self.assertEqual(dict(recipe.ingredients), {"copper_ingot": 2, "amethyst_shard": 1})
+        cluster, budding = (1, 21, 0), (2, 21, 0)
+        world = BiomeWorld(
+            pos=(0.5, 20.0, 0.5),
+            blocks={**_flat_floor(y=19), cluster: "amethyst_cluster", budding: "budding_amethyst",
+                    (0, 20, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1, "diamond_pickaxe": 1},
+            item_meta={"diamond_pickaxe": {"enchantments": [{"name": "silk_touch", "level": 1}]}},
+            entities=[{"id": 94, "name": "parrot", "type": "animal", "pos": [6.5, 22.5, -3.5]}],
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", budding)
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+
+        observe = SpyglassObserve(target="parrot")
+        steps = drive(observe, ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["equip", "dig", "craft", "look", "use_item"])
+        self.assertNotIn(cluster, world.blocks)
+        self.assertEqual(world.blocks[budding], "budding_amethyst")
+        self.assertEqual(state.count("copper_ingot"), 0)
+        self.assertEqual(state.count("amethyst_shard"), 3)
+        self.assertEqual(state.count("spyglass"), 1)
+        self.assertEqual(steps[-2]["entity_id"], 94)
+        self.assertEqual(steps[-1]["target"], {"entity_id": 94})
+        self.assertEqual(observe.verify_done(state), "")
+
+    def test_approaches_out_of_reach_cluster_before_digging(self):
+        cluster = (8, 21, 0)
+        world = BiomeWorld(
+            pos=(0.5, 20, 0.5),
+            blocks={**_flat_floor(y=19), cluster: "amethyst_cluster", (7, 20, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", cluster)
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertLess([s["op"] for s in steps].index("move_to"), [s["op"] for s in steps].index("dig"))
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_fresh_nearby_cluster_alone_opens_preparation_only_in_overworld(self):
+        world = BiomeWorld(
+            pos=(0.5, 20, 0.5), blocks={(1, 21, 0): "amethyst_cluster"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        self.assertTrue(SpyglassObserve.blocked(state))
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+        world.st["dimension"] = "the_nether"
+        state.set_status(world.status())
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+        self.assertTrue(SpyglassObserve.blocked(state))
+
+    def test_full_bag_without_junk_leaves_the_mature_cluster_intact(self):
+        cluster = (1, 21, 0)
+        world = BiomeWorld(pos=(0.5, 20, 0.5), blocks={**_flat_floor(y=19), cluster: "amethyst_cluster"},
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        inventory = world.inventory
+        with patch.object(world, "inventory", side_effect=lambda **kw: {**inventory(**kw), "empty_slots": 0}):
+            ex, state = world.session()
+            memo_for(state).record_landmark("amethyst_geode", cluster)
+            with self.assertRaisesRegex(Replan, "保留成熟簇"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertEqual(world.blocks[cluster], "amethyst_cluster")
+
+    def test_parrot_goal_still_needs_jungle_after_spyglass_prep(self):
+        world = BiomeWorld(pos=(0.5, 20.0, 0.5), items={"amethyst_shard": 1, "copper_ingot": 2})
+        _, state = world.session()
+        memo = memo_for(state)
+        parrot = GOAL_MAP["spyglass_at_parrot"]
+        ledger = (GOAL_MAP["prep_spyglass"], parrot)
+
+        def parrot_steps():
+            return [plan.step_goal.id for plan in rank_actionable_goals(state, ledger)
+                    if plan.root_goal.id == parrot.id]
+
+        self.assertEqual(parrot_steps(), [])
+        memo.record_biome("jungle", pos=state.pos)
+        self.assertEqual(parrot_steps(), ["prep_spyglass"])
+        state.set_inventory({"items": [{"name": "spyglass", "count": 1}]})
+        self.assertEqual(parrot_steps(), [parrot.id])
 
     def test_missing_or_occluded_target_raises_env_blocked(self):
         w_none = BiomeWorld(items={"spyglass": 1}, entities=[])

@@ -58,12 +58,18 @@ def _iron_pending(state, dimension, pos, *, mark_ignored=False):
     return False
 
 
-def _copper_deficit(state):
-    return max(0, copper_ingot_demand(state) - state.count("copper_ingot"))
+def _outgrown_copper_blocks(state, target_ingots):
+    return not target_ingots and has_outgrown_copper(state)
 
 
-def _load_deficit(state, source):
-    deficit = _copper_deficit(state)
+def _copper_deficit(state, target_ingots=0):
+    if target_ingots > 0 and state.count("spyglass"):
+        return 0
+    return max(0, (target_ingots or copper_ingot_demand(state)) - state.count("copper_ingot"))
+
+
+def _load_deficit(state, source, target_ingots=0):
+    deficit = _copper_deficit(state, target_ingots)
     if not deficit and state.count("raw_copper"):
         card_hit("C-048", f"{source}：铜锭需求已满足，不再装炉")
     return deficit
@@ -139,9 +145,9 @@ def nearby_copper_lease(state, dim, cell):
                for lease in lease_book_for(state).active_leases(dimension=dim))
 
 
-def _can_load(ex, state, st, pos, dim):
-    if (has_outgrown_copper(state) or not _can_work(state, st, dim) or not _reachable(ex, st, pos)
-            or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
+def _can_load(ex, state, st, pos, dim, *, target_ingots=0):
+    if (_outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+            or not _reachable(ex, st, pos) or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
         return False
     if nearby_copper_lease(state, dim, pos):
         card_hit("C-602", "目标炉附近已有活跃铜炉租约，不再装第二炉")
@@ -159,17 +165,17 @@ def _inspect(ex, state, pos, kind, dim):
 
 
 def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fuel=None, iron_handoff=False,
-          newly_placed=False):
+          newly_placed=False, target_ingots=0):
     from ..loop.reserve import reserved_item_counts
 
     dim = scope[0]
     st = _fresh_stance(ex, state, scope, epoch, settle=True)
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or not _can_load(ex, state, st, pos, dim)
+    if (state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots)
             or window_section(view, "input") or window_section(view, "output")):
         return None
-    if not (deficit := _load_deficit(state, source)):
+    if not (deficit := _load_deficit(state, source, target_ingots)):
         return None
     # The independent skill already holds its own material reservation.
     reserved = reserved_item_counts(state) if iron_handoff else {}
@@ -199,9 +205,9 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
             receipt = yield from _put(ex, state, target, {"op": "put", "item": fuel, "count": qty, "to": "fuel"})
         _check_receipt(receipt)
         st = _fresh_stance(ex, state, scope, epoch)
-        if state.inventory_dirty or not _can_load(ex, state, st, pos, dim):
+        if state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots):
             return None
-        if not (deficit := _load_deficit(state, source)):
+        if not (deficit := _load_deficit(state, source, target_ingots)):
             return None
         count = min(count, deficit)
         if count < min(minimum, deficit):
@@ -226,6 +232,8 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
             )
             memo_for(state).record_station(kind, pos, dimension=dim)
             card_hit("C-048", f"{source}：异步装炉 {count} 粗铜")
+            if target_ingots:
+                card_hit("C-670", f"望远镜定向投炉 {count} 粗铜，不受铜器阶段停炉限制")
         yield rec("window_act", receipt, target=target, reason=source)
         _check_receipt(receipt)
         if lease is None:

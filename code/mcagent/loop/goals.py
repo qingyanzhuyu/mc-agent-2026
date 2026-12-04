@@ -40,6 +40,7 @@ from ..skills.survival_camp import (
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
+from ..skills.t3_biomes import SpyglassObserve
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -152,6 +153,8 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.id == "spyglass_at_ghast" and state.count("spyglass"):
+            return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
         if self.id == "enchant_item" and self.gather_fallbacks:
             if state.count("enchanting_table"):
                 return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
@@ -1659,14 +1662,34 @@ GOALS: tuple[GoalSpec, ...] = (
         requires_landmarks=("swamp|mangrove_swamp",),
     ),
     GoalSpec(
+        id="prep_spyglass",
+        title="准备望远镜（用铜锭与紫水晶碎片合成）",
+        tier="T3",
+        score=0,
+        skill="spyglass_observe",
+        skill_args=(("target", "prepare"),),
+        done_items=("spyglass>=1",),
+        must_hold_for_children=True,
+        gather_when_blocked=True,
+        gather_fallbacks=(("copper_ingot>=2", "smelt_copper", (("target_ingots", 2),)),),
+        budget_s=300.0,
+        max_fails_per_ep=2,
+        stop_loss=True,
+        est_cost_s=120.0,
+        stage="graduated",
+        editable_files=_T3_BIOMES_EDITABLE,
+    ),
+    GoalSpec(
         id="spyglass_at_ghast",
         title="那是气球吗？（用望远镜观察恶魂）",
         tier="T3",
         score=15,
         skill="spyglass_observe",
         skill_args=(("target", "ghast"),),
-        prereq_goals=("enter_the_nether",),
+        prereq_goals=("prep_spyglass", "enter_the_nether"),
         done_advancements=("minecraft:adventure/spyglass_at_ghast",),
+        gather_when_blocked=True,
+        gather_fallbacks=(("copper_ingot>=2", "smelt_copper", (("target_ingots", 2),)),),
         budget_s=300.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1681,8 +1704,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="spyglass_observe",
         skill_args=(("target", "parrot"),),
-        prereq_goals=("prep_wood",),
-        prereq_items=("spyglass|amethyst_shard>=1",),
+        prereq_goals=("prep_wood", "prep_spyglass"),
         done_advancements=("minecraft:adventure/spyglass_at_parrot",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -2501,6 +2523,8 @@ def goal_opportunity_available(
         return True
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
+    if goal.id == "prep_spyglass":
+        return SpyglassObserve.preparation_opportunity(state, memo)
     if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
             and bare(state.st.get("dimension") or "overworld") == "overworld"
             and not check_item_expr(state, _STRING_GOAL_STOCK[goal.id])):

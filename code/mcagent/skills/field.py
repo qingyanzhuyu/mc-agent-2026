@@ -626,8 +626,9 @@ class DropNotCollected(Replan):
     """挖掘及目标格变化均已确认，唯一未确认的是掉落入包。"""
 
 
-def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16, skill_name: str = ""):
-    """§3.2、§3.4、§4.2：眼睛 5 格内逐格复核，兼容斜下方自动贴近与 dig_unconfirmed，返回实收新增数量。"""
+def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16,
+                     skill_name: str = "", keep_equipped_tool=False):
+    """§3.2、§3.4、§4.2：逐格复核眼距和实收；keep_equipped_tool 禁止自动换掉主手工具。"""
     _bounded(count, 1, 64, "本批采集数量")
     _bounded(max_blocks, 1, 64, "本批采集格数")
     names = {bare(name) for name in ([block_types] if isinstance(block_types, str) else block_types)}
@@ -665,7 +666,10 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
         scope = state.world_scope()
         hp, last_hurt = state.hp, state.last_hurt_at
         try:
-            receipt = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
+            if keep_equipped_tool:
+                receipt = ex.dig(list(pos), collect=True, tool="hand", stop_on=("hurt", "death"))
+            else:
+                receipt = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
         except Replan as exc:
             # §4.2 / §8 1.3.10 ①：斜下方挖掘可能先走近，失败后也须刷新站位与背包。
             state.refresh_status(ex.client, max_age_s=0)
