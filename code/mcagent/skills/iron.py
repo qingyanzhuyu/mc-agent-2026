@@ -4777,8 +4777,16 @@ class SmeltIron(Skill):
                         band = _cave_band(pos)
                         excluded.caves.add(band)
                         cave_fields["cave_band"] = band
-                if code in ("timeout", "move_timeout", "stalled"):
-                    # 慢速失败仍覆盖跨区块或跨高度带的紧邻矿脉。
+                stance_cell = block_cell(err_cur)
+                stationary_route_miss = (
+                    code in ("path_not_found", "arrival_unconfirmed")
+                    and stance_cell == origin
+                    and math.dist(stance_cell, pos) >= 5.0
+                )
+                if stationary_route_miss or code in ("timeout", "move_timeout", "stalled"):
+                    if stationary_route_miss:
+                        _check_ore_context(ex, state, epoch, scope)
+                    # 同一矿簇可跨区块或高度带；原地快速失败只冷却当前进路。
                     vein_cluster = [pos] + [
                         c for c in candidates
                         if tuple(c) != tuple(pos) and math.dist(c, pos) <= ORE_VEIN_RADIUS
@@ -4788,11 +4796,13 @@ class SmeltIron(Skill):
                         if cell not in excluded.points:
                             excluded.points.add(cell)
                             excluded.walk_failed.add(cell)
+                            if stationary_route_miss:
+                                card_hit("C-1267", "原地远距寻铁失败，跳过同簇相邻矿点")
                         vc_err.mark_unreachable(
                             "smelt_iron",
                             vp,
                             dimension=err_dim,
-                            stance_cell=None,
+                            stance_cell=stance_cell if stationary_route_miss else None,
                             ttl_s=180.0,
                         )
                 else:
@@ -4800,7 +4810,7 @@ class SmeltIron(Skill):
                         "smelt_iron",
                         pos,
                         dimension=err_dim,
-                        stance_cell=tuple(map(math.floor, err_cur)),
+                        stance_cell=stance_cell,
                     )
                 route_failures += 1
                 yield rec("ore_route_skip", pos=pos, error_code=code, **cave_fields)
