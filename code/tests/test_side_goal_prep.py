@@ -109,6 +109,15 @@ class SideGoalPrepTests(unittest.TestCase):
             with self.subTest(goal=goal):
                 self.assertEqual(self.expand(goal).name, "gather_string")
 
+    def test_bullseye_with_crossbow_only_prepares_missing_target_material(self):
+        kit = dict(diamond_pickaxe=1, crossbow=1, arrow=1, hay_block=1, crafting_table=1)
+        self.stock(**kit)
+        self.assertNotIn("bullseye", self.menu("bullseye"))
+        self.memo.record_seen("redstone_ore", "redstone_ore", (2, 64, 0))
+        self.assertEqual(self.expand("bullseye").name, "gather_redstone")
+        self.stock(**kit, redstone=4)
+        self.assertEqual(self.expand("bullseye").name, "hit_bullseye")
+
     def test_bookshelf_has_no_portal_chain_but_still_requires_a_comparator(self):
         self.assertEqual([goal.id for goal in resolve_active_goals(target_goal=BOOKSHELF)], [BOOKSHELF])
         kit = dict(oak_planks=12, book=1, crafting_table=1, diamond_pickaxe=1)

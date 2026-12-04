@@ -393,6 +393,25 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         planner.ep_goal_fails[goal.id] = goal.max_fails_per_ep
         self.assertTrue(planner.targets_exhausted(state))
 
+    def test_focused_lava_with_two_buckets_does_not_detour_into_iron_preparation(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "time_of_day": 6000, "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [{"name": "bucket", "count": 2},
+                                       {"name": "cobblestone", "count": 16},
+                                       {"name": "crafting_table", "count": 1}]})
+        planner = CampaignPlanner(target_goal="lava_bucket", mode="campaign", strategy="rule")
+
+        self.assertIsNone(planner.rule_objective(state))
+        self.assertFalse(planner.rules.targets_exhausted(state))
+        self.assertIsNone(planner.rules.expand_objective_skill(state)[0])
+
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        objective = planner.rule_objective(state)
+        self.assertEqual(objective.goal_id, "lava_bucket")
+        skill, reason = planner.rules.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
+
     def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
         craft = self.select(iron_ingot=3)
         self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))

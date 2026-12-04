@@ -488,7 +488,9 @@ def collect_objective_candidates(
     ledger_map = {g.id: g for g in all_goals}
     eff_stages = effective_include_stages(min_verified, include_stages)
     focus_ids = (
-        {g.id for g in goals_mod.resolve_active_goals(all_goals, include_stages=eff_stages, target_goal=focus_goals)}
+        {g.id for g in goals_mod.resolve_active_goals(
+            all_goals, include_stages=eff_stages, target_goal=focus_goals, state=state,
+        )}
         if focus_goals else None
     )
     if focus_ids is not None:
@@ -793,7 +795,9 @@ def resolve_objective(
     if goal_id in exclude_goals:
         return None, [f"目标 {goal_id} 战术暂不可展开，请从可选目标内改选"]
     if focus_goals:
-        focus_closure = goals_mod.resolve_active_goals(all_goals, include_stages=eff_stages, target_goal=focus_goals)
+        focus_closure = goals_mod.resolve_active_goals(
+            all_goals, include_stages=eff_stages, target_goal=focus_goals, state=state,
+        )
         if goal_id not in {g.id for g in focus_closure}:
             return None, [f"目标 {goal_id} 不在本轮聚焦目标 {focus_goals!r} 的依赖闭包内"]
     if goal.stage not in set(eff_stages) and not focus_goals:

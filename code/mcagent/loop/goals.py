@@ -214,8 +214,10 @@ class GoalSpec:
             return ()  # Existing supplies or lapis-only preparation need no mining advancement.
         if self.id == "prep_spyglass" and supply_table_available(state):
             return ()
-        if self.id == "lava_bucket" and state.count("bucket"):
-            return tuple(pid for pid in self.prereq_goals if pid != "iron_tools")
+        if self.id == "lava_bucket" and not state.inventory_dirty and state.count("bucket"):
+            if "smelt_iron" in self.prereq_goals:
+                card_hit("C-1260", "已有空桶，取岩浆跳过炼铁和铁镐前置")
+            return tuple(pid for pid in self.prereq_goals if pid not in ("smelt_iron", "iron_tools"))
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
             return ()  # Chest loot can unlock the advancement without a diamond pick.
         if self.id == "enter_the_nether":
@@ -3168,9 +3170,9 @@ def resolve_active_goals(
     *,
     include_stages: Collection[str] = DEFAULT_CAMPAIGN_STAGES,
     target_goal: Any = None,
+    state: State | None = None,
 ) -> tuple[GoalSpec, ...]:
-    """解析本轮激活的目标集合：指定 `target_goal`（一个或多个，见 normalize_goal_ids）时
-    自动收敛为这些目标的传递前置闭包 + 目标自身。"""
+    """解析定向目标的前置闭包；已确认持有空桶时，裁掉取岩浆的炼铁与铁镐前置。"""
     by_id = {g.id: g for g in ledger}
     targets = normalize_goal_ids(target_goal)
     if targets:
@@ -3183,7 +3185,9 @@ def resolve_active_goals(
             if gid in needed or gid not in by_id:
                 return
             needed.add(gid)
-            for pid in by_id[gid].prereq_goals:
+            goal = by_id[gid]
+            prereqs = goal.active_prereqs(state) if state is not None and gid == "lava_bucket" else goal.prereq_goals
+            for pid in prereqs:
                 _collect(pid)
 
         for gid in targets:

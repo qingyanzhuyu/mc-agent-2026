@@ -4468,6 +4468,8 @@ class RulePlanner:
         active_goals = self.active_goals
         if probe_first_iron:
             active_goals = tuple(g for g in active_goals if g.id in FIRST_IRON_GOALS)
+        elif not state.inventory_dirty and state.count("bucket") and "lava_bucket" in normalize_goal_ids(self.target_goal):
+            active_goals = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
         elif self._gate_campaign_tiers and not self.target_goal:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:

@@ -653,6 +653,32 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
                 self.assertEqual(len(world.find_blocks_calls), expected_lanes)
                 self.assertTrue(all("water" not in call["types"] for call in world.find_blocks_calls))
 
+    def test_focused_lava_radar_unlocks_bucket_goal_beyond_roadside_range(self):
+        clock = _FakeClock()
+        world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
+            {"name": "lava", "pos": (13, 63, 10), "properties": {"level": 1}},
+            {"name": "lava", "pos": (64, 63, 10), "properties": {"level": 0}},
+        ]})
+        state = State()
+        state.set_status({**world.status(), "on_ground": True, "time_of_day": 6000})
+        state.set_inventory({"items": [{"name": "bucket", "count": 2},
+                                       {"name": "iron_pickaxe", "count": 1}]})
+        planner = CampaignPlanner(mode="campaign", strategy="rule", target_goal="lava_bucket", clock=clock)
+        loop = MainLoop(world, state, CountingExecutor(world, state), planner,
+                        config=LoopConfig(target_goal="lava_bucket", enable_monitor=False),
+                        clock=clock, log=lambda *_: None)
+
+        loop._maybe_roadside_scan(force=True)
+        self.assertIn("lava_bucket", planner.rules.blocked_targets(state, "lava_bucket"))
+        loop._maybe_radar_scan()
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+
+        self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(64, 63, 10)])
+        self.assertEqual(planner.rule_objective(state).goal_id, "lava_bucket")
+        skill, reason = planner.rules.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
+
     def test_water_radar_skips_dispatch_if_bucket_was_filled_during_structure_scan(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock)

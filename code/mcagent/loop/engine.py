@@ -181,6 +181,7 @@ _RADAR_SECONDARY_STRUCTURES = frozenset({
 })
 _RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS) | {"pale_garden"}
 _RADAR_WATER_TAGS: dict[str, tuple[str, ...]] = {"water": ()}
+_RADAR_LAVA_TAGS: dict[str, tuple[str, ...]] = {"lava": (), "lava_cauldron": ()}
 
 # 沿途低频增量扫描：高价值机会实体白名单
 _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
@@ -319,7 +320,7 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._radar_pending: Future | None = None
-        self._radar_scanned: tuple[set[_RadarCell], set[_RadarCell], set[_RadarCell]] = (set(), set(), set())
+        self._radar_scanned: tuple[set[_RadarCell], ...] = (set(), set(), set(), set())
         self._radar_scope: tuple[str, int, int] | None = None
         self._radar_pos: tuple[float, float, float] | None = None
         self._radar_dist = 0.0
@@ -1193,6 +1194,10 @@ class MainLoop:
         if dim == "overworld" and self.state.count("bucket") > 0:
             # Dense water must not share either structure lane's hit limit.
             lanes = (*lanes, _RADAR_WATER_TAGS)
+            if ("lava_bucket" in normalize_goal_ids(self.config.target_goal)
+                    and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
+                    and not memo.query("lava_source", dimension=dim)):
+                lanes = (*lanes, _RADAR_LAVA_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             if (
                 prev is not None
@@ -1248,6 +1253,9 @@ class MainLoop:
                             continue
                         card_hit("C-1193", "携带空桶时独立扫描附近的天然水源")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), min(radius, 48), 48)
+                    elif tags is _RADAR_LAVA_TAGS:
+                        card_hit("C-1260", "定向取岩浆未见源格，后台扩大岩浆源扫描")
+                        payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     else:
                         if i:
                             card_hit("C-304", "同一后台雷达续发独立的次级请求")
