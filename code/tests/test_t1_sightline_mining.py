@@ -40,10 +40,9 @@ class SmeltIronSightlineTests(unittest.TestCase):
         ex, state = world.session()
         steps = drive(SmeltIron(count=1), ex, state)
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
-        mine_digs = [s["pos"] for s in steps if s.get("op") == "dig"
-                     and s.get("reason") not in ("reclaim_station", "temp_station_reclaim")]
+        mine_digs = [s["pos"] for s in steps if s.get("op") == "dig" and s.get("reason") != "reclaim_station"]
         self.assertEqual(mine_digs, [[1, 68, 0]])
-        self.assertEqual(steps[-1].get("reason"), "temp_station_reclaim")
+        self.assertEqual(steps[-1].get("reason"), "reclaim_station")
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_wall_occluded_iron_ore_is_excluded_from_scan_and_requires_clearance(self):
@@ -75,11 +74,10 @@ class SmeltIronSightlineTests(unittest.TestCase):
         world2.blocks = {pos: name for pos, name in world2.blocks.items() if pos[2] == 0}
         ex2, state2 = world2.session()
         steps2 = drive(SmeltIron(count=1), ex2, state2)
-        mine_digs = [s["pos"] for s in steps2 if s["op"] == "dig"
-                     and s.get("reason") not in ("reclaim_station", "temp_station_reclaim")]
+        mine_digs = [s["pos"] for s in steps2 if s["op"] == "dig" and s.get("reason") != "reclaim_station"]
         self.assertEqual(mine_digs, [[1, 65, 0], [1, 64, 0], [2, 64, 0]])
         self.assertTrue(any(s.get("op") == "move_to" and s.get("pos") == [1.5, 64.0, 0.5] for s in steps2))
-        self.assertEqual(steps2[-1].get("reason"), "temp_station_reclaim")
+        self.assertEqual(steps2[-1].get("reason"), "reclaim_station")
         self.assertEqual(state2.count("iron_ingot"), 1)
 
 

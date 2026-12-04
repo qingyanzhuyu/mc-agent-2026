@@ -13,7 +13,7 @@ from .interaction import _clear_posture, use_item_on
 from .items import AIR, SkillTerrain, bare
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import completed_advancements, refresh_inventory
-from .recipes import craft_recipe
+from .recipes import craft_item_verified
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
@@ -110,11 +110,24 @@ def _collect_drops(ex: Executor, state: State, pred: Callable[[str], bool], *,
         yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest, reason="pickup_near_cell")
         refresh_inventory(ex, state)
 
-def _ensure_brush(ex: Executor, state: State) -> Generator[dict, None, None]:
+def _ensure_brush(ex: Executor, state: State, skill_name: str) -> Generator[dict, None, None]:
     refresh_inventory(ex, state)
     if state.count("brush") >= 1: return
     if not _can_craft_brush(state): raise Replan("背包缺少刷子（brush）及合成原料（copper_ingot>=1、feather>=1、stick>=1）")
-    yield from craft_recipe(ex, state, "brush", empty_retries=0)
+    tables = _ready(scan_blocks(ex, state, "crafting_table", radius=16, limit=5, skill_name=skill_name))["blocks"]
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if tables:
+        tcell = block_cell(min(tables, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+    elif state.count("crafting_table") >= 1:
+        if (site := _find_place_site(ex, st)) is None:
+            raise _env_blocked("合成刷子缺少放置工作台的空位", "clear_site:crafting_table", "半径 3 格")
+        yield from place_block(ex, state, "crafting_table", site)
+        memo_for(state).record_station("crafting_table", site, dimension=_dim(state)); tcell = site
+    else:
+        raise _env_blocked("合成刷子缺少可达工作台", "station_ready:crafting_table", "半径 16 格")
+    yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
+    yield from craft_item_verified(ex, state, "brush", table_pos=tcell)
+    if state.count("brush") < 1: raise Replan("工作台合成刷子后背包未确认新增 brush")
 
 def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, radius: int = 24,
                    min_sherds: int = 0) -> Generator[dict, None, None]:
@@ -127,7 +140,7 @@ def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, 
         return count() >= required or (not min_sherds and _has_adv(ex, adv))
 
     if achieved(): return
-    yield from _ensure_brush(ex, state)
+    yield from _ensure_brush(ex, state, skill_name)
     blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=skill_name))["blocks"]
     if not blks:
         moved = yield from goto_known_landmark_or_biome(ex, state, "archaeology|warm_ocean_ruins")

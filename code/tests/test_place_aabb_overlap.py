@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import unittest
-from itertools import product
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
@@ -83,29 +82,16 @@ class PlaceAABBTests(unittest.TestCase):
                          [[0, 64, 1], [0, 65, 0]])
         self.assertEqual(world.st["pos"], [1.5, 66, 0.5])
 
-    @staticmethod
-    def furnace_room(**kwargs):
-        blocks = dict.fromkeys(product(range(-4, 5), range(60, 71), range(-4, 5)), "bedrock")
-        blocks.update({(0, 64, 0): "air", (0, 65, 0): "air"})
-        return ScriptedWorld(blocks=blocks, **kwargs)
-
-    @staticmethod
-    def verify_temporary_furnace(world):
-        def work(pos, kind, *, temporary, worksite_check):
-            yield from ()
-            worksite_check()
-            assert temporary and kind == world.blocks[tuple(pos)] == "furnace"
-
-        return work
-
     def test_furnace_skips_overlap_at_floor_and_raised_level(self):
         for y in (64, 65):
             with self.subTest(y=y):
-                world = self.furnace_room(pos=(0.75, 64, 0.5), items={"furnace": 1})
-                world.blocks.update({(1, y, 0): "air", (-1, y, 0): "air"})
+                world = ScriptedWorld(
+                    pos=(0.75, 64, 0.5), items={"furnace": 1},
+                    blocks={(1, y - 1, 0): "stone", (-1, y - 1, 0): "stone"},
+                )
                 world.queue("find_blocks", {"blocks": []})
                 ex, state = world.session()
-                drive(SmeltIron(count=1)._furnace(ex, state, work=self.verify_temporary_furnace(world)), ex)
+                drive(SmeltIron(count=1)._furnace(ex, state), ex)
                 self.assertEqual([req["pos"] for op, req in world.calls if op == "place"], [[-1, y, 0]])
 
     def test_table_spot_skips_overlapping_air_or_cover(self):
@@ -117,29 +103,20 @@ class PlaceAABBTests(unittest.TestCase):
         world.blocks[(-5, 63, -7)] = "stone"
         self.assertEqual(_find_adjacent_table_spot(ex, state, state.st), ([-5, 64, -7], "air"))
 
-    def test_furnace_niche_skips_overlapping_candidate_without_digging_it(self):
-        world = self.furnace_room(pos=(0.75, 64, 0.5), items={"furnace": 1})
-        world.blocks.update({(1, 65, 0): "grass_block", (-1, 65, 0): "grass_block"})
-        world.queue("find_blocks", {"blocks": []})
-        ex, state = world.session()
-
-        drive(SmeltIron(count=1)._furnace(ex, state, work=self.verify_temporary_furnace(world)), ex)
-
-        dug = [a["pos"] for op, a in world.calls if op == "dig"]
-        self.assertEqual(dug, [[-1, 65, 0]])
-        self.assertEqual(world.blocks[(1, 65, 0)], "grass_block")
-
-    def test_crafting_table_niche_skips_overlapping_candidate_without_digging_it(self):
-        world = ScriptedWorld(
-            pos=(0.75, 64, 0.5), items={"crafting_table": 1, "stone_pickaxe": 1},
-            blocks={(x, y, 0): "stone" for x in (1, -1) for y in range(63, 67)},
-        )
-        world.queue("find_blocks", {"blocks": []})
-        ex, state = world.session()
-        drive(_place_local_crafting_table(ex, state), ex)
-        self.assertEqual([req["pos"] for op, req in world.calls if op == "dig"],
-                         [[-1, 65, 0], [-1, 64, 0]])
-        self.assertEqual(world.blocks[(-1, 64, 0)], "crafting_table")
+    def test_station_niches_skip_overlapping_candidate_without_digging_it(self):
+        for item in ("furnace", "crafting_table"):
+            with self.subTest(item=item):
+                world = ScriptedWorld(
+                    pos=(0.75, 64, 0.5), items={item: 1, "stone_pickaxe": 1},
+                    blocks={(x, y, 0): "stone" for x in (1, -1) for y in range(63, 67)},
+                )
+                world.queue("find_blocks", {"blocks": []})
+                ex, state = world.session()
+                flow = SmeltIron(count=1)._furnace(ex, state) if item == "furnace" else _place_local_crafting_table(ex, state)
+                drive(flow, ex)
+                self.assertEqual([req["pos"] for op, req in world.calls if op == "dig"],
+                                 [[-1, 65, 0], [-1, 64, 0]])
+                self.assertEqual(world.blocks[(-1, 64, 0)], item)
 
     def test_cleared_spot_rejected_if_player_moved_into_it(self):
         def clear_and_drift(world, *, pos, collect, stop_on):
@@ -150,11 +127,7 @@ class PlaceAABBTests(unittest.TestCase):
         for item in ("dirt", "furnace", "crafting_table"):
             with self.subTest(item=item):
                 target = (1, 64, 0)
-                if item == "furnace":
-                    world = self.furnace_room(items={item: 1})
-                    world.blocks[target] = "leaf_litter"
-                else:
-                    world = ScriptedWorld(items={item: 1}, blocks={target: "leaf_litter", (1, 63, 0): "stone"})
+                world = ScriptedWorld(items={item: 1}, blocks={target: "leaf_litter", (1, 63, 0): "stone"})
                 world.queue("dig", clear_and_drift)
                 ex, state = world.session()
                 if item == "crafting_table":
@@ -162,7 +135,7 @@ class PlaceAABBTests(unittest.TestCase):
                 else:
                     if item == "furnace":
                         world.queue("find_blocks", {"blocks": []})
-                        flow = SmeltIron(count=1)._furnace(ex, state, work=self.verify_temporary_furnace(world))
+                        flow = SmeltIron(count=1)._furnace(ex, state)
                     else:
                         flow = place_block(ex, state, item, target)
                     with self.assertRaises(Replan):

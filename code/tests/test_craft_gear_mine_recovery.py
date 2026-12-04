@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, reset_world_memo
+from mcagent.runtime import EnvBlocked
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.sightline import STATION_EYE_REACH, can_reach_block
 from mcagent.skills.testing import drive
@@ -93,13 +94,10 @@ class CraftGearMineRecoveryTests(unittest.TestCase):
             steps = drive(CraftGear(item="furnace"), ex, state)
 
         self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "move_to"], [surface])
-        table, = (tuple(s["pos"]) for s in steps if s["op"] == "place")
-        self.assertEqual(world.crafted_at, [(surface, table)])
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertNotIn(table, world.blocks)
+        self.assertEqual(world.crafted_at, [(surface, (1, 69, 0))])
         self.assertEqual(state.count("furnace"), 1)
 
-    def test_local_table_does_not_require_traversing_recorded_treads(self):
+    def test_checks_adjacent_trail_treads_before_full_return_without_an_old_table(self):
         for wet in (False, True):
             with self.subTest(wet=wet):
                 room = (2.5, 35, 0.5)
@@ -112,12 +110,17 @@ class CraftGearMineRecoveryTests(unittest.TestCase):
                 world = _FurnaceWorld(blocks, items={"oak_planks": 4})
                 ex, state = world.session()
                 record_mine_trail(state, trail, scope=state.world_scope())
+                if wet:
+                    # No safe alternative in this fixture: a flooded recorded tread
+                    # must not be used for the short worksite search.
+                    with self.assertRaises(EnvBlocked):
+                        drive(CraftGear(item="furnace"), ex, state)
+                    self.assertNotIn("move_to", ex.acts)
+                    self.assertNotIn("place", ex.acts)
+                    continue
+
                 steps = drive(CraftGear(item="furnace"), ex, state)
 
-                self.assertNotIn("move_to", ex.acts)
-                table, = (tuple(s["pos"]) for s in steps if s["op"] == "place")
-                self.assertEqual(world.crafted_at, [(trail[-1], table)])
-                self.assertEqual(state.count("crafting_table"), 1)
-                if wet:
-                    self.assertEqual(world.blocks[1, 34, 0], "water")
+                self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "move_to"], trail[2:0:-1])
+                self.assertEqual(world.crafted_at, [(room, (2, 35, 1))])
                 self.assertEqual(state.count("furnace"), 1)

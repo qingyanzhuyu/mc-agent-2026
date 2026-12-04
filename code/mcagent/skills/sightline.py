@@ -36,8 +36,6 @@ DIG_EYE_REACH: float = 4.5
 API_DIG_EYE_REACH: float = 5.0
 #: 工作台、熔炉、附魔台、容器、磁石等方块窗口稳定原地打开的眼睛到中心距离上限
 STATION_EYE_REACH: float = 3.5
-#: Maximum local placement/interaction distance for portable workstations.
-TEMP_STATION_REACH: float = 4.0
 #: 近场实体右键交互（喂食、剪毛等）眼睛距离上限
 ENTITY_EYE_REACH: float = 4.0
 

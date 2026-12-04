@@ -17,7 +17,6 @@ from ..skills.iron import iron_shaft_exhausted
 from ..skills.mine_return import recorded_workings
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import is_underground
-from ..skills.workstations import TempStationUnavailable
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -41,24 +40,6 @@ Point = tuple[float, float | None, float]
 Scope = tuple[tuple[str, int, int], str | None, str | None]
 Remedy = tuple[str, dict[str, Any]]
 
-_TEMP_WORKSITE_PREDICATES = frozenset({
-    "covered_station:crafting_table", "covered_station:furnace",
-    "safe_placement_site:crafting_table", "clear_site:crafting_table",
-})
-_TEMP_WORKSITE_REASONS = (
-    "铜炉装料没有找到已核实可达的工作台", "可安全放台的空位", "可保留退路的放台位",
-    "室内工位已不满足净空、承重或触达条件", "当前站位没有安全工位",
-    "避难所没有安全工作台位", "避难所没有安全熔炉位", "安全放炉位", "环境缺安全承重落点",
-)
-
-
-def temporary_worksite_failure(reason: str, error: BaseException | Mapping | None) -> bool:
-    predicate = error.get("missing_predicate") if isinstance(error, Mapping) else getattr(error, "missing_predicate", None)
-    return isinstance(error, TempStationUnavailable) or predicate in _TEMP_WORKSITE_PREDICATES or any(
-        term in reason for term in _TEMP_WORKSITE_REASONS
-    )
-
-
 
 def remedy_for(
     skill_name: str, reason: str, error: BaseException | Mapping | None, *,
@@ -68,8 +49,6 @@ def remedy_for(
     detail = error if isinstance(error, Mapping) else {}
     pred = detail.get("missing_predicate") or getattr(error, "missing_predicate", "")
     code = str(detail.get("code") or getattr(error, "code", "")).lower()
-    if temporary_worksite_failure(reason, error):
-        return None
     if code in ("interrupted", "dead", "not_connected", "server_changed") or "抢占" in reason:
         return None
     # Placing an empty furnace cannot recover output from an existing lease.
@@ -229,9 +208,6 @@ def record_failure(
     args: dict[str, Any] | None = None, client: object | None = None,
 ) -> Response | None:
     if outcome in _UNCOUNTED:
-        return None
-    if temporary_worksite_failure(message, error):
-        card_hit("C-981", "临时工位未就绪不累计区域失败或挂补救")
         return None
     exempt = _exempt(name, safety_return, code=code, message=message)
     if exempt and name == "return_to_surface" and not safety_return:

@@ -593,7 +593,7 @@ class MainLoopDeathAndProgressionTests(unittest.TestCase):
         reset_world_memo()
 
     def _make_island_blocks(self) -> dict:
-        blocks = {(x, 63, z): "grass_block" for x in range(-1, 16) for z in (0, 1, 2)}
+        blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
         for i in range(14):  # 两轮起步批次：首次采集及清包重生后再采集
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):

@@ -71,8 +71,8 @@ class _TransientStanceProspectWorld(_ReachIronWorld):
             self.st["velocity"] = [0.0, 0.0, 0.0]
         return super().get_block(pos)
 
-    def dig(self, pos, collect=True, *, stop_on=None, tool=None):
-        res = super().dig(pos, collect=collect, stop_on=stop_on, tool=tool)
+    def dig(self, pos, collect=True, *, stop_on=None):
+        res = super().dig(pos, collect=collect, stop_on=stop_on)
         if tuple(pos) == (-53, 19, 18):
             self._ore_exposed = True
         return res
@@ -110,7 +110,7 @@ class _ToolSwapOnMoveWorld(_ReachIronWorld):
         self.st["held"] = {"name": "wooden_hoe"}
         return res
 
-    def dig(self, pos, collect=True, *, stop_on=None, tool=None):
+    def dig(self, pos, collect=True, *, stop_on=None):
         target = tuple(pos)
         name = self.blocks.get(target, "air")
         held_name = (self.st.get("held") or {}).get("name", "")
@@ -123,7 +123,7 @@ class _ToolSwapOnMoveWorld(_ReachIronWorld):
                     "dug": "iron_ore",
                     "warning": f"Tool {held_name} may not harvest drops from iron_ore",
                 }
-        return super().dig(pos, collect=collect, stop_on=stop_on, tool=tool)
+        return super().dig(pos, collect=collect, stop_on=stop_on)
 
 
 class Soak5hSeg01FixesTests(unittest.TestCase):

@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from dataclasses import replace
 from functools import partial
-from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +25,7 @@ from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell,
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
     FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
-    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit,
+    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prepare_furnace_spot, _prospect_step_limit,
     _retry_surface_start, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
@@ -39,9 +38,7 @@ from mcagent.skills.mine_shaft import (
     plug_or_detour_water,
     shaft_entry_cooling, shaft_entry_recently_blocked,
 )
-from mcagent.skills.mining import (
-    SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column, try_craft_spare_stone_pick,
-)
+from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
 from mcagent.skills.ore_ledger import mine_reachable_ores_and_record, record_ore_observations
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
@@ -50,7 +47,6 @@ from mcagent.skills.sightline import block_cell
 from mcagent.skills.surface_return import is_underground, remember_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
-from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 
 
@@ -361,15 +357,6 @@ class ProspectPickWorld(ProspectingWorld):
         self.held = "stone_pickaxe"
         self.dug_with = {}
 
-    def enclose_worksite(self, *, open_side=False):
-        x, y, z = block_cell(self.st["pos"])
-        self.blocks.update(dict.fromkeys(product(range(x - 4, x + 5), range(y - 4, y + 7),
-                                                range(z - 4, z + 5)), "bedrock"))
-        self.blocks.update({(x, y - 1, z): "stone", (x, y, z): "air", (x, y + 1, z): "air"})
-        if open_side:
-            self.blocks[self.side] = "air"
-        self.invalidate_block_cache()
-
     def inventory(self, timeout=10):
         return {**super().inventory(timeout), "held": {"name": self.held} if self.held else None}
 
@@ -383,7 +370,7 @@ class ProspectPickWorld(ProspectingWorld):
         self.dug_with[cell] = tool or self.held
         result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
         result["tool"] = self.dug_with[cell]
-        if cell == self.first_cut and result["dug"] == "stone":
+        if cell == self.first_cut:
             self.items["stone_pickaxe"] -= 1
             if not self.items["stone_pickaxe"]:
                 self.held = None
@@ -404,7 +391,7 @@ class ProspectPickWorld(ProspectingWorld):
             "stone_pickaxe": ({"blackstone": 3, "stick": 2}, 1),
         }[item]
         self.calls.append(("craft", {"item": item, "count": count}))
-        if item == "stone_pickaxe" and not self.find_blocks(types=["crafting_table"], radius=5)["blocks"]:
+        if item == "stone_pickaxe" and self.blocks.get(self.side) != "crafting_table":
             raise ApiError("need_crafting_table", "no table at the scripted worksite")
         if any(self.items.get(name, 0) < n * count for name, n in materials.items()):
             raise ApiError("missing_ingredients", item)
@@ -852,45 +839,16 @@ class MineObservationTests(unittest.TestCase):
         self.assertEqual(ex.acts.count("dig"), 1)
         self.assertNotIn("move_to", ex.acts)
 
-    def test_temporary_furnace_rechecks_shaft_observations_and_reclaims(self):
-        world = self.CountingWorld(views=[view()])
+    def test_furnace_placement_reuses_shaft_observations(self):
+        world = self.CountingWorld()
         ex, state = world.session()
-        previously_open = (1, 64, 0)
-        self.assertTrue(safe_horizontal_cell(ex, previously_open))
-        world.blocks[previously_open] = "bedrock"
-        world.invalidate_block_cache()
-
-        def witness(pos, kind, *, temporary, worksite_check):
-            yield from ()
-            worksite_check()
-            self.assertTrue(temporary)
-            self.assertEqual(world.blocks[tuple(pos)], kind)
-
-        steps = drive(SmeltIron()._furnace(ex, state, work=witness), ex)
-        placed = next(tuple(s["pos"]) for s in steps if s["op"] == "place")
-        self.assertNotEqual(placed, previously_open)
-        self.assertEqual(world.blocks[previously_open], "bedrock")
-        self.assertEqual(world.get_block(placed)["name"], "air")
-        self.assertEqual(state.count("furnace"), 1)
-
-    def test_temporary_furnace_can_work_between_normal_and_temporary_reach(self):
-        cell = (4, 65, 0)
-        world = IronWorld(blocks={(4, 64, 0): "stone", (2, 65, 0): "grass"}, views=[view()])
-        world.st["pos"] = [0.8, 64.0, 0.5]
-        ex, state = world.session()
-        excluded = set(product(range(-4, 6), range(61, 71), range(-4, 6))) - {cell}
-
-        def witness(pos, _kind, *, temporary, worksite_check):
-            yield from ()
-            self.assertTrue(temporary)
-            self.assertEqual(tuple(pos), cell)
-            worksite_check()
-
-        steps = drive(SmeltIron()._furnace(ex, state, work=witness, excluded=excluded), ex)
-
-        self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(cell)])
-        self.assertEqual(state.count("furnace"), 1)
-        self.assertNotIn("move_to", ex.acts)
+        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            self.assertTrue(safe_horizontal_cell(ex, (x, 64, z)))
+        world.reads.clear()
+        steps = drive(SmeltIron()._furnace(ex, state), ex)
+        self.assertEqual(steps[0]["pos"], [1, 64, 0])
+        self.assertEqual(world.blocks[(1, 64, 0)], "furnace")
+        self.assertEqual(world.reads, [(1, 64, 0)])  # Only the post-place confirmation.
 
 
 class SmeltIronTests(unittest.TestCase):
@@ -913,7 +871,7 @@ class SmeltIronTests(unittest.TestCase):
             [s["collect"] for s in steps if s["op"] == "dig" and s["result"]["dug"] == "iron_ore"],
             [False, False, True],
         )
-        self.assertEqual(steps[-1].get("reason"), "temp_station_reclaim")
+        self.assertEqual(steps[-1].get("reason"), "reclaim_station")
         ops = [c[1]["ops"][0] for c in world.calls if c[0] == "window_act"]
         self.assertEqual(ops, [
             {"op": "put", "item": "raw_iron", "count": 3, "to": "input"},
@@ -1614,7 +1572,7 @@ class SmeltIronTests(unittest.TestCase):
         digs = [args["pos"] for op, args in world.calls if op == "dig"]
         # 前两次为探矿与采铁，末次为清空野外临时熔炉后有镐回收
         self.assertEqual(digs[:2], [[1, 63, 0], [2, 63, 0]])
-        self.assertEqual(steps[-1].get("reason"), "temp_station_reclaim")
+        self.assertEqual(steps[-1].get("reason"), "reclaim_station")
         self.assertEqual(world.blocks[(1, 62, 0)], "stone")
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
@@ -2411,12 +2369,8 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertLess(rebuilt, next_cut)
                 self.assertNotIn("move_to", [s["op"] for s in steps[first_cut:next_cut]])
                 self.assertEqual(world.dug_with[(1, 40, 0)], "stone_pickaxe")
-                placed = next(s["pos"] for s in steps if s["op"] == "place" and s["item"] == "crafting_table")
-                reclaimed = next(s for s in steps if s.get("reason") == "temp_station_reclaim"
-                                 and s["item"] == "crafting_table")
-                self.assertEqual(reclaimed["pos"], placed)
-                self.assertLess(steps.index(reclaimed), next_cut)
-                self.assertEqual(world.get_block(placed)["name"], "air")
+                self.assertEqual(world.dug_with[world.side], "stone_axe")
+                self.assertNotIn(world.side, world.blocks)
                 self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("iron_ingot"), 1)
 
@@ -2429,64 +2383,49 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_prospect_does_not_craft_when_wood_is_missing_or_stance_unsafe_or_dig_warned(self):
-        for fault in ("no_wood", "wet", "lava", "warning"):
+        for fault in ("no_wood", "wet", "lava", "no_spot", "warning"):
             with self.subTest(fault=fault):
                 supplies = {"crafting_table": 1}
                 if fault != "no_wood":
                     supplies["stick"] = 2
                 world = ProspectPickWorld(supplies, break_fault=fault)
+                if fault == "no_spot":
+                    # Only the miner's return stair has an exposed head cell with support.
+                    world.blocks[world.side] = "stone"
+                    world.blocks[(0, 41, 1)] = "stone"
                 with self.assertRaisesRegex(MiningToolUnavailable, "探矿工具告警或已无所需镐"):
                     self.run_skill(world, count=1)
                 self.assertEqual(world.dug_with, {world.first_cut: "stone_pickaxe"})
                 self.assertFalse(any(op in ("craft", "place", "move_to") for op, _ in world.calls))
 
-    def test_prospect_pick_recovery_stops_when_no_table_site_is_available(self):
-        world = ProspectPickWorld({"crafting_table": 1, "stick": 2, "stone_pickaxe": 0})
-        world.held = None
-        world.enclose_worksite()
+    def test_prospect_does_not_put_a_table_on_a_recorded_return_turn(self):
+        world = ProspectPickWorld({"crafting_table": 1, "stick": 2})
         ex, state = world.session()
+        record_mine_trail(state, [(-1.5, 42, 1.5), (-0.5, 41, 1.5), (0.5, 40, 1.5), state.pos],
+                          scope=state.world_scope())
+        with self.assertRaises(MiningToolUnavailable):
+            drive(SmeltIron(count=1, async_lease=False), ex, state)
+        self.assertEqual(world.dug_with, {world.first_cut: "stone_pickaxe"})
+        self.assertNotIn(world.side, world.blocks)
+        self.assertFalse(any(op in ("craft", "place") for op, _ in world.calls))
 
-        self.assertEqual(drive(try_craft_spare_stone_pick(ex, state, can_carve=True), ex), [])
-        self.assertEqual(ex.acts, [])
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(state.count("stone_pickaxe"), 0)
-
-    def test_prospect_can_use_and_reclaim_a_table_on_a_recorded_return_turn(self):
-        world = ProspectPickWorld({"crafting_table": 1, "stick": 2, "stone_pickaxe": 0})
-        world.held = None
-        world.enclose_worksite(open_side=True)
-        ex, state = world.session()
-        record_mine_trail(state, [(0.5, 40, 1.5), state.pos], scope=state.world_scope())
-
-        steps = drive(try_craft_spare_stone_pick(ex, state), ex)
-
-        self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(world.side)])
-        self.assertEqual(world.get_block(world.side)["name"], "air")
-        self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertNotIn("move_to", ex.acts)
-
-    def test_prospect_does_not_dig_a_table_replaced_after_pick_craft(self):
-        world = ProspectPickWorld({"crafting_table": 1, "stick": 2, "stone_pickaxe": 0})
-        world.held = None
-        world.enclose_worksite(open_side=True)
-        craft = world.craft
+    def test_prospect_does_not_dig_replaced_table_block_after_axe_equip(self):
+        world = ProspectPickWorld({"crafting_table": 1, "stick": 2, "stone_axe": 1})
+        equip = world.equip
 
         def replace_table(item, *args, **kwargs):
-            result = craft(item, *args, **kwargs)
-            if item == "stone_pickaxe":
+            result = equip(item, *args, **kwargs)
+            if item == "stone_axe":
                 world.blocks[world.side] = "stone"
-                world.invalidate_block_cache()
             return result
 
-        world.craft = replace_table
+        world.equip = replace_table
         ex, state = world.session()
-        steps = drive(try_craft_spare_stone_pick(ex, state), ex)
-
-        self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(world.side)])
+        memo_for(state).set_spawn((0, 64, 0))
+        drive(SmeltIron(count=1, async_lease=False), ex, state)
         self.assertEqual(world.blocks[world.side], "stone")
         self.assertNotIn(world.side, world.dug_with)
-        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_prospect_prepares_at_most_one_spare_at_a_surface_table(self):
         for initial_picks in (1, 2):
@@ -2668,12 +2607,12 @@ class SmeltIronTests(unittest.TestCase):
         orig_dig = world.dig
         failed_once = {"done": False}
 
-        def flaky_dig(pos, collect=True, *, tool=None, stop_on=None):
+        def flaky_dig(pos, collect=True, *, stop_on=None):
             if list(pos) == [2, 64, 0] and not failed_once["done"]:
                 failed_once["done"] = True
                 world.calls.append(("dig", {"pos": list(pos)}))
                 raise ApiError("dig_unconfirmed", "unconfirmed", {"pos": [2, 64, 0], "eye_dist": 4.8})
-            return orig_dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+            return orig_dig(pos, collect=collect, stop_on=stop_on)
 
         world.dig = flaky_dig
         steps, _, state = self.run_skill(world, count=1)
@@ -2689,122 +2628,318 @@ class SmeltIronTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "dig" for c in world.calls))
 
     def test_smelts_with_held_furnace_when_adjacent_floor_is_covered(self):
-        world = self.mine_furnace_world({(1, 41, 0): "leaf_litter"}, enclosed=True)
+        cover = {(dx, 64, dz): "leaf_litter" for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+        world = IronWorld(
+            items={"raw_iron": 1, "coal": 1, "furnace": 1},
+            blocks=cover,
+            views=[view(), view(output=1), view()],
+        )
+
         steps, _, state = self.run_skill(world, count=1)
 
         self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
         self.assertEqual(steps[0]["pos"], steps[1]["pos"])
         self.assertEqual(state.count("iron_ingot"), 1)
 
-    def mine_furnace_world(self, blocks, *, pos=(0.5, 40.0, 0.5), enclosed=False):
+    def mine_furnace_world(self, blocks, *, pos=(0.5, 40.0, 0.5)):
         world = IronWorld(items={"raw_iron": 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1},
                           views=[view(), view(output=1), view()])
         world.st.update(pos=list(pos), dimension="overworld")
-        room = dict.fromkeys(product(range(-4, 5), range(36, 47), range(-4, 5)), "bedrock") if enclosed else {}
-        world.blocks = {**room, (0, 39, 0): "stone", (0, 40, 0): "air", (0, 41, 0): "air", **blocks}
+        world.blocks = {(0, 39, 0): "stone", **blocks}
         return world
 
-    def test_temporary_furnace_carves_one_cell_then_smelts_and_reclaims(self):
-        cell = (1, 41, 0)
-        world = self.mine_furnace_world({cell: "stone"}, enclosed=True)
+    def test_furnace_carves_recess_without_collecting_then_loads_it(self):
+        for roof in ("air", "oak_leaves"):
+            with self.subTest(roof=roof):
+                world = self.mine_furnace_world({
+                    (1, 39, 0): "stone", (1, 40, 0): "stone", (1, 41, 0): "stone", (1, 42, 0): roof,
+                })
+                dig = world.dig
+                cuts = []
 
-        steps, ex, state = self.run_skill(world, count=1)
+                def dig_with_pickup_motion(pos, collect=True, *, stop_on=None):
+                    result = dig(pos, collect=collect, stop_on=stop_on)
+                    cuts.append((pos, collect, tuple(stop_on or ())))
+                    if collect:  # A /dig with pickup may walk out of its original stance.
+                        world.st["pos"][1] += 1
+                    return result
 
-        cuts = [(tuple(req["pos"]), req["collect"]) for op, req in world.calls if op == "dig"]
-        self.assertEqual(cuts, [(cell, False), (cell, True)])
-        self.assertEqual([s["op"] for s in steps[:3]], ["dig", "place", "window_view"])
-        self.assertEqual(world.get_block(cell)["name"], "air")
-        self.assertNotIn(cell, memo_for(state).stations("furnace"))
-        self.assertEqual(state.count("iron_ingot"), 1)
-        self.assertEqual(state.count("furnace"), 1)
-        self.assertNotIn("move_to", ex.acts)
+                world.dig = dig_with_pickup_motion
+                steps, _, state = self.run_skill(world, count=1)
+                self.assertEqual(cuts[:2], [
+                    ([1, 41, 0], False, ("hurt", "death")),
+                    ([1, 40, 0], False, ("hurt", "death")),
+                ])
+                actions = [s for s in steps if s["op"] != "equip"]
+                self.assertEqual([s["op"] for s in actions[:4]], ["dig", "dig", "place", "window_view"])
+                self.assertEqual(actions[2]["pos"], [1, 40, 0])
+                self.assertEqual(world.blocks[(1, 42, 0)], roof)
+                self.assertEqual(state.count("iron_ingot"), 1)
 
+    def test_furnace_recess_confirms_or_recenters_one_unconfirmed_cut(self):
+        head = [1, 41, 0]
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                world = self.mine_furnace_world(
+                    {(1, 39, 0): "stone", (1, 40, 0): "stone", tuple(head): "grass_block"},
+                    pos=(0.25, 40.0, 0.5),
+                )
+                dig = world.dig
+                first = True
 
-    def test_temporary_furnace_refuses_fluid_or_falling_material_above_recess(self):
-        for name in ("gravel", "water", "lava", "red_sand", "chipped_anvil"):
-            with self.subTest(name=name):
-                world = self.mine_furnace_world({(1, 41, 0): "stone", (1, 42, 0): name}, enclosed=True)
-                ex, state = world.session()
-                with self.assertRaises(TempStationUnavailable):
-                    drive(SmeltIron(count=1), ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertEqual(state.count("raw_iron"), 1)
+                def unconfirmed_once(pos, **kwargs):
+                    nonlocal first
+                    if pos == head and first:
+                        first = False
+                        if cleared:
+                            dig(pos, **kwargs)
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
 
-    def test_temporary_furnace_rechecks_safety_and_stance_after_carving(self):
-        cell = (1, 41, 0)
-        for fault in ("flood", "hurt", "death", "scope", "displacement"):
+                with patch.object(world, "dig", side_effect=unconfirmed_once):
+                    steps, _, state = self.run_skill(world, count=1)
+
+                actions = [(s["op"], s.get("pos")) for s in steps if s["op"] in ("dig", "move_to", "place")]
+                expected = [("dig", head)]
+                if not cleared:
+                    expected += [("move_to", [0.5, 40.0, 0.5]), ("dig", head)]
+                self.assertEqual(actions[:len(expected) + 2], expected + [
+                    ("dig", [1, 40, 0]), ("place", [1, 40, 0]),
+                ])
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_recess_abandons_direction_after_failed_recovery(self):
+        head = [1, 41, 0]
+        for fault in ("retry", "blocked", "replaced"):
             with self.subTest(fault=fault):
-                world = self.mine_furnace_world({cell: "stone"}, enclosed=True)
+                world = self.mine_furnace_world(
+                    {(x, y, 0): "stone" for x in (1, -1) for y in (39, 40, 41)},
+                    pos=(0.4 if fault == "blocked" else 0.3, 40.0, 0.5),
+                )
+                ex, state = world.session()
+                keep_clear = set()
+                cell = None
+
+                def prepare():
+                    nonlocal cell
+                    cell, _ = yield from _prepare_furnace_spot(ex, state, state.st, keep_clear, retry=False)
+
+                dig, move_to = world.dig, world.move_to
+
+                def dig_other_wall(pos, **kwargs):
+                    if pos == head:
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
+
+                def recenter(*args, **kwargs):
+                    if fault == "blocked":
+                        raise ApiError("path_not_found")
+                    result = move_to(*args, **kwargs)
+                    if fault == "replaced":
+                        world.blocks[tuple(head)] = "dirt"
+                    return result
+
+                with (patch.object(world, "dig", side_effect=dig_other_wall) as cuts,
+                      patch.object(world, "move_to", side_effect=recenter)):
+                    drive(prepare(), ex)
+
+                expected = [head] * (2 if fault == "retry" else 1) + [[-1, 41, 0], [-1, 40, 0]]
+                self.assertEqual([call.args[0] for call in cuts.call_args_list], expected)
+                self.assertEqual(keep_clear, {(1, 0)})
+                self.assertEqual(cell, (-1, 40, 0))
+                self.assertEqual(world.blocks[tuple(head)], "dirt" if fault == "replaced" else "stone")
+
+    def test_furnace_recess_failed_direction_is_skipped_on_redispatch(self):
+        world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
+        ex, state = world.session()
+        dig = world.dig
+
+        def unconfirmed(pos, **kwargs):
+            if pos == [1, 41, 0]:
+                raise ApiError("dig_unconfirmed")
+            return dig(pos, **kwargs)
+
+        with patch.object(world, "dig", side_effect=unconfirmed) as cuts:
+            with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual([call.args[0] for call in cuts.call_args_list], [[1, 41, 0], [1, 41, 0]])
+            # Same session and stance, new skill instance and a newly available alternate wall.
+            world.blocks.update({(-1, y, 0): "stone" for y in (39, 40, 41)})
+            world.invalidate_block_cache()
+            steps = drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+        self.assertEqual([call.args[0] for call in cuts.call_args_list].count([1, 41, 0]), 2)
+        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "place"), [-1, 40, 0])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_recess_rejects_fluid_or_falling_blocks(self):
+        for cell, name in (
+            ((1, 42, 0), "gravel"), ((1, 42, 0), "water"), ((1, 42, 0), "lava"),
+            ((1, 42, 0), "red_sand"), ((1, 42, 0), "chipped_anvil"),
+            ((2, 41, 0), "water"), ((1, 41, -1), "red_concrete_powder"),
+        ):
+            with self.subTest(cell=cell, name=name):
+                world = self.mine_furnace_world({**dict.fromkeys(((1, y, 0) for y in (39, 40, 41)), "stone"),
+                                                 cell: name})
+                ex, state = world.session()
+                with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_furnace_recess_rechecks_after_a_cut_before_digging_or_placing(self):
+        for fault in ("flood", "lost_support", "hurt", "death", "scope", "unsafe_drift", "unconfirmed_hurt"):
+            with self.subTest(fault=fault):
+                world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
                 ex, state = world.session()
                 dig = world.dig
 
                 def dig_then_fault(pos, **kwargs):
+                    if fault == "unconfirmed_hurt":
+                        world.st["health"] -= 1
+                        raise ApiError("dig_unconfirmed")
                     result = dig(pos, **kwargs)
                     if fault == "flood":
-                        world.st["in_water"] = True
+                        world.blocks[(2, 40, 0)] = "water"
+                    elif fault == "lost_support":
+                        world.blocks.pop((1, 39, 0))
                     elif fault in ("hurt", "death"):
                         result["interrupted_by"] = fault
                     elif fault == "scope":
-                        state.death_epoch += 1
+                        state.death_epoch += 1  # Respawned in the same cell and dimension.
                     else:
-                        world.st["pos"] = [0.5, 40.0, 1.5]
+                        world.st["pos"][1] += 1  # Unsupported feet.
                     return result
 
                 world.dig = dig_then_fault
                 with self.assertRaises(Replan):
-                    drive(SmeltIron(count=1), ex, state)
-                self.assertEqual(ex.acts, ["dig"])
-                self.assertEqual(state.count("furnace"), 1)
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                self.assertEqual([a for a in ex.acts if a != "equip"], ["dig"])
+                self.assertEqual(world.blocks[(1, 40, 0)], "stone")
 
-    def test_temporary_furnace_can_use_a_recorded_route_without_retreating(self):
-        world = self.mine_furnace_world({(-1, 40, 0): "air", (-1, 41, 0): "air"}, enclosed=True)
-        ex, state = world.session()
-        record_mine_trail(state, [(-0.5, 40.0, 0.5), state.pos], scope=state.world_scope())
+    def test_furnace_reselects_once_after_dry_displacement_without_reusing_old_recess(self):
+        for drift_again in (False, True):
+            with self.subTest(drift_again=drift_again):
+                world = self.mine_furnace_world({
+                    (1, 39, 0): "stone", (1, 40, 0): "stone", (1, 41, 0): "stone",
+                    (0, 40, -1): "stone", (0, 41, -1): "stone", (0, 42, -1): "stone",
+                })
+                dig = world.dig
 
-        steps = drive(SmeltIron(count=1), ex, state)
+                def dig_then_drift(pos, **kwargs):
+                    result = dig(pos, **kwargs)
+                    if pos == [1, 41, 0] or (drift_again and pos == [0, 42, -1]):
+                        feet = math.floor(world.st["pos"][1])
+                        world.blocks[(0, feet, 0)] = "stone"
+                        world.st["pos"][1] += 1
+                    return result
 
-        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "place")[::2], [-1, 0])
-        self.assertNotIn("move_to", ex.acts)
+                world.dig = dig_then_drift
+                if drift_again:
+                    with self.assertRaisesRegex(Replan, "站位"):
+                        self.run_skill(world, count=1)
+                    self.assertEqual([a["pos"] for op, a in world.calls if op in ("dig", "place")],
+                                     [[1, 41, 0], [0, 42, -1]])
+                else:
+                    steps, _, state = self.run_skill(world, count=1)
+                    actions = [(s["op"], s.get("pos")) for s in steps if s["op"] != "equip"]
+                    self.assertEqual(actions[:4], [
+                        ("dig", [1, 41, 0]), ("dig", [0, 42, -1]), ("dig", [0, 41, -1]), ("place", [0, 41, -1]),
+                    ])
+                    self.assertEqual(actions[4][0], "window_view")
+                    self.assertEqual(state.count("iron_ingot"), 1)
+                self.assertEqual(world.blocks[(1, 40, 0)], "stone")
+
+    def test_furnace_uses_supported_lower_step_or_visible_diagonal(self):
+        for pos in ((1, 39, 0), (1, 41, 0), (1, 40, 1)):
+            with self.subTest(pos=pos):
+                x, y, z = pos
+                blocks = {(dx, 40, dz): "stone" for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+                blocks.update({(dx, 42, dz): "stone" for dx, _, dz in blocks})
+                blocks.update({(x, y, z): "air", (x, y - 1, z): "stone", (x, y + 1, z): "air"})
+                steps, _, state = self.run_skill(self.mine_furnace_world(blocks), count=1)
+                self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("place", list(pos)))
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_diagonal_respects_sightline_and_player_hitbox(self):
+        for pos, blocked in (
+            ((0.5, 40, 0.5), {(1, y, 0): "bedrock" for y in (40, 41)}
+                             | {(0, y, 1): "bedrock" for y in (40, 41)}),
+            ((0.9, 40, 0.9), {}),
+        ):
+            with self.subTest(pos=pos):
+                world = self.mine_furnace_world({(1, 39, 1): "stone", **blocked}, pos=pos)
+                ex, state = world.session()
+                with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_furnace_retries_from_adjacent_flat_cell(self):
+        world = self.mine_furnace_world({(-1, 39, 0): "stone", (-2, 39, 0): "stone"},
+                                       pos=(0.2, 40.0, 0.5))
+        steps, _, state = self.run_skill(world, count=1)
+        self.assertEqual([s["op"] for s in steps[:3]], ["move_to", "place", "window_view"])
+        self.assertEqual([s["pos"] for s in steps[:2]], [[-0.5, 40, 0.5], [-2, 40, 0]])
         self.assertEqual(state.count("iron_ingot"), 1)
-        self.assertEqual(state.count("furnace"), 1)
 
-    def test_temporary_furnace_preempted_in_place_leaves_recoverable_lease(self):
-        world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1, "iron_pickaxe": 1},
-                          views=[view(), view(input_count=3)])
+    def test_furnace_retreats_at_most_two_steps_on_recorded_trail_without_blocking_it(self):
+        for found_landing in (True, False):
+            with self.subTest(found_landing=found_landing):
+                blocks = {(-1, 39, 0): "stone", (-2, 40, 0): "stone", (-3, 41, 0): "stone"}
+                if found_landing:
+                    blocks[(-2, 40, 1)] = "stone"
+                world = self.mine_furnace_world(blocks)
+                ex, state = world.session()
+                record_mine_trail(state, [(-2.5, 42, 0.5), (-1.5, 41, 0.5), (-0.5, 40, 0.5), state.pos],
+                                  scope=state.world_scope())
+                skill = SmeltIron(count=1, async_lease=False)
+                if not found_landing:
+                    with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["move_to", "move_to"])
+                else:
+                    steps = drive(skill, ex, state)
+                    self.assertEqual([s["op"] for s in steps[:4]], ["move_to", "move_to", "place", "window_view"])
+                    self.assertEqual([s["pos"] for s in steps[:3]], [
+                        [-0.5, 40, 0.5], [-1.5, 41, 0.5], [-2, 41, 1],
+                    ])
+                    self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_leaves_recorded_shaft_entrance_open(self):
+        world = self.mine_furnace_world({(1, 39, 0): "stone", (0, 39, 1): "stone"})
         ex, state = world.session()
-        flow = SmeltIron(count=3).run(ex, state)
-        for step in flow:
-            if step["op"] == "window_view" and step["result"]["sections"]["input"]:
-                break
-        else:
-            self.fail("temporary furnace never entered the smelt wait")
-        cell = tuple(step["target"]["pos"])
-        book = lease_book_for(state)
-        lease = book.get_lease(cell)
-        self.assertEqual(lease.count, 3)
-        self.assertEqual(memo_for(state).get_station_meta("furnace", cell)["scope"], "field")
+        memo_for(state).set_mine_shaft((1, 40, 0), dimension="overworld")
+        steps = drive(SmeltIron(count=1, async_lease=False), ex, state)
+        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("place", [0, 40, 1]))
 
-        state.set_safety_intent({"severity": "urgent"})
-        with self.assertRaises(Replan):
-            drive(flow, ex)
-        self.assertIs(book.get_lease(cell), lease)
-        self.assertEqual(world.get_block(cell)["name"], "furnace")
-        self.assertNotIn("dig", ex.acts)
+    def test_furnace_retreat_requires_no_hostile_and_observed_dry_landing(self):
+        for fault in ("hostile_before", "hostile_after", "no_arrival", "no_floor", "gravel", "water", "floor_lost"):
+            with self.subTest(fault=fault):
+                world = self.mine_furnace_world({(-1, 39, 0): "stone", (-2, 39, 0): "stone"},
+                                               pos=(0.2, 40.0, 0.5))
+                hostile = {"id": 8, "name": "zombie", "dist": 6.0}
+                if fault == "hostile_before":
+                    world.st["nearest_hostile"] = hostile
+                elif fault in ("no_floor", "gravel"):
+                    world.blocks[(-1, 39, 0)] = "air" if fault == "no_floor" else "gravel"
+                elif fault == "water":
+                    world.blocks[(-1, 40, 0)] = "water"
+                move = world.move_to
 
-    def test_temporary_furnace_waits_for_full_batch_even_when_async_enabled(self):
-        world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1, "iron_pickaxe": 1},
-                          views=[view(), view(input_count=2, output=1), view(output=3), view()])
-        ex, state = world.session()
+                def move_with_fault(*args, **kwargs):
+                    if fault == "no_arrival":
+                        return {"pos": [-0.5, 40.0, 0.5]}
+                    result = move(*args, **kwargs)
+                    if fault == "hostile_after":
+                        world.st["nearest_hostile"] = hostile
+                    elif fault == "floor_lost":
+                        world.blocks.pop((-1, 39, 0))
+                    return result
 
-        steps = drive(SmeltIron(count=3), ex, state)
-
-        self.assertEqual(state.count("iron_ingot"), 3)
-        self.assertEqual([op["count"] for action, req in world.calls if action == "window_act"
-                          for op in req["ops"] if op.get("from") == "output"], [3])
-        self.assertEqual(state.count("furnace"), 1)
-        self.assertFalse(lease_book_for(state).active_leases())
-        self.assertNotIn("smelt_lease_started", [s["op"] for s in steps])
-        self.assertNotIn("move_to", ex.acts)
+                world.move_to = move_with_fault
+                ex, state = world.session()
+                with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                self.assertEqual(ex.acts, ["move_to"] if fault in ("hostile_after", "no_arrival", "floor_lost") else [])
 
     def test_partial_ore_supply_finishes_available(self):
         world = IronWorld(blocks={(2, 64, 0): "deepslate_iron_ore"},
@@ -2966,19 +3101,6 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(world.items["raw_iron"], 7)
                 self.assertFalse(ex.acts)
 
-    def test_surface_smelting_makes_and_recovers_portable_furnace(self):
-        world = MineFurnaceWorld({
-            "raw_iron": 3, "coal": 1, "cobblestone": 8, "crafting_table": 1, "stone_pickaxe": 1,
-        })
-        world.st.update(pos=[0.5, 64.0, 0.5], is_day=True)
-        world.blocks = {(0, 63, 0): "stone"}
-        _, ex, state = self.run_skill(world)
-        self.assertEqual(state.count("iron_ingot"), 3)
-        self.assertEqual(state.count("furnace"), 1)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(world.blocks, {(0, 63, 0): "stone"})
-        self.assertNotIn("move_to", ex.acts)
-
     def test_crafts_and_places_missing_furnace_in_mine(self):
         for stock, local, full, expected_crafts in (
             ({"crafting_table": 1, "leaf_litter": 1}, False, True, ["furnace"]),
@@ -2989,7 +3111,8 @@ class SmeltIronTests(unittest.TestCase):
                 world = MineFurnaceWorld(
                     {"raw_iron": 3, "coal": 1, "cobblestone": 16, **stock}, local_table=local, full=full,
                 )
-                steps, ex, state = self.run_skill(world)
+                ex, state = world.session()
+                steps = drive(SmeltIron()._furnace(ex, state), ex)
 
                 self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], expected_crafts)
                 self.assertEqual([s["item"] for s in steps if s["op"] == "place"],
@@ -3014,17 +3137,17 @@ class SmeltIronTests(unittest.TestCase):
     def test_mine_furnace_craft_does_not_start_when_worksite_is_unsafe(self):
         for danger in ({"submerged": True}, {"on_fire": True}, {"nearest_hostile": {"dist": 3.0}}):
             with self.subTest(danger=danger):
-                world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1, "coal": 1, "raw_iron": 3})
+                world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
                 world.st.update(danger)
                 ex, state = world.session()
                 with self.assertRaisesRegex(Replan, "井下补炉未确认安全干地站位"):
-                    drive(SmeltIron(), ex, state)
+                    drive(SmeltIron()._furnace(ex, state), ex)
                 self.assertFalse(ex.acts)
 
     def test_mine_furnace_craft_stops_at_safety_preemption_between_actions(self):
-        world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1, "coal": 1, "raw_iron": 3})
+        world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
         ex, state = world.session()
-        flow = SmeltIron().run(ex, state)
+        flow = SmeltIron()._furnace(ex, state)
         first = next(flow)
         self.assertEqual((first["op"], first["item"]), ("place", "crafting_table"))
 
@@ -3120,7 +3243,7 @@ class SmeltIronTests(unittest.TestCase):
     def test_no_safe_furnace_placement(self):
         world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1})
         world.blocks.clear()
-        with self.assertRaises(TempStationUnavailable):
+        with self.assertRaisesRegex(Replan, "环境缺安全承重落点"):
             self.run_skill(world)
         self.assertFalse(any(c[0] == "dig" for c in world.calls))
 
@@ -3253,7 +3376,7 @@ class SmeltIronTests(unittest.TestCase):
                 world.items["iron_ingot"] = 0
             return result
         world.window_act = no_pickup
-        with self.assertRaisesRegex(Replan, "背包未确认收到 3 个 iron_ingot"):
+        with self.assertRaisesRegex(Replan, "take output 后背包铁锭未确认"):
             self.run_skill(world)
 
     def test_abort_at_each_yield_has_no_posture_or_window_leak(self):
@@ -3349,8 +3472,9 @@ class SmeltIronTests(unittest.TestCase):
         self.assertIn([1.5, 62.0, 1.5], moves)
         placed = [args["pos"] for op, args in world.calls if op == "place"]
         self.assertEqual(len(placed), 1)
-        self.assertEqual(world.get_block(placed[0])["name"], "air")
-        self.assertEqual(state.count("furnace"), 1)
+        self.assertNotIn([1, 63, 0], placed)
+        px, py, pz = placed[0]
+        self.assertEqual(world.blocks[(px, py - 1, pz)], "stone")
 
     def test_converts_log_to_planks_and_uses_retired_wooden_pickaxe_fuel(self):
         with self.subTest("log_to_4_planks"):
@@ -3558,8 +3682,7 @@ class SmeltIronTests(unittest.TestCase):
                 placed = [tuple(data["pos"]) for op, data in world.calls if op == "place"]
                 self.assertEqual(len(placed), int(spare))
                 destinations = placed if spare else [other]
-                self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list],
-                                 [old, *destinations * (2 if spare else 3)])
+                self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, *destinations * 3])
                 self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"],
                                  destinations * 3)
 
@@ -3594,10 +3717,9 @@ class SmeltIronTests(unittest.TestCase):
                     self.assertEqual(len(placed), int(spare))
                     working = placed[0] if spare else other
                     self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list],
-                                     [old, old, *([working] * (2 if spare else 3))])
+                                     [old, old, working, working, working])
 
                     world.items.update(raw_iron=1, coal=1)
-                    world.views = [view(), view(output=1), view()]
                     opens.reset_mock()
                     drive(SmeltIron(count=1, async_lease=False), ex, state)
                     self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [working] * 3)
@@ -3833,7 +3955,7 @@ class CraftIronGearTests(unittest.TestCase):
 
     def test_missing_table_has_bounded_environment_evidence(self):
         world = ScriptedWorld(items={"iron_ingot": 4})
-        world.queue("find_blocks", {"blocks": []}, {"blocks": []})
+        world.queue("find_blocks", {"blocks": []})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked) as caught:
             drive(CraftIronGear(item="iron_boots"), ex, state)
@@ -3841,7 +3963,6 @@ class CraftIronGearTests(unittest.TestCase):
         self.assertIn("16", caught.exception.searched_volume)
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertEqual(ex.acts, [])
-        self.assertEqual([req["radius"] for op, req in world.calls if op == "find_blocks"], [6, 16])
         world.assert_exhausted()
 
     def test_false_craft_receipt_without_inventory_evidence_fails(self):
