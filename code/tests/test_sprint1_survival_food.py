@@ -18,9 +18,12 @@ from mcagent.skills.survival_food import (
     FOOD_RESTORE,
     PASSIVE_FOOD_MOBS,
     RAW_MEAT_TO_COOKED,
+    FoodSourceWait,
     GatherFood,
+    _food_leases,
     cooked_food_count,
     effective_food_restore,
+    has_ready_food_lease,
     inventory_food_restore,
     raw_meat_count,
 )
@@ -955,6 +958,79 @@ class TestFurnaceCooking(unittest.TestCase):
 
         self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
         self.assertEqual(steps[0]["pos"], steps[1]["pos"])
+        self.assertEqual(state.count("cooked_beef"), 2)
+
+    def test_food_lease_above_known_mine_does_not_count_until_back_on_surface(self):
+        high, mine, surface = (8, 84, 0), (0, 70, 0), (14, 84, 0)
+        world = FoodWorld(pos=(0.5, 70, 0.5), blocks={high: "furnace"})
+        _, state = world.session()
+        memo_for(state).set_mine_shaft(surface, lowest_pos=mine)
+        book = lease_book_for(state)
+        high_lease = book.register_lease(high, input_item="beef", count=1, ready_at=0, consumer="gather_food")
+
+        self.assertFalse(has_ready_food_lease(state))
+        self.assertEqual(list(_food_leases(state, ready_only=False)), [])
+
+        low = (2, 74, 0)
+        low_lease = book.register_lease(low, input_item="beef", count=1, ready_at=0, consumer="gather_food")
+        self.assertEqual(list(_food_leases(state, ready_only=True)), [low_lease])
+        book.complete_lease(low)
+
+        state.set_status({**world.status(), "pos": [14.5, 84, 0.5]})
+        self.assertEqual(list(_food_leases(state, ready_only=True)), [high_lease])
+        self.assertTrue(has_ready_food_lease(state))
+
+    def test_raw_only_food_wait_ignores_movement_and_raw_meat_until_cook_site_or_cooldown(self):
+        world = FoodWorld(items={"coal": 1, "stone_sword": 1}, entities=[_animal("cow", 1)])
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "生肉未能烹煮") as blocked:
+            drive(GatherFood(target_restore=8), ex, state)
+        self.assertFalse(GatherFood(cook=True, hunt=False).can_start(state))
+        wait = FoodSourceWait.observe(blocked.exception, state, now=100, startup=False)
+        world.st["pos"][0] += 20
+        state.set_status(world.status())
+
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=105, read_only=False))
+        world.items["beef"] += 1
+        state.set_inventory(world.inventory())
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=144.9, read_only=True))
+
+        furnace = (22, 64, 0)
+        world.blocks[furnace] = "furnace"
+        memo_for(state).record_station("furnace", furnace)
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=144.9, read_only=True))
+        with patch("time.sleep"):
+            drive(GatherFood(target_restore=8), ex, state)
+        self.assertGreater(state.count("cooked_beef"), 0)
+
+    def test_cook_only_missing_furnace_defers_repeat_at_same_stance(self):
+        world = FoodWorld(items={"beef": 2, "coal": 1})
+        ex, state = world.session()
+        now = 100.0
+        with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertFalse(GatherFood(cook=True, hunt=False).can_start(state))
+            now += 15
+            self.assertTrue(GatherFood(cook=True, hunt=False).can_start(state))
+
+    def test_raw_stock_without_fuel_wakes_at_same_site_when_fuel_arrives(self):
+        furnace = (2, 64, 0)
+        world = FoodWorld(items={"beef": 2}, blocks={furnace: "furnace"})
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace)
+        with self.assertRaisesRegex(EnvBlocked, "生肉未能烹煮") as blocked:
+            drive(GatherFood(target_restore=16), ex, state)
+        wait = FoodSourceWait.observe(blocked.exception, state, now=100, startup=False)
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=105, read_only=True))
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=145, read_only=True))
+        # Read-only expiry check does not consume the wait; fuel can still wake it earlier.
+        world.items["coal"] = 1
+        state.set_inventory(world.inventory())
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=106, read_only=True))
+        self.assertTrue(GatherFood(cook=True, hunt=False).can_start(state))
+        with patch("time.sleep"):
+            drive(GatherFood(target_restore=16), ex, state)
         self.assertEqual(state.count("cooked_beef"), 2)
 
     def test_cook_only_blocks_if_ready_lease_yields_no_food_day_or_night(self):

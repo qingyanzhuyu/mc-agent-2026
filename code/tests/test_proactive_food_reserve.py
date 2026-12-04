@@ -288,7 +288,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         with (patch.object(world, "place", side_effect=ApiError("no_support")),
               self.assertRaises(TempStationUnavailable)):
             drive(cook, ex, state)
-        self.assertFalse(planner.choose_proactive_survival(state).skill.args["hunt"])
+        self.assertIsNone(planner.choose_proactive_survival(state))  # 同站位的烹煮失败也需要冷却。
 
         state.set_status({**state.snapshot(), "pos": [24.5, 64.0, 0.5]})
         planner.refresh_environment_blocks(state)
