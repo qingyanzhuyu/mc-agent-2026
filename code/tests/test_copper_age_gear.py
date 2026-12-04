@@ -6,11 +6,12 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
-from mcagent.runtime import Replan
-from mcagent.skills.iron_gear import CraftCopperGear, copper_gear_candidates, copper_ingot_demand
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron_gear import CraftCopperGear, _copper_recipe_ready, copper_gear_candidates, copper_ingot_demand
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.recipes import RECIPES, CraftWindowFault, craft_once, craft_recipe
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 
 
@@ -46,6 +47,12 @@ class GearWorld(GridWorld):
         self.after_place = None
         self.confirm_equip = True
         self.confirm_drop = True
+
+    def session(self):
+        ex, state = super().session()
+        if self.blocks.get(_TABLE) == "crafting_table":
+            memo_for(state).record_station("crafting_table", _TABLE)
+        return ex, state
 
     def inventory(self, timeout=10):
         if self.pending is not None:
@@ -133,6 +140,47 @@ class CopperAgeGearTests(unittest.TestCase):
         planner = RulePlanner()
         self.decide = lambda state: planner._choose_copper_work(state, state.snapshot())
 
+    def test_pickaxe_without_table_requires_spare_same_species_planks(self):
+        for sticks, wood, ready in (
+            (2, {}, False),
+            (2, {"oak_planks": 2, "birch_planks": 2}, False),
+            (2, {"oak_log": 1}, True),
+            (0, {"oak_log": 1}, False),
+            (0, {"oak_planks": 5}, False),
+            (0, {"oak_planks": 6}, True),
+        ):
+            with self.subTest(sticks=sticks, wood=wood):
+                _, state = GearWorld({"copper_ingot": 3, "stick": sticks, **wood}, field=True).session()
+                self.assertEqual(_copper_recipe_ready("copper_pickaxe", state, state.snapshot()), ready)
+                self.assertEqual(self.decide(state) is not None, ready)
+
+    def test_missing_station_supplies_defers_redispatch(self):
+        # Dispatch trusts the recorded table; execution must handle it being gone.
+        world = GearWorld({"copper_ingot": 3, "stick": 2})
+        ex, state = world.session()
+        planner = RulePlanner()
+        choice = planner._choose_copper_work(state, state.snapshot())
+        del world.blocks[_TABLE]
+        with self.assertRaises(EnvBlocked) as failed:
+            drive(choice.skill, ex, state)
+        self.assertIsInstance(failed.exception.__cause__, TempStationUnavailable)
+        self.assertTrue(failed.exception.__cause__.missing_supplies)
+        self.assertEqual(failed.exception.wake_on, "chunk_moved")
+        planner.record_environment_block(choice.skill, failed.exception, state)
+        self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+        self.assertEqual(ex.acts, [])
+
+    def test_station_site_failure_defers_only_the_attempted_recipe(self):
+        world = GearWorld({"copper_ingot": 4, "stick": 2, "crafting_table": 1}, field=True)
+        ex, state = world.session()
+        with patch.dict("mcagent.skills.base._COOLDOWN", clear=True):
+            choice = self.decide(state)
+            self.assertEqual(choice.skill.args["item"], "copper_pickaxe")
+            with patch("mcagent.skills.iron_gear.temp_station", side_effect=TempStationUnavailable("无放台位")):
+                with self.assertRaises(TempStationUnavailable):
+                    drive(choice.skill, ex, state)
+            self.assertEqual(self.decide(state).skill.args["item"], "copper_boots")
+
     def force_window_backoff(self, world, ex, state, item):
         world.fault = item
         with patch("mcagent.skills.recipes.time.sleep"), self.assertRaises(CraftWindowFault):
@@ -189,6 +237,7 @@ class CopperAgeGearTests(unittest.TestCase):
             drive(CraftCopperGear(item="copper_chestplate"), ex, state)
         self.assertEqual(ex.acts, ["craft"])
         world.blocks[(2, 64, 0)] = "crafting_table"
+        memo_for(state).record_station("crafting_table", (2, 64, 0))
         world.st["pos"] = [4.5, 64, 0.5]  # Leave the failed setup stance while the old table is cooling.
         state.set_status(world.status())
         drive(CraftCopperGear(item="copper_chestplate"), ex, state)
