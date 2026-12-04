@@ -70,6 +70,7 @@ from ..skills.nether_portal import (
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import NEARBY_BRANCH_ORE
+from ..skills.barren_migration import RelocateBarrenArea
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
@@ -185,7 +186,7 @@ from .starter_skills import (
     starter_pick_wood_ready,
 )
 from .wood_canopy import CanopyLogRouteBlocked
-from .wood_migration import can_swim, water_entry_locked, wooded_radar
+from .wood_migration import can_swim, choose_barren_migration, record_barren_failure, water_entry_locked, wooded_radar
 
 if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
@@ -253,7 +254,7 @@ _SURFACE_SKILLS = frozenset({
     "gather_wood", "scout_island", "survey_island", "gather_food", "plant_seed", "breed_animal",
     "build_spawn_shelter", "night_shelter", "sleep_in_bed", "manage_camp_chest", "catch_fish",
     "tame_animal", "harvest_honey_wax", "trade_villager",
-    DepartOceanSpawn.name,
+    DepartOceanSpawn.name, RelocateBarrenArea.name,
 })
 _OUTWARD_EXPLORATION = frozenset({ScoutIsland.name, SurveyIsland.name, OverworldExpedition.name})
 MINE_RETURN_WAKE = "mine_exit_route_changed"
@@ -1474,6 +1475,7 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self._food_search.record_gather_result(state, skill, missing_food=error.missing_predicate == "food_source")
+        record_barren_failure(state, skill, error)
         if isinstance(skill, ReturnToSurface) or (
             skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
         ):
@@ -2037,6 +2039,8 @@ class RulePlanner:
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
             return budget.record_none("factory", "mine_exit")
+        if (migration := choose_barren_migration(self, state)) is not None:
+            return migration.skill
         food_search = critical_food_shortage(state)
         if food_search:
             if is_night_shelter_window(state.st) or state.in_safe_mode:
@@ -3200,6 +3204,9 @@ class RulePlanner:
                     if c is not None:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
+
+        if not urgent and not underground and (migration := choose_barren_migration(self, state)) is not None:
+            return migration
 
         if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
             return food_handoff

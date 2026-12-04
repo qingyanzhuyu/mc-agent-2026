@@ -206,7 +206,7 @@ def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
 
 class FoodSourceBlocked(EnvBlocked):
     def __init__(self, reason: str, *, seen_prey: set[int], empty_scan: bool, retry_local: bool = False,
-                 wide: bool = False) -> None:
+                 wide: bool = False, local_sources_missing: bool = False) -> None:
         volume = ("48 → 64 → 96 → 128 格食物线索及近场备选食源" if wide else
                   f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物及近场备选食源")
         super().__init__(reason, missing_predicate="food_source", searched_volume=volume,
@@ -215,6 +215,7 @@ class FoodSourceBlocked(EnvBlocked):
         self.wide = wide
         self.seen_prey = frozenset(seen_prey)
         self.empty_scan = empty_scan
+        self.local_sources_missing = local_sources_missing
 
 
 @dataclass(frozen=True)
@@ -2417,9 +2418,11 @@ class GatherFood(Skill):
             if food_landmark is not None:
                 self._cool_food_landmark(state, food_landmark, landmark_stop,
                                          None if raw_only_blocked else confirmed_empty_origin)
+            timed_out = monotonic() >= deadline
+            local_sources_missing = not (raw_only_blocked or stuck or timed_out or food_landmark or seen_prey)
             reason = ("生肉未能烹煮且即食食物未增加，暂缓原地补粮" if raw_only_blocked else
                       "连续两次追击失败且水平位移不足 1.5 格，未能继续补粮" if stuck else
-                      "补粮已到本轮时间上限" if monotonic() >= deadline else
+                      "补粮已到本轮时间上限" if timed_out else
                       f"食物地标 {food_landmark[1]} 方向复扫仍未获食" if food_landmark is not None else
                       "附近未找到可获取的动物、干草、掉落食物或可用的小麦、海带、钓点、浆果与苹果")
             if self._planted_wheat and not raw_only_blocked:
@@ -2431,7 +2434,7 @@ class GatherFood(Skill):
             raise FoodSourceBlocked(
                 reason, seen_prey=seen_prey, empty_scan=not wide and empty_scan is True,
                 retry_local=wide or local_food_seen(state, feet_pos(state.snapshot())),
-                wide=wide,
+                wide=wide, local_sources_missing=local_sources_missing,
             )
 
     def verify_done(self, state, before_counts=None) -> str:

@@ -11,6 +11,7 @@ from ..skills.night_shelter import hostile_clear
 from ..skills.sightline import block_cell, point3
 from ..skills.terrain_scan import READ_ONLY_TERRAIN_MAX_AGE_S, terrain_blocks
 from ..skills.voxel_cache import voxel_cache_for
+from ..skills.world_memo import memo_for
 
 _LOG_BIOMES = {
     "oak_log": "forest", "birch_log": "birch_forest", "spruce_log": "taiga", "jungle_log": "jungle",
@@ -37,6 +38,44 @@ def _observed_blocks(found):
 
 def wooded_radar(memo, pos, dim):
     return memo.query_unvisited_radar_direction(pos, dimension=dim, kinds=_WOODED_RADAR)
+
+
+def remembered_wood(memo, pos):
+    """Resource cells and wooded fingerprints are bearings, not a route."""
+    yield from (entry.pos for entry in memo.query("wood", origin=pos))
+    for kind in _WOODED_RADAR:
+        yield from memo.landmarks(kind)
+
+
+def record_barren_failure(state, skill, error):
+    predicate = error.missing_predicate
+    if state.world_scope()[0] != "overworld":
+        return
+    if predicate == "food_source":
+        if skill.name != "gather_food" or not getattr(error, "local_sources_missing", False):
+            return
+    elif predicate == "exposed_log":
+        if skill.name != "gather_wood":
+            return
+    elif predicate != "wood_across_water" or skill.name not in ("gather_wood", "scout_island"):
+        return
+    try:
+        pos = point3(state.pos)
+    except Replan:
+        return
+    if memo_for(state).record_barren_evidence(pos, predicate):
+        card_hit("C-1149", "同一片海岸确认缺木、缺粮且隔水受阻，登记贫瘠区")
+
+
+def choose_barren_migration(rules, state):
+    from ..skills.barren_migration import RelocateBarrenArea
+    from .policy import PlanDecision
+
+    if (skill := rules._try_make(RelocateBarrenArea.name, {}, state)) is not None:
+        card_hit("C-1149", "白天优先继续离开已确认的贫瘠出生区")
+        return PlanDecision(skill, "rule", "贫瘠出生区缺木缺粮，优先定向迁往资源岸",
+                            objective_deferred=True, environment_recovery=True)
+    return None
 
 
 def scan_distant_wood(ex, state, memo, dim, *, skip_log):

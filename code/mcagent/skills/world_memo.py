@@ -176,6 +176,10 @@ _PASSIVE_BIOMES = frozenset({
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 _STALL_COOLDOWNS_S = (120.0, 300.0, 900.0)
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
+BARREN_MIGRATION_RANGE = 400
+_BARREN_AREA_RADIUS_SQ = 96 ** 2
+_BARREN_AREA_LIMIT = 32
+_BARREN_PREDICATES = frozenset({"exposed_log", "food_source", "wood_across_water"})
 _SURVEY_SPIRAL_ESCAPE_DIST = 32.0
 _SURVEY_SPIRAL_INITIAL_COOLDOWN_S = 120.0
 _SURVEY_SPIRAL_MAX_COOLDOWN_S = 240.0
@@ -241,6 +245,10 @@ def _parse_cell(value: Any) -> Optional[Cell]:
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
         return None
     return (int(value[0]), int(value[1]), int(value[2]))
+
+
+def _horizontal_dist_sq(a: Cell, b: Cell) -> int:
+    return (a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2
 
 
 def _respawn_bed_record(pos: Any, foot: Any, bed: Any, dim: str, bound_at: Any) -> dict[str, Any] | None:
@@ -352,6 +360,22 @@ def _clear_replaced_restart_kit(camp: dict[str, Any], previous: Mapping[str, Any
     for name, count in tagged.items():
         removed[name] = max(count, removed.get(name, 0))
     _subtract_stored_items(camp["stored_items"], removed)
+
+
+def _new_camp(pos: Cell) -> dict[str, Any]:
+    return {
+        "pos": list(pos),
+        "chest": None,
+        "bed": None,
+        "furnace": None,
+        "crafting_table": None,
+        "stored_items": {},
+        "shelter_tier": 0,
+        "chests": {},
+        "chest_items": {},
+        "mine_entry": None,
+        "kit_depleted": False,
+    }
 
 
 def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
@@ -609,6 +633,16 @@ class ShelterWork:
     foundation_ready: bool = False
 
 
+@dataclass(slots=True)
+class _BarrenArea:
+    evidence: dict[str, Cell]
+    arrival: Cell | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        return len(self.evidence) == len(_BARREN_PREDICATES)
+
+
 @dataclass
 class ResourceEntry:
     """台账中的单格资源记录。"""
@@ -704,6 +738,8 @@ class WorldResourceMemo:
         self._last_biome_sample: tuple[tuple[str, str], float] | None = None
         self.survey_sectors_done: dict[str, set[int]] = {}
         self._camps: dict[str, dict[str, Any]] = {}
+        self._barren_areas: dict[Cell, _BarrenArea] = {}
+        self._active_barren_origin: Cell | None = None
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
@@ -745,6 +781,8 @@ class WorldResourceMemo:
             self._last_biome_sample = None
             self.survey_sectors_done.clear()
             self._camps.clear()
+            self._barren_areas.clear()
+            self._active_barren_origin = None
             self._shelter_work.clear()
             self._mine_shafts.clear()
             self._mine_shelter_exit = None
@@ -1978,6 +2016,96 @@ class WorldResourceMemo:
         with self._lock:
             return self._mine_shelter_exit == (scope, center, ())
 
+    def _nearby_barren_areas_locked(self, pos: Cell) -> Iterable[tuple[int, Cell, _BarrenArea]]:
+        for origin, area in self._barren_areas.items():
+            dist_sq = _horizontal_dist_sq(pos, origin)
+            # A completed migration should not send the player away from the new shore.
+            if dist_sq <= _BARREN_AREA_RADIUS_SQ and (
+                area.arrival is None or dist_sq <= _horizontal_dist_sq(pos, area.arrival)
+            ):
+                yield dist_sq, origin, area
+
+    def _add_barren_area_locked(self, origin: Cell) -> _BarrenArea:
+        if len(self._barren_areas) >= _BARREN_AREA_LIMIT:
+            # Evict the oldest partial area first; never evict the in-flight source.
+            oldest = min(
+                (cell for cell in self._barren_areas if cell != self._active_barren_origin),
+                key=lambda cell: self._barren_areas[cell].confirmed,
+            )
+            del self._barren_areas[oldest]
+        area = self._barren_areas[origin] = _BarrenArea({})
+        return area
+
+    def record_barren_evidence(self, pos: Any, predicate: str) -> bool:
+        """Record one Overworld miss; return True only when it confirms a new area."""
+        if predicate not in _BARREN_PREDICATES:
+            return False
+        cell = block_cell(pos)
+        with self._lock:
+            nearest: _BarrenArea | None = None
+            best_dist_sq = _BARREN_AREA_RADIUS_SQ + 1
+            for dist_sq, _, area in self._nearby_barren_areas_locked(cell):
+                if area.confirmed:
+                    return False
+                if dist_sq < best_dist_sq and all(
+                    _horizontal_dist_sq(cell, sample) <= _BARREN_AREA_RADIUS_SQ
+                    for sample in area.evidence.values()
+                ):
+                    nearest, best_dist_sq = area, dist_sq
+            if nearest is None:
+                nearest = self._add_barren_area_locked(cell)
+            if predicate in nearest.evidence:
+                return False
+            nearest.evidence[predicate] = cell
+            self.checkpoint_revision += 1
+            return nearest.confirmed
+
+    def barren_migration_origin(self, pos: Any) -> Cell | None:
+        """Resume an Overworld migration in range, otherwise find a confirmed local source."""
+        cell = block_cell(pos)
+        with self._lock:
+            active = self._active_barren_origin
+            if active is not None and _horizontal_dist_sq(cell, active) <= BARREN_MIGRATION_RANGE ** 2:
+                return active
+            nearest = min(
+                ((dist_sq, origin) for dist_sq, origin, area in self._nearby_barren_areas_locked(cell)
+                 if area.confirmed),
+                default=None,
+            )
+            return nearest[1] if nearest is not None else None
+
+    def barren_migration_arrival(self, origin: Cell) -> Cell | None:
+        """A prior dry arrival is a useful bearing after respawning at the source."""
+        with self._lock:
+            area = self._barren_areas.get(origin)
+            return area.arrival if area is not None else None
+
+    def start_barren_migration(self, origin: Any) -> None:
+        """Persist the in-flight Overworld source before leaving it."""
+        cell = block_cell(origin)
+        with self._lock:
+            area = self._barren_areas.get(cell)
+            if area is not None and area.confirmed and self._active_barren_origin != cell:
+                self._active_barren_origin = cell
+                self.checkpoint_revision += 1
+
+    def finish_barren_migration(self, origin: Any, pos: Any) -> None:
+        """Commit a caller-verified dry Overworld landing for the current migration."""
+        source, arrival = block_cell(origin), block_cell(pos)
+        with self._lock:
+            if source != self._active_barren_origin:
+                return
+            area = self._barren_areas[source]
+            camp = self._camps.get("overworld")
+            if camp is not None and math.dist(camp["pos"], arrival) <= 16:
+                camp["pos"] = list(arrival)
+            else:
+                # Change the camp profile, not the station ledger or the bound respawn bed.
+                self._camps["overworld"] = _new_camp(arrival)
+            area.arrival = arrival
+            self._active_barren_origin = None
+            self.checkpoint_revision += 1
+
     def set_camp(
         self,
         pos: Any,
@@ -2020,19 +2148,7 @@ class WorldResourceMemo:
             raise ValueError(f"shelter_tier 必须为 0/1/2；收到 {shelter_tier!r}")
         with self._lock:
             existing = self._camps.get(dim)
-            camp = _copy_camp(existing) if existing is not None else {
-                "pos": list(pos_cell),
-                "chest": None,
-                "bed": None,
-                "furnace": None,
-                "crafting_table": None,
-                "stored_items": {},
-                "shelter_tier": 0,
-                "chests": {},
-                "chest_items": {},
-                "mine_entry": None,
-                "kit_depleted": False,
-            }
+            camp = _copy_camp(existing) if existing is not None else _new_camp(pos_cell)
             camp["pos"] = list(pos_cell)
             for kind, cell in station_updates.items():
                 camp[kind] = list(cell)
@@ -2705,6 +2821,13 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
+            if self._barren_areas:
+                payload["barren_areas"] = [
+                    {"origin": origin, "evidence": area.evidence.copy(), "arrival": area.arrival}
+                    for origin, area in self._barren_areas.items()
+                ]
+            if self._active_barren_origin is not None:
+                payload["barren_migration_origin"] = self._active_barren_origin
             if self._field_chests:
                 # Persist wall time, then rebase to the new process's monotonic clock on load.
                 wall, now = time.time(), self._clock()
@@ -3001,6 +3124,39 @@ class WorldResourceMemo:
                         }
                     new_camps[dim] = parsed_camp
 
+            barren_rows = data.get("barren_areas", [])
+            if not isinstance(barren_rows, list) or len(barren_rows) > _BARREN_AREA_LIMIT:
+                return False
+            new_barren_areas: dict[Cell, _BarrenArea] = {}
+            for row in barren_rows:
+                if not isinstance(row, Mapping):
+                    return False
+                origin = _parse_cell(row.get("origin"))
+                evidence_raw = row.get("evidence")
+                arrival_raw = row.get("arrival")
+                arrival = _parse_cell(arrival_raw)
+                if (origin is None or origin in new_barren_areas or not isinstance(evidence_raw, Mapping)
+                        or not evidence_raw or (arrival_raw is not None and arrival is None)):
+                    return False
+                evidence: dict[str, Cell] = {}
+                for predicate, sample_raw in evidence_raw.items():
+                    sample = _parse_cell(sample_raw)
+                    if (predicate not in _BARREN_PREDICATES or sample is None
+                            or _horizontal_dist_sq(sample, origin) > _BARREN_AREA_RADIUS_SQ
+                            or any(_horizontal_dist_sq(sample, p) > _BARREN_AREA_RADIUS_SQ
+                                   for p in evidence.values())):
+                        return False
+                    evidence[predicate] = sample
+                if arrival is not None and len(evidence) != len(_BARREN_PREDICATES):
+                    return False
+                new_barren_areas[origin] = _BarrenArea(evidence, arrival)
+            active_barren_origin = None
+            if "barren_migration_origin" in data:
+                active_barren_origin = _parse_cell(data["barren_migration_origin"])
+                active = new_barren_areas.get(active_barren_origin)
+                if active is None or not active.confirmed:
+                    return False
+
             new_spawn_pos: dict[str, Cell] = {}
             if "spawn_positions" in data:
                 spawns_raw = data["spawn_positions"]
@@ -3280,6 +3436,8 @@ class WorldResourceMemo:
                 self._last_biome_sample = None
                 self.survey_sectors_done = new_sectors
                 self._camps = new_camps
+                self._barren_areas = new_barren_areas
+                self._active_barren_origin = active_barren_origin
                 self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
                 self._mine_shelter_exit = None
@@ -3418,7 +3576,7 @@ def format_memo_summary(state: Any, **kwargs: Any) -> str:
 
 __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
-    "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
+    "BARREN_MIGRATION_RANGE", "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
     "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
     "structure_fingerprints_for", "structure_tags_for", "harvest_passive_landmarks",
     "memo_for", "reset_all_world_memos", "format_memo_summary",

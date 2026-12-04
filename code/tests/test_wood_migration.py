@@ -421,3 +421,321 @@ class WoodMigrationTests(unittest.TestCase):
             state, scout_radius=24, survey_reason="survey", scout_reason="scout",
         ).skill
         self.assertIsInstance(scout, ScoutIsland)
+
+
+class BarrenMigrationTests(unittest.TestCase):
+    _ORIGIN_CELL = (1, 64, 0)
+    _LOG = (149, 64, 3)
+
+    class _World(_Coast):
+        """Dry, section-backed corridor with independently observed wood."""
+
+        def __init__(self, log=None):
+            super().__init__()
+            self.blocks = {(x, 63, z): "stone" for x in range(-32, 192) for z in range(-20, 21)}
+            if log is not None:
+                self.blocks[log] = "oak_log"
+            self.items.clear()
+            self.st.update(time_of_day=3000, nearest_hostile={})
+            self.scans = []
+            self.hostiles = []
+            self.on_move = None
+
+        def find_blocks(self, types=None, radius=16, limit=64, **kwargs):
+            result = super().find_blocks(types=types, radius=radius, limit=limit, **kwargs)
+            self.scans.append((tuple(types or ()), radius, [tuple(row["pos"]) for row in result["blocks"]]))
+            return result
+
+        def get_entities(self, radius=32, types=None):
+            return {"entities": [mob for mob in self.hostiles if (not types or mob["name"] in types)
+                                 and math.dist(mob["pos"], self.st["pos"]) <= radius]}
+
+        def move_to(self, x=None, z=None, y=None, *, pos=None, stop_on=None, **_):
+            target = tuple(pos) if pos is not None else (x, self.st["pos"][1] if y is None else y, z)
+            request = {"start": tuple(self.st["pos"]), "target": target, "stop_on": stop_on}
+            self.calls.append(("move_to", request))
+            if self.on_move is not None:
+                return self.on_move(self, **request)
+            return _arrive(target)(self)
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    @staticmethod
+    def _record(planner, state, predicate, *, crossing=ScoutIsland, local_sources_missing=True):
+        from mcagent.loop.starter_skills import _no_wood_blocked
+        from mcagent.loop.wood_migration import wood_across_water_blocked
+        from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
+
+        if predicate == "exposed_log":
+            skill, error = GatherWood(), _no_wood_blocked()
+        elif predicate == "wood_across_water":
+            skill, error = crossing(), wood_across_water_blocked()
+        else:
+            assert predicate == "food_source"
+            skill, error = GatherFood(), FoodSourceBlocked(
+                "附近未找到可获取的食源", seen_prey=set(), empty_scan=True,
+                local_sources_missing=local_sources_missing,
+            )
+        planner.record_environment_block(skill, error, state)
+
+    @staticmethod
+    def _observe(world, state, **status):
+        world.st.update(status)
+        state.set_status(world.status())
+
+    def _confirm(self, planner, state):
+        for predicate in ("exposed_log", "food_source", "wood_across_water"):
+            self._record(planner, state, predicate)
+        memo = memo_for(state)
+        self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
+        return memo
+
+    def _session(self, world):
+        gateway = _Gateway()
+        gateway.blocks = world.blocks
+        gateway.motion = world.st
+        client = Client(Config("http://example.invalid", "", "", max_rps=100000, block_cache_ttl_s=15),
+                        log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.move_to = world.move_to
+        client.find_blocks = world.find_blocks
+        client.get_entities = world.get_entities
+        state = State()
+        state.set_status(client.status())
+        state.set_inventory(client.inventory())
+        return CountingExecutor(client, state), state, RulePlanner(station_client=client)
+
+    def _restore(self, world, source):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "world_memo.json"
+            source.save_checkpoint(path)
+            ex, state, planner = self._session(world)
+            self.assertTrue(memo_for(state).load_checkpoint(path))
+        return ex, state, planner
+
+    def _dispatch(self, planner, state):
+        from mcagent.skills.barren_migration import RelocateBarrenArea
+
+        decision = planner.choose(state)
+        self.assertIsInstance(decision.skill, RelocateBarrenArea, decision.reason)
+        self.assertEqual(decision.skill.name, "relocate_barren_area")
+        self.assertEqual(decision.skill.args, {})
+        self.assertTrue(decision.environment_recovery)
+        return decision.skill
+
+    def test_three_distinct_failures_confirm_within_96_horizontal_blocks(self):
+        for crossing in (GatherWood, ScoutIsland):
+            with self.subTest(crossing=crossing.name):
+                world = _Coast()
+                _, state = world.session()
+                planner = RulePlanner(ledger=())
+                memo = memo_for(state)
+                self._record(planner, state, "exposed_log")
+                self._observe(world, state, pos=[32.5, 150.0, 0.5])
+                self._record(planner, state, "wood_across_water", crossing=crossing)
+                self.assertIsNone(memo.barren_migration_origin(state.pos))
+                self._observe(world, state, pos=[97.5, 64.0, 0.5])
+                self._record(planner, state, "food_source")
+                self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
+
+    def test_duplicates_and_nonlocal_food_failure_do_not_confirm(self):
+        world = _Coast()
+        _, state = world.session()
+        planner = RulePlanner(ledger=())
+        self._record(planner, state, "exposed_log")
+        self._record(planner, state, "exposed_log")
+        self._record(planner, state, "wood_across_water", crossing=GatherWood)
+        self._record(planner, state, "wood_across_water", crossing=ScoutIsland)
+        self._record(planner, state, "food_source", local_sources_missing=False)
+        self.assertIsNone(memo_for(state).barren_migration_origin(state.pos))
+        self._record(planner, state, "food_source")
+        self.assertEqual(memo_for(state).barren_migration_origin(state.pos), self._ORIGIN_CELL)
+
+    def test_far_and_different_dimension_failures_do_not_confirm(self):
+        for pos, dimension in (([76.5, 64.0, 75.5], _DIM), (list(_ORIGIN), "the_nether")):
+            with self.subTest(pos=pos, dimension=dimension):
+                world = _Coast()
+                _, state = world.session()
+                planner = RulePlanner(ledger=())
+                self._record(planner, state, "exposed_log")
+                self._record(planner, state, "food_source")
+                self._observe(world, state, pos=pos, dimension=dimension)
+                self._record(planner, state, "wood_across_water")
+                self.assertIsNone(memo_for(state).barren_migration_origin(state.pos))
+                self._observe(world, state, pos=list(_ORIGIN), dimension=_DIM)
+                self.assertIsNone(memo_for(state).barren_migration_origin(state.pos))
+                self._record(planner, state, "wood_across_water")
+                self.assertEqual(memo_for(state).barren_migration_origin(state.pos), self._ORIGIN_CELL)
+
+    def test_checkpoint_restores_confirmed_area_before_first_dispatch(self):
+        world = self._World()
+        _, state, planner = self._session(world)
+        memo = self._confirm(planner, state)
+
+        _, restored, fresh_planner = self._restore(world, memo)
+        self.assertEqual(memo_for(restored).barren_migration_origin(restored.pos), self._ORIGIN_CELL)
+        self._dispatch(fresh_planner, restored)
+
+    def test_planner_prioritizes_migration_even_at_eight_health_on_dry_ground(self):
+        for hp in (20, 8):
+            with self.subTest(hp=hp):
+                world = self._World(log=self._LOG)
+                world.st.update(health=hp, food=17)
+                ex, state, planner = self._session(world)
+                ordinary = planner.choose(state)
+                self.assertNotEqual(getattr(ordinary.skill, "name", None), "relocate_barren_area")
+                memo = self._confirm(planner, state)
+                memo.record_seen("wood", "oak_log", self._LOG)
+
+                migration = self._dispatch(planner, state)
+                self.addCleanup(migration.abort)
+                self.assertFalse(migration.step(ex, state))
+                move, = [call for name, call in world.calls if name == "move_to"]
+                self.assertGreater(move["target"][0], move["start"][0])
+                self.assertFalse(world.st["in_water"])
+
+    def test_night_low_oxygen_and_hostile_preempt_migration(self):
+        enemy = {"name": "zombie", "pos": [4.5, 64.0, 0.5], "dist": 3.0}
+        for danger in ({"is_day": False, "time_of_day": 16000}, {"oxygen": 5, "in_water": True, "on_ground": False},
+                       {"nearest_hostile": enemy}):
+            with self.subTest(danger=danger):
+                world = self._World(log=self._LOG)
+                ex, state, planner = self._session(world)
+                memo = self._confirm(planner, state)
+                memo.record_seen("wood", "oak_log", self._LOG)
+                migration = self._dispatch(planner, state)
+                world.st.update(danger)
+                if "nearest_hostile" in danger:
+                    world.hostiles = [enemy]
+                state.set_status(ex.client.status())
+                choice = planner.choose(state)
+                self.assertNotEqual(getattr(choice.skill, "name", None), migration.name)
+                # A dispatch chosen one observation earlier must not move either.
+                with self.assertRaises(Replan):
+                    drive(migration, ex, state)
+                self.assertFalse(set(ex.acts) & {"move_to", "control"})
+                self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
+
+    def test_relocation_replaces_old_camp_only_with_fresh_logs_and_dry_support(self):
+        world = self._World(log=self._LOG)
+        ex, state, planner = self._session(world)
+        memo = self._confirm(planner, state)
+        old_bed = (2, 64, 0)
+        memo.set_camp(_ORIGIN, bed=old_bed)
+        memo.record_seen("wood", "oak_log", self._LOG)
+        _arrive((88.5, 64.0, 0.5))(world)
+        state.set_status(ex.client.status())
+
+        drive(self._dispatch(planner, state), ex, state)
+        moves = [call for name, call in world.calls if name == "move_to"]
+        self.assertGreaterEqual(len(moves), 2)
+        for call in moves:
+            x, _, z = call["start"]
+            tx, _, tz = call["target"]
+            distance = math.hypot(tx - x, tz - z)
+            self.assertGreaterEqual(distance, 6)
+            self.assertLessEqual(distance, 24)
+            self.assertTrue({"hurt", "death"}.issubset(call["stop_on"]))
+        self.assertTrue(any("oak_log" in types and radius <= 32 and self._LOG in hits
+                            for types, radius, hits in world.scans))
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        self.assertEqual(memo.get_camp()["pos"], list(map(math.floor, state.pos)))
+        self.assertIn(old_bed, memo.stations("bed"))
+        self.assertIsNone(memo.barren_migration_origin(state.pos))
+        self.assertEqual(memo.barren_migration_origin(_ORIGIN), self._ORIGIN_CELL)
+
+    def test_remembered_wood_or_unsupported_arrival_cannot_replace_camp(self):
+        log = (111, 64, 3)
+        for fresh_log in (False, True):
+            with self.subTest(fresh_log=fresh_log):
+                world = self._World(log=log if fresh_log else None)
+                ex, state, planner = self._session(world)
+                memo = self._confirm(planner, state)
+                memo.set_camp(_ORIGIN)
+                memo.record_seen("wood", "oak_log", log)
+                _arrive((92.5, 64.0, 0.5))(world)
+                state.set_status(ex.client.status())
+
+                def approach(world, *, target, **_):
+                    if len([name for name, _ in world.calls if name == "move_to"]) > 1:
+                        raise ApiError("interrupted", "halted after the first landing", {"cause": "hurt"})
+                    if fresh_log:
+                        x, y, z = map(math.floor, target)
+                        floor = (x, y - 1, z)
+                        world.blocks.pop(floor)
+                        ex.client.invalidate_block_cache(pos=floor)
+                    return _arrive(target)(world)
+
+                world.on_move = approach
+                with self.assertRaises(Replan):
+                    drive(self._dispatch(planner, state), ex, state)
+                self.assertLess(math.dist(state.pos, log), 12)
+                self.assertIs(nav_control.on_dry_ground(ex, state.st), not fresh_log)
+                self.assertEqual(memo.get_camp()["pos"], list(self._ORIGIN_CELL))
+                self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
+
+    def test_checkpoint_after_death_resumes_beyond_original_area(self):
+        world = self._World(log=self._LOG)
+        ex, state, planner = self._session(world)
+        memo = self._confirm(planner, state)
+        memo.set_camp(_ORIGIN)
+        memo.record_seen("wood", "oak_log", self._LOG)
+        _arrive((92.5, 64.0, 0.5))(world)
+        state.set_status(ex.client.status())
+
+        def die_on_move(world, *, target, **_):
+            _arrive(target, alive=False, health=0)(world)
+            raise ApiError("interrupted", "died on the way to the new shore", {"cause": "death"})
+
+        world.on_move = die_on_move
+        with self.assertRaises(Replan):
+            drive(self._dispatch(planner, state), ex, state)
+        state.set_status(ex.client.status())
+        self.assertEqual(state.death_epoch, 1)
+        self.assertGreater(state.pos[0] - _ORIGIN[0], 96)
+        self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
+        self.assertEqual(memo.get_camp()["pos"], list(self._ORIGIN_CELL))
+        self.assertEqual(ex.acts, ["move_to"])
+        world.on_move = None
+
+        world.st.update(alive=True, health=20)
+        resumed_ex, resumed_state, resumed_planner = self._restore(world, memo)
+        resumed = memo_for(resumed_state)
+        self.assertEqual(resumed.barren_migration_origin(resumed_state.pos), self._ORIGIN_CELL)
+        drive(self._dispatch(resumed_planner, resumed_state), resumed_ex, resumed_state)
+        self.assertTrue(nav_control.on_dry_ground(resumed_ex, resumed_state.st))
+        self.assertEqual(resumed.get_camp()["pos"], list(map(math.floor, resumed_state.pos)))
+        self.assertIsNone(resumed.barren_migration_origin(resumed_state.pos))
+
+    def test_crosses_to_known_shore_over_200_blocks_away_and_pauses_at_night(self):
+        from mcagent.skills.barren_migration import RelocateBarrenArea
+        from tests.test_ocean_departure import Ocean
+
+        log = (245, 65, 0)
+        world = Ocean(((log, "oak_log"),), origin=(1, 0), sand_height=lambda x, z: 63 if x >= 230 else 0)
+        ex, state = world.session()
+        memo = self._confirm(RulePlanner(ledger=()), state)
+        memo.record_seen("wood", "oak_log", log)
+        migration = RelocateBarrenArea()
+        self.assertFalse(migration.step(ex, state))
+        self.assertTrue(world.st["in_water"])
+        self.assertLess(world.st["pos"][0], 128)
+
+        world.st["time_of_day"] = 16000
+        with self.assertRaisesRegex(Replan, "入夜"):
+            migration.step(ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertIsNone(memo.get_camp())
+
+        world.st["time_of_day"] = 3000
+        drive(RelocateBarrenArea(), ex, state)
+        self.assertGreaterEqual(state.pos[0], 230)
+        self.assertFalse(state.st["in_water"])
+        self.assertEqual(memo.get_camp()["pos"], list(map(math.floor, state.pos)))
