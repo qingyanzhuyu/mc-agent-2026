@@ -630,7 +630,7 @@ def _make_temp_station(ex, state, st, kind, check, reserve_planks, reserve_input
     yield from craft(kind)
 
 
-def _temp_sites(ex, state, st, allowed, excavate, hand_stone=False):
+def _temp_sites(ex, state, st, allowed, excavate, hand_stone=False, *, slots=None, recess=None):
     from .field import _support_cells
     from .nav import overlaps_player_aabb
     from .night_shelter import shelter_at_stance
@@ -639,9 +639,10 @@ def _temp_sites(ex, state, st, allowed, excavate, hand_stone=False):
     feet, eye = block_cell(pos), eye_pos(st)
     supports = set(_support_cells(pos))
     reach = TEMP_STATION_REACH
-    cells = [cell for cell in product(*(range(math.ceil(a - reach - 0.5), math.floor(a + reach - 0.5) + 1)
-                                       for a in eye))
-             if cell not in supports and eye_to_block_dist(st, cell) <= reach
+    candidates = slots if slots is not None else product(*(
+        range(math.ceil(a - reach - 0.5), math.floor(a + reach - 0.5) + 1) for a in eye
+    ))
+    cells = [cell for cell in candidates if cell not in supports and eye_to_block_dist(st, cell) <= reach
              and not overlaps_player_aabb(pos, cell) and not _is_protected_cell(cell)]
     cells.sort(key=lambda p: (eye_to_block_dist(st, p), p))
     terrain = SkillTerrain(ex, (p for cell in cells for p in (cell, *_temp_faces(cell))), fresh=True)
@@ -649,10 +650,12 @@ def _temp_sites(ex, state, st, allowed, excavate, hand_stone=False):
     for cell in cells:
         name = terrain.geometry_name(cell)
         if name in TEMP_STATION_PASSABLE:
-            if ((excavate or name in _TEMP_AIR) and any(_temp_solid(terrain.geometry_name(p)) for p in _temp_faces(cell))
+            if ((name in _TEMP_AIR or excavate and slots is None)
+                    and any(_temp_solid(terrain.geometry_name(p)) for p in _temp_faces(cell))
                     and _temp_reachable(ex, st, cell, read_block=terrain.block) and allowed(cell)):
                 yield cell, name, False
-        elif (excavate and name in _TEMP_EXCAVATABLE and feet[1] <= cell[1] <= feet[1] + 1
+        elif (excavate and (slots is None or cell == recess) and name in _TEMP_EXCAVATABLE
+              and feet[1] <= cell[1] <= feet[1] + 1
               and abs(cell[0] - feet[0]) + abs(cell[2] - feet[2]) == 1):
             dig_sites.append((cell, name))
     if not dig_sites:
@@ -681,7 +684,7 @@ def temp_station_site(ex, state, st, *, excavate=True, available=None):
 
 
 def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-                   *, on_carve=None):
+                   *, on_carve=None, slots=None, recess=None, check_recess=None):
     from .field import _fresh_block, _support_cells
     from .nav import overlaps_player_aabb
 
@@ -706,7 +709,7 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
         ) and roof is not None and not roof.falling)
 
     excavated = False
-    for cell, name, dig in _temp_sites(ex, state, st, allowed, excavate, hand_stone):
+    for cell, name, dig in _temp_sites(ex, state, st, allowed, excavate, hand_stone, slots=slots, recess=recess):
         if dig and excavated:
             break
         pos = list(cell)
@@ -742,10 +745,13 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                         if p[::2] != block_cell(now["pos"])[::2]
                     )):
                         continue
-        elif actual not in TEMP_STATION_PASSABLE or (not excavate and actual not in _TEMP_AIR) or not has_anchor(cell):
+        elif (actual not in TEMP_STATION_PASSABLE or ((not excavate or slots is not None) and actual not in _TEMP_AIR)
+              or not has_anchor(cell)):
             continue
 
         if dig or actual not in _TEMP_AIR:
+            if cell == recess:
+                check_recess(cell, digging=True, tool=tool)
             try:
                 receipt = ex.dig(pos, collect=False, retries=0, stop_on=("hurt", "death"), tool=tool)
             except (ApiError, Replan) as exc:
@@ -758,6 +764,8 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                 continue
             voxel_cache_for(state).invalidate(cell, dimension=dim)
             excavated |= dig
+            if cell == recess and bare(receipt.get("dug")) == name:
+                card_hit("C-1026", f"低血封口内为随身 {kind} 开凿一格干燥壁龛")
             if bare(receipt.get("dug")) == "snow" and receipt.get("warning") == "no proper tool: block drops nothing":
                 card_hit("C-1111", "临时工位清雪回执记录不拾取，适用工具告警豁免")
             yield rec("dig", receipt, pos=pos, collect=False, reason="temp_station_site")
@@ -772,6 +780,9 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                 continue
             if dig and on_carve is not None:
                 on_carve()
+
+        if cell == recess:
+            check_recess(cell)
 
         try:
             receipt = ex.place(kind, pos=pos, retries=0, stop_on=("hurt", "death"))
@@ -808,7 +819,7 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
     raise TempStationUnavailable(f"4 格内未能放置临时 {kind}")
 
 
-def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
+def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *, check_recess=None):
     from .field import _fresh_block, _support_cells
     from .furnace import _take_with_space
     from .mine_shelter import mine_plug_pick, mine_shelter_at_stance
@@ -871,6 +882,8 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
         tool = spare_tool
     before = state.count(kind)
     pos = list(cell)
+    if check_recess is not None:
+        check_recess(cell, reclaim=True)
     try:
         receipt = ex.dig(pos, collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
     except (ApiError, Replan) as exc:
@@ -911,7 +924,8 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
                  excavation_tool=None, reserve_inputs=(), on_carve=None):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
-    from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine
+    from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
+    from .shelter_work import _RECESS_STATIONS, _room, check_shelter_station_recess, low_health_station_work
 
     if kind != "crafting_table" and kind not in _SMELTING_STATIONS:
         raise ValueError(f"不支持的临时工位：{kind}")
@@ -939,7 +953,10 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             return
         try:
-            yield from _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance)
+            yield from _reclaim_temp_station(
+                ex, state, kind, cell, scope, epoch, checked_stance,
+                check_recess=check_recess if cell == recess else None,
+            )
         except (ApiError, Replan) as exc:
             if _reclaim_interrupted(ex, epoch, exc):
                 raise
@@ -950,6 +967,19 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         checked_stance()
         return (yield from work(cell))
     state.refresh_inventory(ex.client)
+    slots = recess = None
+    check_recess = None
+    if (info := shelter_at_stance(state, st)) is not None and low_health_station_work(st, info):
+        recess = info.get("station_recess") if kind in _RECESS_STATIONS and state.count(kind) else None
+        _, reserved = _room(info)
+        slots = set(info.get("work_air", ())) - reserved
+        if recess is not None:
+            slots.add(recess)
+
+            def check_recess(cell, **action):
+                check_shelter_station_recess(ex, state, cell, kind=kind, **action)
+
+        excavate = recess is not None
     if not state.count(kind):
         yield from _make_temp_station(ex, state, st, kind, checked_stance, reserve_planks, reserve_inputs, ensure_space)
         st = checked_stance()
@@ -958,6 +988,7 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         cell = yield from _temp_position(
             ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
             on_carve=on_carve,
+            slots=slots, recess=recess, check_recess=check_recess,
         )
         checked_stance()
         result = yield from work(cell)

@@ -3539,9 +3539,9 @@ class NightShelter(Skill):
 
         from .registry import make
         from .shelter_work import (
-            clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
-            shelter_descent_ready, shelter_mining_allowed, shelter_mining_probe_due, shelter_mining_safety_pause,
-            shelter_station_needs,
+            clear_shelter_mining_safety_pause, observe_shelter_station_recess, observe_shelter_stations,
+            refresh_shelter_mining_evidence, shelter_descent_ready, shelter_mining_allowed,
+            shelter_mining_probe_due, shelter_mining_safety_pause, shelter_station_needs,
             shelter_surroundings_clear, shelter_work_candidates,
         )
 
@@ -3560,6 +3560,8 @@ class NightShelter(Skill):
             return False
         if not shelter_surroundings_clear(ex, state, info):
             self._mining_safe_sample = None
+            if info.pop("station_recess", None) is not None:
+                state.set_sealed_shelter(info)
             return False
         previous_stations = info.get("work_stations", {})
         if check_face:
@@ -3568,6 +3570,7 @@ class NightShelter(Skill):
                 kinds.update(shelter_station_needs(state, info, now=now))
         if kinds:
             info = observe_shelter_stations(ex, state, st, info, kinds)
+            info = observe_shelter_station_recess(ex, state, st, info, kinds)
         if pause:
             sample = getattr(self, "_mining_safe_sample", None)
             if sample is None or sample[0] != pause or state.last_hurt_at > sample[1]:
