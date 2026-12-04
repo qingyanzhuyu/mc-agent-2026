@@ -8,9 +8,11 @@ from mcagent.runtime import Replan
 from mcagent.skills.base import failure
 from mcagent.skills.diamond_site import _DescentRejection, _observe_excavation
 from mcagent.skills.items import PASSABLE_COVER, SOLID_SUPPORT
-from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
+from mcagent.skills.mine_shaft import horizontal_step
+from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column, try_craft_spare_stone_pick
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
+from test_diamond_mine_regression import IRON, STONE, MiningWorld
 
 
 class MossStairTests(unittest.TestCase):
@@ -284,3 +286,106 @@ class MineStepRecoveryTests(unittest.TestCase):
         self.assertEqual(caught.exception.stage, "budget")
         self.assertEqual(self.ex.acts, ["equip", "dig"])
         self.assertEqual(self.world.blocks[self.target], "grass_block")
+
+
+class SparePickReturnTests(unittest.TestCase):
+    home = [0.5, -35, 0.5]
+    upper_step = [-1.5, -33, 0.5]
+
+    def setUp(self):
+        y = int(self.home[1])
+        air = {(0, y + dy, 0) for dy in (0, 1, 2)}
+        air.update({(-1, y + dy, 0) for dy in (1, 2, 3)})
+        air.update({(-2, y + dy, 0) for dy in (2, 3)})
+        air.update({(0, y + dy, 1) for dy in (0, 1)})
+        blocks = {(x, by, z): "deepslate" for x in range(-2, 3) for by in range(y - 2, y + 5)
+                  for z in range(-1, 3) if (x, by, z) not in air}
+        self.world = MiningWorld(blocks, tools=[(IRON, 36), (STONE, 6)], held=1, pos=self.home,
+                                 items={"crafting_table": 1, "cobblestone": 12, "stick": 4})
+        self.ex, self.state = self.world.session()
+
+    def descend(self):
+        return drive(mine_step(self.ex, self.state, (1, -36, 0), plug_caves=False,
+                               spare_pick_reserved={(-1, 0)}), self.ex)
+
+    def reclaim_upstairs(self, **status):
+        dig = self.world.dig
+
+        def dig_and_collect(*args, **kwargs):
+            receipt = dig(*args, **kwargs)
+            if receipt.get("dug") == "crafting_table" and kwargs.get("collect"):
+                # The table was recovered, but the player is now two treads up.
+                self.world.st.update(pos=self.upper_step.copy(), **status)
+            return receipt
+
+        return patch.object(self.world, "dig", new=dig_and_collect)
+
+    def test_reclaim_displacement_returns_to_origin_before_cutting(self):
+        with self.reclaim_upstairs(), patch.object(self.world, "move_to", wraps=self.world.move_to) as move:
+            self.descend()
+
+        first_move = move.call_args_list[0].kwargs
+        self.assertEqual(first_move["pos"], self.home)
+        self.assertEqual(first_move["rng"], 0)
+        self.assertEqual(first_move["timeout"], 8.0)
+        self.assertEqual(first_move["stop_on"], ("hurt", "death"))
+        self.assertEqual(self.state.pos, [1.5, -36, 0.5])
+        self.assertNotIn((1, -36, 0), self.world.blocks)
+        self.assertEqual(self.state.count("stone_pickaxe"), 2)
+
+    def test_spare_craft_returns_success_after_reclaim_displacement(self):
+        def craft():
+            crafted = yield from try_craft_spare_stone_pick(
+                self.ex, self.state, can_carve=True, preemptive=True, reserved_columns={(-1, 0), (1, 0)},
+            )
+            self.assertTrue(crafted)
+
+        with self.reclaim_upstairs():
+            drive(craft(), self.ex)
+        self.assertEqual(self.state.pos, self.home)
+
+    def test_failed_return_is_not_retried_and_does_not_cut(self):
+        with self.reclaim_upstairs(), \
+                patch.object(self.world, "move_to", side_effect=ApiError("path_not_found", "no route")) as move:
+            with self.assertRaises(Replan):
+                self.descend()
+
+        move.assert_called_once()
+        self.assertEqual(self.state.pos, self.upper_step)
+        self.assertEqual(self.world.blocks[(1, -34, 0)], "deepslate")
+
+    def test_return_receipt_alone_does_not_authorize_cutting(self):
+        with self.reclaim_upstairs(), \
+                patch.object(self.world, "move_to", return_value={"pos": self.home}) as move:
+            with self.assertRaises(Replan):
+                self.descend()
+
+        move.assert_called_once()
+        self.assertEqual(self.state.pos, self.upper_step)
+        self.assertEqual(self.world.blocks[(1, -34, 0)], "deepslate")
+
+    def test_reclaim_does_not_return_in_a_different_world_or_near_hostiles(self):
+        for status in ({"dimension": "the_nether"}, {"nearest_hostile": {"dist": 3.0}}):
+            with self.subTest(status=status):
+                self.setUp()
+                with self.reclaim_upstairs(**status), patch.object(self.world, "move_to") as move:
+                    with self.assertRaises(Replan):
+                        self.descend()
+                move.assert_not_called()
+                self.assertEqual(self.world.blocks[(1, -34, 0)], "deepslate")
+
+    def displaced_restock(self, *_args, **_kwargs):
+        self.world.st["pos"] = self.upper_step.copy()
+        yield from ()
+        return False
+
+    def test_stair_recovers_displacement_left_by_restock(self):
+        with patch("mcagent.skills.mining.restock_conservation_pick", new=self.displaced_restock):
+            self.descend()
+        self.assertEqual(self.state.pos, [1.5, -36, 0.5])
+
+    def test_branch_recovers_displacement_left_by_restock(self):
+        with patch("mcagent.skills.mine_shaft.restock_conservation_pick", new=self.displaced_restock):
+            drive(horizontal_step(self.ex, self.state, (1, -35, 0), plug_caves=False,
+                                  spare_pick_reserved={(-1, 0)}), self.ex)
+        self.assertEqual(self.state.pos, [1.5, -35, 0.5])

@@ -29,7 +29,7 @@ from .mining import (
     BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
     _CLEAR_AIR, _cut_allowed_picks, _dry_name, _footing, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
     dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig, restock_conservation_pick,
-    safe_mine_column, under_feet,
+    restore_spare_pick_stance, safe_mine_column, under_feet,
 )
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
@@ -801,7 +801,7 @@ def horizontal_step(
     landing = (x, y, z)
     cuts = ((x, y + 1, z), landing)
     recoverable = dig_resync_stances is not None and before_action is None
-    scope, epoch = state.world_scope(), ex._preempt_epoch
+    scope, connection, epoch = state.world_scope(), state.connection_epoch, ex._preempt_epoch
     spare_attempted = False
 
     def require_uninterrupted() -> None:
@@ -872,7 +872,12 @@ def horizontal_step(
                 ex, state, reserved_columns={*spare_pick_reserved, (cx, cz), (x, z), (2 * cx - x, 2 * cz - z)},
             )
             cur_st, cur_c = _cur_cell(ex, state)
-            if state.world_scope() != scope or ex._preempt_epoch != epoch or not _grounded_dry(cur_st):
+            if cur_c != origin:
+                cur_st = yield from restore_spare_pick_stance(
+                    ex, state, cur_st, origin, scope=scope, connection=connection, epoch=epoch, phase="支道补镐",
+                )
+                cur_c = block_cell(cur_st.get("pos") or state.pos)
+            if cur_c != origin or not _same_descent_context(ex, state, scope, epoch) or not _grounded_dry(cur_st):
                 raise Replan("支道补镐后站位变化或被抢占")
             tool, receipt_pick = yield from _prepare_cut_pick(ex, state, name, picks, guarded=False)
             cur_st, cur_c = _cur_cell(ex, state)

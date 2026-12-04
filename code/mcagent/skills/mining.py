@@ -593,6 +593,64 @@ def try_craft_spare_iron_pick(
     ))
 
 
+def _same_spare_pick_context(
+    ex: Executor, state: State, scope: tuple[str, int, int], connection: int, epoch: int,
+) -> bool:
+    return (state.world_scope() == scope and state.connection_epoch == connection
+            and ex._preempt_epoch == epoch and (state.safety_intent or {}).get("severity") != "urgent")
+
+
+def _spare_pick_stance_safe(state: State, st: dict) -> bool:
+    from .night_shelter import hostile_clear
+
+    return (bool(st.get("pos")) and st.get("ready") is not False and st.get("alive") is not False
+            and st.get("on_ground") is True and not state.in_safe_mode and not state.is_in_sealed_shelter()
+            and not any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+            and hostile_clear(st, 8.0))
+
+
+def restore_spare_pick_stance(
+    ex: Executor, state: State, st: dict, origin: Cell, *, scope: tuple[str, int, int], connection: int,
+    epoch: int, phase: str,
+) -> Generator[dict, None, dict]:
+    """Try one exact return after nearby drift; once attempted, don't let a caller repeat it."""
+    pos = st.get("pos")
+    if not pos or (cell := block_cell(pos)) == origin:
+        return st
+
+    def safe(now: dict) -> bool:
+        return (_spare_pick_stance_safe(state, now)
+                and _same_spare_pick_context(ex, state, scope, connection, epoch))
+
+    home = [origin[0] + 0.5, origin[1], origin[2] + 0.5]
+    if (abs(cell[1] - origin[1]) > 3 or math.dist(pos, home) > 4.0 or not safe(st)
+            or not dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)
+            or not safe(state.st)):
+        return st
+
+    reason = "spare_pick_return"
+    card_hit("C-964", f"{phase}偏离原脚格，尝试短距回位")
+    move_error = None
+    try:
+        result = ex.move_to(pos=home, rng=0, timeout=8.0, stop_on=("hurt", "death"), retries=0)
+    except (ApiError, Replan) as err:
+        code, extra = failure(err)
+        yield rec("move_to", pos=home, reason=reason, error_code=code)
+        if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or "抢占" in str(err)
+                or extra.get("dimension_changed") or extra.get("cause") in ("hurt", "death")):
+            raise
+        move_error = err
+    else:
+        yield rec("move_to", result, pos=home, reason=reason)
+        if cause := result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan(f"{phase}回位被打断或切换维度") from ApiError("interrupted", str(cause))
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not safe(st) or block_cell(st["pos"]) != origin
+            or not dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
+        raise Replan(f"{phase}未确认安全回到原站位") from move_error
+    return st
+
+
 def _try_craft_spare_pick(
     ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
@@ -600,7 +658,6 @@ def _try_craft_spare_pick(
 ) -> Generator[dict, None, bool]:
     """Make one pick at the current stance; reclaim only a table placed for this craft."""
     from .mine_return import _table_route_columns, is_underground_in_mine
-    from .night_shelter import hostile_clear
     from .workstations import TEMP_STATION_PASSABLE, TempStationUnavailable, temp_station, temp_station_site
 
     state.refresh_inventory(ex.client)
@@ -621,16 +678,12 @@ def _try_craft_spare_pick(
     origin = block_cell(state.pos)
     scope, connection, epoch = state.world_scope(), state.connection_epoch, ex._preempt_epoch
 
-    def work_stance() -> dict | None:
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if (state.world_scope() != scope or state.connection_epoch != connection
-                or ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent"):
+    def work_stance(st: dict | None = None) -> dict | None:
+        if st is None:
+            st = state.refresh_status(ex.client, max_age_s=0)
+        if not _same_spare_pick_context(ex, state, scope, connection, epoch):
             raise Replan("井下补镐时会话变化或被安全层抢占")
-        if (st.get("ready") is False or st.get("alive") is False
-                or st.get("on_ground") is not True or state.in_safe_mode or state.is_in_sealed_shelter()
-                or any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
-                or not hostile_clear(st, 8.0)
-                or block_cell(st["pos"]) != origin):
+        if not _spare_pick_stance_safe(state, st) or block_cell(st["pos"]) != origin:
             return None
         footing = _footing(ex, origin, force=True)
         if not _safe_footing(footing, SOLID_SUPPORT, allow_cover=True):
@@ -705,7 +758,10 @@ def _try_craft_spare_pick(
             ex, state, item, goal_qty=qty, table_pos=table_pos, check_request=lambda: check_worksite(table_pos),
         )
 
+    reclaiming = False
+
     def craft_at_table(cell: Cell) -> Generator[dict, None, bool]:
+        nonlocal reclaiming
         if state.count("stick") < 2:
             yield from craft_here("stick", 2, table_pos=cell)
         state.refresh_inventory(ex.client)
@@ -715,6 +771,7 @@ def _try_craft_spare_pick(
         crafted = state.count(pick) > count
         if crafted and surface_spare and table is None:
             card_hit("C-307", "地表补备用石镐改用就地放置的工作台")
+        reclaiming = table is None
         return crafted
 
     def work() -> Generator[dict, None, bool]:
@@ -739,8 +796,12 @@ def _try_craft_spare_pick(
                 try:
                     yield next(flow)
                 except StopIteration as done:
-                    return bool(done.value) and work_stance() is not None
-                check_worksite()
+                    crafted = bool(done.value)
+                    break
+                # temp_station guards cleanup itself. It can leave us off the
+                # original tread after the last pickup; recheck once it finishes.
+                if not reclaiming:
+                    check_worksite()
     except (TempStationUnavailable, WorksiteChanged):
         return False
     except (ApiError, Replan) as err:
@@ -749,6 +810,14 @@ def _try_craft_spare_pick(
         if iron:
             raise MiningToolUnavailable("井下补造铁镐失败，停止开凿以保留铁镐耐久") from err
         return False
+
+    now = None
+    if reclaiming:
+        now = yield from restore_spare_pick_stance(
+            ex, state, state.refresh_status(ex.client, max_age_s=0), origin, scope=scope,
+            connection=connection, epoch=epoch, phase="井下补镐拆台",
+        )
+    return crafted and work_stance(now) is not None
 
 
 def _nearby_work_tables(ex: Executor, st: dict) -> list[Cell]:
@@ -1000,7 +1069,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     restricted = guarded or strict
     cover_names = SURFACE_MINE_COVER if surface else _GROUND_CUT_NAMES if ground_cover else ()
     stance_solid = solid | {"snow_block"} if surface else solid
-    cut_epoch = ex._preempt_epoch
+    cut_connection, cut_epoch = state.connection_epoch, ex._preempt_epoch
     can_restock = not restricted and spare_pick_reserved is not None and "stone_pickaxe" in allowed_picks
 
     def spare_columns() -> set[tuple[int, int]]:
@@ -1382,6 +1451,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                             ex, state, reserved_columns=spare_columns(), can_carve=True, preemptive=True)):
                         card_hit("C-571", "井下镐总耐久不超过八次，开凿前补成一把石镐")
                     current = state.refresh_status(ex.client, max_age_s=0)
+                    current = yield from restore_spare_pick_stance(
+                        ex, state, current, origin, scope=scope, connection=cut_connection, epoch=cut_epoch,
+                        phase="探矿补镐",
+                    )
                     if not recovery_status_ok(current):
                         raise Replan("探矿补镐后站位变化或被抢占")
                     tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
