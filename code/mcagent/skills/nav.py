@@ -325,6 +325,7 @@ def move_segmented(
     reached: Callable[[dict], bool] | None = None,
     track_move_cells: bool = False,
     widen_dry_corridor: bool = False,
+    waypoint_allowed: Callable[[tuple[int, int, int]], bool] | None = None,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -358,6 +359,8 @@ def move_segmented(
         distance = math.dist(cur, point)
         final = distance <= limit and grade[0] <= point[1] - cur[1] <= grade[1]
         if final:
+            if waypoint_allowed is not None and not waypoint_allowed(cell):
+                raise UnsafeSegmentedRoute(f"分段终点不在本次许可的干地路线内: {cell}")
             if track_move_cells and cell_action_blocked(state, "move_to", cell):
                 message = f"分段终点 {cell} 移动格仍在退避"
                 card_hit("C-783", message)
@@ -377,6 +380,8 @@ def move_segmented(
             target = point
         else:
             candidates = _corridor_waypoints(cur, point, limit, grade)
+            if waypoint_allowed is not None:
+                candidates = [p for p in candidates if waypoint_allowed(p)]
             if track_move_cells:
                 open_cells = [p for p in candidates if not cell_action_blocked(state, "move_to", p)]
                 if len(open_cells) != len(candidates):
@@ -385,6 +390,8 @@ def move_segmented(
             target = _stand_waypoint(ex, state, dim, candidates)
             if target is None and widen_dry_corridor:
                 banks = _corridor_waypoints(cur, point, limit, grade, offsets=(-2, 2, -3, 3))
+                if waypoint_allowed is not None:
+                    banks = [p for p in banks if waypoint_allowed(p)]
                 target = _stand_waypoint(ex, state, dim, banks, shore=True, reason="捡尸分段绕开非干地中间点")
                 if target is not None:
                     card_hit("C-1102", "直行中间点无干地，改走旁边已确认的干地")

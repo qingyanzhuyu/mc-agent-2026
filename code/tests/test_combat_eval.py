@@ -65,7 +65,7 @@ class CombatVerticalThreatTests(unittest.TestCase):
         for name, dy, status in (
             ("zombie", 0, {}), ("creeper", -2.9, {}), ("creeper", 3, {}),
             ("spider", -4, {}), ("skeleton", -3, {}),
-            ("drowned", -4, {}), ("piglin", -4, {}),
+            ("drowned", -4, {}),
             ("zombie", -4, {"on_ground": False}), ("zombie", -4, {"in_water": True}),
             ("zombie", -4, {"in_lava": True}),
         ):

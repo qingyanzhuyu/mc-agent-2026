@@ -31,7 +31,7 @@ class PadWorld(SpawnBedWorld):
             self.blocks.update({(x, 67, 0): "stone" for x in range(-1, 3)})
             self.blocks.update({(-1, 64, 0): "stone", (-2, 65, 0): "stone", (1, 65, 0): "stone"})
         if relocation:
-            self.blocks.update({(x, 63, z): "stone" for x in range(55, 65) for z in range(-2, 3)})
+            self.blocks.update({(x, 63, z): "stone" for x in range(8, 65) for z in range(-2, 3)})
             self.install_bed(OLD_FOOT, OLD_HEAD)
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):

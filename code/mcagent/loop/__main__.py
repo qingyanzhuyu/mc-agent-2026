@@ -25,6 +25,7 @@ from ..runtime import Executor, Fatal, State
 from ..skills import REGISTRY, contract_errors
 from ..skills.mine_return import observe_pre_mine_surface
 from ..skills.voxel_cache import get_block_snapshot
+from .breakout_control import BreakoutConfig
 from .goals import GOAL_STAGES, normalize_goal_ids
 from . import (
     GOAL_MAP,
@@ -366,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         continue_after_focus=args.no_stop_on_goal,
         checkpoint_path=args.checkpoint,
         match_run_dir=args.run_dir if args.match_supervised else None,
+        log_dir=run_dir,
+        breakout=BreakoutConfig.load(),
         failure_cooldown_cap_s=cooldown_cap,
         enable_mob_relog=not args.no_mob_relog,  # 赛中按敌情断线重连清怪已获允许（docs/04 A17，2026-12-01 用户确认）
     )

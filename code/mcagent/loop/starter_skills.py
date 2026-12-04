@@ -26,6 +26,7 @@ from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.camp_plan import full_without_pickup_stack
+from ..skills.canopy_escape import step_off_blocked_canopy
 from ..skills.combat_materials import arrow_craft_blocker, arrow_craft_plan, prepare_arrows
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from ..skills.declutter import drop_junk_in_place
@@ -1617,6 +1618,14 @@ class ScoutIsland(Skill):
             return
 
         st, cur = _refresh_stance(ex, state)
+        handoff = self.wood_descent
+        if handoff is not None and handoff.local_exit:
+            if state.world_scope() != handoff.scope or handoff.landed_outside(state, st):
+                return
+            handoff.local_exit_attempted = True
+            if not (yield from step_off_blocked_canopy(ex, state, st)):
+                raise Replan("补木脱困未确认相邻干地落脚")
+            return
         dim, memo = _dim_of(st), memo_for(state)
         attempted_water_escape = False
 
@@ -2153,7 +2162,6 @@ class ScoutIsland(Skill):
                     return False
             return False
 
-        handoff = self.wood_descent
         if handoff is not None:
             # A one-block step may lead to another safe step but does not reopen wood by itself.
             for _ in range(2):

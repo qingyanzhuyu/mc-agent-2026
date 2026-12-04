@@ -687,11 +687,13 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
         self.assertIsNotNone(skill, reason)
         return skill
 
-    def test_wax_on_accepts_each_complete_supply_and_smelt_iron_for_one_ingot(self):
+    def test_wax_on_dispatch_requires_shears_honeycomb_or_surplus_iron(self):
         for supply, expected in (
             ({"honeycomb": 1}, "harvest_honey_wax"),
             ({"shears": 1}, "harvest_honey_wax"),
-            ({"iron_ingot": 2}, "harvest_honey_wax"),
+            ({"iron_ingot": 5}, "harvest_honey_wax"),
+            ({"iron_ingot": 4}, "smelt_iron"),
+            ({"iron_ingot": 2}, "smelt_iron"),
             ({"iron_ingot": 1}, "smelt_iron"),
         ):
             with self.subTest(supply=supply):
@@ -715,7 +717,7 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 if level is not None:
                     blocks[nest] = "bee_nest"
                 world = OverworldTestWorld(
-                    blocks=blocks, items={"stone_pickaxe": 1, "iron_ingot": 2},
+                    blocks=blocks, items={"stone_pickaxe": 1, "iron_ingot": 5},
                     honey_levels={} if level is None else {nest: level},
                 )
                 if level is None:
@@ -726,7 +728,7 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 self.assertEqual(skill.name, "harvest_honey_wax")
                 with self.assertRaisesRegex(EnvBlocked, reason):
                     drive(skill, ex, state)
-                self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                self.assertEqual((state.count("iron_ingot"), state.count("shears")), (5, 0))
                 self.assertNotIn("craft", ex.acts)
 
     def test_rule_wax_on_crafts_shears_only_if_nest_is_still_full_after_travel(self):
@@ -735,7 +737,7 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
             with self.subTest(still_full=still_full):
                 world = OverworldTestWorld(
                     blocks=_flat_floor(x1=14) | {nest: "bee_nest", copper: "copper_block"},
-                    items={"stone_pickaxe": 1, "iron_ingot": 2, "campfire": 1},
+                    items={"stone_pickaxe": 1, "iron_ingot": 5, "campfire": 1},
                     honey_levels={nest: 5},
                 )
                 ex, state = world.session()
@@ -748,11 +750,11 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                     world.honey_levels[nest] = 4
                     with self.assertRaisesRegex(EnvBlocked, "合剪刀前未确认满巢"):
                         drive(skill, ex, state)
-                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (5, 0))
                     self.assertNotIn("craft", ex.acts)
                 else:
                     drive(skill, ex, state)
-                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (0, 1))
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (3, 1))
                     self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
     def test_unripe_nest_blocks_both_modes_without_moving_and_retries_after_cooldown(self):

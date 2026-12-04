@@ -97,7 +97,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
                                           max_steps=max_steps, idle_sleep_s=0.0, failure_cooldown_cap_s=cooldown_cap))
 
     def test_first_verified_retreat_stall_equips_and_strikes_in_the_same_dispatch(self):
-        world, ex, state, _ = self.setup_session(items={"wooden_sword": 1, "iron_sword": 1})
+        world, ex, state, _ = self.setup_session(health=8, items={"wooden_sword": 1, "iron_sword": 1})
 
         def stuck(ex, state, intent):
             pos = list(state.pos)
@@ -117,7 +117,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
     def test_retreat_stall_at_rounded_strike_range_uses_fresh_entity_distance(self):
         for offset, in_reach in ((0.3, True), (0.7, False)):
             with self.subTest(in_reach=in_reach):
-                world, ex, state, _ = self.setup_session(items={"stone_sword": 1})
+                world, ex, state, _ = self.setup_session(health=8, items={"stone_sword": 1})
                 x, y, z = state.pos
                 world.mob["pos"] = [x - offset, y + 1, z - 3]  # Both distances round to 3.2.
                 status = world.status
@@ -226,7 +226,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
     def test_actual_path_failure_allows_defense_but_preemption_does_not(self):
         for preempted in (False, True):
             with self.subTest(preempted=preempted):
-                _, ex, state, _ = self.setup_session(items={"iron_sword": 1})
+                _, ex, state, _ = self.setup_session(health=8, items={"iron_sword": 1})
 
                 def no_path(ex, state, intent):
                     yield from self.stationary_retreat(ex, state, intent)
@@ -345,7 +345,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
     def test_monitor_defers_heal_to_locked_defense_but_stops_for_lava(self):
         for lava in (False, True):
             with self.subTest(lava=lava):
-                world, ex, state, planner = self.setup_session(health=7)
+                world, ex, state, planner = self.setup_session(health=8)
                 for _ in range(3):
                     record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED, fast=True)
                 stops = []
@@ -416,7 +416,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
             self.assertFalse(take_flee_fallback_reason(state))
 
     def test_ready_counterattack_runs_before_relog(self):
-        world, ex, state, planner = self.setup_session(items={"iron_sword": 1})
+        world, ex, state, planner = self.setup_session(health=8, items={"iron_sword": 1})
         for _ in range(2):
             self.record_retreat(world, state, 0.1)
         with patch("mcagent.loop.engine.should_relog_clear_hostiles",
@@ -441,7 +441,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
             return self.loop(world, ex, state, planner, max_steps=max_steps).run()
 
     def test_knockback_keeps_defending_without_dispatching_scout(self):
-        world, ex, state, planner = self.setup_session(mob="spider", items={"stone_sword": 1})
+        world, ex, state, planner = self.setup_session(health=8, mob="spider", items={"stone_sword": 1})
         world.blocks[-1, 64, 0] = "grass_block"
 
         def knockback(world):
@@ -460,7 +460,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(state.pos, [-7.5, 64.0, 0.5])
 
     def test_interruption_after_a_landed_hit_does_not_trigger_fast_failure_scout(self):
-        world, ex, state, planner = self.setup_session(items={"iron_sword": 1})
+        world, ex, state, planner = self.setup_session(health=8, items={"iron_sword": 1})
         world.hit_receipts = iter((lambda _: {"hits": 1, "killed": False, "interrupted_by": "stop"},))
 
         result = self.run_stall_then_defense(world, ex, state, planner, max_steps=4)
@@ -471,7 +471,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
 
     def test_knockback_with_headroom_and_blocks_prefers_cover_to_waiting(self):
         world, ex, state, planner = self.setup_session(
-            mob="spider", items={"stone_sword": 1, "cobblestone": 1},
+            health=8, mob="spider", items={"stone_sword": 1, "cobblestone": 1},
         )
         world.blocks[-1, 64, 0] = "grass_block"
         for _ in range(2):
@@ -535,7 +535,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
 
     def test_outer_ranged_threat_vetoes_exposed_pillar(self):
         world, ex, state, planner = self.setup_session(
-            mob="spider", items={"stone_sword": 1, "cobblestone": 4},
+            health=8, mob="spider", items={"stone_sword": 1, "cobblestone": 4},
         )
         for _ in range(2):
             self.record_retreat(world, state, 0.1)
@@ -554,7 +554,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(state.pos[1], 64.0)
 
     def test_only_one_clear_overhead_cell_keeps_the_ground_defense(self):
-        world, ex, state, planner = self.setup_session(items={"stone_sword": 1, "cobblestone": 4})
+        world, ex, state, planner = self.setup_session(health=8, items={"stone_sword": 1, "cobblestone": 4})
         for _ in range(2):
             self.record_retreat(world, state, 0.1)
         x, _, z = state.pos
@@ -617,7 +617,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(state.pos, [-7.5, 64.0, 0.5])
 
     def test_becoming_critical_while_equipping_prefers_cover(self):
-        world, ex, state, planner = self.setup_session(items={"iron_sword": 1, "cobblestone": 1})
+        world, ex, state, planner = self.setup_session(health=8, items={"iron_sword": 1, "cobblestone": 1})
         for _ in range(2):
             self.record_retreat(world, state, 0.1)
         equip = world.equip

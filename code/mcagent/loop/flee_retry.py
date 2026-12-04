@@ -8,9 +8,13 @@ from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import State, _move_coordinate, _move_position, effective_hostile_flee_dist, safety_proximity_hostile
+from ..runtime import (
+    State, _move_coordinate, _move_position, effective_hostile_flee_dist, safety_flee_required,
+    safety_proximity_hostile,
+)
 from ..skills.combat_eval import (
-    STALLED_FLEE_CONTACT_RANGE, STALLED_FLEE_STRIKE_RANGE, best_melee_weapon, stalled_flee_kind,
+    STALLED_FLEE_CONTACT_RANGE, STALLED_FLEE_STRIKE_RANGE, best_melee_weapon, contact_threat_behind_cover,
+    stalled_flee_kind,
 )
 from ..skills.escape import FLEE_MIN_HORIZONTAL_PROGRESS, flee_progress_start_dist, ranged_hold_isolated
 from ..skills.items import bare, total_placeable
@@ -28,6 +32,8 @@ _CLOSE_MELEE_RETRY_RANGE = 3.5  # Beyond this, the existing regional budget can 
 _CLOSE_MELEE_BACKOFF_S = 5.0
 _STALLED_COUNTER_WINDOW_S = 60.0
 _STALLED_COUNTER_FAILURES = 3
+_QUIET_FLEE_FAILURES = 5
+_QUIET_FLEE_HOLD_S = 120.0
 CLOSE_FLEE_MOVE_FAILURES = {"path_not_found", "stalled"}
 _FAR_STALL_REASON = "远距撤退未产生"
 _PATH_STALL_REASON = "path_not_found"
@@ -101,12 +107,20 @@ class _StalledCounterFailures:
     attempts: dict[_Threat, deque[float]]
 
 
+@dataclass(slots=True)
+class _QuietFleeFailures:
+    scope: _Scope
+    damage_epoch: int
+    attempts: dict[_Threat, deque[float]]
+
+
 _stalls: WeakKeyDictionary[State, _FleeStall] = WeakKeyDictionary()
 _oscillations: WeakKeyDictionary[State, _FleeOscillation] = WeakKeyDictionary()
 _fast_stalls: WeakKeyDictionary[State, tuple[_Scope, _Cell, tuple[str, int] | None, str]] = WeakKeyDictionary()
 _close_stalls: WeakKeyDictionary[State, _CloseStall] = WeakKeyDictionary()
 _melee_failures: WeakKeyDictionary[State, _MeleeFailures] = WeakKeyDictionary()
 _stalled_counter_failures: WeakKeyDictionary[State, _StalledCounterFailures] = WeakKeyDictionary()
+_quiet_flee_failures: WeakKeyDictionary[State, _QuietFleeFailures] = WeakKeyDictionary()
 
 
 def flee_hostile_isolated(state: State, st: dict, client) -> bool:
@@ -165,10 +179,10 @@ def _local_flee_stall(start: _Point | None, pos) -> bool:
 
 
 def close_melee_stall(
-    state: State, st: dict, start: _Point | None, *, radius: float = STALLED_FLEE_STRIKE_RANGE,
+    state: State, st: dict, start: _Point | None, *, radius: float = STALLED_FLEE_STRIKE_RANGE, client=None,
 ) -> dict:
     if _local_flee_stall(start, st.get("pos")) and can_defend_from_stance(state, st):
-        hostile = safety_proximity_hostile(state, st)
+        hostile = safety_proximity_hostile(state, st, client=client)
         if hostile.get("type") != "player" and stalled_flee_kind(hostile, radius=radius) == "melee":
             return hostile
     return {}
@@ -178,23 +192,48 @@ def _melee_key(hostile: dict) -> tuple[str, int] | None:
     return (bare(hostile["name"]), hostile["id"]) if hostile else None
 
 
-def _observed_counter_threat(state: State, st: dict) -> tuple[_Threat, float] | None:
-    hostile = safety_proximity_hostile(state, st)
+def _observed_counter_threat(state: State, st: dict, client=None) -> tuple[_Threat, float] | None:
+    hostile = safety_proximity_hostile(state, st, client=client, close_contact=True)
     if hostile.get("type") not in (None, "hostile") or stalled_flee_kind(hostile, radius=math.inf) != "melee":
         return None
-    if _move_coordinate(health := hostile.get("health")) and health <= 0:
-        return None
     pos, hostile_pos = st.get("pos"), hostile.get("pos")
-    dist = math.dist(pos, hostile_pos) if _move_position(pos) and _move_position(hostile_pos) else hostile.get("dist")
+    has_geometry = _move_position(pos) and _move_position(hostile_pos)
+    if has_geometry and (abs(pos[1] - hostile_pos[1]) > 2.5
+                         or contact_threat_behind_cover(client, state, st, hostile)):
+        return None
+    dist = math.dist(pos, hostile_pos) if has_geometry else hostile.get("dist")
     if not _move_coordinate(dist) or dist < 0:
         return None
     return (bare(hostile["name"]).strip().lower(), hostile["id"]), dist
 
 
-def flee_counter_candidate(state: State) -> tuple[str, int] | None:
-    """Snapshot the melee threat before dispatch so a different mob cannot inherit the attempt."""
-    observed = _observed_counter_threat(state, state.st)
-    return observed[0] if observed is not None else None
+def flee_threat_candidate(state: State, client=None) -> _Threat | None:
+    """Snapshot the threat before dispatch so a different mob cannot inherit the attempt."""
+    mob = safety_proximity_hostile(state, state.st, client=client, close_contact=True)
+    name = bare(mob.get("name")).strip().lower()
+    entity_id = mob.get("id")
+    return (name, entity_id) if name and type(entity_id) is int and mob.get("type") != "player" else None
+
+
+def _record_quiet_flee(
+    state: State, scope: _Scope, target: _Threat | None, now: float, damage_epoch: int, client,
+) -> None:
+    if target is None or damage_epoch != state.damage_epoch:
+        return
+    history = _quiet_flee_failures.get(state)
+    if history is None or history.scope != scope or history.damage_epoch != damage_epoch:
+        history = _quiet_flee_failures[state] = _QuietFleeFailures(scope, damage_epoch, {})
+    for identity, attempts in tuple(history.attempts.items()):
+        while attempts and now - attempts[0] >= _STALLED_COUNTER_WINDOW_S:
+            attempts.popleft()
+        if not attempts:
+            del history.attempts[identity]
+    attempts = history.attempts.setdefault(target, deque(maxlen=_QUIET_FLEE_FAILURES))
+    attempts.append(now)
+    if (len(attempts) == _QUIET_FLEE_FAILURES and not safety_flee_required(state, state.st, client)
+            and state.hold_flee_threat(target, now + _QUIET_FLEE_HOLD_S, damage_epoch, now)):
+        del history.attempts[target]
+        card_hit("C-1346", "同一敌怪六十秒内五次撤退失败且未掉血，暂不按其距离打断作业")
 
 
 def _recent_stalled_counter(state: State, scope: _Scope, now: float) -> _StalledCounterFailures | None:
@@ -214,7 +253,7 @@ def _recent_stalled_counter(state: State, scope: _Scope, now: float) -> _Stalled
     return None
 
 
-def stalled_counter_target(state: State) -> tuple[str, int] | None:
+def stalled_counter_target(state: State, client=None) -> tuple[str, int] | None:
     """Return the current in-range melee threat with three qualifying retreat failures."""
     if state not in _stalled_counter_failures:
         return None
@@ -223,11 +262,14 @@ def stalled_counter_target(state: State) -> tuple[str, int] | None:
     if (history is None or not _move_position(st.get("pos")) or not can_defend_from_stance(state, st)
             or state.is_in_sealed_shelter()):
         return None
-    observed = _observed_counter_threat(state, st)
+    observed = _observed_counter_threat(state, st, client)
     if observed is None:
         return None
     target, dist = observed
     if dist <= STALLED_FLEE_STRIKE_RANGE and len(history.attempts.get(target, ())) >= _STALLED_COUNTER_FAILURES:
+        if safety_flee_required(state, st, client):
+            card_hit("C-1346", "已达反击门槛，但真实危险保留撤退或取掩护")
+            return None
         return target
     return None
 
@@ -245,14 +287,14 @@ def clear_stalled_counter(state: State, target: tuple[str, int]) -> None:
 
 def _record_stalled_counter(
     state: State, scope: _Scope, start: _Point, pos: _Point, now: float, *, failed: bool,
-    candidate: _Threat | tuple[()] | None,
+    candidate: _Threat | tuple[()] | None, client,
 ) -> bool:
     history = _recent_stalled_counter(state, scope, now)
     if (not failed or candidate is None
             or math.hypot(pos[0] - start[0], pos[2] - start[2]) >= FLEE_MIN_HORIZONTAL_PROGRESS):
         return False
     st = state.st
-    if (observed := _observed_counter_threat(state, st)) is None:
+    if (observed := _observed_counter_threat(state, st, client)) is None:
         return False
     target, dist = observed
     if candidate != _UNOBSERVED_COUNTER_TARGET and candidate != target:
@@ -309,7 +351,7 @@ def _recent_close_stall(state: State, scope: _Scope, position: _Point, now: floa
     return previous
 
 
-def stalled_flee_ready(state: State) -> bool:
+def stalled_flee_ready(state: State, client=None) -> bool:
     """Legacy pre-dispatch defense for creepers and repeated hurt interruptions."""
     st = state.st
     pos = st.get("pos")
@@ -318,7 +360,7 @@ def stalled_flee_ready(state: State) -> bool:
     prior = _recent_close_stall(state, flee_retry_scope(state), pos, time.monotonic())
     if prior is None or prior.count < 2:
         return False
-    kind = stalled_flee_kind(safety_proximity_hostile(state, st))
+    kind = stalled_flee_kind(safety_proximity_hostile(state, st, client=client))
     return bool(kind and (total_placeable(state) or (
         kind == "melee" and not state.in_safe_mode and best_melee_weapon(state, st)
     )))
@@ -424,6 +466,7 @@ def record_flee_result(
     state: State, scope: _Scope, start: _Point | None, reason: str, *,
     fast: bool = False, hurt_interrupted: bool = False, error_code: str = "",
     counter_candidate: tuple[str, int] | tuple[()] | None = _UNOBSERVED_COUNTER_TARGET,
+    damage_epoch: int | None = None, client=None,
 ) -> bool:
     """Record progress and return whether a close-retreat ledger owns this retry.
 
@@ -441,12 +484,17 @@ def record_flee_result(
     close_reason = "贴身受击中断" if hurt_interrupted else failure_reason
     # Count far-retreat text only here, not in the skill's immediate defense path.
     far_stall = not close_reason and reason.startswith(_FAR_STALL_FAILURE)
+    if not hurt_interrupted and (reason or error_code):
+        current = flee_threat_candidate(state, client)
+        if counter_candidate == _UNOBSERVED_COUNTER_TARGET or counter_candidate == current:
+            _record_quiet_flee(state, scope, current, now,
+                               state.damage_epoch if damage_epoch is None else damage_epoch, client)
     counter_ready = _record_stalled_counter(
-        state, scope, start, pos, now, candidate=counter_candidate,
+        state, scope, start, pos, now, candidate=counter_candidate, client=client,
         failed=hurt_interrupted or bool(failure_reason or far_stall or _SHORT_STALL_REASON in reason),
     )
     radius = STALLED_FLEE_CONTACT_RANGE if hurt_interrupted else _CLOSE_MELEE_RETRY_RANGE
-    melee = close_melee_stall(state, state.st, start, radius=radius) if close_reason or far_stall else {}
+    melee = close_melee_stall(state, state.st, start, radius=radius, client=client) if close_reason or far_stall else {}
     threat = _melee_key(melee)
     stalled = any(marker in reason for marker in _STALL_REASONS)
     if (local and (hurt_interrupted or (threat is None and (stalled or reason.startswith(_CLOSE_THREAT_FAILURE))))

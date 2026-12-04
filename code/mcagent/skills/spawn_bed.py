@@ -36,7 +36,7 @@ from .world_memo import memo_for
 _WORK_RADIUS = 16
 _SITE_RADIUS = 6
 _RELOCATE_DISTANCE = 48
-_MOVE_LIMIT = 64
+_LOCAL_MOVE_LIMIT = 16
 _ROUTE_RETRY_S = 300.0
 _STOP = ("hurt", "death")
 _RELOCATING = WeakKeyDictionary()
@@ -131,6 +131,11 @@ def _check_receipt(receipt):
         raise Replan("重生床作业受伤、切维或被抢占")
 
 
+def _craftable_bed(state):
+    bed = _wool_bed(state)
+    return bed if bed is not None and bed_planks_available(state) >= 3 else None
+
+
 @register
 class BindSpawnBed(Skill):
     name = "bind_spawn_bed"
@@ -179,21 +184,25 @@ class BindSpawnBed(Skill):
         memo = memo_for(state)
         underground = is_underground(state)
         work = block_cell(origin) if underground else _work_point(state, memo, origin)
-        if (old := memo.get_respawn_bed()) is not None:
+        old = memo.get_respawn_bed()
+        if old is not None:
             if room is not None and old["pos"] == room.bed_head:
                 return "保留已绑定的室内据点固定床"
             if underground:
                 return "不从已绑定床搬入矿道"
             if work is None or math.dist(work, old["pos"]) <= _RELOCATE_DISTANCE:
                 return "工作点仍在已绑定床附近"
+        if _held_bed(state) or _craftable_bed(state):
+            return ""
+        if _known_sites(memo, work or block_cell(origin), room):
+            return ""
+        if old is not None:
             if _route_cooling(state, old["foot"]):
                 return "旧重生床路线暂不可达，保留原绑定"
             if empty_slot_count(state) == 0:
                 return "没有空间拾取旧床"
             return ""
-        if _held_bed(state) or (_wool_bed(state) and bed_planks_available(state) >= 3):
-            return ""
-        return "" if _known_sites(memo, work or block_cell(origin), room) else "缺床或可就地加工的同色床料"
+        return "缺床或可就地加工的同色床料"
 
     def run(self, ex, state):
         scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -232,16 +241,17 @@ class BindSpawnBed(Skill):
         def clear(stand):
             return not _route_cooling(state, stand)
 
-        def walk(st, stand, *, anchor=None, rng=0, max_distance=_MOVE_LIMIT):
+        def walk(st, stand, *, anchor=None, rng=0):
             check(st)
             try:
-                if math.dist(st["pos"], stand) <= _MOVE_LIMIT:
-                    after = yield from move_local(ex, state, stand, rng=rng, max_distance=max_distance,
-                                                  retries=0, check_start=check, stop_on=_STOP)
-                else:
+                if math.dist(st["pos"], stand) > _LOCAL_MOVE_LIMIT:
+                    card_hit("C-1344", "超过 16 格的重生床路线使用有界分段移动（C-1293）")
                     after = yield from move_segmented(
-                        ex, state, stand, rng=0, max_hops=16, deadline=monotonic() + 18, shore_on_wet=False,
+                        ex, state, stand, rng=0, max_hops=24, deadline=monotonic() + 35, shore_on_wet=False,
                     )
+                else:
+                    after = yield from move_local(ex, state, stand, rng=rng, max_distance=_LOCAL_MOVE_LIMIT,
+                                                  retries=0, check_start=check, stop_on=_STOP)
             except (LocalMoveMiss, NavRouteBlocked):
                 if state.world_scope() == scope:
                     cache = voxel_cache_for(state)
@@ -253,10 +263,13 @@ class BindSpawnBed(Skill):
             check(after)
             return after
 
-        def forget_old(foot, head):
-            memo.clear_respawn_bed()
+        def untrack_old_stations(foot, head):
             memo.remove_station("bed", foot, exact=True)
             memo.remove_station("bed", head, exact=True)
+
+        def forget_old(foot, head):
+            memo.clear_respawn_bed()
+            untrack_old_stations(foot, head)
             _RELOCATING[state] = scope, work, False
 
         if reason := self._field_blocker(state, st, room):
@@ -283,8 +296,11 @@ class BindSpawnBed(Skill):
                                       and (room is None or not (room.contains(f) or room.contains(h)))),
             )
 
-        pair = None if old is not None else _read_pair(ex, state, memo, work, room)
-        if old is not None:
+        pair = _read_pair(ex, state, memo, work, room)
+        replacing = old is not None and bool(pair or _held_bed(state) or _craftable_bed(state))
+        if old is not None and not replacing:
+            if _route_cooling(state, old["foot"]) or empty_slot_count(state) == 0:
+                raise Replan("无可用新床、旧床路线暂不可达或无法拾取旧床")
             # Finish and verify the new site while the original spawn point still works.
             yield from prepare_open_bed_site(ex, state, placement(st), check=check, headroom=2)
             st = status()
@@ -329,17 +345,20 @@ class BindSpawnBed(Skill):
 
         if pair is None:
             crafted = False
+            work_stance = None
             bed = _RELOCATING[state][2] if moved else None
             if not bed:
                 bed = _held_bed(state)
             if bed is None:
-                if (bed := _wool_bed(state)) is None or bed_planks_available(state) < 3:
+                if (bed := _craftable_bed(state)) is None:
                     card_hit("C-995", "复核无可用床且床料不足，绑床短暂挂起而不尝试自制")
                     raise EnvBlocked("未找到可用重生床且床料不足，暂缓绑床",
                                      missing_predicate="spawn_bed_or_materials",
                                      searched_volume="工作点附近的台账床位与背包",
                                      wake_on="cooldown", retry_after_s=_BED_SITE_RETRY_S)
                 placement(st)
+                if replacing:
+                    work_stance = tuple(st["pos"])
 
                 def craft_here(table):
                     status()
@@ -360,7 +379,10 @@ class BindSpawnBed(Skill):
                         raise crafting_table_unavailable()
                     yield from craft_here(table)
                 crafted = state.count(bed) > 0
-            site = yield from prepare_open_bed_site(ex, state, placement(status()), check=check, headroom=2)
+            st = status()
+            if work_stance is not None and math.dist(st["pos"], work_stance) > 0.5:
+                st = yield from walk(st, work_stance, anchor=work, rng=0.5)
+            site = yield from prepare_open_bed_site(ex, state, placement(st), check=check, headroom=2)
             foot, head = site.pair
             _fresh_inventory(ex, state)
             before = state.count(bed)
@@ -393,9 +415,9 @@ class BindSpawnBed(Skill):
         if stand is None:
             raise Replan("重生床旁未确认安全交互站位")
         if stand != tuple(st["pos"]):
-            if math.dist(st["pos"], stand) > 16:
+            if math.dist(st["pos"], stand) > _LOCAL_MOVE_LIMIT:
                 card_hit("C-944", "走向 16 至 24 格内已核验的重生床交互站位")
-            yield from walk(st, stand, max_distance=max_distance)
+            yield from walk(st, stand)
             st = status()
         block = observe_block(ex, click, force=True)
         if (_village_bed_pair(ex, click, bed, block) != other
@@ -417,6 +439,11 @@ class BindSpawnBed(Skill):
                     or _bed_names(ex, foot, head) != (bed, bed)):
                 raise Replan("点床未确认重生点绑定，检查床位是否受阻")
             memo.set_respawn_bed(head, foot, bed)
+            if replacing:
+                untrack_old_stations(old["foot"], old["pos"])
+                # Re-evaluate the camp bed after removing its old station reference.
+                _record_bed_memo(state, foot, bed)
+                card_hit("C-1344", "在工作点确认并重绑新床后注销旧床位（C-1293）")
             if underground:
                 card_hit("C-1234", "在干燥矿道侧位确认两格重生床并完成绑定")
             elif memo.get_camp() is None and (memo.get_mine_shaft() or {}).get("entry") is None:

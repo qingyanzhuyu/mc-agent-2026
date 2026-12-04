@@ -465,12 +465,17 @@ def lodestone_inputs_ready(state, status, memo) -> bool:
 
 
 @dataclass(frozen=True)
-class _AfterWithdrawal:
+class _WithSupply:
     state: object
     items: set[str]
 
     def count(self, item):
         return self.state.count(item) + (item in self.items)
+
+
+def lodestone_missing_only_redstone(state, status, memo) -> bool:
+    return (not state.inventory_dirty and not state.count(_COMPASS) and not state.count("redstone")
+            and _inputs_ready(state, status, memo, _WithSupply(state, {"redstone"})))
 
 
 def lodestone_chest_supply(state, status, memo) -> str | None:
@@ -482,12 +487,12 @@ def lodestone_chest_supply(state, status, memo) -> str | None:
     for item, _, _, _ in withdraw_requests(state, {_COMPASS: 1, _STONE: 1}):
         if item in items:
             continue
-        if _inputs_ready(state, status, memo, _AfterWithdrawal(state, {item})):
+        if _inputs_ready(state, status, memo, _WithSupply(state, {item})):
             return item
         first = first or item
         items.add(item)
         if len(items) == 2:
-            return first if _inputs_ready(state, status, memo, _AfterWithdrawal(state, items)) else None
+            return first if _inputs_ready(state, status, memo, _WithSupply(state, items)) else None
     return None
 
 

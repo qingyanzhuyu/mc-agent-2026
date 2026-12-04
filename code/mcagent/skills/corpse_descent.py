@@ -1,4 +1,4 @@
-"""Daytime, reversible approaches from a known mine to an underground death."""
+"""Reversible dry approaches to an underground death."""
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -34,6 +34,7 @@ _WALLS = SOLID_SUPPORT | {"bedrock", "obsidian"}
 _DRY = _AIR | _WALLS
 _SEAL_BLOCKS = 2
 _MAX_STEPS = 32
+DIRECT_DESCENT_STEPS = 64
 _DETOUR_STEPS = 8
 _NEAR = 2
 _STOP = ("hurt", "death")
@@ -107,9 +108,9 @@ def _remaining_steps(cell: Cell, target: Cell) -> int:
     return max(x + z, y)
 
 
-def descent_in_range(start: Cell, target: Cell) -> bool:
+def descent_in_range(start: Cell, target: Cell, *, max_steps: int = _MAX_STEPS) -> bool:
     """Reject targets outside the new-tread cap and two-block dry-stance tolerance."""
-    return target[1] <= start[1] + _NEAR and _remaining_steps(start, target) <= _MAX_STEPS + _NEAR
+    return target[1] <= start[1] + _NEAR and _remaining_steps(start, target) <= max_steps + _NEAR
 
 
 def _picks_for_step(state: State, pending: Sequence[tuple[Cell, str]]) -> frozenset[str]:
@@ -122,7 +123,7 @@ def _picks_for_step(state: State, pending: Sequence[tuple[Cell, str]]) -> frozen
 
 def excavate_to_corpse(
     ex: Executor, state: State, start: Cell, target: Cell, check: Callable[[dict], None], *,
-    prefix: Sequence[Cell] = (),
+    prefix: Sequence[Cell] = (), max_steps: int = _MAX_STEPS, allow_night: bool = False,
 ) -> Generator[dict, None, Cell]:
     """Return the actual dry stance within two blocks of the death, or stop with Replan.
 
@@ -136,7 +137,7 @@ def excavate_to_corpse(
         raise Replan("捡尸下探缺少连续的已走矿梯前缀")
     scope, epoch = state.world_scope(), ex._preempt_epoch
     dimension = scope[0]
-    if dimension != "overworld" or not descent_in_range(start, target):
+    if dimension != "overworld" or not descent_in_range(start, target, max_steps=max_steps):
         raise Replan("死亡点不在主世界矿道的短程下探范围内")
     entry_y = route[0][1]
     waypoints = list(map(foot_center, route))
@@ -155,8 +156,8 @@ def excavate_to_corpse(
 
     def guard(cell: Cell) -> dict:
         st = stance(cell)
-        if (is_mine_night_window(st) or st.get("is_day") is False
-                or (st.get("is_day") is not True and not _move_coordinate(st.get("time_of_day")))):
+        if not allow_night and (is_mine_night_window(st) or st.get("is_day") is False
+                                or (st.get("is_day") is not True and not _move_coordinate(st.get("time_of_day")))):
             raise Replan("捡尸下探仅在确认白天且未入黄昏时进行")
         check(st)
         return st
@@ -176,7 +177,7 @@ def excavate_to_corpse(
     if len(route) > 1 and not _dry_reentry_cells(ex, route[-2], (start,)):
         raise Replan("捡尸下探起点与已走前缀不再干燥连通")
 
-    remaining = min(_MAX_STEPS, _remaining_steps(start, target) + _DETOUR_STEPS)
+    remaining = min(max_steps, _remaining_steps(start, target) + _DETOUR_STEPS)
     while True:
         origin = route[-1]
         st = guard(origin)
@@ -235,7 +236,10 @@ def excavate_to_corpse(
                     if error is not None or bare(block.get("name")) not in _AIR or matches_fluid(block):
                         raise Replan("捡尸矿梯未确认切开岩体")
                     if not noted:
-                        card_hit("C-1102", "白天在已知井口相连的干路上开凿捡尸矿梯")
+                        if not prefix:
+                            card_hit("C-1344", "从未记井口的干地开凿回收矿梯（C-1323）")
+                        else:
+                            card_hit("C-1102", "白天在已知井口相连的干路上开凿捡尸矿梯")
                         noted = True
             if (tread.inspect(ex, state, protected, entry_y) != ()
                     or not _dry_reentry_cells(ex, origin, (cell,))):
@@ -263,7 +267,10 @@ def excavate_to_corpse(
             if cell[1] < entry_y and (origin == start or origin[1] == entry_y):
                 remember_underground(state, refuge_entry_y=entry_y)
             if not noted:
-                card_hit("C-1102", "白天沿实走核验的干燥矿道接近地下死亡点")
+                if not prefix:
+                    card_hit("C-1344", "从新入口沿实走核验的干燥矿道下探（C-1323）")
+                else:
+                    card_hit("C-1102", "白天沿实走核验的干燥矿道接近地下死亡点")
                 noted = True
             remaining -= 1
             # Expose the receipt only after recording; the caller can preempt while handling it.

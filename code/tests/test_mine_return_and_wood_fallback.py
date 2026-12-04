@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.loop.starter_skills import CraftGear, GatherWood
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
@@ -235,7 +235,9 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.assertIsNone(self.planner.rules.environment_block("acq:wood"))
         self.now += 180
         self.assertNotEqual(self._choose(pos=(16.5, 69, 0.5), cobblestone=2).reason, _WOOD_STOCK)
-        self.assertTrue(self._choose(pos=(16.5, 78, 0.5)).mine_recovery)
+        waiting = self._choose(pos=(16.5, 78, 0.5))
+        self.assertIsNone(waiting.skill)
+        self.assertTrue(waiting.env_stalled)
         self.world.blocks[16, 77, 0] = "grass_block"
         observe_surface_return(self.ex, self.state)
         self.assertEqual(self._choose().reason, _WOOD_STOCK)
@@ -304,7 +306,8 @@ class WoodStockFallbackTests(unittest.TestCase):
         ):
             decision = self.planner._strategy.select(self.state, [])
         self.assertIsNone(decision.skill)
-        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(decision.env_stalled)
+        self.assertIsNone(decision.idle_wake_on)
         self.assertTrue(decision.objective_deferred)
         self.assertEqual(decision.llm_ms, 15.0)
 
@@ -324,15 +327,16 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.assertTrue(decision.mine_recovery)
         self.assertEqual(decision.llm_ms, 15.0)
 
-    def test_async_choice_cannot_replace_parked_surface_return(self):
+    def test_async_surface_proposal_cannot_run_during_parked_return(self):
         remember_underground(self.state)
         with patch("mcagent.loop.strategy.poll_async_scheduler", return_value=PlanDecision(
             GatherWood(count=1), "llm", "迟到的地表派发", llm_ms=15.0,
         )):
             decision = self.planner._strategy.select(self.state, [])
         self.assertIsNone(decision.skill)
-        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
-        self.assertIsNone(decision.llm_ms)
+        self.assertTrue(decision.env_stalled)
+        self.assertIsNone(decision.idle_wake_on)
+        self.assertEqual(decision.llm_ms, 15.0)
 
     def test_sync_llm_rule_fallback_preserves_parked_surface_return(self):
         planner = CampaignPlanner(strategy="rule", use_llm=True, ledger=(), registry={"gather_wood": GatherWood})
@@ -341,7 +345,8 @@ class WoodStockFallbackTests(unittest.TestCase):
             decision = planner.select(self.state, [])
         model.assert_called_once()
         self.assertIsNone(decision.skill)
-        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(decision.env_stalled)
+        self.assertIsNone(decision.idle_wake_on)
         self.assertTrue(decision.objective_deferred)
         self.assertEqual(decision.llm_attempts, 1)
 

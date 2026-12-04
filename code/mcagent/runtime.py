@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 import requests
 
 from .cardhit import card_hit
-from .client import ApiError, FATAL, REPLAN, RETRY, Client, request_budget_active
+from .client import ApiError, FATAL, REPLAN, RETRY, Client, request_budget_active, request_deadline_active
 
 if TYPE_CHECKING:
     from .skills.terrain_view import TerrainView
@@ -137,6 +137,8 @@ class RuntimeConfig:
     night_end: float = 23000.0
     support_ttl_s: float = 5.0
     void_fall_delta: float = 0.5
+    void_fall_probe_depth: int = 16
+    void_fall_min_hp: float = 8.0
     safe_cooldown_s: float = 65.0
     model_timeout_s: float = 8.0
     model_min_interval_s: float = 20.0
@@ -151,6 +153,9 @@ class RuntimeConfig:
             raise ValueError("MC_STATUS_COALESCE_S 必须在 [0, 0.08] 秒内")
         if any(not math.isfinite(v) or v <= 0 for key, v in values.items() if key != "status_coalesce_s"):
             raise ValueError("MC 运行时阈值必须为有限正数")
+        if not values["void_fall_probe_depth"].is_integer():
+            raise ValueError("MC_VOID_FALL_PROBE_DEPTH 必须为正整数")
+        values["void_fall_probe_depth"] = int(values["void_fall_probe_depth"])
         # 兼容已有 .env 中按旧网关 300 刻度配置的阈值（旧默认值为 80）。
         if OXYGEN_FULL < values["oxygen_warn"] <= 300:
             values["oxygen_warn"] /= 15
@@ -279,9 +284,12 @@ class State:
         self._totem_guard: Optional[dict[str, Any]] = None
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.tunnel_seal: TunnelSeal | None = None
+        self.breakout_barrier: tuple | None = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_seq: int | None = None
         self.last_hurt_info: dict[str, Any] = {}
+        self.damage_epoch = 0  # Status drops and confirmed damage events both invalidate flee backoff.
+        self._flee_threat_holds: dict[tuple[str, int], tuple[float, tuple[tuple[str, int, int], int]]] = {}
         self._hurt_entity_at = -math.inf
         self._entity_evidence_since = -math.inf
         self._fire_hurt_at = -math.inf
@@ -445,6 +453,23 @@ class State:
                      if scan.scope == scope and scan.observed_at > after
                      and now - scan.observed_at <= _ENTITY_OBSERVATION_TTL_S)
 
+    @_locked
+    def hold_flee_threat(self, identity: tuple[str, int], until: float, damage_epoch: int, now: float) -> bool:
+        if damage_epoch != self.damage_epoch:
+            return False
+        scope = self.world_scope(), self.connection_epoch
+        for key, (expiry, old_scope) in tuple(self._flee_threat_holds.items()):
+            if expiry <= now or old_scope != scope:
+                del self._flee_threat_holds[key]
+        self._flee_threat_holds[identity] = (until, scope)
+        return True
+
+    @_locked
+    def flee_threat_held(self, identity: tuple[str, int], now: float) -> bool:
+        expiry, scope = self._flee_threat_holds.get(identity, (0.0, None))
+        return now < expiry and scope == (self.world_scope(), self.connection_epoch)
+
+
     def _reset_in_wall(self) -> None:
         self._in_wall = None
         self._in_wall_attempted = None
@@ -492,6 +517,8 @@ class State:
         hp = st.get("health", 20)
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
+            self.damage_epoch += 1
+            self._flee_threat_holds.clear()
             if self._in_wall is not None:
                 self._in_wall_damage_at = time.monotonic()
             self.bump_action_epoch()
@@ -765,10 +792,12 @@ class State:
         self.support = copy.deepcopy(evidence)
 
     @_locked
-    def _publish_support(self, revision: int, evidence: dict) -> None:
+    def _publish_support(self, revision: int, evidence: dict) -> bool:
         # Do not publish a read racing with a block edit or a change of footing.
-        if revision == self._support_revision:
-            self.support = evidence
+        if revision != self._support_revision:
+            return False
+        self.support = evidence
+        return True
 
     @_locked
     def snapshot(self) -> dict:
@@ -870,8 +899,14 @@ class State:
         return copy.deepcopy(self.last_hurt_info)
 
     @_locked
-    def confirmed_hurt_entity(self, max_age_s: float = _SAFETY_ENTITY_TTL_S) -> dict | None:
+    def confirmed_hurt_entity(
+        self, max_age_s: float = _SAFETY_ENTITY_TTL_S, *, require_damage: bool = False,
+    ) -> dict | None:
         """§3.6 的真实伤害来源，不使用 likely_attacker 或跨作用域的旧事件。"""
+        if require_damage:
+            damage = self.last_hurt_info.get("damage")
+            if not _move_coordinate(damage) or damage <= 0:
+                return None
         if (self._hurt_entity_at > self._entity_evidence_since
                 and time.monotonic() - self._hurt_entity_at <= max_age_s):
             return copy.deepcopy(self.last_hurt_info.get("source_entity"))
@@ -1056,6 +1091,9 @@ class State:
                         self._in_wall_damage_at = now_mono
                     self.last_hurt_at = now_mono
                     self.last_hurt_seq = seq
+                    if _move_coordinate(ev.get("damage")) and ev["damage"] > 0:
+                        self.damage_epoch += 1
+                        self._flee_threat_holds.clear()
                     self._wake_safety()
                     self.last_hurt_info = {
                         "source": ev.get("source"),
@@ -1830,9 +1868,15 @@ def _current_melee_scan(s: State, st: dict, dist: float) -> EntityObservation | 
     return None
 
 
+_SAFETY_NEUTRAL_MOBS = frozenset({
+    "enderman", "zombified_piglin", "piglin", "wolf", "bee", "iron_golem", "llama",
+    "trader_llama", "polar_bear", "goat", "panda", "dolphin",
+})
+
+
 def _potentially_neutral(name: str, st: dict, cfg: RuntimeConfig) -> bool:
     if name != "spider":
-        return name in ("enderman", "zombified_piglin")
+        return name in _SAFETY_NEUTRAL_MOBS
     day = st.get("is_day")
     tod = st.get("time_of_day")
     if not isinstance(day, bool) and _move_coordinate(tod):
@@ -1840,10 +1884,109 @@ def _potentially_neutral(name: str, st: dict, cfg: RuntimeConfig) -> bool:
     return day is not False
 
 
+def confirmed_safety_attacker(state: State) -> dict | None:
+    return state.confirmed_hurt_entity(max_age_s=10.0, require_damage=True)
+
+
+def safety_hostile_rows(state: State, st: dict, client, radius: float) -> tuple[dict, ...]:
+    """Reuse a fresh §3.5 scan from this stance, or fill the gap left by coordinate-free /status."""
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return ()
+    now = time.monotonic()
+    scans = state.recent_entity_observations(after=max(state._entity_evidence_since, now - _MELEE_SCAN_AGE_S))
+    for scan in scans:
+        if (not scan.types or "hostile" in scan.types) and scan.radius >= radius and math.dist(pos, scan.origin) <= 0.5:
+            return scan.rows
+    observe = getattr(client, "get_entities", None)
+    if not callable(observe):
+        return ()
+    scope = state.world_scope()
+    try:
+        payload = observe(radius=math.ceil(radius), types=["hostile"], **(
+            {"timeout": _MELEE_SCAN_AGE_S} if _accepts_keyword(observe, "timeout") else {}
+        ))
+    except ApiError:
+        return ()
+    rows = payload.get("entities") if isinstance(payload, dict) and payload.get("ready") is not False else None
+    if not isinstance(rows, list) or scope != state.world_scope():
+        return ()
+    state.record_entity_observation(scope, now, pos, radius, ("hostile",), rows)
+    return tuple(row for row in rows if isinstance(row, dict) and type(row.get("id")) is int
+                 and _move_position(row.get("pos")))
+
+
+def safety_mob_screened(
+    state: State, st: dict, mob: Mapping, *, client=None,
+) -> bool:
+    name, dist = _mob_name(mob), mob.get("dist")
+    if _move_coordinate(mob.get("health")) and mob["health"] <= 0:
+        return True
+    if name in _SAFETY_NEUTRAL_MOBS:
+        if not ((source := confirmed_safety_attacker(state)) and _same_hostile(mob, source)):
+            if _move_coordinate(dist) and dist < effective_hostile_flee_dist(state, name):
+                card_hit("C-1346", "中立怪无十秒内确认致伤，不参与近敌派发")
+            return True
+    if not _dry_grounded(st) or (name == "creeper" and _move_coordinate(dist) and dist <= 4.0):
+        return False
+    pos, target = st.get("pos"), mob.get("pos")
+    if not (_move_position(pos) and _move_position(target)):
+        return False
+    from .skills.combat_eval import contact_threat_behind_cover, melee_height_separated
+
+    # A tactical seal has its own stronger checks for recent hurt and other routes.
+    seal = state.tunnel_seal
+    seal_stance = seal is not None and tuple(map(math.floor, pos)) == seal.stance
+
+    if melee_height_separated(name, pos, target) or (
+        client is not None and not seal_stance
+        and _move_coordinate(dist) and dist <= _MELEE_OBSERVATION_RADIUS
+        and contact_threat_behind_cover(client, state, st, mob)
+    ):
+        if (source := confirmed_safety_attacker(state)) and _same_hostile(mob, source):
+            return False  # Real damage still needs a response, even without a current strike lane.
+        card_hit("C-1346", "分层或整块地形隔开的实体不参与近敌派发")
+        return True
+    return False
+
+
+def safety_flee_required(state: State, st: dict, client, *, rows=None) -> bool:
+    """Conditions that veto an attack or a harmless-retreat hold."""
+    if (state.hp < 8 or state.in_safe_mode or not _dry_grounded(st) or state.get_support().get("risk")
+            or st.get("on_fire")
+            or state.has_contact_fire(st) or state.get_in_wall() is not None):
+        return True
+    return safety_hostiles_overwhelming(state, st, client, rows=rows)
+
+
+def safety_hostiles_overwhelming(state: State, st: dict, client, *, rows=None) -> bool:
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return False
+    raw = st.get("nearest_hostile") or {}
+    if _mob_name(raw) == "creeper" and _move_coordinate(raw.get("dist")) and raw["dist"] <= 4.0:
+        return True
+    count = 0
+    for row in safety_hostile_rows(state, st, client, 6.0) if rows is None else rows:
+        if row.get("type") != "hostile" or not _move_position(row.get("pos")):
+            continue
+        dist = math.dist(pos, row["pos"])
+        if dist > 6.0:
+            continue
+        if _mob_name(row) == "creeper" and dist <= 4.0:
+            return True
+        if not safety_mob_screened(state, st, {**row, "dist": dist}, client=client):
+            count += 1
+            if count >= 3:
+                return True
+    return False
+
+
 def safety_proximity_hostile(
     s: State, st: dict, *, config: RuntimeConfig | None = None, filter_neutral: bool = True,
+    client=None, close_contact: bool = False,
 ) -> dict:
-    """普通安全调度的近距威胁，仅读 /status、/events 和已有 §3.5 观测。"""
+    """近距威胁：融合状态、受击与短时实体观测，允许只读客户端补齐地形。"""
     raw = st.get("nearest_hostile")
     if not isinstance(raw, dict) or not raw:
         return {}
@@ -1851,17 +1994,37 @@ def safety_proximity_hostile(
     pos = st.get("pos")
     cfg = config or s.config
     landing_airborne = False
-    if filter_neutral and _potentially_neutral(raw_name, st, cfg):
+    proof = getattr(s, "breakout_barrier", None)
+    isolated = False
+    if isinstance(proof, tuple):
+        blocked, origin, scope, connection, revision, hurt_at, hp, expires = proof
+        isolated = (
+            _same_hostile(blocked, raw) and _dry_grounded(st) and pos == origin
+            and s.world_scope() == scope and s.connection_epoch == connection
+            and s._support_revision == revision and s.last_hurt_at == hurt_at and s.hp >= hp
+            and _move_coordinate(distance := raw.get("dist")) and distance >= 2
+            and time.monotonic() < expires
+        )
+    if isolated:
+        with s._lock:
+            scans = s.recent_entity_observations(after=max(
+                s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
+            ))
+    elif filter_neutral and _potentially_neutral(raw_name, st, cfg) and (not close_contact or raw_name != "spider"):
         # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
-        attacker = s.confirmed_hurt_entity()
+        attacker = confirmed_safety_attacker(s)
         if attacker and _same_hostile(raw, attacker):
             return raw
         dist = raw.get("dist")
         if _move_coordinate(dist) and dist < max(6.0, effective_hostile_flee_dist(s, raw_name)):
+            card_hit("C-1346", "状态中的中立怪无十秒内确认致伤，不参与近敌派发")
             if raw_name == "enderman":
                 card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
             else:
                 card_hit("C-1128", f"近距 {raw_name} 未确认致伤，改查已有实体观测")
+        if (client is not None and st.get("ready") and _dry_grounded(st)
+                and _move_coordinate(dist) and dist <= _MELEE_OBSERVATION_RADIUS):
+            safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
         with s._lock:
             scans = s.recent_entity_observations(after=max(
                 s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
@@ -1879,6 +2042,14 @@ def safety_proximity_hostile(
             scan = _current_melee_scan(s, st, raw["dist"])
             if scan is not None:
                 observed = next((row for row in scan.rows if _same_hostile(raw, row)), raw)
+        if (client is not None and st.get("ready") and scan is None and _dry_grounded(st)
+                and not _move_position(raw.get("pos"))
+                and type(raw.get("id")) is int and _move_coordinate(raw.get("dist"))
+                and raw["dist"] <= _MELEE_OBSERVATION_RADIUS):
+            rows = safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
+            observed = next((row for row in rows if _same_hostile(raw, row)), raw)
+        if observed is not raw:
+            observed = {**observed, "dist": raw["dist"]}
         if landing_airborne:
             mob_pos = observed.get("pos")
             if (not _move_position(mob_pos)
@@ -1887,14 +2058,20 @@ def safety_proximity_hostile(
                     or ((source := s.confirmed_hurt_entity()) and _same_hostile(observed, source))):
                 return raw
             card_hit("C-1118", "地下矿梯正在落入核验脚格，苦力怕在落脚层至少五格以下")
-        elif not lower_melee_out_of_reach(s, st, observed):
-            return raw
-        else:
+        elif lower_melee_out_of_reach(s, st, observed):
             card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
+        elif not filter_neutral:
+            return raw  # Already-dispatched escape preserves its raw threat and landing checks.
+        elif not safety_mob_screened(s, st, observed, client=client):
+            if (not s._flee_threat_holds or not s.flee_threat_held((raw_name, raw.get("id")), time.monotonic())
+                    or safety_flee_required(s, st, client)):
+                return observed
         if scan is None:
+            scan = _current_melee_scan(s, st, 0.0) if _move_position(pos) else None
+        if scan is None and filter_neutral and client is not None and st.get("ready") and _dry_grounded(st):
+            safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
             scan = _current_melee_scan(s, st, 0.0)
         scans = (scan,) if scan is not None else ()
-        attacker = s.confirmed_hurt_entity()
     if not _move_position(pos):
         return {}
     best, best_rank = None, (True, True, 24.0)
@@ -1908,13 +2085,19 @@ def safety_proximity_hostile(
             if row.get("type") != "hostile" or (_move_coordinate(health) and health <= 0):
                 continue
             name = _mob_name(row)
-            if _potentially_neutral(name, st, cfg) and not (attacker and _same_hostile(row, attacker)):
-                continue
-            if (lower_melee_out_of_reach(s, st, row)
-                    or (landing_airborne and _same_hostile(raw, row))):
+            if (isolated or landing_airborne) and _same_hostile(raw, row):
                 continue
             dist = math.dist(pos, row["pos"])
             if dist >= 24.0:
+                continue
+            if _potentially_neutral(name, st, cfg) and (not close_contact or name != "spider"):
+                if not ((source := confirmed_safety_attacker(s)) and _same_hostile(row, source)):
+                    continue
+            if (lower_melee_out_of_reach(s, st, row)
+                    or filter_neutral and safety_mob_screened(s, st, {**row, "dist": dist}, client=client)):
+                continue
+            if (s._flee_threat_holds and s.flee_threat_held((name, row["id"]), time.monotonic())
+                    and not safety_flee_required(s, st, client)):
                 continue
             urgent_creeper = name == "creeper" and dist < _creeper_urgent_distance(s, st, cfg)
             rank = not urgent_creeper, dist >= effective_hostile_flee_dist(s, name), dist
@@ -1941,7 +2124,7 @@ class Safety:
     def __init__(self, config: Optional[RuntimeConfig] = None):
         self.config = config or RuntimeConfig.load()
 
-    def hazards(self, s: State) -> list[dict]:
+    def hazards(self, s: State, *, client=None) -> list[dict]:
         st = s.snapshot()
         if not st:
             return [{"kind": "no_status", "severity": "soft"}]
@@ -1975,7 +2158,7 @@ class Safety:
             card_hit("C-227", "接触火焰或同生命新鲜 in_fire 优先 urgent douse")
             add("douse", "in_fire：接触火焰", source="contact_fire")
             return out  # Nearby mobs and hunger must not preempt the guarded fire retreat.
-        hostile = safety_proximity_hostile(s, st, config=self.config)
+        hostile = safety_proximity_hostile(s, st, config=self.config, client=None if out else client)
         hostile_name = _mob_name(hostile)
         raw_dist = hostile.get("dist", 99.0) if hostile else 99.0
         if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool) and math.isfinite(raw_dist):
@@ -2269,6 +2452,9 @@ class Executor:
         self._emergency_tid: Optional[int] = None
         self._preempt_epoch = 0
         self._preempt_reason = ""
+        self.void_preempt: tuple | None = None
+        self.last_action_receipt: tuple | None = None
+        self.last_failed_move: tuple | None = None
         self._in_flight_move: Optional[_MoveAttempt] = None
         self._recent_move_stalls = OrderedDict()
         self.on_reach_fallback: Optional[Callable[[dict], None]] = None
@@ -2381,6 +2567,11 @@ class Executor:
             self._emergency_pending += 1
             self._preempt_epoch += 1
             self._preempt_reason = reason
+            if reason.startswith("void_risk:") and "; " not in reason:
+                self.void_preempt = (self._preempt_epoch, time.monotonic(), self.state.hp,
+                                     self.state.world_scope(), self.state.connection_epoch)
+            else:
+                self.void_preempt = None
             prev_em_tid = self._emergency_tid
             self._emergency_tid = tid
         self.state._wake_safety()
@@ -2509,6 +2700,7 @@ class Executor:
                         raise Replan(f"{name} 不得改动已绑定重生床格 {block_target}")
                 attempt += 1
                 attempt_started = time.monotonic()
+                move_start = self.state.st.get("pos") if name == "move_to" else None
                 try:
                     if name == "move_to" and eff_priority != "emergency":
                         result = self._run_move_attempt(fn, attempt_started, start_epoch)
@@ -2522,6 +2714,8 @@ class Executor:
                     if isinstance(result, dict) and result.get("interrupted_by") in ("hurt", "death"):
                         self.state._wake_safety()
                     self.n_actions += 1
+                    if eff_priority != "emergency":
+                        self.last_action_receipt = (name, result, time.time(), move_start)
                     self._record({
                         "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
                         "ok": True, "attempt": attempt, "result": _shrink(result),
@@ -2534,6 +2728,8 @@ class Executor:
                         self.state.patch_action(result, action=name)
                     return result
                 except ApiError as e:
+                    if name == "move_to" and eff_priority != "emergency":
+                        self.last_failed_move = (move_start, e.code)
                     if e.code == "dead" or e.extra.get("cause") == "death" or e.extra.get("dimension_changed"):
                         self._invalidate_block_world()
                     if e.code == "dead" or (e.code == "interrupted" and e.extra.get("cause") in ("hurt", "death")):
@@ -2579,6 +2775,8 @@ class Executor:
                         status_tag, recovered = self._check_ambiguous_effect(name, before_fp, verify_done)
                         if status_tag == "done" and recovered is not None:
                             self.n_actions += 1
+                            if eff_priority != "emergency":
+                                self.last_action_receipt = (name, recovered, time.time(), move_start)
                             self._record({
                                 "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
                                 "ok": True, "attempt": attempt, "recovered": True,
@@ -2595,6 +2793,8 @@ class Executor:
                     retryable = e.kind == RETRY and not (
                         e.code in ("timeout", "window_timeout") and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
                     ) and not (e.code == "window_timeout" and name in NON_IDEMPOTENT_ACTIONS)
+                    if e.code == "death_loop_cooldown" and request_deadline_active():
+                        raise Replan(str(e)) from e  # Heartbeating session recovery owns this intentional wait.
                     if retryable and attempt <= retries and not request_budget_active():
                         try:
                             wait_s = self._recover_session_if_needed(e, backoff, attempt)
@@ -2885,6 +3085,8 @@ def _same_escape_kind(active_escape: Optional[str], hazard_kind: str) -> bool:
 
 _VOID_LAVA = frozenset({"lava", "flowing_lava"})
 _VOID_NON_SOLID = _VOID_LAVA | {"air", "cave_air", "void_air"}
+_FALL_WATER = frozenset({"water", "flowing_water", "bubble_column"})
+_LEGACY_FALL_PROBE_DEPTH = 4
 
 
 def _sleeping_overworld(st: dict) -> bool:
@@ -2910,7 +3112,9 @@ class SafetyMonitor:
         self.interval_s = interval_s
         self.continuous = continuous
         self.refresh_inventory = refresh_inventory
-        self._fall_frame: tuple[float, dict, bool, bool] | None = None
+        self._fall_frame: tuple[float, dict, tuple[str, int, int, int], bool, bool] | None = None
+        self._fall_start_y: float | None = None
+        self._fall_landing_logged = False
         self._get_block_key: Optional[tuple] = None
         self._get_block_supports_use_cache: Optional[bool] = None
         self._active: set[str] = set()
@@ -3016,104 +3220,165 @@ class SafetyMonitor:
                 if (bx, bz) != (cx, cz):
                     yield (bx, by, bz)
 
-    def _observe_fall(self, st: dict, at: float, vy: float | None, *, reset: bool) -> bool:
-        if st.get("ready") is False:
-            self._fall_frame = None
+    def _reset_fall(self) -> None:
+        self._fall_frame = None
+        self._fall_start_y = None
+        self._fall_landing_logged = False
+
+    def _observe_fall(self, st: dict, at: float, vy: float | None, *, scope: tuple[str, int, int, int]) -> bool:
+        if st.get("ready") is False or st.get("dimension_changing") or st.get("submerged"):
+            self._reset_fall()
             return False
-        previous = None if reset else self._fall_frame
-        drop = 0.0
+        previous = self._fall_frame
+        y = st["pos"][1]
+        last_y = y
         was_descending = False
         if previous is not None:
-            last_at, last, descending, confirmed = previous
-            if at == last_at:
+            last_at, last, last_scope, descending, confirmed = previous
+            if scope != last_scope:
+                self._reset_fall()
+            elif at == last_at:
                 # 缓存状态和动作回执不是新样本；不按监控循环次数累计。
                 return st == last and confirmed
-            if (st.get("dimension") == last.get("dimension") and st.get("server") == last.get("server")
-                    and st.get("last_death") == last.get("last_death")):
-                drop = last["pos"][1] - st["pos"][1]
+            else:
+                last_y = last["pos"][1]
                 was_descending = descending
+        drop = last_y - y
         descending = st.get("on_ground") is False and (vy < 0 if vy is not None else drop > 0)
+        ascending = vy > 0 if vy is not None else drop < -0.05
+        if st.get("on_ground") is not False or ascending:
+            self._fall_start_y = None
+            self._fall_landing_logged = False
+        elif descending and self._fall_start_y is None:
+            self._fall_start_y = max(last_y, y)
         # §3.1: velocity 为格/秒，缺失时沿用相邻真实状态间的大幅落差兜底。
         fast = vy <= -0.25 if vy is not None else drop >= self.config.void_fall_delta
         confirmed = descending and (fast or was_descending)
-        self._fall_frame = (at, st, descending, confirmed)
+        self._fall_frame = (at, st, scope, descending, confirmed)
         return confirmed
 
     def _check_fall_footprint(
-        self, evidence: dict, name: str, *, world_bottom: bool, support_since: float | None = None,
+        self, evidence: dict, name: str, *, world_bottom: bool, hp: object, support_since: float | None,
     ) -> None:
+        from .skills.block_table import BLOCK_TABLE
         from .skills.items import is_clear_space
         from .skills.voxel_cache import has_batch_get_blocks
 
-        def is_landing(block, block_name: str) -> bool:
-            return bool(block_name and block_name not in _VOID_LAVA and (
-                not is_clear_space(block) or (block.get("properties") or {}).get("waterlogged") in (True, "true")
-            ))
-
-        if is_landing(evidence.get("block", {}), name):
+        if name == "void_air":
+            evidence["risk"] = "脚下虚空空气(void_air)：疑似坠入虚空"
             return
-        under = evidence["pos"]
-        pos = evidence["status_pos"]
-        corners = list(self._support_corners(pos, under))
-        # 缓存只复用静止时的中心实心块。边缘与下坠探测不复用角点或深度；
-        # 同一个中心格内移动也能改变脚底覆盖范围。
-        columns = corners.copy()
-        if name not in _VOID_LAVA:
-            columns.insert(0, tuple(under))
-        incomplete = not name
-        # 四层含脚下第一格；恰好落三格时第四层已有支撑。
-        depth = 1 if name == "void_air" or world_bottom else 4
-        for dy in range(depth):
-            cells = [(x, y - dy, z) for x, y, z in columns] if dy else corners
-            if not cells:
-                continue
+        if name in _VOID_LAVA:
+            evidence["risk"] = "下落路径有岩浆"
+            return
+        if world_bottom:
+            evidence["risk"] = "接近世界底部(y<=-60)且脚下无实心支撑：疑似坠入虚空"
+            return
+        under, pos = evidence["pos"], evidence["status_pos"]
+        unloaded_low = "接近虚空(y<=8)且未确认落点：疑似坠入虚空"
+        if not name and pos[1] <= 8:
+            evidence["risk"] = unloaded_low
+            return
+        columns = (tuple(under), *self._support_corners(pos, under))
+        batch_supported = len(columns) > 1 and has_batch_get_blocks(self.client)
+        incomplete = False
+        checked: list[dict] = []
+        if len(columns) > 1:
+            evidence["aabb_checked"] = checked
+        for dy in range(self.config.void_fall_probe_depth):
+            # 每层先核对整个脚底覆盖范围内的危险，再接受支撑。
+            cells = [(x, y - dy, z) for x, y, z in columns] if dy else columns
+            to_read = cells if dy else cells[1:]
             batch = None
-            if len(cells) > 1 and has_batch_get_blocks(self.client):
+            if len(to_read) > 1 and batch_supported:
                 if support_since is not None:
-                    batch = self.client.get_blocks_batch(cells, use_cache=False, support_since=support_since)
+                    batch = self.client.get_blocks_batch(to_read, use_cache=False, support_since=support_since)
                 else:
-                    batch = self.client.get_blocks_batch(cells, use_cache=False)
-            checked = evidence.setdefault("below_checked" if dy else "aabb_checked", [])
-            for cell in cells:
-                bpos = list(cell)
+                    batch = self.client.get_blocks_batch(to_read, use_cache=False)
+            if dy == 1:
+                checked = evidence["below_checked"] = []
+            landing = None
+            for i, cell in enumerate(cells):
                 try:
-                    block = (self._get_block_uncached(bpos, support_since=support_since)
-                             if batch is None else batch.get(cell, {}))
+                    if not dy and not i:
+                        block = evidence["block"]
+                    else:
+                        block = (self._get_block_uncached(list(cell), support_since=support_since)
+                                 if batch is None else batch.get(cell, {}))
                 except ApiError as err:
                     if err.code != "not_loaded":
                         raise
                     evidence["error"] = err.code
                     block = {}
                 bname = str(block.get("name") or "").removeprefix("minecraft:")
-                checked.append({"pos": bpos, "name": bname})
-                if is_landing(block, bname):
-                    if not dy:
-                        evidence["aabb_support"] = checked[-1]
+                if dy or i:
+                    checked.append({"pos": list(cell), "name": bname})
+                if bname == "void_air" or bname in _VOID_LAVA:
+                    evidence["risk"] = ("下落路径有虚空空气(void_air)" if bname == "void_air" else "下落路径有岩浆")
                     return
-                if not bname:
+                props = block.get("properties") or {}
+                info = BLOCK_TABLE.get(bname)
+                if props.get("waterlogged") in (True, "true") or (info is not None and info.danger):
+                    evidence["risk"] = f"下落路径有危险方块({bname})"
+                    return
+                if bname in _FALL_WATER:
+                    height = 1.0  # 保留水面缓冲；含水实体不是水面。
+                elif info is None:
+                    if pos[1] <= 8:
+                        evidence["risk"] = unloaded_low
+                        return
                     incomplete = True
-                elif bname in _VOID_LAVA:
-                    columns.remove((cell[0], under[1], cell[2]))  # 岩浆下的实心块不是落点。
-        if name == "void_air":
-            evidence["risk"] = "脚下虚空空气(void_air)：疑似坠入虚空"
-        elif world_bottom:
-            evidence["risk"] = "接近世界底部(y<=-60)且脚下无实心支撑：疑似坠入虚空"
-        elif not incomplete:
+                    continue
+                elif (info.collision != "block" or is_clear_space(block)
+                      or bname.endswith("_door") or props.get("open") in (True, "true")):
+                    continue
+                elif bname.endswith("_slab") and props.get("type") not in ("top", "double"):
+                    height = 0.5
+                else:
+                    height = 1.0
+                if landing is None:
+                    landing = cell, bname, height
+                    if not dy and i:
+                        evidence["aabb_support"] = checked[-1]
+            if landing is None:
+                continue
+            if incomplete:
+                return  # An unobserved cell above the apparent landing can hide a hazard.
+            cell, bname, height = landing
+            if bname in _FALL_WATER:
+                bx, by, bz = cell
+                for above in range(dy + 1, 3):
+                    cap = self._get_block_uncached([bx, by + above, bz], support_since=support_since)
+                    if str(cap.get("name") or "").removeprefix("minecraft:") not in ("air", "cave_air"):
+                        evidence["risk"] = "下落路径水面上方没有已确认的净空"
+                        return
+            start_y = max(pos[1], self._fall_start_y) if self._fall_start_y is not None else pos[1]
+            drop = max(start_y - (cell[1] + height), 0.0)
+            damage = max(drop - 3, 0.0)
+            if not _move_coordinate(hp) or hp <= 0:
+                evidence["risk"] = "血量未知，无法确认下落安全"
+                return
+            health_after = hp - damage
+            evidence["fall_landing"] = {"pos": list(cell), "name": bname, "layers": dy + 1,
+                                        "drop": drop, "damage": damage, "health_after": health_after}
+            if health_after < self.config.void_fall_min_hp:
+                evidence["risk"] = f"预计落差 {drop:g} 格、落地后血量 {health_after:g}，不能安全落地"
+            return
+        if not incomplete:
             evidence["risk"] = "脚下连续空气且正在下落：疑似坠落/深坑"
-        elif pos[1] <= 8:
-            evidence["risk"] = "接近虚空(y<=8)且未确认落点：疑似坠入虚空"
 
     def _check_support(self) -> None:
         s = self.state
         with s._lock:
             st, site, revision = s.st, s._support_site, s._support_revision
             at = s.status_at
+            scope = (*s.world_scope(), s.connection_epoch)
             cached, edit = s.support, s._support_edit
             rc = s.risk_context
             guard = rc["void_guard"] or rc["near_void"]
         pos = st.get("pos")
         if site is None:
             self._last_y = None
+            self._reset_fall()
             s._publish_support(revision, {})
             return
         y = float(pos[1])
@@ -3133,7 +3398,7 @@ class SafetyMonitor:
             falling = prev_y is not None and prev_y - y >= self.config.void_fall_delta
             ascending = prev_y is not None and y - prev_y > 0.05
         self._last_y = y
-        confirmed_fall = self._observe_fall(st, at, velocity[1] if velocity is not None else None, reset=prev_y is None)
+        confirmed_fall = self._observe_fall(st, at, velocity[1] if velocity is not None else None, scope=scope)
         # 潜行且仍在地面上（如搭桥探边准备放下一块）受原版潜行防坠保护，不把待放空气格误判为坠落
         if on_ground is True and st.get("sneaking") and not falling:
             s._publish_support(revision, {
@@ -3185,7 +3450,7 @@ class SafetyMonitor:
                 block = {}
             evidence["block"] = block
             name = str(block.get("name") or "").removeprefix("minecraft:")
-            if guard:
+            if guard and not confirmed_fall:
                 if name in ("air", "cave_air", "void_air"):
                     # 玩家水平碰撞箱 0.6×0.6（半宽 0.3，叠加上 /status 一位小数四舍五入容差 0.05 → ±0.35）：
                     # 非潜行走过单格桥/窄边且服务端物理判定 on_ground=True 时，中心点可能落在相邻空气格，
@@ -3209,17 +3474,26 @@ class SafetyMonitor:
                         evidence["risk"] = "脚下空气：疑似无支撑/坠落，尚不能证明是虚空"
                 elif not name:
                     evidence["risk"] = "高风险路径脚下方块未知"
-            else:
+            if not evidence.get("risk") and on_ground is False:
                 world_bottom = y <= -60 and name in ("air", "cave_air", "") and not ascending
-                if confirmed_fall or name == "void_air" or world_bottom:
-                    self._check_fall_footprint(evidence, name, world_bottom=world_bottom, support_since=support_since)
+                if confirmed_fall or name == "void_air" or name in _VOID_LAVA or world_bottom:
+                    self._check_fall_footprint(evidence, name, world_bottom=world_bottom,
+                                               hp=st.get("health"), support_since=support_since)
+                    if guard and not (evidence.get("risk") or evidence.get("fall_landing")):
+                        evidence["risk"] = "高风险路径下落未确认安全落点"
         except ApiError as e:
             evidence["error"] = e.code
             if guard:
                 evidence["risk"] = "高风险路径支撑查询失败，不能按安全处理"
         # 在 get_block 返回后打时间戳，防官方慢 RTT 下刚返回即超过 support_ttl_s
         evidence["at"] = time.monotonic()
-        s._publish_support(revision, evidence)
+        if (s._publish_support(revision, evidence) and not self._fall_landing_logged
+                and not evidence.get("risk") and (landing := evidence.get("fall_landing"))
+                and (guard or landing["layers"] > _LEGACY_FALL_PROBE_DEPTH)):
+            self._fall_landing_logged = True
+            message = f"确认安全落点 {landing['pos']}，预计落差 {landing['drop']:g} 格、落地后血量 {landing['health_after']:g}"
+            card_hit("C-1342", message)
+            self.executor.log(f"  [safety] {message}，不抢占")
 
     def _observe_lower_melee(self, st: dict) -> None:
         s = self.state
@@ -3337,7 +3611,7 @@ class SafetyMonitor:
         return hazard
 
     def _dispatch(self, reconcile: bool = True, *, inspect_sleep: bool = False) -> Optional[dict]:
-        hazards = self.safety.hazards(self.state)
+        hazards = self.safety.hazards(self.state, client=self.client)
         if inspect_sleep and not any(
             h["kind"] in ("escape_lava", "surface", "in_wall", "void_risk", "douse") and h["severity"] == "urgent"
             for h in hazards

@@ -493,7 +493,7 @@ class TerrainViewTests(unittest.TestCase):
         state.refresh_status(client, max_age_s=0)
         monitor._check_support()
         self.assertIn("脚下连续空气", state.get_support()["risk"])
-        self.assertEqual(gateway.sections, {_section_of(landing): 2})
+        self.assertEqual(gateway.sections, {_section_of(landing): 2, _section_of((4, 47, 4)): 1})
         self.assertEqual(gateway.reads, {landing: 1})
 
     def test_monitor_reuses_recent_section_while_moving_then_refreshes(self):
@@ -543,7 +543,10 @@ class TerrainViewTests(unittest.TestCase):
                 for count in (2, 3):
                     clock.advance(0.25)
                     self.assertEqual((monitor.tick(force_status=True) or {}).get("kind"), "void_risk")
-                    self.assertEqual(gateway.sections, {section: count})
+                    expected = {section: count}
+                    if risk == "confirmed_fall":
+                        expected[_section_of((4, 47, 4))] = count - 1
+                    self.assertEqual(gateway.sections, expected)
 
     def test_monitor_sees_local_dig_and_place_inside_the_section_window(self):
         client, _, gateway, clock = self.make_client(status=False)

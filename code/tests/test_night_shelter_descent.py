@@ -7,6 +7,7 @@ from unittest.mock import patch
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.night_mine_entry import NightShelterDescent
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -59,12 +60,15 @@ class NightShelterDescentTests(unittest.TestCase):
 
     def test_safe_pit_without_shaft_or_furnace_lowers_covered_stair(self):
         world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        world.st.update(health=9.0, food=14)
+        state.set_status(world.status())
         info = state.get_sealed_shelter()
         state.set_sealed_shelter({**info, 'entered_at': float('inf')})  # Fresh seal; stone stock work is delayed.
         self.assertIsNone(memo_for(state).get_mine_shaft())
         planner = RulePlanner()
         work = planner.choose(state).skill
         self.assertEqual(work.name, 'night_shelter_descent')
+        self.assertTrue(NightShelterDescent._ready(state, state.st, state.get_sealed_shelter()))
         drive(work, ex, state)
         here = block_cell(state.pos)
         seal = state.get_sealed_shelter()
@@ -74,9 +78,20 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertEqual(planner.choose(state).skill.name, work.name)
         self.assertTrue(all(world.get_block(p)['name'] == 'cobblestone' for p in info['exit_plan']['seal_cells']))
 
+    def test_descent_food_floor_depends_on_edible_supplies(self):
+        for food, has_food, ready in ((7, False, False), (8, False, True), (9, True, False), (10, True, True)):
+            with self.subTest(food=food, has_food=has_food):
+                items = {'stone_pickaxe': 1, 'cobblestone': 2}
+                if has_food:
+                    items['bread'] = 1
+                world, _, state = self.room(items=items, health=8.0)
+                world.st['food'] = food
+                state.set_status(world.status())
+                self.assertEqual(NightShelterDescent._ready(state, state.st, state.get_sealed_shelter()), ready)
+
     def test_wait_rechecks_at_fifteen_seconds_when_health_recovers(self):
         world, ex, state = self.room(
-            items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2}, health=12,
+            items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2}, health=7,
         )
         started = now = monotonic()
         state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': now})
@@ -131,7 +146,7 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertTrue(all(world.get_block(p)['name'] == 'cobblestone' for p in info['exit_plan']['seal_cells']))
 
     def test_pit_waits_if_health_hostile_or_seal_stock_blocks_work(self):
-        for health, hostile, blocks in ((8, None, 2), (20, {'name': 'zombie', 'dist': 2}, 2), (20, None, 1)):
+        for health, hostile, blocks in ((7, None, 2), (9, {'name': 'zombie', 'dist': 2}, 2), (20, None, 1)):
             with self.subTest(health=health, hostile=hostile, blocks=blocks):
                 _, _, state = self.room(
                     items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': blocks},
@@ -163,16 +178,19 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertEqual(world.pick_uses['stone_pickaxe'], info['exit_pick_uses'])
         self.assertTrue(all(world.blocks.get(cell) == 'cobblestone' for cell in plugs))
 
-    def test_mine_without_working_pick_uses_iron_at_existing_table(self):
-        world = MineWorld(y=16, cobble=8)
+    def test_hungry_injured_miner_without_working_pick_uses_iron_at_existing_table(self):
+        world = MineWorld(y=42, cobble=8)
         ex, state = world.underground_session()
         planner = RulePlanner()
         drive(planner.choose(state).skill, ex, state)
         info = state.get_sealed_shelter()
         world.items.pop('stone_pickaxe')
+        world.items.pop('bread')
+        world.st.update(health=5.0, food=4)
+        state.set_status(world.status())
         world.items.update(iron_ingot=3, stick=2)
         state.set_inventory(world.inventory())
-        table = (0, 17, -1)
+        table = (0, world.y + 1, -1)
         world.blocks[table] = 'crafting_table'
         state.set_sealed_shelter({**info, 'work_stations': {'crafting_table': table}})
 
@@ -185,7 +203,8 @@ class NightShelterDescentTests(unittest.TestCase):
 
         world.queue('craft', craft)
         work = planner.choose(state).skill
-        self.assertEqual((work.name, work.args['item']), ('craft_iron_gear', 'iron_pickaxe'))
+        self.assertEqual(work.name, 'craft_iron_gear')
+        self.assertEqual(work.args['item'], 'iron_pickaxe')
         origin = state.pos
         drive(work, ex, state)
         self.assertEqual(state.count('iron_pickaxe'), 1)

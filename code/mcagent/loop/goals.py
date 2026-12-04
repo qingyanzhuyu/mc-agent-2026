@@ -85,7 +85,8 @@ from .objective_opportunities import (
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .side_goal_prep import (
-    copper_supply_available, dynamic_supplies, side_prep_cost, supply_predicate, supply_table_available,
+    copper_supply_available, dynamic_supplies, lodestone_redstone_available, side_prep_cost, supply_predicate,
+    supply_table_available,
 )
 from .starter_skills import (
     can_afford_gear,
@@ -244,6 +245,10 @@ class GoalSpec:
     def for_state(self, state: State) -> GoalSpec:
         if self.prereq_items and (supplies := dynamic_supplies(self.id, state)) is not None:
             return replace(self, gather_fallbacks=supplies)
+        if self.id == "use_lodestone" and self.gather_fallbacks and not lodestone_redstone_available(
+            state, state.st, memo_for(state),
+        ):
+            return replace(self, gather_fallbacks=())
         if (self.id == REINFORCE_IRON_ARMOR and not self.rebuild_armor
                 and (piece := next_iron_armor(state)) is not None):
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
@@ -816,6 +821,7 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             _CROSSBOW_STOCK,
+            (f"{'|'.join(AMMO)}>=1", "craft_gear", (("item", "arrow"),)),
             (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
             ("@crossbow_or:iron_ingot>=2", "smelt_iron", (("count", 2),)),
             ("@crossbow_wood>=1", "gather_wood", (("count", 2),)),
@@ -1007,6 +1013,8 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="attune_lodestone",
         prereq_goals=("iron_tools",),
+        gather_when_blocked=True,
+        gather_fallbacks=(("compass|redstone>=1", "gather_redstone", (("count", 1),)),),
         done_advancements=("minecraft:adventure/use_lodestone",),
         budget_s=320.0,
         max_fails_per_ep=2,
@@ -1956,6 +1964,7 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="crafter_chain",
         prereq_items=("@crafter_ready",),
         prereq_goals=("iron_tools",),
+        gather_when_blocked=True,
         done_advancements=("minecraft:adventure/crafters_crafting_crafters",),
         budget_s=240.0,
         max_fails_per_ep=2,
@@ -2640,7 +2649,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         label = "背包或附近可用熔炉"
     elif lhs == _WAX_ON_READY:
         cur = int(HarvestHoneyAndWax.wax_on_supplied(state))
-        label = "蜜脾、剪刀或 2 铁锭"
+        label = "蜜脾、剪刀或预留外 2 铁锭"
     elif lhs == "@fishing_bucket_ready":
         cur = int(fishing_bucket_ready(state, state.st, memo_for(state)))
         label = "水桶、空桶或富余铁锭与近场工作台"
@@ -3229,9 +3238,16 @@ def effective_goal_cost(
     state: Optional[State] = None,
 ) -> float:
     """估算实测或静态成本；原料齐备时最多计 15 秒制作，不重算备料成本。"""
-    if goal.id == "ol_betsy" and state is not None and crossbow_shot_ready(state):
-        card_hit("C-604", "扣下悬刀已有武器材料和弹药，剩余成本按 25 秒估算")
-        return 25.0
+    if goal.id == "ol_betsy" and state is not None and not state.inventory_dirty:
+        if crossbow_shot_ready(state):
+            card_hit("C-604", "扣下悬刀已有武器材料和弹药，剩余成本按 25 秒估算")
+            return 25.0
+        ammo = sum(bool(state.count(item)) for item in AMMO)
+        if ((state.count("crossbow") or (state.count("string") >= 2 and state.count("iron_ingot")))
+                and (ammo == 1 and any(state.count(item) for item in ARROWS)
+                     or ammo == 0 and state.count("flint") and state.count("feather"))):
+            card_hit("C-1345", "弩和本地弹药接近齐备，按 35 秒估值而不受历史未命中惩罚")
+            return 35.0
     # 持种时只计播种；历史遥测混入了找种子的用时。
     if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
             and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
@@ -3252,9 +3268,14 @@ def effective_goal_cost(
             cost = 75.0 if has_table or state.count("book") else 95.0
             card_hit("C-1236", f"附魔准齐备按 {cost:.0f} 秒估值，不计历史未命中惩罚")
             return cost
-    if goal.id == "use_lodestone" and state is not None and lodestone_inputs_ready(state, state.st, memo_for(state)):
-        card_hit("C-1228", "磁石与指南针已齐料，估值按 35 秒且不计历史未命中惩罚")
-        return 35.0
+    if goal.id == "use_lodestone" and state is not None:
+        memo = memo_for(state)
+        if lodestone_inputs_ready(state, state.st, memo):
+            card_hit("C-1228", "磁石与指南针已齐料，估值按 35 秒且不计历史未命中惩罚")
+            return 35.0
+        if lodestone_redstone_available(state, state.st, memo):
+            card_hit("C-1345", "磁石只缺指南针的一份红石，依可采台账估算补料及绑定")
+            return 55.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     prep_cost = side_prep_cost(goal, state, check_item_expr) if state is not None else 0

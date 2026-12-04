@@ -41,7 +41,7 @@ from .mining import CARDINALS
 from .nav import PLACE_REACH, overlaps_player_aabb
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observe_block, refresh_inventory
-from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe
 from .registry import register
@@ -95,6 +95,7 @@ _FISH_LANDMARK_RADIUS = 96
 _FISH_WATER_LANDMARKS = "water|river|ocean"
 _FISH_WATER_MIN_Y = 58
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
+_SHEARS_INGOTS = dict(RECIPES["shears"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _FISH_BUCKET_EYE_REACH = 4.5
 _BUCKET_FILL_COOLDOWN_S = 15.0
@@ -2162,7 +2163,23 @@ class HarvestHoneyAndWax(_OverworldSkill):
 
     @classmethod
     def wax_on_supplied(cls, state) -> bool:
-        return state.count("honeycomb") >= 1 or state.count("shears") >= 1 or state.count("iron_ingot") >= 2
+        from ..loop.reserve import reservation_book_for
+
+        if state.count("honeycomb") or state.count("shears"):
+            return True
+        ingots = state.count("iron_ingot")
+        if ingots < _SHEARS_INGOTS:
+            return False
+        first_pick_due = ("minecraft:story/iron_tools" not in state.completed_advancements
+                          and not iron_pick_count(state))
+        reserve = IRON_PICK_INGOTS if first_pick_due else 0
+        if not reserve and reservation_book_for(state) is not None:
+            # The craft guard can still reserve iron for an urgent replacement after the first pick.
+            reserve = iron_pick_reserve(state, "iron_ingot")
+        if ingots - reserve < _SHEARS_INGOTS:
+            card_hit("C-1313", "铁镐预留外不足 2 铁锭，暂不派发合剪刀涂蜡")
+            return False
+        return True
 
     @classmethod
     def _can_wax_off(cls, state) -> bool:
@@ -2310,17 +2327,26 @@ class HarvestHoneyAndWax(_OverworldSkill):
 
     def _obtain_unwaxed_copper(self, ex, state, radius: int) -> tuple[int, int, int]:
         landmarks = ("trial_chambers", "bee_nest")
-        if pending_landmark_route(state, self.goal, landmarks):
+        resume = pending_landmark_route(state, self.goal, landmarks)
+        while True:
+            scan = scan_blocks(ex, state, _UNWAXED_COPPER, radius=radius, limit=12)
+            if scan.get("ready") is False:
+                raise Replan("世界加载尚未就绪")
+            if scan["blocks"]:
+                st = state.refresh_status(ex.client, max_age_s=0)
+                cpos = tuple(min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+                if resume:
+                    card_hit("C-1313", "已扫到近场铜块，不续走涂蜡地标")
+                yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+                return cpos
+            bag_copper = next((c for c in _UNWAXED_COPPER if state.count(c) >= 1), None)
+            if not resume or bag_copper is not None or state.count("copper_ingot") >= 9:
+                break
             yield from goto_known_landmark_or_biome(ex, state, landmarks, resume_key=self.goal)
-        scan = scan_blocks(ex, state, _UNWAXED_COPPER, radius=radius, limit=12)
-        if scan.get("ready") is False:
-            raise Replan("世界加载尚未就绪")
-        if scan["blocks"]:
-            st = state.refresh_status(ex.client, max_age_s=0)
-            cpos = tuple(min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-            yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
-            return cpos
-        if (bag_copper := next((c for c in _UNWAXED_COPPER if state.count(c) >= 1), None)) is None:
+            resume = None
+        if resume:
+            card_hit("C-1313", "背包铜料足够，跳过地标续走并就地准备铜块")
+        if bag_copper is None:
             if state.count("copper_ingot") < 9:
                 yield from _smelt_copper_ingots(ex, state, 9, radius)
             if state.count("copper_ingot") >= 9:

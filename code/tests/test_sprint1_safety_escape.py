@@ -345,9 +345,9 @@ class Sprint1RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(client.stops, 0)
         self.assertFalse(state.get_support().get("risk"))
 
-    def test_check_support_4plus_block_pit_while_falling_triggers_void_risk(self) -> None:
+    def test_check_support_pit_beyond_probe_depth_while_falling_triggers_void_risk(self) -> None:
         client = _ProbeSafetyClient(
-            blocks={(1, 63, 0): "air", (1, 62, 0): "air", (1, 61, 0): "air", (1, 60, 0): "air", (1, 59, 0): "stone"},
+            blocks={(1, 46, 0): "stone"},
             st={
                 "ready": True, "alive": True, "health": 20.0, "food": 20,
                 "pos": [1.5, 63.2, 0.5], "on_ground": False, "velocity": [0.0, -0.5, 0.0],
@@ -420,9 +420,9 @@ class Sprint1RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(client.stops, 0)
         self.assertFalse(state.get_support().get("risk"))
 
-    def test_check_support_void_guard_true_triggers_immediately_on_air(self) -> None:
+    def test_check_support_void_guard_true_triggers_on_air_without_safe_landing(self) -> None:
         client = _ProbeSafetyClient(
-            blocks={(1, 63, 0): "air", (1, 62, 0): "stone"},
+            blocks={(1, 63, 0): "air"},
             st={
                 "ready": True, "alive": True, "health": 20.0, "food": 20,
                 "pos": [1.5, 63.2, 0.5], "on_ground": False, "velocity": [0.0, -0.35, 0.0],

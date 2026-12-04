@@ -110,7 +110,7 @@ from ..skills.spawn_shelter import (
 )
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    defer_pending_return, landing_retry_remaining, return_deferred,
+    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining,
 )
 from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -141,6 +141,7 @@ from ..skills.t4_quick_exploits import DecoratedPotSherds
 from ..skills.village_run import VillageDeparturePaused, village_departure_hold
 from ..skills.wool_hunt import bed_shears_funded, nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
+from ..skills.canopy_escape import can_rework_canopy
 from . import subgoals as subgoals_mod
 from . import brake_ledger
 from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
@@ -159,6 +160,8 @@ from .diamond_push import (
     next_core_gear_upgrade,
     observe_diamond_pick,
 )
+from .breakout_control import BreakoutControl, chunk_of
+from .breakout_dispatch import choose_breakout, choose_breakout_defense, choose_breakout_pit_work, isolated_breakout_hostile
 from .flee_retry import (
     flee_hostile_isolated, flee_stall_active, stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
 )
@@ -383,6 +386,22 @@ def _close_hostile(hostile: Any) -> bool:
     return isinstance(dist, (int, float)) and not isinstance(dist, bool) and 0 <= dist <= _CLOSE_HOSTILE_DIST
 
 
+def _flee_intent_disproved(state: State, st: dict, hostile: dict, raw) -> bool:
+    reported = st.get("nearest_hostile")
+    if (not isinstance(reported, Mapping) or not reported or state.get_support().get("risk")
+            or state.get_recent_hurt(max_age_s=4.0)
+            or isinstance(raw, Mapping) and (raw.get("hurt_triggered") or raw.get("source") == "hurt_interrupt")):
+        return False
+    if not hostile:
+        return True
+    # Screening may uncover a different, distant entity rather than return an empty snapshot.
+    if (reported.get("id"), reported.get("name")) == (hostile.get("id"), hostile.get("name")):
+        return False
+    name = bare(hostile.get("name"))
+    dist = hostile.get("dist")
+    return type(dist) in (int, float) and dist >= max(_CLOSE_HOSTILE_DIST, effective_hostile_flee_dist(state, name))
+
+
 def _reports_unreturned_underground(message: str) -> bool:
     return "underground_not_returned" in message or ("地下" in message and any(reason in message for reason in (
         "未返表", "未能返表", "未确认返表", "未回到地表", "无可通行的返程路线", "未沿主矿井返回地表",
@@ -507,7 +526,7 @@ def _low_oxygen(st: Mapping[str, Any], threshold: float) -> bool:
 
 def _extract_escape_intent(
     state: State, *, physical_only: bool = False, read_block: BlockReader | None = None,
-    hostile_isolated: bool = False, record_night_water: bool = True,
+    hostile_isolated: bool = False, record_night_water: bool = True, client=None,
 ) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
@@ -561,10 +580,12 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
+    hostile = {} if hostile_isolated or physical_only else safety_proximity_hostile(state, st, client=client)
+    if kind == "flee" and _flee_intent_disproved(state, st, hostile, raw):
+        kind = ""
     if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
-    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
     if kind == "heal":
         if isinstance(hostile, Mapping) and hostile:
             hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
@@ -625,13 +646,13 @@ def _wait_for_physical_escape(why: str) -> PlanDecision:
 
 
 def _is_urgent_escape_hazard(
-    state: State, *, read_block: BlockReader | None = None, hostile_isolated: bool = False,
+    state: State, *, read_block: BlockReader | None = None, hostile_isolated: bool = False, client=None,
 ) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
     if _requires_physical_escape(st, read_block=read_block, state=state) or state.has_contact_fire(st):
         return True
-    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
+    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st, client=client)
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
         creeper_dist = float(getattr(state.config, "creeper_urgent_dist", 5.0))
@@ -669,7 +690,9 @@ def _is_urgent_escape_hazard(
             return False
         kind = str(raw.get("kind") or raw.get("intent") or "").strip().lower()
         sev = str(raw.get("severity") or "").strip().lower()
-        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
+        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS and not (
+            kind == "flee" and (hostile_isolated or _flee_intent_disproved(state, st, hostile, raw))
+        ):
             return True
     return False
 
@@ -1321,6 +1344,7 @@ class RulePlanner:
         self.ep_goal_fails: dict[str, int] = {}
         self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
         self._side_trip_holds: dict[str, float] = {}
+        self.breakout: BreakoutControl | None = None
         self._strategic_landmark_work = False
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
@@ -1950,20 +1974,31 @@ class RulePlanner:
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
     def _surface_dispatch_deferred(self, state: State, *, safety_return: bool = False) -> bool:
-        return return_deferred(state) or (
+        return return_deferred(state, safety_return=safety_return) or (
             brake_ledger.area_banned(ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return)
             and is_underground(state)
         )
 
-    def _choose_surface_return(self, state: State, reason: str, *, safety_return: bool = False) -> PlanDecision:
+    def _choose_surface_return(
+        self, state: State, reason: str, *, safety_return: bool = False, recheck_mine_work: bool = False,
+    ) -> PlanDecision:
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
             )
+            retry_after = remaining or route_retry_remaining(state)
+            if not safety_return and retry_after is None and has_usable_pick(state):
+                card_hit("C-1344", "返表缺少唤醒期限，标为环境受阻（C-886）")
+                return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}",
+                                    objective_deferred=True, env_stalled=True)
             card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
+            cooldown_blocked = retry_after is not None
+            if not safety_return and (retry_after is None or recheck_mine_work):
+                retry_after = min(15.0, max(5.0, retry_after or 0.0))
+                card_hit("C-1340", "常规返表暂缓，限时复检区域禁用和矿道作业")
             return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", objective_deferred=True,
-                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=remaining > 0,
-                                cooldown_remaining_s=remaining or None, brake_safety_return=safety_return)
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=cooldown_blocked,
+                                cooldown_remaining_s=retry_after, brake_safety_return=safety_return)
         self._last_selected_goal_id = self._wood_stock_pending = None
         skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
         if skill is not None:
@@ -1973,14 +2008,21 @@ class RulePlanner:
             return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True,
                                 brake_safety_return=safety_return)
         if remaining is None:
-            remaining = landing_retry_remaining(state)
+            remaining = landing_retry_remaining(state) or route_retry_remaining(state)
         if remaining is not None and remaining > 0:
             card_hit("C-539", "返表按冷却或落点重查期限恢复，不必等矿道变化")
             return PlanDecision(None, "idle", f"地下返表短暂退避：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining,
                                 brake_safety_return=safety_return)
-        return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
-                            objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE, brake_safety_return=safety_return)
+        if not safety_return and has_usable_pick(state):
+            card_hit("C-1344", "返表无定时重试，释放常规派工（C-886）")
+            return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
+                                objective_deferred=True, env_stalled=True)
+        if not safety_return:
+            card_hit("C-1340", "返表暂不可派且无冷却期限，短等后复检")
+        return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}", objective_deferred=True,
+                            idle_wake_on=MINE_RETURN_WAKE, cooldown_remaining_s=None if safety_return else 5.0,
+                            brake_safety_return=safety_return)
 
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state) and not return_deferred(state):
@@ -1989,9 +2031,13 @@ class RulePlanner:
                                  or critical_food_shortage(state))
                 if not safety_return and self.brake_blocks(ReturnToSurface.name, state):
                     defer_pending_return(state)
+                    card_hit("C-1344", "同因连撞封禁返表，放行地下作业（C-886）")
                     card_hit("C-1002", "返表区域禁用，解除挂起优先级并放行地下作业")
                     return None
-                return self._choose_surface_return(state, "继续已开始的返表任务", safety_return=safety_return)
+                choice = self._choose_surface_return(state, "继续已开始的返表任务", safety_return=safety_return)
+                if not safety_return and choice.env_stalled and has_usable_pick(state):
+                    return None
+                return choice
             if not has_usable_pick(state) and not can_make_local_pick(state):
                 if (replacement := self._choose_brake_response(state, pick_only=True)) is not None:
                     return replacement
@@ -2283,20 +2329,35 @@ class RulePlanner:
     def _observe_close_fight(self, state: State) -> Optional[_CloseFight]:
         st = state.snapshot()
         dimension = st.get("dimension")
-        hostile = st.get("nearest_hostile")
+        hostile = safety_proximity_hostile(state, st, client=self.station_client, close_contact=True)
         status_hp = hp = float(st.get("health", 20))
         receipt = self._close_hurt_receipt
         hurt = None
         if receipt is not None:
             at, receipt_dimension, extra = receipt
-            if state.status_at > at or dimension != receipt_dimension or time.monotonic() - at > _HURT_RECEIPT_TTL_S:
-                self._close_hurt_receipt = None
+            reported_hp = extra.get("health")
+            status_hostile_id = (st.get("nearest_hostile") or {}).get("id")
+            damage_not_visible = (
+                type(reported_hp) in (int, float) and reported_hp < status_hp and status_hostile_id is not None
+                and status_hostile_id == (extra.get("nearest_hostile") or {}).get("id")
+            )
+            if (state.status_at > at and not damage_not_visible
+                    or dimension != receipt_dimension or time.monotonic() - at > _HURT_RECEIPT_TTL_S):
+                self._close_hurt_receipt = receipt = None
             else:
                 hurt = extra
         if hurt is None and state.last_hurt_at >= state.status_at:
             hurt = state.get_recent_hurt(max_age_s=_HURT_RECEIPT_TTL_S)
         if hurt is not None and _close_hostile(hurt.get("nearest_hostile") or hurt.get("likely_attacker")):
-            hostile = hurt.get("nearest_hostile") or hurt.get("likely_attacker")
+            from ..runtime import safety_mob_screened
+
+            receipt_hostile = hurt.get("nearest_hostile") or hurt.get("likely_attacker")
+            if not safety_mob_screened(state, st, receipt_hostile, client=self.station_client):
+                # Do not replace a screened status mob by its coordinate-free receipt.
+                status_hostile = st.get("nearest_hostile") or {}
+                if (receipt is not None or hostile or not status_hostile
+                        or status_hostile.get("id") != receipt_hostile.get("id")):
+                    hostile = receipt_hostile
             hurt_hp = hurt.get("health")
             if isinstance(hurt_hp, (int, float)) and not isinstance(hurt_hp, bool) and 0 < hurt_hp < hp:
                 hp = hurt_hp
@@ -2306,11 +2367,12 @@ class RulePlanner:
             if fight is not None:
                 self._close_fight = None
                 raw = state.safety_intent
-                # The short recheck can disprove an older flee intent. Preserve other hazards.
-                name = bare(hostile.get("name") or "") if isinstance(hostile, Mapping) else ""
-                dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+                # Clear only a displaced/removed enemy, not generic hurt escape or physical hazards.
+                name = bare(hostile.get("name") or "")
+                dist = hostile.get("dist")
                 if (raw == "flee" or isinstance(raw, Mapping) and raw.get("kind") == "flee") and (
-                    dist is None or isinstance(dist, (int, float)) and dist >= effective_hostile_flee_dist(state, name)
+                    _flee_intent_disproved(state, st, hostile, raw) or not st.get("nearest_hostile") and dist is None
+                    or isinstance(dist, (int, float)) and dist >= effective_hostile_flee_dist(state, name)
                 ):
                     _clear_state_safety_intent(state)
             return None
@@ -2329,6 +2391,7 @@ class RulePlanner:
         """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
         if hostile_isolated is None:
             hostile_isolated = flee_hostile_isolated(state, state.st, self.station_client)
+            hostile_isolated = hostile_isolated or isolated_breakout_hostile(self, state, state.st)
         if hostile_isolated:
             self._close_fight = None
         fight = None if hostile_isolated else self._observe_close_fight(state)
@@ -2339,15 +2402,24 @@ class RulePlanner:
             state, state.st, read_block=read_block,
         )
         stall_backoff = not physical_hazard and (shore_flee_deferred(state) or flee_stall_active(state))
-        counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state)
+        if (not physical_hazard and state.st.get("in_water") and not state.st.get("submerged")
+                and (unstick := choose_breakout(self, state, wet_escape=True)) is not None):
+            return unstick
+        if not (physical_hazard or hostile_isolated or relog_reason or state.get_in_wall()
+                or state.st.get("is_sleeping")):
+            if (defense := choose_breakout_defense(self, state)) is not None:
+                return defense
+        counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state, self.station_client)
         defend = counter_target is not None or (
-            not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+            not (physical_hazard or hostile_isolated) and stalled_flee_ready(state, self.station_client)
         )
         if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         covered_recovery = mine_wait and covered_water_recovery_pending(state)
-        urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+        urgent = mine_wait and _is_urgent_escape_hazard(
+            state, read_block=read_block, hostile_isolated=hostile_isolated, client=self.station_client,
+        )
         continue_ocean = not (
             physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode
             or state.get_in_wall() is not None
@@ -2357,11 +2429,13 @@ class RulePlanner:
         ) if urgent else None
         extracted = physical or _extract_escape_intent(
             state, read_block=read_block, hostile_isolated=hostile_isolated,
-            record_night_water=not continue_ocean,
+            record_night_water=not continue_ocean, client=self.station_client,
         )
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
-        if extracted is None and (fight is not None or counter_target is not None):
+        if counter_target is not None and (extracted is None or extracted[0] == "flee") and relog_reason is None:
+            extracted = "fight", "同一近战怪三次撤退无位移"
+        if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
         resume_covered = extracted is None and covered_recovery and not close_only
         if resume_covered:
@@ -2434,11 +2508,15 @@ class RulePlanner:
             return PlanDecision(GatherString(defend=True), "rule", "井下单只蜘蛛已贴近，原地防守")
         stalled_flee = intent == "flee" and stall_backoff
         esc = None
-        if intent == "flee" and defend:
+        if intent == "fight" and counter_target is not None and self.registry.get("emergency_escape") is EmergencyEscape:
+            esc = self._build_emergency_escape("fight", state, confirmed=True)
+            if esc is not None:
+                esc.counter_target = counter_target
+                card_hit("C-1346", "三次撤退无位移，直接派发 fight 锁敌反击")
+        elif intent == "flee" and defend:
             esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
             if isinstance(esc, EmergencyEscape):
                 esc.stalled_flee = True
-                esc.counter_target = counter_target
             else:
                 esc = None
         defending = esc is not None
@@ -2698,6 +2776,11 @@ class RulePlanner:
         ignore_environment: bool = False,
         on_blocked: Callable[..., None] | None = None,
     ) -> Optional[Skill]:
+        if (self.breakout is not None and name != "emergency_escape"
+                and self.breakout.skill_held(name, chunk_of(state), self._clock())):
+            if on_blocked is not None:
+                on_blocked("skill_cooldown")
+            return None
         if self._requires_surface_skill(name, state, args) and self._surface_dispatch_deferred(state):
             if on_blocked is not None:
                 on_blocked("surface_deferred")
@@ -3014,6 +3097,8 @@ class RulePlanner:
                     return None, reason, remaining, prep.id
                 card_hit("C-191", f"{goal.id} 无可交互铁炉或就地合炉方案，推迟补铁")
                 return None, "补铁前未确认可用熔炉，且无法就地合炉", None, goal.id
+        if goal.id == "ol_betsy" and name == CraftGear.name and args.get("item") == "arrow":
+            card_hit("C-1345", "弩射未能连同配方执行，先派发随身材料合箭")
         if goal.id == "shoot_arrow" and name == "hunt_mob" and args.get("drop") == "arrow":
             card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
             if state.count("firework_rocket"):
@@ -3192,6 +3277,8 @@ class RulePlanner:
         self._last_expand_supply_goal_id = None
         target_ids = normalize_goal_ids(self.target_goal)
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
+            if self.breakout is not None and goal.id in self.breakout.held_goals(self._clock()):
+                return None, f"目标 {goal.id} 同因回环挂起"
             restoring_pick = goal.id == "iron_tools" and iron_pick_restore_needed(
                 state, (), self.completed_advancements, target_ids=target_ids,
             )
@@ -3408,10 +3495,14 @@ class RulePlanner:
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
         hostile_isolated = flee_hostile_isolated(state, st, self.station_client) if shelter is None else False
+        if not hostile_isolated and shelter is None:
+            hostile_isolated = isolated_breakout_hostile(self, state, st)
         respawn = state.respawn_corpse
         respawn_recovery = None
         if shelter is None:
-            urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+            urgent = _is_urgent_escape_hazard(
+                state, read_block=read_block, hostile_isolated=hostile_isolated, client=self.station_client,
+            )
             if (respawn is not None and respawn[:2] == (state.death_epoch, state.world_scope()[0])
                     and not urgent and not state.in_safe_mode
                     and not return_pending(state) and not mine_exit_recovery_active(state)
@@ -3476,7 +3567,8 @@ class RulePlanner:
         respawn_refuge = not underground and night_respawn_eligible(state)
         if underground:
             if (covered_water_recovery_pending(state) or state.in_safe_mode
-                    or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
+                    or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated,
+                                              client=self.station_client) is not None):
                 return self._choose_safety_escape(
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 ) or PlanDecision(
@@ -3502,7 +3594,9 @@ class RulePlanner:
                     if not retreat:
                         # Breadcrumb-only sites retain their existing night work and furnace pickup options.
                         card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
-                    return self._choose_surface_return(state, reason)
+                    choice = self._choose_surface_return(state, reason)
+                    if not choice.env_stalled or not has_usable_pick(state):
+                        return choice
         elif not respawn_refuge and mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
@@ -3515,6 +3609,8 @@ class RulePlanner:
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 )) is not None:
                     return escape
+                if respawn_recovery.corpse_plan.rush:
+                    card_hit("C-1344", "安全重生后优先抢回时限内的关键装备（C-1323）")
                 card_hit("C-1305", "安全重生后先派五分钟内的失装回收，再做普通作业")
                 card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{respawn_recovery.corpse_plan.dist:.0f}格")
                 return self._corpse_recovery_decision(state, respawn_recovery)
@@ -3585,9 +3681,7 @@ class RulePlanner:
                 if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
                     return work
                 if not underground:
-                    if (reason := _night_shelter_reason(state)) is not None:
-                        return self._night_surface_guard(state, st, reason)
-                    return PlanDecision(None, "idle", "夜间险情，停止推进")
+                    return self._choose_night_shelter_fallback(state, st)
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
             return bunker
@@ -3937,9 +4031,7 @@ class RulePlanner:
                 if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
                     return work
                 if not underground:
-                    if (reason := _night_shelter_reason(state)) is not None:
-                        return self._night_surface_guard(state, st, reason)
-                    return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
+                    return self._choose_safety_escape(state) or self._choose_night_shelter_fallback(state, st)
         if (not state.in_safe_mode and st.get("on_ground") is not False
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))
                 and mine_exit_pick_recovery_cooling(state)):
@@ -3961,6 +4053,17 @@ class RulePlanner:
         safe_10 = hdist >= 10.0
         safe_12 = hdist >= 12.0
         safe_gt_12 = hdist > 12.0
+
+        wood_block = self.environment_block(GatherWood.goal)
+        if (isinstance(wood_block, CanopyLogRouteBlocked) and wood_block.local_exit
+                and not wood_block.local_exit_attempted and can_rework_canopy(state, st)):
+            scout = self._try_make("scout_island", {"radius": 12}, state, ignore_cooldown=True,
+                                   ignore_environment=True)
+            if isinstance(scout, ScoutIsland):
+                scout.goal = "survive:wood_canopy_exit"
+                scout.wood_descent = wood_block
+                card_hit("C-1344", "补木确认树叶围困或悬空，先派短降而非冶炼（C-1188）")
+                return PlanDecision(scout, "rule", "补木受阻，先清叶短降", environment_recovery=True)
 
         lease_hp_ok = hp >= 10.0 or has_equipped_armor(state)
         # The shared readiness gate excludes leases in pickup backoff or already released.
@@ -3993,8 +4096,7 @@ class RulePlanner:
             if (return_skill := self._try_make(ReturnToOverworld.name, {}, state)) is not None:
                 card_hit("C-609", "下界缺补给且主世界营地有存货，先派发返门")
                 return PlanDecision(return_skill, "rule", "先经下界门返回主世界营地补给")
-        wood_block = self.environment_block(GatherWood.goal)
-        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked):
+        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked) and not wood_block.local_exit:
             scout = self._try_make("scout_island", {"radius": 12}, state)
             if isinstance(scout, ScoutIsland):
                 scout.wood_descent = wood_block
@@ -4401,8 +4503,9 @@ class RulePlanner:
             return None
         gated = self._gate_surface_dispatch(state, choice)
         # A deferred exit must not let a proactive surface proposal mask local objectives.
-        if (gated is not choice and gated.skill is None and gated.idle_wake_on == MINE_RETURN_WAKE
-                and self._surface_dispatch_deferred(state, safety_return=gated.brake_safety_return)):
+        if (gated is not choice and gated.skill is None and not gated.brake_safety_return
+                and (gated.env_stalled or (gated.idle_wake_on == MINE_RETURN_WAKE
+                     and self._surface_dispatch_deferred(state)))):
             return None
         return gated
 
@@ -4497,6 +4600,7 @@ class RulePlanner:
         tactical._abandoned_goals = self._abandoned_goals
         tactical._stopped_focus_goals = self._stopped_focus_goals
         tactical._side_trip_holds = self._side_trip_holds
+        tactical.breakout = self.breakout
         tactical._hub_suspensions = self._hub_suspensions
         tactical._hub_restart_counts = self._hub_restart_counts
         tactical._on_goal_unavailable = self._on_goal_unavailable
@@ -4550,6 +4654,8 @@ class RulePlanner:
         if ignore_mainline_suspensions:
             held_hubs.difference_update(CORE_MAINLINE_GOALS)
         suspended = self._abandoned_goals | held_hubs | self._side_trip_holds.keys()
+        if self.breakout is not None:
+            suspended.update(self.breakout.held_goals(self._clock()))
         if self.target_goal and self._post_diamond_quota(state) is not None:
             suspended.add(FULL_DIAMOND_ARMOR)
         if self._environment_blocks:
@@ -4821,6 +4927,8 @@ class RulePlanner:
                 card_hit("C-1261", "硬块出口仍无可用镐或安全补镐条件，驻留等待")
                 return PlanDecision(None, "idle", "避难所硬块出口缺镐，等待补镐条件", idle_wake_on="inventory_changed")
         elif info.get("kind") == BURY_MODE:
+            if not shelter_hazard(state, st) and (work := choose_breakout_pit_work(self, state, info)) is not None:
+                return work
             if (wait := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(wait, "rule", "速埋坑保留垫脚块，封口等天亮")
         else:
@@ -4846,12 +4954,12 @@ class RulePlanner:
                 elif getattr(skill, "covered_mining", False):
                     self._last_selected_goal_id = goal_id
                     card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
-                if skill.name in ("night_mine_branch", "night_mine_materials"):
+                if skill.name in ("night_mine_branch", "night_mine_materials", "gather_redstone"):
                     if goal_id is not None:
                         card_hit("C-986", "封口矿道内按计分缺口派夜活")
                     else:
                         card_hit("C-986", "封口矿道内无计分缺口，开有界同层支道")
-                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args['item']}",
+                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args.get('item', skill.args)}",
                                         objective_deferred=True, goal_work_for=goal_id)
                 if mine:
                     return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}")
@@ -4892,6 +5000,20 @@ class RulePlanner:
             return PlanDecision(None, "idle", "原地暂停，复核夜间残血补给")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
                             idle_wake_on="day" if not (opening or pending_cut) else None)
+
+    def _choose_night_shelter_fallback(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
+        wait_reason = "夜间险情，停止推进"
+        if (reason := _night_shelter_reason(state)) is not None:
+            choice = self._night_surface_guard(state, st, reason)
+            if choice is None or choice.skill is not None or choice.safety_escape:
+                return choice
+            wait_reason = choice.reason
+        elif not state.is_in_sealed_shelter() and (shelter := self._try_make(NightShelter.name, {}, state)) is not None:
+            card_hit("C-1340", "夜间无可派逃生和夜工，改派可用封洞")
+            return PlanDecision(shelter, "rule", "夜间险情，先就地避难")
+        card_hit("C-1340", "夜间停步时带四秒复检期限，不无期限驻留")
+        return PlanDecision(None, "idle", wait_reason, objective_deferred=True,
+                            cooldown_remaining_s=4.0, idle_wake_on="day")
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
         if not state.is_in_sealed_shelter() and (ocean := self._choose_ocean_departure(state)) is not None:
@@ -5404,13 +5526,16 @@ class RulePlanner:
                     self._last_selected_goal_id = selected
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
-            if (wait := self._wait_for_underground_cooldown(state)) is not None:
+            wait = self._wait_for_underground_cooldown(state)
+            if wait is not None and not self._surface_dispatch_deferred(state):
                 return wait
             if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
                 if (work := self._choose_mine_supply(state, None)) is not None:
+                    if wait is not None:
+                        card_hit("C-1340", "返表暂缓且主矿务冷却，先派可用的矿内补料")
                     card_hit("C-986", "地下无事时先地下活再返表")
                     return work
-            return self._choose_surface_return(state, "地下不能用地表探索兜底")
+            return wait or self._choose_surface_return(state, "地下不能用地表探索兜底", recheck_mine_work=True)
 
         st_snap = state.snapshot()
         if nearby_land_only:
@@ -6218,6 +6343,7 @@ class CampaignPlanner:
         self.registry = REGISTRY if registry is None else registry
         self.reservations = ReservationBook()
         self._active_material_consumer: Optional[str] = None
+        self._void_resume: tuple[PlanDecision, str | None] | None = None
         self.rules = RulePlanner(
             self.registry, ledger=ledger, include_stages=include_stages,
             target_goal=target_goal, telemetry=telemetry, min_verified=min_verified,
@@ -6754,6 +6880,13 @@ class CampaignPlanner:
         choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_food_gate(state, choice)
         choice = self._apply_pre_mine_wood_gate(state, choice)
+        if (choice.skill is not None and not (choice.safety_escape or choice.objective_deferred)
+                and self.rules.breakout is not None):
+            held = self.rules.breakout.held_goals(self._clock())
+            objective = choice.objective
+            if held.intersection((choice.goal_work_for, self._last_selected_goal_id,
+                                  getattr(objective, "goal_id", None), choice.skill.goal)):
+                return PlanDecision(None, "idle", "同因回环目标暂挂起")
         if choice.mine_recovery:
             self._pre_mine_wood = None
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
@@ -6790,7 +6923,19 @@ class CampaignPlanner:
         self._active_material_consumer = consumer
         return choice
 
+    def retry_void_interruption(self, decision: PlanDecision) -> None:
+        if not (decision.safety_escape or decision.filler):
+            self._void_resume = decision, self._last_selected_goal_id
+
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
+        if self.rules.breakout is not None and self.rules.breakout.pending_level(self._clock()) is not None:
+            urgent = self.rules.choose_urgent_survival_or_safe_mode(state)
+            if urgent is not None:
+                self._last_selected_goal_id = None
+                return urgent
+            if (remedy := choose_breakout(self.rules, state)) is not None:
+                self._last_selected_goal_id = None
+                return remedy
         if state.get_in_wall() is not None:
             if (escape := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
                 return escape
@@ -6810,6 +6955,17 @@ class CampaignPlanner:
                 if self.focus_skill in _SURFACE_TRIP_SKILLS:
                     card_hit("C-1161", f"地下定向任务 {self.focus_skill} 先返表")
                 return self.rules._choose_surface_return(state, f"{self.focus_skill} 需要地表站位")
+        if self._void_resume is not None:
+            if (urgent := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+                return urgent
+            decision, goal = self._void_resume
+            self._void_resume = None
+            old = decision.skill
+            if self.registry.get(old.name) is type(old):
+                skill = self.rules._try_make(old.name, old.args, state)
+                if skill is not None:
+                    self._last_selected_goal_id = self.rules._last_selected_goal_id = goal
+                    return replace(decision, skill=skill, reason="低伤落地后从新观察重新开始")
         if self.mode == "focus":
             return self._select_focus(state)
         if self.strategy == "legacy":

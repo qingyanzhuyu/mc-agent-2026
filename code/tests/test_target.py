@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.goals import GOAL_MAP, effective_goal_cost, rank_actionable_goals
+from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import RECIPES
@@ -101,6 +102,37 @@ class BullseyeOpportunityTests(unittest.TestCase):
                 self.assertEqual(self.offered(state), {"bullseye"})
                 goal = GOAL_MAP["bullseye"]
                 self.assertGreater(effective_goal_cost(goal, state=state), goal.est_cost_s)
+
+    def test_bullseye_prepares_arrows_without_skeleton_while_target_needs_redstone(self):
+        for wood in ({"stick": 2}, {"oak_planks": 2}):
+            with self.subTest(wood=wood):
+                kit = {"iron_pickaxe": 1, "bow": 1, "flint": 1, "feather": 1, "hay_block": 1}
+                world = TargetWorld(items={**kit, **wood}, target=None)
+                world.blocks[_TABLE] = "crafting_table"
+                ex, state = world.session()
+                memo_for(state).record_station("crafting_table", _TABLE)
+                memo_for(state).record_seen("redstone_ore", "redstone_ore", (4, 64, 0))
+                planner = RulePlanner(target_goal="bullseye")
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual((skill.name, skill.args.get("item")), ("craft_gear", "arrow"))
+
+                def craft(world, item, count, **_):
+                    for ingredient, need in RECIPES[item].ingredients:
+                        name = "oak_planks" if ingredient == "#planks" else ingredient
+                        world.items[name] -= count * need
+                    gained = count * RECIPES[item].output
+                    world.items[item] = world.items.get(item, 0) + gained
+                    return {"crafted": item, "gained": gained}
+
+                world.queue("craft", *([craft] if "oak_planks" in wood else []), craft)
+                world.queue("find_blocks", _find(("crafting_table", _TABLE)))
+                drive(skill, ex, state)
+                self.assertEqual(state.count("arrow"), 4)
+                world.assert_exhausted()
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, "gather_redstone")
 
     def test_confirmed_nearby_camp_stock_is_withdrawn_then_used(self):
         chest = (0, 64, 2)

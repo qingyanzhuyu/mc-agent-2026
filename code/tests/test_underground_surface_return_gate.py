@@ -1532,7 +1532,8 @@ class SurfaceReturnTest(unittest.TestCase):
             (0, 56, 1): "stone", **dict.fromkeys(first, "sandstone"),
         }, {"stone_pickaxe": 1}, start=high, route=(high, mid, low, mid, high))
         ex, state = world.session()
-        rules = RulePlanner(ledger=(), min_verified="live")
+        rules = RulePlanner(ledger=(), min_verified="live", clock=self.clock,
+                            registry={ReturnToSurface.name: ReturnToSurface})
         surface_return.remember_underground(state)
 
         with self.assertRaisesRegex(EnvBlocked, "无安全回连或可登短阶"):
@@ -1566,20 +1567,30 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(world.moves, attempted_moves)
         self.assertCountEqual(world.cuts, (*first, *second))
 
-        del world.blocks[2, 58, -1], world.items["cobblestone"]
-        self.clock.return_value = 265
-        surface_return.observe_surface_return(ex, state)
-        self.assertTrue(surface_return.return_deferred(state))
-        self.assertIsNone(rules.make_relocate_skill(state))
+        idle = rules._choose_explore_fallback(state, scout_radius=32, scout_reason="探图")
+        self.assertIsNone(idle.skill)
+        self.assertEqual(idle.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertEqual(idle.cooldown_remaining_s, 5.0)
 
-        world.blocks[2, 58, -1] = "stone"
-        self.clock.return_value += 15
-        surface_return.observe_surface_return(ex, state)
-        self.assertEqual(drive(rules.make_relocate_skill(state), ex, state)[-1]["op"], "surface_confirmed")
+        for _ in range(3):
+            ban = brake_ledger.record_failure(state, ReturnToSurface.name, "replan", "stalled",
+                                               "无安全短阶", None, now=self.clock())
+        self.clock.return_value = 265
+        self.assertTrue(surface_return.return_deferred(state))
+        idle = rules._choose_explore_fallback(state, scout_radius=32, scout_reason="探图")
+        self.assertIsNone(idle.skill)
+        self.assertEqual(idle.cooldown_remaining_s, 15.0)
+
+        # No observation or displacement wakes this hold; only the ban deadline does.
+        self.clock.return_value = ban.until
+        self.assertFalse(surface_return.return_deferred(state))
+        retry = rules._choose_explore_fallback(state, scout_radius=32, scout_reason="探图")
+        self.assertIsInstance(retry.skill, ReturnToSurface)
+        self.assertEqual(drive(retry.skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(tuple(state.pos), exit_pos)
         self.assertCountEqual(world.cuts, (*first, *second))
 
-    def test_healthy_pick_and_no_dry_route_release_local_dispatch_until_terrain_changes(self):
+    def test_healthy_pick_and_no_dry_route_release_local_dispatch_during_backoff(self):
         world = ExitWorld({(0, 58, 0): "stone", (0, 61, 0): "bedrock"}, {"iron_pickaxe": 1})
         ex, state = self.session(world)
         rules = RulePlanner(ledger=(), min_verified="live")
@@ -1592,7 +1603,7 @@ class SurfaceReturnTest(unittest.TestCase):
 
         local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
         with patch.object(rules, "expand_objective_skill", return_value=(local, "local")):
-            self.clock.return_value += 120
+            self.clock.return_value += 60
             surface_return.observe_surface_return(ex, state)
             self.assertTrue(surface_return.is_underground(state))
             self.assertIs(rules.choose_for_objective(state).skill, local)
@@ -1728,7 +1739,7 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(dispatched, [(45.0, EAST)])
         self.assertEqual(loop.failure_escalations, [])
 
-    def test_two_unresuppliable_holds_release_local_dispatch_until_evidence_changes(self):
+    def test_two_unresuppliable_holds_release_local_dispatch_during_backoff(self):
         rocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(57, 64) for z in range(-2, 3)}
         del rocks[0, 59, 0], rocks[0, 60, 0]
         world = ExitWorld(rocks, {"stone_pickaxe": 1, "stick": 4, "cobblestone": 354, "spruce_planks": 1})
@@ -1744,14 +1755,14 @@ class SurfaceReturnTest(unittest.TestCase):
             drive(rules.choose(state).skill, ex, state)
         idle = rules.choose(state)
         self.assertIsNone(idle.skill)
-        self.assertFalse(idle.env_stalled)
-        self.assertEqual(idle.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(idle.env_stalled)
+        self.assertIsNone(idle.idle_wake_on)
 
         local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
         with (patch.object(rules, "choose_proactive_survival", return_value=PlanDecision(GatherWood(), "rule", "wood")),
               patch.object(rules, "expand_objective_skill", return_value=(local, "local"))):
             for _ in range(3):
-                self.clock.return_value += 120
+                self.clock.return_value += 20
                 surface_return.observe_surface_return(ex, state)
                 self.assertIs(rules.choose_for_objective(state).skill, local)
                 self.assertIsNone(rules.make_relocate_skill(state))
@@ -1759,6 +1770,12 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertTrue(surface_return.is_underground(state))
         self.assertFalse(world.cuts)
         world.items["crafting_table"] = 1
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+        # A table in the bag alone is useless in this rock pocket at one use.
+        self.assertIsNone(rules.choose(state).skill)
+        world.blocks[0, 59, 1] = "crafting_table"
+        memo_for(state).record_station("crafting_table", (0, 59, 1))
         self.clock.return_value += 15
         surface_return.observe_surface_return(ex, state)
         self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)

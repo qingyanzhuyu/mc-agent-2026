@@ -82,9 +82,9 @@ class Soak5hSeg05SurvivalTests(unittest.TestCase):
         self.assertEqual(hill_client.stops, 0)
         self.assertFalse(st_hill.get_support().get("risk"))
 
-        # 真正 4+ 格深坑（y=68 及以上全空气，实心底在 y=67）仍必须立即触发 void_risk 急停
+        # 真正深坑：25 格落差的底不在安全探测窗，仍须急停。
         pit_client = _BlockProbeClient(
-            blocks={(-67, 67, -26): "stone"},
+            blocks={(-67, 46, -26): "stone"},
             st={"pos": [-66.5, 72.2, -25.6], "velocity": [0.0, -6.0, 0.0], "on_ground": False, "health": 20, "food": 20, "alive": True},
         )
         st_pit = State(dataclasses.replace(RuntimeConfig(), stop_cooldown_s=10))

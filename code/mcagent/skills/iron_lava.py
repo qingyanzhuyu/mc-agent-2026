@@ -1498,15 +1498,26 @@ class FillLavaBucket(Skill):
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
         if state.count("bucket") and (status.get("in_water") or status.get("submerged")):
             status = yield from _leave_water_for_lava(ex, state, status)
-        elif state.count("bucket") and status.get("on_ground") is False:
+        elif state.count("bucket") and status.get("on_ground") is not True:
+            unsafe_flags = ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")
+            if (not status.get("pos") or status.get("alive") is False or state.safety_intent
+                    or any(status.get(flag) for flag in unsafe_flags)):
+                raise Replan("先脱离液体或危险状态，再装岩浆")
             scope = state.world_scope(), state.connection_epoch, ex._preempt_epoch
+            hp, hurt_at = state.hp, state.last_hurt_at
+            x, y, z = block_cell(status["pos"])
+            landings = ((x, y, z), (x, y - 1, z))
+            terrain = _stance_snapshot(ex, landings, force=True)
+            if not any(_dry_stance(ex, cell, force=True, snapshot=terrain) for cell in landings):
+                raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
             status = settle_dry_landing(ex, state)
             if ((state.world_scope(), state.connection_epoch, ex._preempt_epoch) != scope
-                    or state.safety_intent or status.get("ready") is not True or status.get("alive") is False
-                    or status.get("on_ground") is not True or any(status.get(flag) for flag in
-                        ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+                    or state.safety_intent or state.hp < hp or state.last_hurt_at > hurt_at
+                    or status.get("ready") is not True or status.get("alive") is False
+                    or status.get("on_ground") is not True or any(status.get(flag) for flag in unsafe_flags)):
                 raise Replan("先脱离液体或危险状态，再装岩浆")
             card_hit("C-1333", "装桶起步短等干燥落地后继续复核")
+            card_hit("C-1308", "确认下方干燥实底后等到落地，继续装桶")
         underground = lava_underground(state, ex)
         if reason := self.blocked(state, underground=underground):
             if underground and (pause := _surface_lava_wait(state, status)) is not None:

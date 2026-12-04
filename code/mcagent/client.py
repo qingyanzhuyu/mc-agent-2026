@@ -38,18 +38,25 @@ class RequestDeadlineExceeded(Exception):
 _request_budget: ContextVar = ContextVar("request_budget", default=None)
 
 
-def request_budget_active() -> bool:
+def request_deadline_active() -> bool:
     return _request_budget.get() is not None
 
 
+def request_budget_active() -> bool:
+    budget = _request_budget.get()
+    return budget is not None and budget.optional
+
+
 @contextlib.contextmanager
-def request_deadline(deadline, clock=time.monotonic):
+def request_deadline(deadline, clock=time.monotonic, *, optional=True):
+    outer = _request_budget.get()
     def remaining():
         seconds = deadline - clock()
         if seconds <= 0:
             raise RequestDeadlineExceeded("可选作业已到截止时间")
-        return seconds
+        return min(seconds, outer()) if outer is not None else seconds
 
+    remaining.optional = optional or (outer is not None and outer.optional)
     remaining()
     token = _request_budget.set(remaining)
     try:

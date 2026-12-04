@@ -12,7 +12,7 @@ from .base import Skill, failure, rec
 from .camp_access import camp_chests, chest_in_opening_reach, observe_chest_geometry, withdraw_safe
 from .chest_observation import record_opened_chest, save_chest_view
 from .combat_control import world_stamp
-from .combat_materials import AMMO, ARROWS, ROCKET
+from .combat_materials import AMMO, ARROWS, ROCKET, craftable_arrow_ready
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
 from .encounter import _completed, _hp_critical, _retreat_clear, verify_shot_lane
 from .field import _cell, _observed_block, _standable_cell, move_local, scan_blocks
@@ -389,9 +389,12 @@ class HitBullseye(Skill):
         include_target = not _reusable_target(state, state.st, memo)
         plans = _shooting_plans(state, include_target=include_target, allow_stick_supply=True)
         _, preferred = next(plans)
-        if not preferred.missing:
-            return preferred.missing
-        return next((plan.missing for _, plan in plans if not plan.missing), preferred.missing)
+        if not preferred.missing or any(not plan.missing for _, plan in plans):
+            return ()
+        if craftable_arrow_ready(state) and any(item == "arrow" for item, _ in preferred.steps):
+            # The joint recipe expands arrows into ingredients, hiding a separately executable batch.
+            return (*preferred.missing, ("arrow", 1))
+        return preferred.missing
 
     @classmethod
     def blocked(cls, state):

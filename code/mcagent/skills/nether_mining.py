@@ -66,6 +66,7 @@ _MEMO_OBSIDIAN_HEIGHT = 16
 _LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
 _WATER_PREP_COOLDOWN_S = 90.0
+_WATER_SCOOP = "water_scoop"
 
 
 def _durable_pick(state):
@@ -331,7 +332,12 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
     if _dimension(status) != dimension or not _work_standing(ex, status):
         return False
     reach = 3.25 if approach else 3.75
+    memo = memo_for(state)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    unconfirmed = False
     for pos in positions:
+        if memo.is_blocked(pos, dimension=dimension, category=_WATER_SCOOP):
+            continue
         if not (block := verified_water_source(ex, state, pos, dimension)):
             continue
         if not _at_work_site(ex, state, dimension, pos, reach=reach):
@@ -344,7 +350,7 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
                 continue
             if not (block := verified_water_source(ex, state, pos, dimension)):
                 continue
-        old_empty, old_full = state.count("bucket"), state.count("water_bucket")
+        old_full = state.count("water_bucket")
         try:
             evidence = yield from use_item_on(ex, state, list(pos), "bucket", stop_on=("hurt", "death"))
         except Replan as exc:
@@ -356,14 +362,28 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
                 continue
             raise
         check_interrupted(evidence["receipt"])
-        state.refresh_inventory(ex.client)
-        if allow_no_gain and not state.count("water_bucket"):
-            return False
-        if (evidence["receipt"].get("changed") is False
-                or state.count("bucket") != old_empty - 1 or state.count("water_bucket") != old_full + 1):
-            raise Replan("舀水后未确认空桶变为水桶")
+        waited = state.count("water_bucket") <= old_full
+        if waited:
+            time.sleep(0.25)
+            # use_item_on already read the bag; bypass that cached snapshot.
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("取水被安全状态或世界变更中断")
+        if state.count("water_bucket") <= old_full:
+            memo.mark_unreachable(pos, dimension=dimension, category=_WATER_SCOOP,
+                                  error_code="water_scoop_unconfirmed", cooldown_s=_WATER_PREP_COOLDOWN_S)
+            card_hit("C-1349", "舀水复读后仍未入包，仅冷却该源格")
+            unconfirmed = True
+            if not state.count("bucket"):
+                break
+            continue
+        if waited:
+            card_hit("C-1349", "短等复读确认延迟入包的水桶")
         remember_scoop(ex, state, pos, block)
         return True
+    if unconfirmed and not allow_no_gain:
+        raise Replan("舀水后未确认空桶变为水桶")
     return False
 
 
@@ -381,12 +401,15 @@ def _try_memo_cast_water(ex, state, *, local_only=False):
     if source is None or not _work_standing(ex, status):
         return False
     cell = source.pos
+    if memo.is_blocked(cell, dimension="overworld", category=_WATER_SCOOP):
+        return False
     if _near(status, cell, radius=_WATER_PREP_RADIUS):
         card_hit("C-1193", "先复核近处水源台账，不发近场取水扫描")
         if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
                                     source=cell, source_only=True)):
             return True
-        if not local_only:
+        # An action miss cools only that cell, not the route to the whole bank.
+        if not local_only and not memo.is_blocked(cell, dimension="overworld", category=_WATER_SCOOP):
             memo.fail_water_source(cell)
         return False
 
@@ -412,6 +435,10 @@ def _require_cast_water(ex, state):
                          searched_volume="背包", wake_on="inventory_changed")
     if state.count("bucket") > 1 and empty_slot_count(state) == 0:
         yield from drop_junk_in_place(ex, state, target_slots=1)
+        if empty_slot_count(state) == 0:
+            yield from drop_junk_in_place(ex, state, target_slots=1, aggressive=True)
+            if empty_slot_count(state):
+                card_hit("C-1349", "多空桶满包，按紧急配额就地腾出装水槽")
         if empty_slot_count(state) == 0:
             raise EnvBlocked("装水需要一格空位拆分空桶堆叠",
                              missing_predicate="water_bucket_space", searched_volume="背包空位",
@@ -463,7 +490,8 @@ def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False, led
     memo = memo_for(state)
     status = state.st
     candidates = (p for p in anchors if (buried or _near(status, p, radius=WATER_SEARCH_RADIUS + 1))
-                  and not memo.water_source_blocked(p, dimension="overworld"))
+                  and not memo.water_source_blocked(p, dimension="overworld")
+                  and not memo.is_blocked(p, dimension="overworld", category=_WATER_SCOOP))
     if scanned:
         candidates = sorted(candidates, key=lambda p: eye_to_block_dist(status, p))
     candidates = list(available_landmark_anchors(memo, candidates, dimension="overworld"))
@@ -517,6 +545,8 @@ def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False, led
                 if not buried and not scanned:
                     card_hit("C-1219", "复核台账水域线索并装好水桶")
                 return True
+            if memo.is_blocked(cell, dimension="overworld", category=_WATER_SCOOP):
+                continue
         for anchor in cluster:
             memo.fail_water_source(anchor)
             memo.mark_unreachable(anchor, dimension="overworld", category="landmark",

@@ -1,6 +1,6 @@
 import unittest
 
-from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals, resolve_active_goals
+from mcagent.loop.goals import GOAL_MAP, effective_goal_cost, rank_actionable_goals, resolve_active_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.side_goal_prep import dynamic_supplies
 from mcagent.planner.objective import collect_objective_candidates
@@ -121,6 +121,41 @@ class SideGoalPrepTests(unittest.TestCase):
         self.stock(**kit, redstone=2)
         self.assertEqual(self.expand(CRAFTER).name, "crafter_chain")
         self.assertLess(self.menu(CRAFTER)[CRAFTER].est_remaining_cost_s, candidate.est_remaining_cost_s)
+
+    def test_crafter_can_gather_redstone_then_smelt_only_the_available_raw_iron(self):
+        kit = dict(iron_pickaxe=1, iron_ingot=10, raw_iron=2, furnace=1, coal=1,
+                   oak_log=12, cobblestone=16)
+        self.stock(**kit)
+        self.memo.record_seen("redstone_ore", "redstone_ore", (15, 64, 0))
+        steps = dynamic_supplies(CRAFTER, self.state)
+        self.assertIn("gather_redstone", {skill for _, skill, _ in steps})
+        self.stock(**kit, redstone=6)
+        skill = self.expand(CRAFTER)
+        self.assertEqual((skill.name, skill.args["count"]), ("smelt_iron", 2))
+        self.stock(**{**kit, "iron_ingot": 12, "raw_iron": 0}, redstone=6)
+        self.assertEqual(dynamic_supplies(CRAFTER, self.state), ())
+
+    def test_lodestone_collects_only_the_missing_compass_dust_then_attunes(self):
+        kit = dict(iron_pickaxe=1, iron_ingot=4, lodestone=1, crafting_table=1)
+        goal = GOAL_MAP["use_lodestone"]
+        self.stock(**kit)
+        no_progress = {goal.id: {"episodes": 4, "hits": 0}}
+        self.assertNotIn(goal.id, self.menu(goal.id))
+        self.memo.record_seen("redstone_ore", "redstone_ore", (15, 64, 0))
+        skill = self.expand(goal.id)
+        self.assertEqual((skill.name, skill.args["count"]), ("gather_redstone", 1))
+        self.assertLess(effective_goal_cost(goal, no_progress, state=self.state), 100)
+        self.stock(**kit, redstone=1)
+        self.assertEqual(self.expand(goal.id).name, "attune_lodestone")
+        self.stock(**{**kit, "iron_ingot": 3})
+        self.assertNotIn(goal.id, self.menu(goal.id))
+
+    def test_betsy_uses_local_arrow_batch_and_near_ready_cost_without_skeleton(self):
+        self.stock(iron_pickaxe=1, flint=1, feather=1, stick=2, string=2, iron_ingot=1)
+        goal = GOAL_MAP["ol_betsy"]
+        skill = self.expand(goal.id)
+        self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "arrow"))
+        self.assertEqual(effective_goal_cost(goal, {goal.id: {"episodes": 4, "hits": 0}}, state=self.state), 35)
 
     def test_ranged_roots_use_witnessed_string_without_a_shoot_arrow_prerequisite(self):
         self.memo.record_landmark("mineshaft", (4, 64, 0))

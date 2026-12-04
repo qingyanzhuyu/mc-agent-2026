@@ -13,6 +13,107 @@ from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 
 from test_escape_water import EscapeWorld, _basin_blocks, _swim_one_block
+from test_flee_stuck_fight_back import CloseThreatWorld, STALLED
+
+
+class CloseThreatDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.world = CloseThreatWorld(items={"stone_sword": 1}, health=10.17)
+        self.ex, self.state = self.world.session()
+        self.planner = CampaignPlanner(mode="focus", focus_skill="gather_wood", focus_args={"count": 1})
+        self.planner.rules.station_client = self.world
+
+    def select(self):
+        self.state.set_status(self.world.status())
+        return self.planner.select(self.state, [])
+
+    def test_unhurt_neutral_does_not_interrupt_work_even_with_stale_flee_intent(self):
+        for name in ("enderman", "zombified_piglin", "piglin", "wolf", "bee", "iron_golem", "llama"):
+            with self.subTest(name=name):
+                self.world.mob.update(name=name, pos=[5.5, 64, 0.5])
+                self.state.set_safety_intent({"kind": "flee", "why": f"{name} 距离 5"})
+                self.assertEqual(self.select().skill.name, "gather_wood")
+
+    def test_zombie_above_ceiling_is_not_a_close_threat(self):
+        self.world.mob["pos"] = [2.5, 76, 0.5]
+        self.world.blocks[0, 66, 0] = "stone"
+        self.state.set_safety_intent({"kind": "flee", "severity": "urgent", "why": "旧距离"})
+        status = self.world.status
+
+        def coarse_status(**kwargs):
+            st = status(**kwargs)
+            st["nearest_hostile"].pop("pos")
+            return st
+
+        with patch.object(self.world, "status", side_effect=coarse_status):
+            self.assertEqual(self.select().skill.name, "gather_wood")
+
+    def test_same_level_solid_wall_is_not_a_close_threat(self):
+        self.world.blocks.update({(1, y, 0): "stone" for y in (64, 65)})
+        self.assertEqual(self.select().skill.name, "gather_wood")
+
+    def test_third_failed_retreat_dispatches_fight_and_attacks_without_moving(self):
+        from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
+
+        self.state.set_status(self.world.status())
+        for _ in range(3):
+            record_flee_result(self.state, flee_retry_scope(self.state), tuple(self.state.pos), STALLED, fast=True)
+        decision = self.select()
+        self.assertEqual(decision.skill.args["intent"], "fight")
+        drive(decision.skill, self.ex, self.state)
+        self.assertEqual(self.ex.acts, ["attack"])
+        hit, = [args for action, args in self.world.calls if action == "attack"]
+        self.assertEqual((hit["entity_id"], hit["chase"]), (7, False))
+
+    def test_close_creeper_still_dispatches_retreat(self):
+        self.world.mob.update(name="creeper", pos=[3.5, 64, 0.5])
+        decision = self.select()
+        self.assertTrue(decision.safety_escape)
+        self.assertEqual(decision.skill.args["intent"], "flee")
+
+    def test_counter_and_retreat_hold_cannot_displace_a_real_group_or_low_hp(self):
+        from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
+
+        for risk in ("group", "low_hp"):
+            with self.subTest(risk=risk):
+                self.world.mob["id"] += 10
+                self.world.st["health"] = 7.5 if risk == "low_hp" else 10.17
+                self.state.set_status(self.world.status())
+                rows = [self.world.mob]
+                if risk == "group":
+                    rows += [
+                        {**self.world.mob, "id": 8, "pos": [-2.5, 64, 0.5]},
+                        {**self.world.mob, "id": 9, "pos": [0.5, 64, 3.5]},
+                    ]
+                with patch.object(self.world, "get_entities", return_value={"entities": rows}):
+                    for _ in range(5):
+                        record_flee_result(self.state, flee_retry_scope(self.state), tuple(self.state.pos), STALLED,
+                                           fast=True, client=self.world)
+                    self.assertEqual(self.select().skill.args["intent"], "flee")
+
+    def test_five_harmless_failures_resume_work_until_damage_or_expiry(self):
+        from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
+
+        for wake, start in (("damage", 1), ("expiry", 200)):
+            with self.subTest(wake=wake), patch("time.monotonic", return_value=start) as clock:
+                self.world.mob["pos"] = [5.5, 64, 0.5]
+                self.world.mob["id"] += 1
+                self.world.st["health"] = 10.17
+                self.state.set_status(self.world.status())
+                scope = flee_retry_scope(self.state)
+                for now in range(start, start + 5):
+                    clock.return_value = now
+                    self.assertEqual(self.select().skill.args["intent"], "flee")
+                    record_flee_result(self.state, scope, tuple(self.state.pos), STALLED, fast=True)
+                self.assertEqual(self.select().skill.name, "gather_wood")
+                if wake == "damage":
+                    self.world.st["health"] -= 1
+                    self.state.set_status(self.world.status())
+                    self.world.st["health"] += 1  # A heal before dispatch must not hide the drop.
+                else:
+                    clock.return_value = start + 4 + 120
+                self.assertEqual(self.select().skill.args["intent"], "flee")
 
 
 class OpenOceanWorld(EscapeWorld):

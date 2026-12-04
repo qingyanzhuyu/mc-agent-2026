@@ -13,13 +13,14 @@ import os
 import time
 from collections import deque
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 from threading import Thread
 from typing import Callable, Optional
 
 from ..cardhit import card_hit
+from ..match_handoff import write_record
 from ..client import FATAL, ApiError, Client, RequestDeadlineExceeded, request_deadline
 from ..runtime import (
     EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State,
@@ -64,6 +65,8 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from . import brake_ledger
+from .breakout_control import BreakoutConfig, BreakoutControl, SkillWatchdog, chunk_of, failure_cause
+from .draft_scores import ADVANCEMENT_SCORES_V2
 from .idle_filler import (
     FILLER_BUDGET_S, FILLER_MIN_GAP_S, HEALTH_RECOVERY_WAKES, idle_filler_site, record_idle_filler_miss, safe_to_fill,
 )
@@ -71,7 +74,7 @@ from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .flee_retry import (
-    clear_flee_retry, flee_counter_candidate, flee_oscillation_active, flee_retry_scope, flee_stall_active,
+    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, flee_threat_candidate,
     mark_fast_flee_stall, record_flee_result, stalled_counter_target, stalled_flee_ready,
 )
 from .gear_table_wait import observe_gear_table_wait
@@ -109,6 +112,8 @@ class LoopConfig:
     async_observe_for_llm: bool = True
     checkpoint_path: Optional[str] = None
     match_run_dir: Path | None = None
+    log_dir: Path | None = None
+    breakout: BreakoutConfig = field(default_factory=BreakoutConfig)
     failure_cooldown_cap_s: Optional[float] = None
     enable_roadside_scan: bool = True
     roadside_scan_interval_s: float = 5.0
@@ -292,6 +297,15 @@ class MainLoop:
         self._path_failures: dict[str, int] = {}
         self._seen_death_epoch = 0
         self._server_advancements: set[str] = set()
+        self._server_score: int | None = None
+        self._score_poll_at = -math.inf
+        self._breakout_inventory = None
+        self._breakout_counts = None
+        self._heartbeat: LoopHeartbeat | None = None
+        self._last_action_at: float | None = None
+        self._breakout = BreakoutControl(self.config.breakout, self._breakout_incident)
+        if isinstance(planner, CampaignPlanner):
+            planner.rules.breakout = self._breakout
         self._custom_sleep = sleep
         self._sleep = self._do_sleep
         self._clock = clock
@@ -412,9 +426,12 @@ class MainLoop:
         now = self._clock()
         if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
+        if self._breakout.flee_pending(now):
+            return False  # Use the observed L5 response before a logout/rejoin workaround.
         if isinstance(active_skill, EmergencyEscape) and active_skill.defending_against_hostile:
             return False  # Do not relog between equipping, striking and taking cover.
-        if active_skill is None and (stalled_counter_target(self.state) is not None or stalled_flee_ready(self.state)):
+        if active_skill is None and (stalled_counter_target(self.state, self.client) is not None
+                                     or stalled_flee_ready(self.state, self.client)):
             escape_cls = self.planner.registry.get("emergency_escape")
             if escape_cls is not None and issubclass(escape_cls, EmergencyEscape):
                 return False
@@ -641,11 +658,107 @@ class MainLoop:
                     "error_code": error_code,
                 })
 
+    def _heartbeat_tick(self, skill: str | None = None, *, ready: bool | None = None) -> None:
+        if self._heartbeat is not None:
+            self._heartbeat.tick(self._clock(), time.time(), skill,
+                                 ready=self.state.ready if ready is None else ready,
+                                 last_action_at=self._last_action_at, score=self._server_score)
+
+    def _breakout_incident(self, level: int, detail: dict) -> None:
+        label = f"breakout_l{level}" if level else "skill_watchdog"
+        self.log(f"[loop] {label}: {detail}")
+        if isinstance(self.observer, SoakObserver):
+            self.observer._report_incident(
+                code=label.upper(), severity="P1", category=label, title=label,
+                detail=detail, state=self.state, outcome="interrupted" if not level else "escalated",
+            )
+        elif (run_dir := self.config.log_dir or self.config.match_run_dir) is not None:
+            wall_ns = time.time_ns()
+            (run_dir / "incidents").mkdir(parents=True, exist_ok=True)
+            write_record(run_dir / "incidents" / f"{label}-{wall_ns}.json",
+                         {"time": wall_ns / 1e9, "incident": label, "detail": detail})
+
+    def _observe_breakout(self, *, poll: bool = False, force: bool = False) -> None:
+        now = self._clock()
+        if force or (poll and now >= self._score_poll_at):
+            self._score_poll_at = now + self.config.breakout.score_poll_s
+            if isinstance(self.observer, SoakObserver):
+                point = self.observer.on_progress_tick(self.state, client=self.client, force=force)
+                self._server_score = point.get("server_score_v2")
+            else:
+                self._refresh_server_advancements()
+        if not self.state.inventory_dirty and self.state.inventory is not self._breakout_inventory:
+            self._breakout_inventory = self.state.inventory
+            self._breakout_counts = _inv_fingerprint(self._breakout_inventory)
+        self._breakout.observe(now, chunk_of(self.state), self._pos_tuple(self.state.st),
+                               self._breakout_counts, self._server_score)
+
+    def _confirm_breakout_progress(self) -> None:
+        if self.state.inventory_dirty:
+            try:
+                self.state.refresh_inventory(self.client)
+            except ApiError as error:
+                if error.kind == FATAL:
+                    raise
+        self._observe_breakout(force=True)
+
+    def _breakout_failure(self, skill, decision, goal, code, reason, start) -> None:
+        if decision.safety_escape and skill.name != "emergency_escape":
+            return
+        if skill.name == "breakout_travel":
+            if (level := getattr(skill, "breakout_level", 0)) in (3, 6):
+                self._breakout.retry_route(level, self._clock())
+            return
+        self._observe_breakout(poll=True)
+        self._breakout.failure(self._clock(), goal, skill.name, failure_cause(code, reason),
+                               confirm=self._confirm_breakout_progress)
+        if "扇区外扩全部移动受阻" in reason:
+            self._breakout.move(None, None, "blocked_sector", blocked=True)
+        if skill.name == "emergency_escape" and skill.args.get("intent") == "surface" and self.state.st.get("in_water"):
+            self._breakout.move(start, self._pos_tuple(self.state.st), "water_exit")
+        if (skill.name == "emergency_escape" and skill.args.get("intent") == "flee"
+                and not getattr(skill, "stalled_flee", False)):
+            self._breakout.flee(self._clock(), start, self._pos_tuple(self.state.st), reason)
+
+    def _harmless_void_interruption(self, previous_epoch) -> bool:
+        sample = getattr(self.executor, "void_preempt", None)
+        if sample is None or previous_epoch is None:
+            return False
+        epoch, at, hp, scope, connection = sample
+        if epoch != previous_epoch + 1 or epoch != self.executor._preempt_epoch:
+            return False
+        cutoff = time.monotonic() + self.config.breakout.harmless_fall_wait_s
+        while True:
+            st = self.state.st
+            if ((scope, connection) != (self.state.world_scope(), self.state.connection_epoch)
+                    or epoch != self.executor._preempt_epoch or not self.state.ready or self._is_dead_now()
+                    or self.state.has_contact_fire(st) or st.get("in_lava")):
+                return False
+            if self.state.status_at >= at and st.get("on_ground") is True:
+                return (not (st.get("in_water") or st.get("submerged") or st.get("in_vehicle"))
+                        and not self.state.get_support().get("risk")
+                        and 0 < self.state.hp and hp - self.state.hp <= self.config.breakout.harmless_fall_hp_loss)
+            if time.monotonic() >= cutoff:
+                return False
+            self._sleep(0.1)
+            try:
+                self.state.refresh_status(self.client, max_age_s=0)
+            except ApiError as err:
+                if err.kind == FATAL:
+                    raise
+                return False
+
     def _do_sleep(self, seconds: float) -> None:
-        if self._custom_sleep is not None:
-            self._custom_sleep(seconds)
-        else:
-            time.sleep(seconds)
+        sleep = self._custom_sleep or time.sleep
+        if self._heartbeat is None or self.config.breakout.heartbeat_timeout_s <= 0:
+            sleep(seconds)
+            return
+        interval = min(30.0, self.config.breakout.heartbeat_timeout_s / 3)
+        while seconds > interval:
+            sleep(interval)
+            self._heartbeat_tick()
+            seconds -= interval
+        sleep(seconds)
 
     @staticmethod
     def _pos_tuple(st: dict) -> Optional[tuple[float, float, float]]:
@@ -1642,7 +1755,7 @@ class MainLoop:
         specs = [self._resolve_goal_spec(gid) for gid in normalize_goal_ids(self.config.target_goal)]
         return [g for g in specs if g is not None]
 
-    def _refresh_server_advancements(self) -> None:
+    def _refresh_server_advancements(self) -> bool:
         """Best-effort direct refresh when there is no observer."""
         try:
             adv = self.client.advancements(status="completed", include_recipes=False)
@@ -1651,7 +1764,9 @@ class MainLoop:
                 if aid:
                     self._server_advancements.add(aid)
         except Exception:
-            pass
+            return False
+        self._server_score = sum(ADVANCEMENT_SCORES_V2.get(aid, 0) for aid in self._server_advancements)
+        return True
 
     def _release_target_goal(self, *, stopped_out: bool) -> bool:
         target = self.config.target_goal
@@ -2226,7 +2341,7 @@ class MainLoop:
                 block_for_scope = getattr(getattr(self.planner, "rules", None), "environment_block", None)
                 if block_for_scope is not None:
                     environment = block_for_scope(last_env_scope)
-            if wake_on == FOOD_RECHECK_WAKE and decision.cooldown_remaining_s is not None:
+            if wake_on in (FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE) and decision.cooldown_remaining_s is not None:
                 deadline_mono = time.monotonic() + decision.cooldown_remaining_s
             elif environment is not None:
                 wake_on = wake_on or environment.wake_on
@@ -2239,6 +2354,14 @@ class MainLoop:
                 environment=environment)
 
     def run(self) -> RunResult:
+        try:
+            return self._run()
+        finally:
+            if self._heartbeat is not None:
+                self._heartbeat.close()
+                self._heartbeat = None
+
+    def _run(self) -> RunResult:
         started_mono = time.monotonic()
         steps = 0
         skills_ok = 0
@@ -2265,12 +2388,16 @@ class MainLoop:
             if self.config.enable_monitor
             else None
         )
-        heartbeat = LoopHeartbeat(self.config.match_run_dir) if self.config.match_run_dir is not None else None
+        run_dir = self.config.match_run_dir or self.config.log_dir
+        if run_dir is not None:
+            config = self.config.breakout
+            self._heartbeat = LoopHeartbeat(run_dir, timeout_s=config.heartbeat_timeout_s,
+                                            dump_interval_s=config.traceback_interval_s)
+            self._heartbeat.start()
         try:
+            self._heartbeat_tick(ready=False)
             # A readiness failure still runs the final save; load the previous state first.
             self._load_checkpoint_if_configured()
-            if heartbeat is not None:
-                heartbeat.tick(self._clock(), time.time(), None, ready=False)
             st = self._wait_ready_guarded()
             if st is None:
                 self.log(f"[loop] 启动后连续 {self.config.outage_limit_s:.0f}s 未就绪，停机")
@@ -2278,8 +2405,7 @@ class MainLoop:
                 return RunResult(0, 0, 0, 0, round(time.monotonic() - started_mono, 2),
                                  stop_reason, self.transient_faults)
             self.state.set_status(st)
-            if heartbeat is not None:
-                heartbeat.tick(self._clock(), time.time(), None, ready=True, force=True)
+            self._heartbeat_tick(ready=True)
             self._observe_respawn_bed_arrival(st, segment_start=True)
             if self._last_roadside_scan_pos is None:
                 self._last_roadside_scan_pos = self._pos_tuple(st)
@@ -2311,13 +2437,15 @@ class MainLoop:
                 monitor.start()
             if self.observer is not None:
                 self.observer.on_run_start(self.state)
-                self.observer.on_progress_tick(self.state, client=self.client, force=True)
+                point = self.observer.on_progress_tick(self.state, client=self.client, force=True)
+                self._server_score = point.get("server_score_v2") if isinstance(point, dict) else None
                 if not self.config.target_goal and self.observer.server_advancements:
                     card_hit("C-434", "常规战役首拍规划前已同步服务端进度")
             elif self.client is not None:
                 self._refresh_server_advancements()
                 if self._server_advancements:
                     card_hit("C-434", "无观察者时首拍规划前已同步服务端进度")
+            self._score_poll_at = self._clock() + self.config.breakout.score_poll_s
 
             if self._sync_and_check_target_goal():
                 self._maybe_save_checkpoint_on_progress(force=True)
@@ -2327,8 +2455,7 @@ class MainLoop:
                 self._maybe_roadside_scan(force=True)
 
             while stop_reason != "goal_reached":
-                if heartbeat is not None:
-                    heartbeat.tick(self._clock(), time.time(), None, ready=self.state.ready)
+                self._heartbeat_tick()
                 budget = self._budget_exceeded(started_mono, steps, deaths_recovered)
                 if budget:
                     stop_reason = budget
@@ -2412,6 +2539,7 @@ class MainLoop:
                 if sleep_wait is not None:
                     sleep_wait.observe(self.state, self.state.st)
                 cur_pos = self._pos_tuple(self.state.st)
+                self._observe_breakout(poll=True)
                 self._observe_tier_anchor(cur_pos, monitor)
                 observe_surface_return(self.executor, self.state)
                 if ((self._night_mine_refuge_attempts or self._night_scout_retry_scope is not None)
@@ -2513,6 +2641,7 @@ class MainLoop:
                                     self.failure_escalations.append("local_retry")
                                     self._observe_tier_anchor(cur_pos, monitor)
                                     self.log(f"[loop] {idle_kind} -> Tier 1 local_retry: 清除战术冷却 {cleared}")
+                                    self._breakout_incident(1, {"chunk": chunk_of(self.state), "cleared": cleared})
                                     self._idle_spin_count = 0
                                     continue
                             # Moving again cannot renew an exhausted cross-cell goal budget.
@@ -2590,6 +2719,9 @@ class MainLoop:
                             if night_recheck_at is None or night_retry_due:
                                 night_recheck_at = now + _NIGHT_HOLD_RETRY_S
                             idle_sleep_s = min(idle_sleep_s, max(0.0, night_recheck_at - now))
+                        if (decision.idle_wake_on in ("day", _NIGHT_RECHECK_WAKE, MINE_RETURN_WAKE)
+                                and (remaining := decision.cooldown_remaining_s) is not None and remaining > 0):
+                            idle_sleep_s = min(idle_sleep_s, remaining)
                         if idle_sleep_s > 0:
                             self._do_sleep(idle_sleep_s)
                         if self.observer is not None:
@@ -2600,6 +2732,15 @@ class MainLoop:
                             break
                         continue
                 self._tier3_env_idle_since = None
+                if (not decision.safety_escape
+                        and self._breakout.skill_held(decision.skill.name, chunk_of(self.state), self._clock())):
+                    if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                        release()
+                    if self.config.idle_sleep_s == 0:
+                        stop_reason = "idle:skill_watchdog"
+                        break
+                    self._sleep(self.config.idle_sleep_s)
+                    continue
                 # Selection can run while the monitor publishes a new status.
                 if self._defer_unready_dispatch(pre_inv_fp):
                     if callable(release := getattr(self.planner, "release_skill_materials", None)):
@@ -2642,6 +2783,8 @@ class MainLoop:
                     card_hit("C-782", "连撞后强制外迁 24 格")
                     if self.observer is not None:
                         self.observer.on_brake_response(rec("brake_response", response.payload()))
+                failure_goal = (decision.goal_work_for or getattr(decision.objective, "goal_id", None)
+                                or getattr(self.planner, "_last_selected_goal_id", None) or active_skill.goal)
                 if not decision.filler:
                     last_env_scope = None
                 escape_before = (
@@ -2666,7 +2809,8 @@ class MainLoop:
                 flee = (active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
                         and not stalled_defense)
                 flee_scope = flee_retry_scope(self.state) if flee else None
-                counter_candidate = flee_counter_candidate(self.state) if flee else None
+                flee_damage_epoch = self.state.damage_epoch if flee else None
+                counter_candidate = flee_threat_candidate(self.state, self.client) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
                 close_flee_retry = False
                 escape_step_hp = None
@@ -2674,6 +2818,9 @@ class MainLoop:
                 died_during_skill = False
                 safety_preempted = False
                 skill_t0 = self._clock()
+                watchdog = SkillWatchdog(skill_t0, self.config.breakout.action_timeout_s)
+                failed_move = getattr(self.executor, "last_failed_move", None)
+                action_receipt = getattr(self.executor, "last_action_receipt", None)
                 deadline = None
                 if decision.filler:
                     remaining = decision.cooldown_remaining_s
@@ -2683,8 +2830,9 @@ class MainLoop:
                 skill_done = False
                 try:
                     while True:
-                        if heartbeat is not None:
-                            heartbeat.tick(self._clock(), time.time(), active_skill.name, ready=self.state.ready)
+                        self._heartbeat_tick(active_skill.name)
+                        if watchdog.expired(self._clock()):
+                            raise RequestDeadlineExceeded("技能未收到动作回执")
                         budget = self._budget_exceeded(started_mono, steps, deaths_recovered)
                         if budget:
                             if self.observer is not None and self.observer.tape is not None:
@@ -2754,16 +2902,45 @@ class MainLoop:
                         if relog_flee:
                             escape_step_hp = self.state.hp
                         self._remember_session_origin()
-                        if deadline is None:
-                            done = active_skill.step(self.executor, self.state)
-                        else:
+                        if deadline is not None:
                             if (canopy_context != self._canopy_recovery.context(self.state, self.executor)
                                     or not safe_to_fill(self.state, recovery_hold=recovery_filler)
                                     or (recovery_filler and self._pos_tuple(self.state.st) != skill_start_pos)):
                                 safety_preempted = True
                                 raise Replan("填充活交还安全层")
-                            with request_deadline(deadline, self._clock):
+                        call_deadline = deadline if watchdog.timeout_s <= 0 else (
+                            watchdog.deadline if deadline is None else min(deadline, watchdog.deadline)
+                        )
+                        if call_deadline is None:
+                            done = active_skill.step(self.executor, self.state)
+                        else:
+                            with request_deadline(call_deadline, self._clock, optional=deadline is not None):
                                 done = active_skill.step(self.executor, self.state)
+                        current_receipt = getattr(self.executor, "last_action_receipt", None)
+                        if current_receipt is not None and current_receipt is not action_receipt:
+                            name, result, self._last_action_at, move_start = current_receipt
+                            action_receipt = current_receipt
+                            watchdog.observe(self._clock(), name, result)
+                            if name == "move_to" or self.state.inventory is not self._breakout_inventory:
+                                self._observe_breakout()
+                            if (name == "move_to" and not (decision.safety_escape or active_skill.name.startswith("breakout_"))
+                                    and isinstance(result, dict) and not result.get("interrupted_by")):
+                                failed_move = getattr(self.executor, "last_failed_move", None)
+                                if self._breakout.move(self._pos_tuple({"pos": move_start}), self._pos_tuple(result), name):
+                                    raise Replan("破局 L4：停止无进展的重复移动")
+                        if not done:
+                            step = active_skill.last or {}
+                            if not isinstance(self.executor, Executor) or step.get("op") in (
+                                "shelter_wait", "death_cooldown_wait", "furnace_wait",
+                            ):
+                                watchdog.observe(self._clock(), step.get("op", ""), step.get("result"))
+                        if (not decision.safety_escape
+                                and (void := getattr(self.executor, "void_preempt", None)) is not None
+                                and void[0] != canopy_context[1]):
+                            safety_preempted = True
+                            raise Replan("动作被安全层抢占: void_risk")
+                        if watchdog.expired(self._clock()):
+                            raise RequestDeadlineExceeded("技能未收到动作回执")
                         if sleep_wait is not None:
                             sleep_wait.observe_step(self.state, None if done else active_skill.last)
                         if not decision.filler:
@@ -2823,6 +3000,8 @@ class MainLoop:
                             or lethal_hurt
                             or self._is_dead_now()
                         )
+                        if code == "death_loop_cooldown" and not isinstance(e, ApiError):
+                            e = ApiError(code, str(e), extra)
                         needs_session_recovery = is_real_death or code == "not_connected"
                         recovery_err = e if isinstance(e, ApiError) else None
                         if not needs_session_recovery:
@@ -2851,6 +3030,34 @@ class MainLoop:
                                     self._note_outage(refresh_err)
                             is_real_death |= self._is_dead_now()
                             needs_session_recovery |= is_real_death
+                        if not needs_session_recovery and self._harmless_void_interruption(canopy_context[1]):
+                            card_hit("C-1342", "void_risk 抢占后低伤落地，不计技能失败")
+                            if isinstance(self.planner, CampaignPlanner):
+                                self.planner.retry_void_interruption(decision)
+                            if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                                release()
+                            if self.observer is not None:
+                                self.observer.on_skill_end(
+                                    active_skill, "safety_preempted", self.state, error_code="void_risk",
+                                    error_msg=str(e), died_or_disconnected=False,
+                                )
+                            active_skill = None
+                            force_observation = True
+                            continue
+                        if (not needs_session_recovery and watchdog.expired(self._clock())
+                                and canopy_context[1] == getattr(self.executor, "_preempt_epoch", None)):
+                            self._breakout.timed_out(self._clock(), failed_name, chunk_of(self.state))
+                            if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                                release()
+                            skills_replan += 1
+                            if self.observer is not None:
+                                self.observer.on_skill_end(
+                                    active_skill, "replan", self.state, error_code="skill_watchdog",
+                                    error_msg=str(e), died_or_disconnected=False,
+                                )
+                            active_skill = None
+                            force_observation = True
+                            continue
                         safety_paused = isinstance(e, (SmeltSafetyInterrupted, LandmarkTravelPaused)) or (
                             safety_preempted and pending_landmark_route(self.state, active_skill.goal) is not None
                         )
@@ -2922,6 +3129,15 @@ class MainLoop:
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
                         safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
+                        last_failed_move = getattr(self.executor, "last_failed_move", None)
+                        if (not needs_session_recovery and not safety_preempted and not decision.safety_escape
+                                and last_failed_move is not None and last_failed_move is not failed_move):
+                            origin, move_code = last_failed_move
+                            if move_code in ("stalled", "path_not_found", "timeout"):
+                                self._breakout.move(self._pos_tuple({"pos": origin}),
+                                                    self._pos_tuple(self.state.st), move_code)
+                        if not (needs_session_recovery or safety_preempted or sleep_pause is not None):
+                            self._breakout_failure(active_skill, decision, failure_goal, code, str(e), skill_start_pos)
                         if flee_scope is not None and not (
                             isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee_acted
                         ):
@@ -2930,7 +3146,7 @@ class MainLoop:
                                 self.state, flee_scope, skill_start_pos, str(e) if count_failure else "",
                                 fast=skill_dt < 1.0, error_code=code if count_failure else "",
                                 hurt_interrupted=not needs_session_recovery and interrupted_by == "hurt",
-                                counter_candidate=counter_candidate,
+                                counter_candidate=counter_candidate, damage_epoch=flee_damage_epoch, client=self.client,
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
@@ -3112,8 +3328,10 @@ class MainLoop:
                         reason = "" if self._is_dead_now() else post_err
                         close_flee_retry = record_flee_result(
                             self.state, flee_scope, skill_start_pos, reason, fast=skill_dt < 1.0,
-                            counter_candidate=counter_candidate,
+                            counter_candidate=counter_candidate, damage_epoch=flee_damage_epoch, client=self.client,
                         )
+                        if ok:
+                            self._breakout.flee(self._clock(), skill_start_pos, self._pos_tuple(self.state.st), "")
                     if relog_flee:
                         if ok:
                             self._relog_escape_failure = None
@@ -3122,10 +3340,19 @@ class MainLoop:
                     if escape_before is not None:
                         self._observe_escape_progress(escape_before, monitor)
                     if ok:
+                        if getattr(finished_skill, "arrived", False) and finished_name == "breakout_travel":
+                            released = self._breakout.arrived(chunk_of(self.state))
+                            if isinstance(self.planner, CampaignPlanner):
+                                for gid in released:
+                                    self.planner.rules._clear_single_goal_cooldown(gid, self.state)
+                                self.planner.set_objective(None)
                         if not decision.filler and finished_name not in _ESCAPE_PROGRESS_SKILLS:
                             self._reset_failure_tier(self._pos_tuple(self.state.st))
                         skills_ok += 1
                     else:
+                        if not self._is_dead_now():
+                            self._breakout_failure(finished_skill, decision, failure_goal,
+                                                  "postcondition_failed", post_err, skill_start_pos)
                         skills_replan += 1
                         if not decision.filler:
                             self.recent_failures.append(f"{finished_name}: {post_err}")

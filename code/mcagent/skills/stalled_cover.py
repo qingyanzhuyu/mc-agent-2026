@@ -19,7 +19,7 @@ _PLACE_MISSES = frozenset({
 })
 
 
-def emergency_stalled_cover(ex, state, st, target, check_stance):
+def emergency_stalled_cover(ex, state, st, target, check_stance, *, cobblestone_only=False):
     """Yield each placement; return true only for verified cover at the original foot cell.
 
     ``check_stance(fresh)`` must confirm that the caller's scope and dry stance are still safe.
@@ -35,7 +35,11 @@ def emergency_stalled_cover(ex, state, st, target, check_stance):
 
     if state.inventory_dirty:
         state.refresh_inventory(client)
-    items, count = box._pickless_box_stock(state, allow_rock=best_pickaxe(state) is not None)
+    pick = best_pickaxe(state)
+    if cobblestone_only and pick and (count := state.count("cobblestone")):
+        items = ("cobblestone",)
+    else:
+        items, count = box._pickless_box_stock(state, allow_rock=pick is not None)
     if not count:
         return False
     probe = box._box_probe_cells(origin)

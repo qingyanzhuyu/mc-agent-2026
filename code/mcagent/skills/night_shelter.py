@@ -81,7 +81,6 @@ DEEP_MINE_WORK_MAX_Y = 40
 DEEP_MINE_WORK_MIN_HP = 8.0
 DEEP_MINE_WORK_MIN_FOOD = 14
 DEEP_MINE_NO_FOOD_MINE_FLOOR = 8
-_DEEP_MINE_NO_FOOD_STATION_FLOOR = 6
 DEEP_MINE_WORK_CLEARANCE = 3.0
 _SPAWN_PIT_RADIUS = 2
 _SOIL_PIT_BLOCKS = frozenset({"grass_block", "dirt", "stone"})
@@ -766,18 +765,17 @@ def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
 
 def night_work_safety(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float, client=None,
-    ignore_recent_hurt: bool = False, in_place: bool = False,
+    ignore_recent_hurt: bool = False, sealed_work: bool = False,
     verified_tread: Cell | None = None, verify_isolation: bool = False,
 ) -> tuple[str, bool]:
-    """Return the blocker (if any) and whether the vertical hostile exemption was used."""
+    """Return the blocker and vertical exemption. Sealed work checks supplies separately."""
     mine_clearance = None if verify_isolation else DEEP_MINE_WORK_CLEARANCE
-    if deep_sealed_mine(state, st):
+    if not sealed_work and deep_sealed_mine(state, st):
         food = st.get("food")
         if not _is_finite_num(food):
             return "food", False
         if food < DEEP_MINE_WORK_MIN_FOOD:
-            floor = _DEEP_MINE_NO_FOOD_STATION_FLOOR if in_place else DEEP_MINE_NO_FOOD_MINE_FLOOR
-            if food < floor or _pick_edible_food(state) is not None:
+            if food < DEEP_MINE_NO_FOOD_MINE_FLOOR or _pick_edible_food(state) is not None:
                 return "food", False
             if not _is_finite_num(st.get("health")):
                 return "health", False
@@ -787,7 +785,7 @@ def night_work_safety(
             )
             if not reason and verify_isolation:
                 reason = _night_mine_hostile_blocker(state, st, client, clear_dist)
-            if not reason and not in_place:
+            if not reason:
                 card_hit("C-1023", "深层封口矿道无粮，饱食至少八且安全，放行夜间矿务")
             return reason, False
         reason = _night_work_blocker(state, st, clear_dist=mine_clearance, min_hp=DEEP_MINE_WORK_MIN_HP,
@@ -802,7 +800,10 @@ def night_work_safety(
     if (not ignore_recent_hurt and _is_finite_num(food := st.get("food")) and food < DEEP_MINE_WORK_MIN_FOOD
             and state.get_recent_hurt(max_age_s=4.0) and _deep_mine_shelter_at_stance(state, st)):
         return "recent_hurt", False
-    reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp, ignore_recent_hurt=ignore_recent_hurt)
+    if sealed_work and not _is_finite_num(st.get("health")):
+        return "health", False
+    reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp,
+                                 hurt_window_s=4.0 if sealed_work else 3.0, ignore_recent_hurt=ignore_recent_hurt)
     if reason:
         return reason, False
     if verify_isolation:
@@ -849,11 +850,11 @@ def _night_mine_hostile_blocker(state, st, client, clear_dist, verified_tread=No
 
 def safe_for_night_work(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
-    ignore_recent_hurt: bool = False, in_place: bool = False,
+    ignore_recent_hurt: bool = False, sealed_work: bool = False,
     verified_tread: Cell | None = None, verify_isolation: bool = False,
 ) -> bool:
     reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client,
-                                       ignore_recent_hurt=ignore_recent_hurt, in_place=in_place,
+                                       ignore_recent_hurt=ignore_recent_hurt, sealed_work=sealed_work,
                                        verified_tread=verified_tread, verify_isolation=verify_isolation)
     if waived:
         card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")

@@ -16,8 +16,9 @@ from .mine_return import (
 )
 from .mine_shaft import saved_shaft_route, shaft_entry_cooling
 from .mine_shelter import (
-    BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, SHELTER_DESCENT_Y,
-    _picks, _seal_plan, can_seal_mine, mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, seal_mine,
+    BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, SHELTER_DESCENT_Y,
+    _picks, _seal_plan, can_seal_mine, mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, mine_work_safe,
+    seal_mine,
 )
 from .mining import (
     CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
@@ -426,14 +427,12 @@ class NightShelterDescent(Skill):
             return False
         if info['kind'] == MINE_SHELTER:
             return bool(info.get('surface_shelter')
-                        and mine_work_ready(state, st, info, client=client, branch=True))
+                        and mine_work_ready(state, st, info, client=client, branch=True, descent=True))
         return (info.get('entrance') is not None and info['kind'] not in (BURY_MODE, 'surface_box', 'spawn_shelter')
-                and st.get('on_ground') is True and state.is_in_sealed_shelter()
                 and shelter_static_allowed(state, st, info) and not shelter_mining_safety_pause(state, info)
-                and st.get('food', 0) >= MINE_WORK_MIN_FOOD
                 and state.count('cobblestone') >= BRANCH_PLUG_RESERVE
                 and bool(_picks(state, (info.get('exit_pick_uses') or 0) + 1))
-                and safe_for_night_work(state, st, clear_dist=12, client=client, verify_isolation=True))
+                and mine_work_safe(state, st, info, client=client, descent=True))
 
     @classmethod
     def blocked(cls, state):
@@ -451,7 +450,8 @@ class NightShelterDescent(Skill):
         self._attempted_scope = self.failure_scope(self.goal, state)
         original = None
         if info['kind'] != MINE_SHELTER:
-            st, original = require_shelter_worksite(ex, state, excavating=True)
+            # Verify the physical seal here; the dedicated descent gate is reapplied below.
+            st, original = require_shelter_worksite(ex, state)
             if not self._ready(state, st, original, client=ex.client):
                 raise Replan('封口洞下探前站位已变化')
             root = block_cell(st['pos'])

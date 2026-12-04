@@ -4,6 +4,8 @@ from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import ARROWS, craftable_arrow_ready
 from ..skills.copper_smelt import SmeltCopper
 from ..skills.iron import SmeltIron, departure_iron_lease
+from ..skills.lodestone import lodestone_missing_only_redstone
+from ..skills.pick_budget import iron_pick_count
 from ..skills.side_glass import GatherSand, SmeltGlass, glass_fuel_capacity, glass_lease_state, sand_stock
 from ..skills.side_materials import GatherCoal, GatherLeather, GatherRawCopper, GatherRedstone
 from ..skills.sightline import eye_to_block_dist
@@ -103,14 +105,17 @@ def _pending_honey(state):
     return tuple(steps)
 
 
-def _stocked_iron_step(state, amount):
-    if amount < 1:
+def _stocked_iron_step(state, amount, *, partial=False):
+    if amount < 1 or state.inventory_dirty:
         return None
-    requirement = f"iron_ingot>={state.count('iron_ingot') + amount}"
-    if (lease := departure_iron_lease(state, max_eta_s=30)) is not None and lease.count >= amount:
-        return _step(requirement, SmeltIron.name, count=amount, collect_only=True)
-    if state.count("raw_iron") + state.count("raw_iron_block") * 9 >= amount:
-        return _step(requirement, SmeltIron.name, count=amount)
+    ingots = state.count("iron_ingot")
+    if (lease := departure_iron_lease(state, max_eta_s=30)) is not None and (partial or lease.count >= amount):
+        count = min(lease.count, amount)
+        return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count, collect_only=True)
+    raw = state.count("raw_iron") + state.count("raw_iron_block") * 9
+    if raw >= amount or (partial and raw):
+        count = min(raw, amount)
+        return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count)
     return None
 
 
@@ -122,20 +127,39 @@ def golem_iron_supply(state, memo=None):
 
 
 def _pending_crafter(state):
+    if state.inventory_dirty:
+        return ()
+    missing = _crafter_plan(state).missing
+    if not missing:
+        return ()
+    redstone_available = not GatherRedstone.blocked(state)
+    iron_stock = state.count("iron_ingot") + state.count("raw_iron") + 9 * state.count("raw_iron_block")
+    incremental = bool(iron_pick_count(state) and (iron_stock >= 8 or redstone_available))
+    incomplete = False
     steps = []
-    for item, amount in _crafter_plan(state).missing:
+    for item, amount in missing:
         total = state.count(item) + amount
         requirement = f"{item}>={total}"
-        if item == "redstone" and not GatherRedstone.blocked(state):
+        if item == "redstone" and redstone_available:
             steps.append(_step(requirement, GatherRedstone.name, count=total))
-        elif item == "iron_ingot" and (step := _stocked_iron_step(state, amount)):
+        elif item == "iron_ingot" and (step := _stocked_iron_step(state, amount, partial=incremental)):
             steps.append(step)
+            if step[0] != requirement:
+                card_hit("C-1345", "合成器铁料未齐，只安排熔炼或收取现有库存")
         elif item == "#planks":
             goal = _count_planks(state) + _count_logs(state) * 4 + amount
             steps.append(_wood(f"@wood_equiv>={goal}", max(1, (amount + 3) // 4)))
         else:
-            return ()  # Do not begin when another required input has no short supply route.
+            if not incremental:
+                return ()
+            incomplete = True
+    if incomplete and steps:
+        card_hit("C-1345", "合成器仍有未满足前置，保留可推进的备料步骤")
     return tuple(steps)
+
+
+def lodestone_redstone_available(state, status, memo):
+    return lodestone_missing_only_redstone(state, status, memo) and not GatherRedstone.blocked(state)
 
 
 def _pending_ranged(goal_id, state, memo):
@@ -147,13 +171,19 @@ def _pending_ranged(goal_id, state, memo):
     status = state.st
     result = []
     ammo_parts = {"flint", "feather", "arrow"}
+    local_arrow = "arrow" in shortages and craftable_arrow_ready(state)
     if ammo_parts.intersection(shortages):
-        # Avoid starting an unbounded hunt for ammo; an observed nearby skeleton can supply it.
-        from .objective_opportunities import nearby_hostile_observed
-        if not nearby_hostile_observed(state, status, memo, names=("skeleton",), radius=_HUNT_DISTANCE):
-            return ()
         need = 4 if goal_id == SNIPER else 1
-        result.append(_step(f"{'|'.join(ARROWS)}>={need}", "hunt_mob", target="skeleton", drop="arrow", count=need))
+        requirement = f"{'|'.join(ARROWS)}>={need}"
+        if local_arrow:
+            result.append(_step(requirement, "craft_gear", item="arrow"))
+        else:
+            # Without batch ingredients, only a witnessed nearby skeleton can justify the hunt.
+            from .objective_opportunities import nearby_hostile_observed
+
+            if not nearby_hostile_observed(state, status, memo, names=("skeleton",), radius=_HUNT_DISTANCE):
+                return ()
+            result.append(_step(requirement, "hunt_mob", target="skeleton", drop="arrow", count=need))
         for item in ammo_parts:
             shortages.pop(item, None)
     if "string" in shortages:
@@ -170,9 +200,17 @@ def _pending_ranged(goal_id, state, memo):
             result.append(_wood(f"@stick_stock:{state.count('stick') + shortages['stick']}", 2))
         del shortages["stick"]
     if "redstone" in shortages and not GatherRedstone.blocked(state):
-        result.insert(0, _step("redstone>=4", GatherRedstone.name, count=4))
+        step = _step("redstone>=4", GatherRedstone.name, count=4)
+        if local_arrow:
+            result.append(step)
+        else:
+            result.insert(0, step)
         del shortages["redstone"]
-    return () if shortages else tuple(result)
+    if shortages:
+        return ()
+    if local_arrow:
+        card_hit("C-1345", f"{goal_id} 用随身燧石和羽毛合箭，不派骷髅补箭")
+    return tuple(result)
 
 
 def _copper_ore_supply(state):

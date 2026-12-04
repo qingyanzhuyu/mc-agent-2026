@@ -3825,7 +3825,12 @@ def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold
         return None
     try:
         kwargs = {"timeout": 2.0} if isinstance(client, Client) else {}
-        nearby = get_entities(radius=max(12.0, flee_dist), types=["hostile"], **kwargs).get("entities")
+        radius = max(12.0, flee_dist)
+        observed_at = time.monotonic()
+        nearby = get_entities(radius=radius, types=["hostile"], **kwargs).get("entities")
+        if isinstance(nearby, list):
+            # Publish the alternate threats too: a covered nearest shooter must not mask a second one.
+            state.record_entity_observation(hold.world[0], observed_at, pos, radius, ("hostile",), nearby)
         if (not isinstance(nearby, list) or len(nearby) != 1 or not isinstance(mob := nearby[0], dict)
                 or mob.get("id") != hold.hostile_id or (threat := _valid_vec3(mob.get("pos"))) is None
                 or math.dist(pos, threat) <= _RANGED_HOLD_CLOSE_DIST):

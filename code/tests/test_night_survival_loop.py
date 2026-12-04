@@ -11,6 +11,7 @@ from mcagent.runtime import Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.surface_return import is_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain
@@ -106,6 +107,22 @@ class NightSurvivalTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         decision = RulePlanner().choose_urgent_survival_or_safe_mode(state)
         self.assertEqual((decision.skill.name, decision.skill.args["intent"]), ("emergency_escape", "flee"))
+
+    def test_near_spider_beside_shallow_shelter_rechecks_when_no_safe_work(self):
+        world = _ShelterGridWorld(blocks={(0, 80, 0): "stone"}, pos=(0.1, 81, 0.5), tod_seq=[18000])
+        world.set_dawn(18000, ("spider", 9.6))
+        _, state = world.session()
+        # The seal is still latched, but the bot is not on the recorded shelter cell.
+        state.set_sealed_shelter({"dim": "overworld", "kind": "alcove", "pos": (-0.1, 81, 0.5)})
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertFalse(is_underground(state))
+        rules = RulePlanner(registry={}, ledger=())
+        for choose in (rules.choose_urgent_survival_or_safe_mode, rules.choose_proactive_survival):
+            with self.subTest(choose=choose.__name__):
+                decision = choose(state)
+                self.assertIsNone(decision.skill)
+                self.assertEqual(decision.idle_wake_on, "day")
+                self.assertEqual(decision.cooldown_remaining_s, 4.0)
 
     def test_spider_approach_between_cuts_cancels_next_dig(self):
         class ApproachingSpider(_ShelterGridWorld):

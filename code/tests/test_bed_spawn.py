@@ -15,9 +15,11 @@ from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor
 from mcagent.skills import make
 from mcagent.skills.base import failure
 from mcagent.skills.field import LocalMoveMiss
+from mcagent.skills.nav import NavRouteBlocked, move_segmented
 from mcagent.skills.spawn_bed import BindSpawnBed
 from mcagent.skills.survival_camp import _bed_head, known_bed_for_sleep
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_sprint1_survival_food import FoodWorld
 
@@ -33,13 +35,17 @@ FACING = {(1, 0): "east", (-1, 0): "west", (0, 1): "south", (0, -1): "north"}
 class SpawnBedWorld(FoodWorld):
     """A single native placement creates two oriented blocks; one dig drops one bed."""
 
-    def __init__(self, *, click_receipt=None, **kwargs):
+    def __init__(self, *, click_receipt=None, inventory_size=None, **kwargs):
         super().__init__(is_sleeping=False, **kwargs)
         self.click_receipt = DAY_CLICK if click_receipt is None else click_receipt
+        self.inventory_size = inventory_size
 
     def inventory(self, timeout=10):
         self.calls.append(("inventory", {BED: self.items.get(BED, 0)}))
-        return super().inventory(timeout)
+        inventory = super().inventory(timeout)
+        if self.inventory_size is not None:
+            inventory["empty_slots"] = max(0, self.inventory_size - len(inventory["items"]))
+        return inventory
 
     def get_block(self, pos):
         result = super().get_block(pos)
@@ -637,6 +643,95 @@ class SpawnBedTests(unittest.TestCase):
                 state.set_sealed_shelter(None)
                 self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
 
+    def track_distant_bed(self, world, memo):
+        foot, head = (59, 64, 0), (60, 64, 0)
+        world.install_bed(foot, head)
+        memo.set_camp(WORKPOINT, bed=foot)
+        memo.record_station(BED, head)
+        memo.set_respawn_bed(head, foot, BED)
+        return foot, head
+
+    def test_locally_replaces_distant_binding_with_held_bed_or_wool(self):
+        for items, crafts in (({BED: 1}, []), (RECIPE, [BED])):
+            with self.subTest(items=items):
+                world = SpawnBedWorld(items=items, inventory_size=len(items))
+                ex, state = world.session()
+                self.assertEqual(state.inventory["empty_slots"], 0)
+                memo = memo_for(state)
+                old_foot, old_head = self.track_distant_bed(world, memo)
+                old = memo.get_respawn_bed()
+                voxel_cache_for(state).mark_unreachable(BIND, old_foot, ttl_s=300)
+                interact = world.interact
+
+                def click_new(*args, **kwargs):
+                    self.assertEqual(memo.get_respawn_bed(), old)
+                    self.assertIn(old_foot, memo.stations("bed"))
+                    return interact(*args, **kwargs)
+
+                with patch.object(world, "interact", side_effect=click_new):
+                    self.assertEqual(BindSpawnBed.blocked(state), "")
+                    started = int(time.time())
+                    drive(BindSpawnBed(), ex, state)
+
+                head, foot = self.assert_bound(world, state, since=started)
+                self.assertLessEqual(max(math.dist(cell, WORKPOINT) for cell in (head, foot)), 6)
+                self.assertNotIn("dig", ex.acts)
+                self.assertTrue(all(math.dist(args["pos"], WORKPOINT) <= 16
+                                    for op, args in world.calls if op == "move_to"))
+                self.assertEqual([args["item"] for op, args in world.calls if op == "craft"], crafts)
+                self.assertEqual([world.blocks[old_foot], world.blocks[old_head]], [BED, BED])
+                self.assertFalse({old_foot, old_head}.intersection(memo.stations("bed")))
+                self.assertEqual(tuple(memo.get_camp()["bed"]), foot)
+
+    def test_failed_replacement_click_keeps_old_binding_and_station(self):
+        world = SpawnBedWorld(items={BED: 1}, click_receipt={**DAY_CLICK, "interacted": False})
+        ex, state = world.session()
+        memo = memo_for(state)
+        old_foot, old_head = self.track_distant_bed(world, memo)
+        old = memo.get_respawn_bed()
+
+        with self.assertRaisesRegex(Replan, "点床未确认重生点绑定"):
+            drive(BindSpawnBed(), ex, state)
+
+        clicked, = [args["pos"] for op, args in world.calls if op == "interact"]
+        self.assertLessEqual(math.dist(clicked, WORKPOINT), 6)
+        self.assertEqual(memo.get_respawn_bed(), old)
+        self.assertIn(old_foot, memo.stations("bed"))
+        self.assertEqual(tuple(memo.get_camp()["bed"]), old_foot)
+        self.assertEqual([world.blocks[old_foot], world.blocks[old_head]], [BED, BED])
+        self.assertNotIn("dig", ex.acts)
+
+        world.click_receipt = DAY_CLICK
+        voxel_cache_for(state).mark_unreachable(BIND, old_foot, ttl_s=300)
+        drive(BindSpawnBed(), ex, state)
+        self.assertNotEqual(memo.get_respawn_bed()["pos"], old_head)
+        self.assertEqual(ex.acts.count("place"), 1)
+        self.assertNotIn("dig", ex.acts)
+
+    def test_replacement_returns_to_workpoint_after_approaching_crafting_table(self):
+        table = (11, 64, 0)
+        table_stance = (9.5, 64, 0.5)
+        world = SpawnBedWorld(items={"white_wool": 3, "oak_planks": 3}, blocks={table: "crafting_table"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        self.track_distant_bed(world, memo)
+        memo.record_station("crafting_table", table)
+        move = world.move_to
+
+        def approach_table(*args, pos, **kwargs):
+            if tuple(pos) == table:
+                pos = list(table_stance)
+            return move(*args, pos=pos, **kwargs)
+
+        started = int(time.time())
+        with patch.object(world, "move_to", side_effect=approach_table):
+            drive(BindSpawnBed(), ex, state)
+
+        moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[:2], [table_stance, (0.5, 64, 0.5)])
+        head, foot = self.assert_bound(world, state, since=started)
+        self.assertLessEqual(max(math.dist(cell, WORKPOINT) for cell in (head, foot)), 6)
+
     def test_relocates_owned_bed_after_reloading_checkpoint(self):
         old_foot, old_head = (59, 64, 0), (60, 64, 0)
         floor = {(x, 63, z): "stone" for x in range(13, 66) for z in range(-5, 6)}
@@ -654,7 +749,15 @@ class SpawnBedTests(unittest.TestCase):
         memo.set_mine_shaft(WORKPOINT)
         self.assertEqual(state.count(BED), 0)
         started = int(time.time())
-        drive(make(BIND, {}), ex, state)
+        with (patch("mcagent.skills.spawn_bed.move_segmented", wraps=move_segmented) as segmented,
+              patch("mcagent.skills.spawn_bed.monotonic", return_value=100),
+              patch("mcagent.skills.nav.monotonic", return_value=100)):
+            drive(make(BIND, {}), ex, state)
+
+        self.assertEqual(segmented.call_count, 2)
+        for call in segmented.call_args_list:
+            self.assertEqual(call.kwargs["max_hops"], 24)
+            self.assertEqual(call.kwargs["deadline"], 135)
 
         head, foot = self.assert_bound(world, state, since=started)
         self.assertLessEqual(max(math.dist(cell, WORKPOINT) for cell in (head, foot)), 8)
@@ -676,10 +779,10 @@ class SpawnBedTests(unittest.TestCase):
 
     def test_unreachable_old_bed_defers_relocation_before_any_repeat_travel(self):
         old_foot, old_head = (94, 64, 0), (95, 64, 0)
-        floor = {(x, 63, z): "stone" for x in range(90, 99) for z in range(-3, 4)}
+        floor = {(x, 63, z): "stone" for x in range(13, 99) for z in range(-3, 4)}
         for code in ("timeout", "segmentedroutelimit"):
             with self.subTest(code=code):
-                world = SpawnBedWorld(blocks=floor, items={BED: 1})
+                world = SpawnBedWorld(blocks=floor)
                 world.install_bed(old_foot, old_head)
                 ex, state = world.session()
                 memo = memo_for(state)
@@ -689,7 +792,7 @@ class SpawnBedTests(unittest.TestCase):
 
                 with (patch.object(world, "move_to", side_effect=ApiError("timeout")) as move,
                       patch("mcagent.skills.spawn_bed.monotonic", return_value=100),
-                      patch("mcagent.skills.nav.monotonic", return_value=100 if code == "timeout" else 117)):
+                      patch("mcagent.skills.nav.monotonic", return_value=100 if code == "timeout" else 134)):
                     with self.assertRaises(Replan) as failed:
                         drive(BindSpawnBed(), ex, state)
                     self.assertEqual(failure(failed.exception)[0], code)
@@ -701,7 +804,7 @@ class SpawnBedTests(unittest.TestCase):
 
                 self.assertEqual(memo.get_respawn_bed(), bound)
                 self.assertEqual([world.blocks[old_foot], world.blocks[old_head]], [BED, BED])
-                self.assertEqual(state.count(BED), 1)
+                self.assertEqual(state.count(BED), 0)
                 self.assertFalse(set(ex.acts) & {"dig", "place"})
 
     def test_local_work_stance_miss_binds_near_start_on_redispatch(self):
@@ -733,7 +836,7 @@ class SpawnBedTests(unittest.TestCase):
 
     def test_failed_return_after_recovering_old_bed_binds_near_current_position(self):
         old_foot, old_head = (59, 64, 0), (60, 64, 0)
-        floor = {(x, 63, z): "stone" for x in range(53, 66) for z in range(-5, 6)}
+        floor = {(x, 63, z): "stone" for x in range(13, 66) for z in range(-5, 6)}
         world = SpawnBedWorld(blocks=floor)
         world.install_bed(old_foot, old_head)
         ex, state = world.session()
@@ -748,7 +851,7 @@ class SpawnBedTests(unittest.TestCase):
             return move_to(*args, **kwargs)
 
         with patch.object(world, "move_to", side_effect=fail_return):
-            with self.assertRaises(LocalMoveMiss):
+            with self.assertRaises(NavRouteBlocked):
                 drive(BindSpawnBed(), ex, state)
         self.assertIsNone(memo.get_respawn_bed())
         self.assertEqual(state.count(BED), 1)
@@ -763,7 +866,7 @@ class SpawnBedTests(unittest.TestCase):
 
     def test_stale_ownership_does_not_dig_halves_of_different_beds(self):
         old_foot, old_head = (59, 64, 0), (60, 64, 0)
-        floor = {(x, 63, z): "stone" for x in range(55, 66) for z in range(-5, 6)}
+        floor = {(x, 63, z): "stone" for x in range(13, 66) for z in range(-5, 6)}
         world = SpawnBedWorld(blocks=floor)
         # Both memo cells still have the right color, but no longer form the owned pair.
         world.install_bed((58, 64, 0), old_foot)
@@ -774,10 +877,8 @@ class SpawnBedTests(unittest.TestCase):
         memo.set_respawn_bed(old_head, old_foot, BED)
         before = dict(world.blocks)
 
-        try:
+        with self.assertRaisesRegex(Replan, "旧床朝向或占用状态不符"):
             drive(make(BIND, {}), ex, state)
-        except Replan:
-            pass
         self.assertNotIn("dig", ex.acts)
         self.assertNotIn("interact", ex.acts)
         self.assertEqual(world.blocks, before)

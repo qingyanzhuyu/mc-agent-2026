@@ -2,6 +2,8 @@
 import unittest
 
 from mcagent.client import ApiError
+from mcagent.loop import brake_ledger
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills import mine_exit_steps, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -28,6 +30,52 @@ def record_hurt(world, state, source, *, damage=1, **extra):
                                       "health": world.st["health"], "damage": damage, **extra}],
                            "last_seq": seq})
     state.drain(world)
+
+
+class SurfaceReturnBackoffTest(unittest.TestCase):
+    def test_banned_pending_return_yields_to_mining_and_reports_a_finite_ban(self):
+        world, _, state = session()
+        world.st.update(food=20, health=20)
+        state.set_status(world.status())
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}]})
+        surface_return.remember_underground(state)
+        surface_return._mine(state).pending = True
+        rules = RulePlanner(ledger=(), clock=lambda: 100.0)
+        for _ in range(3):
+            ban = brake_ledger.record_failure(state, "return_to_surface", "replan", "stalled",
+                                               "无安全短阶", None, now=100.0)
+        self.assertEqual(ban.action, "area_ban")
+        self.assertIsNone(rules._required_surface_return(state))
+        self.assertFalse(surface_return.return_pending(state))
+        forced = rules._choose_surface_return(state, "地表工作")
+        self.assertEqual(forced.cooldown_remaining_s, ban.until - 100.0)
+
+    def test_drop_junk_and_furnace_do_not_wake_a_released_hold(self):
+        from unittest.mock import patch
+
+        world, ex, state = session()
+        world.st.update(food=20, health=20)
+        world.items.update(iron_pickaxe=1, dirt=2)
+        state.set_status(world.status())
+        state.set_inventory(world.inventory())
+        surface_return.remember_underground(state)
+        mine = surface_return._mine(state)
+        mine.pending = False
+        cell, furnace = (0, 59, 0), (1, 59, 0)
+        hold = mine.hold = surface_return._Hold(
+            cell, "无安全退路", blocks={furnace: ("air", True, False)},
+            stock=tuple(mine_exit_steps.pick_stock(state)), placeable=2, inventory=state.inventory,
+            no_route_with_pick=True, retry_count=2, parked_at=500.0,
+        )
+        mine.retry_count = 2
+        del world.items["dirt"]
+        world.blocks[furnace] = "furnace"
+        # Observe before the C-1340 timed retry, so only changed evidence could reopen it.
+        with patch.object(surface_return, "monotonic", return_value=501.0):
+            surface_return.observe_surface_return(ex, state)
+            self.assertTrue(surface_return.return_deferred(state))
+        self.assertIs(mine.hold, hold)
+        self.assertEqual(mine.retry_count, 2)
 
 
 class StarvingMineExitTest(unittest.TestCase):

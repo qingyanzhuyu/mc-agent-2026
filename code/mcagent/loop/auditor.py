@@ -801,6 +801,9 @@ class SoakObserver:
         elif outcome == "action_busy":
             key = f"{skill.name}:{error_code or 'busy'}"
             self.env_variance_counts[key] = self.env_variance_counts.get(key, 0) + 1
+        elif outcome == "safety_preempted" and error_code == "void_risk":
+            key = f"{skill.name}:void_landing_interruption"
+            self.env_variance_counts[key] = self.env_variance_counts.get(key, 0) + 1
         elif outcome == "session_interrupted":
             now_m = time.monotonic()
             err_tag = error_code or "session_interrupted"
