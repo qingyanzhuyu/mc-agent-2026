@@ -2694,7 +2694,7 @@ class RulePlanner:
                 return None
         if self.brake_blocks(name, state):
             if on_blocked is not None:
-                on_blocked("brake", "同地同因区域禁用")
+                on_blocked("brake", "同因连撞退避")
             return None
         inst = cls(**(args or {}))
         block = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
@@ -2718,7 +2718,11 @@ class RulePlanner:
         return None
 
     def brake_blocks(self, name: str, state: State, *, safety_return: bool = False) -> bool:
-        if brake_ledger.area_banned(name, state, now=self._clock(), safety_return=safety_return):
+        now = self._clock()
+        if brake_ledger.skill_cooling(name, state, now=now):
+            card_hit("C-1314", f"{name} 同因冷却生效，不因换区块或短时复查重派")
+            return True
+        if brake_ledger.area_banned(name, state, now=now, safety_return=safety_return):
             card_hit("C-782", "区域禁用期内拦下同技能")
             return True
         return False
@@ -2815,7 +2819,8 @@ class RulePlanner:
         if not skill_choice.meets_verification(cls, self.min_verified):
             return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
         if self.brake_blocks(name, state, safety_return=safety_return):
-            return None, f"技能 {name} 在当前区域因同因连撞暂不可用", None
+            # Do not feed a ledger brake into tactical cooldown clearing or stop-loss.
+            return None, f"技能 {name} 因同因连撞暂不可用", None
         pickaxe_prep = pickaxe_prep and issubclass(cls, CraftGear)
         local_prep = (pickaxe_prep or (stone_plus and issubclass(cls, CraftGear))) and mine_pick_prep_item(
             state, stone_plus=stone_plus,
@@ -6427,7 +6432,7 @@ class CampaignPlanner:
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             return brake
         if self.rules.brake_blocks(self.focus_skill, state):
-            return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 在当前区域因连撞暂不可用")
+            return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 因同因连撞暂不可用")
         cls = self.registry.get(self.focus_skill)
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")

@@ -8,14 +8,16 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, SoakObserver
 from mcagent.loop import brake_ledger
 from mcagent.loop.policy import PlanDecision, RulePlanner
-from mcagent.loop.starter_skills import CraftGear, ScoutIsland, reset_world_memo
+from mcagent.loop.starter_skills import CraftGear, EatFood, ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.iron import _exhausted_shafts_for
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.nether import BuildAndEnterPortal, MineObsidian
 from mcagent.skills.shelter_site import ShelterTerrainBlocked
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from test_cooldown_state_machine import _FakeClock, _patch_clock, _StubClient, _StubExecutor
 from tests.test_loop_soak import RichGridWorld
@@ -440,6 +442,103 @@ class BrakeLedgerTests(unittest.TestCase):
         self.assertFalse(self.banned())
         self.record()
         self.assertTrue(self.banned())
+
+    def test_portal_pair_yields_to_scoring_work_despite_chunk_and_short_wakes(self):
+        build = GoalSpec("portal_work", "portal", "T1", 10, BuildAndEnterPortal.name,
+                         skill_args=(("build_only", True),), done_advancements=("minecraft:story/enter_the_nether",),
+                         stage="graduated")
+        mine = GoalSpec("obsidian_work", "obsidian", "T1", 9, MineObsidian.name,
+                        done_advancements=("minecraft:story/form_obsidian",), stage="graduated")
+        registry = {cls.name: cls for cls in (BuildAndEnterPortal, MineObsidian, _Work)}
+        for goal, predicate in ((build, "safe_portal_site"), (mine, "safe_obsidian_source")):
+            with self.subTest(skill=goal.skill), patch.dict(skill_base._COOLDOWN, clear=True):
+                self.state = State()
+                self.move(0)
+                self.inventory(obsidian=10, flint_and_steel=1, diamond_pickaxe=1)
+                rules = RulePlanner(registry, (build, mine, self.goal), clock=self.clock)
+                self.assertIn(rules.choose(self.state).skill.name, (build.skill, mine.skill))
+                short_wake = goal is mine
+                skill = registry[goal.skill](**goal.args_dict)
+                for n, x in enumerate((0, 32, 64), 1):
+                    self.move(x)
+                    error = EnvBlocked(f"未找到安全工作点 ({x}, 64, 0)，已检查 {n} 处",
+                                       missing_predicate=predicate, searched_volume="近场",
+                                       wake_on="cooldown" if short_wake else "chunk_moved",
+                                       retry_after_s=15 if short_wake else 0)
+                    rules.record_environment_block(skill, error, self.state)
+                    self.record(skill.name, str(error), error=error, outcome="env_blocked", code="envblocked")
+                    if n < 3:
+                        self.assertFalse(rules.brake_blocks(build.skill, self.state))
+                        self.assertFalse(rules.brake_blocks(mine.skill, self.state))
+                if not short_wake:
+                    self.move(96)
+                self.clock.advance(15)
+                decision = rules.choose(self.state)
+                self.assertIsNone(rules.environment_block(skill.attempted_scope))
+                self.assertIsInstance(decision.skill, _Work)
+                self.assertEqual(decision.goal_work_for, self.goal.id)
+                for candidate in (build, mine):
+                    self.assertIsNone(rules._try_make(candidate.skill, candidate.args_dict, self.state,
+                                                      ignore_cooldown=True, ignore_environment=True))
+                self.clock.advance(584)
+                self.assertIsInstance(rules.choose(self.state).skill, _Work)
+                self.clock.advance(1)
+                for candidate in (build, mine):
+                    self.assertIsNotNone(rules._diagnose_skill(candidate.skill, candidate.args_dict, self.state)[0])
+                self.assertIn(rules.choose(self.state).skill.name, (build.skill, mine.skill))
+
+    def test_portal_streak_resets_on_a_different_reason_or_success_not_preemption(self):
+        client = _Client()
+        planner = CampaignPlanner(strategy="legacy", ledger=(), registry=self.registry, clock=self.clock)
+        loop = MainLoop(client, self.state, _StubExecutor(client), planner, clock=self.clock)
+        skill = MineObsidian()
+
+        def attempt(message, *, outcome="env_blocked", brake_outcome=None):
+            error = EnvBlocked(message, missing_predicate="safe_obsidian_source", searched_volume="近场",
+                               wake_on="chunk_moved") if outcome == "env_blocked" else None
+            loop._finish_skill_attempt(skill, outcome, "envblocked" if error else "", 2,
+                                       error_msg=message, error=error, brake_outcome=brake_outcome,
+                                       ordinary_cooldown=False)
+
+        reason = "安全来源耗尽"
+        self.move(0)
+        for message, outcome in (
+            (reason, "env_blocked"), (reason, "env_blocked"),
+            ("地下路线暂在冷却", "env_blocked"), (reason, "env_blocked"),
+            (reason, "env_blocked"), ("", "completed"),
+            (reason, "env_blocked"), (reason, "env_blocked"),
+        ):
+            attempt(message, outcome=outcome)
+            self.assertFalse(self.rules.brake_blocks(BuildAndEnterPortal.name, self.state))
+            self.assertFalse(self.rules.brake_blocks(MineObsidian.name, self.state))
+        attempt(reason, brake_outcome="safety_preempted")
+        self.assertFalse(self.rules.brake_blocks(BuildAndEnterPortal.name, self.state))
+        attempt(reason)
+        self.assertTrue(self.rules.brake_blocks(BuildAndEnterPortal.name, self.state))
+        self.clock.advance(600)
+        attempt(reason)
+        self.assertFalse(self.rules.brake_blocks(BuildAndEnterPortal.name, self.state))
+        self.assertFalse(self.rules.brake_blocks(MineObsidian.name, self.state))
+
+    def test_gather_food_only_backs_off_for_repeated_unverified_home_footing(self):
+        reason = "返家前未确认井口落脚"
+        rules = RulePlanner({cls.name: cls for cls in (GatherFood, EatFood, _Work)}, (self.goal,), clock=self.clock)
+        self.inventory(stone_sword=1, bread=1)
+        with patch.dict(skill_base._COOLDOWN, clear=True):
+            for i, message in enumerate(("缺少食源",) * 3 + (reason, reason, "缺少食源", reason, reason)):
+                self.move(32 * i)
+                self.record(GatherFood.name, message, code="replan", error=Replan(message))
+                self.assertIsInstance(rules._try_make(GatherFood.name, {}, self.state), GatherFood)
+            self.move(256)
+            self.record(GatherFood.name, reason, code="replan", error=Replan(reason))
+            self.move(288, food=12)
+            self.clock.advance(15)
+            self.assertIsNone(rules._try_make(GatherFood.name, {}, self.state, ignore_cooldown=True))
+            self.assertIsInstance(rules.choose(self.state).skill, EatFood)
+            self.assertFalse(rules.brake_blocks("emergency_escape", self.state))
+            self.assertFalse(rules.brake_blocks(BuildAndEnterPortal.name, self.state))
+            self.clock.advance(585)
+            self.assertIsInstance(rules._try_make(GatherFood.name, {}, self.state), GatherFood)
 
     def test_combined_wake_uses_horizontal_distance_or_relevant_counts(self):
         for predicate in ("mine_exit_route", "station_ready:crafting_table"):

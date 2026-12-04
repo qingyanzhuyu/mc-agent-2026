@@ -1061,12 +1061,12 @@ class MainLoop:
                              f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
         if cooldown_s is not None:
             skill.mark_failed(cooldown_s=cooldown_s)
-        if outcome != "completed" and not session_interrupted:
-            self._record_brake_failure(skill, brake_outcome or outcome, error_code, error_msg, error,
-                                       main_path=main_path, safety_return=safety_return)
+        if not session_interrupted:
+            self._record_brake_result(skill, brake_outcome or outcome, error_code, error_msg, error,
+                                      main_path=main_path, safety_return=safety_return)
         return delay
 
-    def _record_brake_failure(
+    def _record_brake_result(
         self, skill: Skill, outcome: str, code: str, message: str, error: BaseException | None = None,
         *, main_path: bool = False, safety_return: bool = False,
     ) -> None:
@@ -1856,7 +1856,7 @@ class MainLoop:
             self.observer.tape.end_skill_slice()
         skill.abort()
         code, _ = failure(err)
-        self._record_brake_failure(skill, "fatal", code, str(err), err)
+        self._record_brake_result(skill, "fatal", code, str(err), err)
         if self.observer is not None:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
@@ -2650,8 +2650,8 @@ class MainLoop:
                                 self.observer.tape.end_skill_slice()
                             active_skill.abort()
                             if not decision.filler:
-                                self._record_brake_failure(active_skill, "budget_stopped", budget, budget,
-                                                           safety_return=decision.brake_safety_return)
+                                self._record_brake_result(active_skill, "budget_stopped", budget, budget,
+                                                          safety_return=decision.brake_safety_return)
                             if self.observer is not None:
                                 if self.state.st.get("sneaking") or self.state.st.get("blocking"):
                                     try:
@@ -2942,7 +2942,7 @@ class MainLoop:
                             retry_delay = 0.0
                         elif route_deferred or sleep_pause is not None:
                             self._fast_fail_streak = None
-                            self._record_brake_failure(
+                            self._record_brake_result(
                                 active_skill, brake_outcome, code, str(e), environment or e,
                                 main_path=main_path, safety_return=decision.brake_safety_return,
                             )

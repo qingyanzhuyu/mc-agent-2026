@@ -14,12 +14,13 @@ from .field import clear_placement_cover, is_placement_space, place_block, scan_
 from .interaction import use_item_on
 from .iron_lava import observe_lava_source, plug_lava_flows, remember_lava_stance
 from .items import AIR, PASSABLE_COVER, bare, is_clear_space
+from .lava_source_trace import trace_lava_source
 from .nether_cast_access import lava_anchors
-from .mining_terrain import mining_block, mining_blocks, mining_name
+from .mining_terrain import mining_block, mining_name
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
-    _neighbors, _pos, _standable, _step_head, _walk, portal_igniter,
+    _neighbors, _pos, _stable_block, _stance_clear, _standable, _step_head, _walk, portal_igniter,
 )
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
 from .water_source import is_water_source
@@ -87,9 +88,9 @@ def _blocked(reason, predicate):
                       wake_on="chunk_moved")
 
 
-def _reach(ex, status, pos, *, passable=AIR):
+def _reach(ex, status, pos, *, passable=AIR, read_block=None):
     return can_reach_block(ex, status, pos, reach=_REACH, passable=passable, reject_waterlogged=True,
-                           read_block=lambda cell: _fresh(ex, cell))
+                           read_block=read_block or (lambda cell: _fresh(ex, cell)))
 
 
 
@@ -151,7 +152,7 @@ def _stairs(pos, front, ground_y):
 
 def _step(ex, state, start, dest, health, *, aim=None):
     _guard(ex, state, start, health)
-    if not _standable(ex, dest):
+    if not _standable(ex, dest, fresh=True):
         raise Replan("铸门阶梯的下一格未确认干燥承重和净空")
     if (head := _step_head(start, dest)) is not None and mining_name(ex, head, force=True) not in AIR:
         raise Replan("铸门阶梯缺少跨层净空")
@@ -179,12 +180,12 @@ def _interact_here(status, target):
     return dist(_pos(status), target) <= 3.5 and _near(status, target, radius=_REACH)
 
 
-def _top_visible(ex, status, pos, *, passable=AIR):
+def _top_visible(ex, status, pos, *, passable=AIR, read_block=None):
     x, y, z = pos
     aim = (x + 0.5, y + 0.01, z + 0.5)
     return (_interact_here(status, pos) and dist(eye_pos(status), aim) <= _REACH
             and ray_clear_to_point(ex, eye_pos(status), aim, passable=passable, reject_waterlogged=True,
-                                   read_block=lambda cell: _fresh(ex, cell)))
+                                   read_block=read_block or (lambda cell: _fresh(ex, cell))))
 
 
 def _pour_air(ex, state, pos, item, check):
@@ -314,7 +315,8 @@ def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
     memo = memo_for(state)
     pools = memo.lava_pools(dimension="overworld", origin=status)
     banks = {p: pool.stance for pool in pools if pool.stance is not None for p in pool.sources}
-    leads = (p for p in lava_anchors(state) if p not in reserved and _near(status, p, radius=_RADIUS))
+    leads = tuple(islice((p for p in lava_anchors(state)
+                          if p not in reserved and _near(status, p, radius=_RADIUS)), _LIMIT))
     seen = set()
     wanted = needed - state.count("lava_bucket")
 
@@ -327,7 +329,7 @@ def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
             if observe_lava_source(ex, state, pos):
                 yield pos
 
-    routes = list(islice(_source_routes(ex, start, sources(islice(leads, _LIMIT)), status, reserved, banks), wanted))
+    routes = list(islice(_source_routes(ex, start, sources(leads), status, reserved, banks), wanted))
     if len(routes) >= wanted:
         card_hit("C-1232", "台账已提供铸门所需全部可往返岩浆源，跳过扩大扫描")
         return routes
@@ -335,6 +337,10 @@ def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
                        properties={"level": "0"}, verify=False)["blocks"]
     routes.extend(islice(_source_routes(ex, start, sources(tuple(hit["pos"]) for hit in hits),
                                        status, reserved, banks), wanted - len(routes)))
+    if len(routes) < wanted:
+        traced = (source for lead in leads[:4] if (source := trace_lava_source(ex, state, lead)) is not None)
+        routes.extend(islice(_source_routes(ex, start, sources(traced), status, reserved, banks),
+                             wanted - len(routes)))
     if require_all and len(routes) < wanted:
         raise _blocked("未确认足够可往返装桶的静止岩浆源", "portal_lava_sources")
     return routes
@@ -421,26 +427,30 @@ def _collect_lava(ex, state, home, rows, health, *, required=True):
     return False
 
 
-def _mold(ex, state, pos, front, item, owned, check, put):
+def _mold_blocks(pos, front, solid):
     rear = _shift(pos, front, -1)
     front_wall = _shift(pos, front)
     sides = [p for p in _neighbors(pos) if p not in (front_wall, rear)]
-    yield from put(ex, state, _ground(pos), item, owned, check)
+    yield _ground(pos)
     for side in sides:
-        if not _solid(ex, side) and not _solid(ex, _ground(side)):
-            yield from put(ex, state, _shift(side, front), item, owned, check)
-        yield from put(ex, state, side, item, owned, check)
-    if not _solid(ex, rear) and not _solid(ex, _ground(rear)):
-        yield from put(ex, state, _shift(sides[0], front, -1), item, owned, check)
-    yield from put(ex, state, rear, item, owned, check)
-    for wall in (*sides, rear):
-        yield from put(ex, state, _above(wall), item, owned, check)
-    back = _above(_above(rear))
-    yield from put(ex, state, back, item, owned, check)
-    return back
+        if not solid(side) and not solid(_ground(side)):
+            yield _shift(side, front)
+        yield side
+    if not solid(rear) and not solid(_ground(rear)):
+        yield _shift(sides[0], front, -1)
+    yield rear
+    yield from map(_above, (*sides, rear))
+    yield _above(_above(rear))
 
 
-def _water_face(ex, pos, back, front, stance):
+def _mold(ex, state, pos, front, item, owned, check, put):
+    for cell in _mold_blocks(pos, front, lambda p: _solid(ex, p)):
+        yield from put(ex, state, cell, item, owned, check)
+    return cell
+
+
+def _water_face(ex, pos, back, front, stance, *, read_block=None):
+    read = read_block or (lambda cell: _fresh(ex, cell))
     drop = _above(pos)
     water = _above(drop)
     eye, center = eye_pos(stance), block_center(back)
@@ -452,11 +462,10 @@ def _water_face(ex, pos, back, front, stance):
               else dz * front[1] > 0 and az > ax and az >= ay)
     aim = (center[0] + 0.49 * front[0], center[1], center[2] + 0.49 * front[1])
     if (dy > 0.5 or not inward or _shift(back, front) != water
-            or not _near(stance, back, radius=_REACH) or not _solid(ex, back)
-            or not ray_clear_to_point(ex, eye, aim, read_block=lambda cell: _fresh(ex, cell))
-            or mining_name(ex, water, force=True) not in AIR
-            or mining_name(ex, drop, force=True) not in AIR
-            or not all(_solid(ex, p) for p in _neighbors(drop))):
+            or not _interact_here(stance, back) or not _solid_block(read(back))
+            or not ray_clear_to_point(ex, eye, aim, read_block=read)
+            or any(bare(read(p).get("name")) not in AIR for p in (water, drop))
+            or not all(_solid_block(read(p)) for p in _neighbors(drop))):
         raise Replan("未确认模具上层四壁、下流水道及朝内倒水面")
     return water
 
@@ -516,7 +525,8 @@ def _wait_dry(ex, cells, check, *, stands=False):
         time.sleep(min(0.15, remaining))
 
 
-def _work_steps(ex, pos, home, front):
+def _work_steps(ex, pos, home, front, standable=None):
+    standable = standable or (lambda cell: _standable(ex, cell))
     stairs = _stairs(pos, front, home[1])
     base = stairs[0]
     # On the single-bucket round trip, the new treads and mold are still up.
@@ -527,34 +537,156 @@ def _work_steps(ex, pos, home, front):
     if home[::2] not in unavailable:
         for axes in ((0, 2), (2, 0)):
             route = _work_corridor(home, base, axes)
-            if len(route) <= 12 and all(p[::2] not in unavailable and _standable(ex, p) for p in route):
+            if len(route) <= 12 and all(p[::2] not in unavailable and standable(p) for p in route):
                 return stairs, route
     return None
 
 
-def _shaped_molds_clear(ex, state, front, missing, work, cut):
-    clear = set()
-    chute = set()
-    supports = set()
-    for pos, (stairs, _) in zip(missing, work):
-        clear.update((*stairs, *map(_above, stairs)))
-        chute.update((_above(pos), _above(_above(pos))))
-        supports.update(p for step in stairs[1:] for p in (_ground(step), _ground(_ground(step))))
-        rear = _shift(pos, front, -1)
-        sides = [p for p in _neighbors(pos) if p not in (rear, _shift(pos, front))]
-        supports.update((_ground(pos), rear, *sides, *map(_above, (rear, *sides)), _above(_above(rear))))
-        supports.update(_shift(p, front) for p in sides)
-        supports.add(_shift(sides[0], front, -1))
-    blocks = mining_blocks(ex, clear | chute | supports, state=state)
-    return (all(p in cut or bare(blocks.get(p, {}).get("name")) in AIR for p in chute)
-            and all(p in cut or is_placement_space(blocks.get(p, {})) for p in clear)
-            and all(p in cut or is_placement_space(blocks.get(p, {}))
-                    or _solid_block(blocks.get(p, {})) for p in supports))
+def _cast_pose(stand, front=None):
+    pos = _center(stand)
+    if front is not None:
+        pos[0] -= front[0] * 0.34
+        pos[2] -= front[1] * 0.34
+    return pos
 
 
-def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None, cover=()):
+def _tread_blocks(step):
+    floor = _ground(step)
+    return _ground(floor), floor
+
+
+def _dry_stance(read, cell):
+    return (_stable_block(read(_ground(cell)), stance=True)
+            and _stance_clear(read(cell)) and _stance_clear(read(_above(cell))))
+
+
+def _shaped_cell_peak(ex, status, read_site, pos, front, work):
+    """Preview the same placements, bucket faces and reverse steps as the live cast."""
+    stairs, _ = work
+    edits = {}
+    air, solid = {"name": "air"}, {"name": "cobblestone"}
+
+    def read(cell):
+        return edits[cell] if cell in edits else read_site(cell)
+
+    def is_solid(cell):
+        return _solid_block(read(cell))
+
+    def is_air(cell):
+        return bare(read(cell).get("name")) in AIR
+
+    def stance(cell, direction=None):
+        return {**status, "pos": _cast_pose(cell, direction)}
+
+    def dry_step(prev, step):
+        return (_dry_stance(read, prev) and _dry_stance(read, step)
+                and is_air(_step_head(prev, step)))
+
+    def put(cell, at, owned):
+        if is_solid(cell):
+            return True
+        if (not is_placement_space(read(cell))
+                or not _reach(ex, at, cell, passable=_CAST_CLEAR, read_block=read)
+                or not any(is_solid(p) for p in (*_neighbors(cell), _ground(cell), _above(cell)))):
+            return False
+        edits[cell] = solid
+        owned.append(cell)
+        return True
+
+    def remove(cell, at):
+        if not _reach(ex, at, cell, read_block=read):
+            return False
+        edits[cell] = air
+        return True
+
+    treads = []
+    for prev, step in zip(stairs, stairs[1:]):
+        owned = []
+        at = stance(prev)
+        if not all(put(cell, at, owned) for cell in _tread_blocks(step)) or not dry_step(prev, step):
+            return None
+        treads.append(owned)
+    near, lower = stairs[-1], stairs[-2]
+    at, down = stance(near, front), stance(lower)
+    mold = []
+    for back in _mold_blocks(pos, front, is_solid):
+        if not put(back, at, mold):
+            return None
+    if (not is_air(pos) or not dry_step(near, lower) or not is_solid(_ground(pos))
+            or not all(is_solid(p) for p in _neighbors(pos))
+            or not _top_visible(ex, at, pos, read_block=read)):
+        return None
+    try:
+        water = _water_face(ex, pos, back, front, down, read_block=read)
+    except Replan:
+        return None
+    if not _reach(ex, down, water, read_block=read):
+        return None
+    peak = len(mold) + sum(map(len, treads))
+    edits[pos] = {"name": OBSIDIAN}
+    floor = _ground(pos)
+    at = stance(near)
+    if not all(remove(p, at) for p in reversed(mold) if p != floor):
+        return None
+    for a, b, placed in zip(reversed(stairs[1:]), reversed(stairs[:-1]), reversed(treads)):
+        if not dry_step(a, b) or not all(remove(p, stance(b)) for p in reversed(placed)):
+            return None
+        if b == stairs[-3] and floor in mold and not remove(floor, stance(b)):
+            return None
+    return peak
+
+
+def plan_shaped_cast(ex, state, start, front, missing, *, cut, fill):
+    """Budget reusable blocks on the finished site, including earlier casts in ring order."""
+    if not missing:
+        return None, 0
+    if max(front) > 0:
+        return None
+
+    @cache
+    def observed(cell):
+        if cell in fill:
+            return {"name": "cobblestone"}
+        if cell in cut:
+            return {"name": "air"}
+        return mining_block(ex, cell)
+
+    @cache
+    def standable(cell):
+        return _dry_stance(observed, cell)
+
+    side = (front[1], -front[0])
+    for depth in range(4):
+        for lateral in (3, -3, 4, -4, 2, -2):
+            home = _shift(_shift(start, side, lateral), front, depth)
+            approaches = (_work_corridor(start, home, axes) for axes in ((0, 2), (2, 0)))
+            approach = next((route for route in approaches if all(map(standable, route))), None)
+            if approach is None:
+                continue
+            work = []
+            peak = 0
+            cast = set()
+
+            def read(cell):
+                return {"name": OBSIDIAN} if cell in cast else observed(cell)
+
+            for pos in missing:
+                step = _work_steps(ex, pos, home, front, standable)
+                if step is None or (need := _shaped_cell_peak(ex, state.st, read, pos, front, step)) is None:
+                    break
+                peak = max(peak, need)
+                work.append(step)
+                cast.add(pos)
+            else:
+                return (approach, work, front), peak
+
+
+def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None, cover=(),
+               mold_peak=0):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
+    if resupply is not None and (stored or not state.count("water_bucket")):
+        raise Replan("自建铸门须分开保留水桶及岩浆桶或空桶")
     if stored:
         yield from _reservoir_bucket(ex, state, reservoir, home, health, store=True)
         card_hit("C-908", "单桶先存水，再往返取岩浆")
@@ -563,23 +695,25 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
             yield from _collect_lava(ex, state, home, rows, health)
         elif not (yield from _collect_lava(ex, state, home, rows, health, required=False)):
             yield from resupply(ex, state, home, health)
-    yield from _walk(ex, state, route, "overworld")
+    if resupply is not None:
+        state.refresh_inventory(ex.client)
+        if state.count(item) < mold_peak:
+            raise Replan("运浆后可回收建材不足以支撑该门位铸造")
+    yield from _walk(ex, state, route, "overworld", allow_steps=resupply is not None)
     treads = []
     put = _put if resupply is None else partial(_put, clear_cover=True)
     for prev, step in zip(stairs, stairs[1:]):
         owned = []
         check = lambda: _guard(ex, state, prev, health)
-        yield from put(ex, state, _ground(_ground(step)), item, owned, check)
-        yield from put(ex, state, _ground(step), item, owned, check)
+        for cell in _tread_blocks(step):
+            yield from put(ex, state, cell, item, owned, check)
         treads.append(owned)
         yield from _step(ex, state, prev, step, health)
 
     near, lower = stairs[-1], stairs[-2]
     near_check = lambda: _guard(ex, state, near, health)
     lower_check = lambda: _guard(ex, state, lower, health)
-    aim = _center(near)
-    aim[0] -= front[0] * 0.34
-    aim[2] -= front[1] * 0.34
+    aim = _cast_pose(near, front)
     yield from _step(ex, state, near, near, health, aim=aim)
     if cover:
         for cell in (pos, _above(pos), _above(_above(pos))):
@@ -587,7 +721,13 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
                 yield from _clear_cast_cover(ex, cell, near_check)
     owned = []
     back = yield from _mold(ex, state, pos, front, item, owned, near_check, put)
-    _water_face(ex, pos, back, front, {**near_check(), "pos": _center(lower)})
+    stance = near_check()
+    down = {**stance, "pos": _center(lower)}
+    water = _water_face(ex, pos, back, front, down)
+    if resupply is not None and (not _standable(ex, lower, fresh=True)
+                                or mining_name(ex, _step_head(near, lower), force=True) not in AIR
+                                or not _top_visible(ex, stance, pos) or not _reach(ex, down, water)):
+        raise Replan("倒浆前未确认原地倒桶和干燥收水退路")
     yield from _pour_air(ex, state, pos, "lava_bucket", near_check)
     yield from _step(ex, state, near, lower, health)
     if stored:
@@ -620,10 +760,10 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
             yield from _remove(ex, state, p, item, lambda: _guard(ex, state, b, health))
         if remove_floor and b == stairs[-3]:
             yield from _remove(ex, state, floor, item, lambda: _guard(ex, state, b, health))
-    yield from _walk(ex, state, _reverse_route(home, route), "overworld")
+    yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=resupply is not None)
 
 
-def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=None, direct=(), cut=None):
+def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=None, direct=()):
     if wall_stand is not None:
         from .nether_cast_wall import plan_wall_access
 
@@ -633,19 +773,13 @@ def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=
     # The lower step stays inside its 3.5-block no-walk radius on the negative
     # side; on the positive side the anchor's integer corner can be too far.
     cast_front = (-abs(front[0]), -abs(front[1]))
-    if cut is not None and cast_front != front:
-        return None
-    staging = ((0, 3), (0, -3)) if cut is None else (
-        (depth, lateral) for depth in range(4) for lateral in (3, -3, 4, -4, 2, -2)
-    )
-    for depth, lateral in staging:
-        home = _shift(_shift(start, side, lateral), cast_front, depth)
-        approach = _work_route_to(ex, start, (home,), max_steps=7 if cut is not None else 4)
+    for lateral in (3, -3):
+        home = _shift(start, side, lateral)
+        approach = _work_route_to(ex, start, (home,), max_steps=4)
         if not approach:
             continue
         work = [_work_steps(ex, pos, approach[-1], cast_front) for pos in missing]
-        if all(step is not None for step in work) and (
-                cut is None or _shaped_molds_clear(ex, state, front, missing, work, cut)):
+        if all(step is not None for step in work):
             if cast_front != front:
                 card_hit("C-1012", "从负轴侧施工，避免倒水前网关自动寻路")
             return approach, work, cast_front
@@ -653,7 +787,7 @@ def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=
 
 
 def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=(),
-                     shaped=False, cover=()):
+                     shaped=False, cover=(), mold_peak=0):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
     if pool_work:
         from .nether_cast_pool import cast_pool_bottom
@@ -668,7 +802,7 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
 
         caster = cast_wall_cell
     home = approach[-1]
-    yield from _walk(ex, state, approach, "overworld")
+    yield from _walk(ex, state, approach, "overworld", allow_steps=shaped)
     reserved = {*frame.ring, *map(_ground, frame.ring)}
     if shaped:
         reserved.update(frame.inside)
@@ -676,14 +810,14 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
     rows = _lava_routes(ex, state, home, len(missing), reserved, require_all=not shaped)
     reservoir = None
     owned = []
-    if rows and not (state.count("lava_bucket") or state.count("bucket")):
+    if not shaped and rows and not (state.count("lava_bucket") or state.count("bucket")):
         reservoir = yield from _reservoir(ex, state, home, front, frame, rows, work, item, owned, health)
     if shaped:
         from .nether_portal_supply import fetch_portal_lava
 
         for pos, work_step in zip(missing, work):
             yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir,
-                                  work_step, resupply=fetch_portal_lava)
+                                  work_step, resupply=fetch_portal_lava, mold_peak=mold_peak)
     else:
         for pos, work_step in zip(missing, work):
             yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
@@ -693,4 +827,4 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
         for p in reversed(owned):
             yield from _remove(ex, state, p, item, lambda: _guard(ex, state, bank, health))
         yield from _walk(ex, state, (home,), "overworld")
-    yield from _walk(ex, state, _reverse_route(start, approach), "overworld")
+    yield from _walk(ex, state, _reverse_route(start, approach), "overworld", allow_steps=shaped)

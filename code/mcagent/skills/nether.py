@@ -355,6 +355,14 @@ class BuildAndEnterPortal(Skill):
                 if err.missing_predicate != "portal_lava_sources":
                     raise
                 prepared = None
+            if prepared is None:
+                start = _cell(_pos(state.st))
+                try:
+                    prepared = yield from _cast_portal_frame_from_lava(ex, state, start, pool_only=True)
+                except EnvBlocked as err:
+                    if err.missing_predicate != "portal_lava_sources":
+                        raise
+                    prepared = None
                 start = _cell(_pos(state.st))
         else:
             prepared = None
