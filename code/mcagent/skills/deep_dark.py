@@ -12,7 +12,7 @@ from .buried_landmark import CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, cached_ca
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, standing_cells
-from .landmark_nav import cave_landmark_blocked
+from .landmark_nav import cave_landmark_blocked, goto_known_landmark_or_biome
 from .mine_return import recorded_workings
 from .mine_shaft import CARDINALS, _dig_and_record, horizontal_step, safe_horizontal_cell
 from .mining import (
@@ -519,6 +519,14 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
     if not scanned:
         _scan_sculk(ex, state, radius)
     target = _candidate(state, SENSOR if mode == AVOID_GOAL else CATALYST, radius)
+    if (target is None and mode == AVOID_GOAL and cut_allowed is None and not protected
+            and not state.is_in_sealed_shelter() and is_underground(state)):
+        # An isolated deeper anchor is not a local sculk detour. Find or cut its
+        # reversible entry using the same approach as a surface departure.
+        if (yield from goto_known_landmark_or_biome(ex, state, "deep_dark", max_distance=radius)):
+            card_hit("C-1184", "井下无近场深暗目标，经共用地下通路抵达后复扫")
+            _scan_sculk(ex, state, radius)
+            target = _candidate(state, SENSOR, radius)
     if target is None:
         raise EnvBlocked("附近无已观察的深暗之域目标", missing_predicate="deep_dark_near_mine",
                          searched_volume=f"水平 {radius} 格、上下 16 格", wake_on="chunk_moved")

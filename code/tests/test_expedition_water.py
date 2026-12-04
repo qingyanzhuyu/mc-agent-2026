@@ -447,7 +447,7 @@ class VillageApproachTests(unittest.TestCase):
     def test_unsafe_approach_does_not_open_trade_or_start_an_expedition(self):
         for status in (
             {"is_day": False, "time_of_day": 14000},
-            {"health": 13},
+            {"health": 10},
             {"nearest_hostile": {"name": "zombie", "dist": 6}},
             {"in_water": True},
         ):
@@ -455,6 +455,11 @@ class VillageApproachTests(unittest.TestCase):
                 _, state, _ = self._road(**status)
                 self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
                 self.assertFalse(OverworldExpedition(destination="village").can_start(state))
+
+    def test_low_health_day_visit_does_not_relax_expedition_gate(self):
+        _, state, _ = self._road(health=11)
+        self.assertTrue(goal_opportunity_available(GOAL_MAP["trade"], state))
+        self.assertFalse(OverworldExpedition(destination="village").can_start(state))
 
     def test_safe_day_without_expedition_supplies_dispatches_trade_visit_directly(self):
         trade = GOAL_MAP["trade"]

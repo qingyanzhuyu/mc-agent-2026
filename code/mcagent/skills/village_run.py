@@ -26,6 +26,8 @@ from .windows import _receipt_inventory_full, is_storage_window, window_section
 from .world_memo import memo_for
 
 VILLAGE_RUN_DISTANCE = 160
+VILLAGE_RUN_HP_FLOOR = 10
+VILLAGE_RUN_BLOCKED = f"赴村需白天、血量高于 {VILLAGE_RUN_HP_FLOOR} 且站在安全干燥地表"
 _GUIDES = ("bell", "lectern")
 _STATIC_VILLAGE = (*_GUIDES, "hay_block")
 _RELAY_LIMIT = 64
@@ -58,7 +60,8 @@ def safe_village_run(state, st):
             and not is_night_shelter_window(st) and not st.get("is_sleeping")
             and not (state.safety_intent or state.active_escape_intent or state.get_in_wall()
                      or state.is_in_sealed_shelter() or state.has_contact_fire(st))
-            and safe_village_work(state, st) and not is_underground(state))
+            and safe_village_work(state, st, min_hp=VILLAGE_RUN_HP_FLOOR)
+            and st["health"] > VILLAGE_RUN_HP_FLOOR and not is_underground(state))
 
 
 def village_run_anchor(state, st, memo=None, *, include_blocked=False):
@@ -86,7 +89,7 @@ def approach_village(ex, state, anchor):
     def check():
         st = state.refresh_status(ex.client, max_age_s=0)
         if state.world_scope() != scope or not safe_village_run(state, st):
-            raise Replan("赴村需白天、至少 14 血且站在安全干燥地表")
+            raise Replan(VILLAGE_RUN_BLOCKED)
         return st
 
     start = check()

@@ -358,7 +358,9 @@ class VillageRunTests(unittest.TestCase):
         planner = RulePlanner(ledger=(spec,), target_goal="trade", recon_interval_s=0)
         trade, why = planner.expand_objective_skill(state)
         self.assertIsInstance(trade, TradeVillager, why)
-        drive(trade, ex, state)
+        with patch("mcagent.skills.t2_workstations.card_hit") as hits:
+            drive(trade, ex, state)
+        self.assertNotIn("C-1184", [hit.args[0] for hit in hits.call_args_list])
         self.assertEqual(trade.verify_done(state), "")
         self.assertEqual((state.count("coal"), state.count("emerald"), state.count("obsidian")), (5, 3, 4))
         self.assertEqual([c["ops"][0]["option"] for op, c in world.calls if op == "window_act"], [1])
@@ -519,12 +521,42 @@ class VillageRunTests(unittest.TestCase):
         self.assertEqual(state.count("obsidian"), 4)
         self.assertGreater(state.count("hay_block"), 0)
 
-    def test_night_and_low_health_do_not_depart(self):
-        for fields in ({"is_day": False, "time_of_day": 14000}, {"health": 13}):
-            with self.subTest(fields=fields):
+    def test_daytime_departure_at_eleven_hp_uses_village_landmark_route(self):
+        world = ChecklistWorld()
+        world.st["health"] = 11
+        ex, state, _ = world.start()
+        self.assertTrue(goal_opportunity_available(GOAL_MAP["trade"], state))
+        self.assertEqual(TradeVillager.blocked(state), "")
+        trade = TradeVillager()
+
+        with patch("mcagent.skills.t2_workstations.card_hit") as hits:
+            records = drive(trade.run(ex, state), ex)
+
+        self.assertEqual((records[0]["op"], records[0]["landmark"]), ("move_to", "village"))
+        village_legs = [step for step in records if step and step.get("landmark") == "village"]
+        self.assertGreater(len(village_legs), 1)
+        self.assertEqual(trade.verify_done(state), "")
+        self.assertEqual([hit.args[0] for hit in hits.call_args_list].count("C-1184"), 1)
+
+    def test_low_health_and_unsafe_eleven_hp_do_not_depart(self):
+        for reason, fields in (
+            ("health floor", {"health": 10}),
+            ("night", {"is_day": False, "time_of_day": 14000}),
+            ("hostile", {"nearest_hostile": {"name": "zombie", "dist": 7}}),
+            ("wet", {"in_water": True}),
+            ("recent hurt", {}),
+            ("Safety intent", {}),
+        ):
+            with self.subTest(reason=reason):
                 world = ChecklistWorld()
-                world.st.update(fields)
+                world.st.update({"health": 11, **fields})
                 ex, state, _ = world.start()
+                if reason == "recent hurt":
+                    state.last_hurt_at = monotonic()
+                    state.last_hurt_info = {"source": "fall"}
+                if reason == "Safety intent":
+                    state.set_safety_intent({"kind": "flee"})
+                self.assertTrue(TradeVillager.blocked(state))
                 self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
                 with self.assertRaises(Replan):
                     drive(TradeVillager().run(ex, state), ex)

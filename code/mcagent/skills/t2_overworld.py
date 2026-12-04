@@ -12,7 +12,9 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
 from .axolotl_hunt import AXOLOTL_LANDMARKS, axolotl_capture_blocked, live_axolotl
 from .base import Param, Skill, failure, rec
+from .block_table import BLOCK_TABLE
 from .buried_landmark import filter_cave_targets
+from .camp_plan import is_protected_cell
 from .combat_control import entity_dead, world_stamp
 from .deep_dark import (
     AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
@@ -28,9 +30,10 @@ from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for, smelt_seconds_per_item
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
-from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route
+from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route, walk_to_landmark_anchor
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
-from .nav import overlaps_player_aabb
+from .mining import CARDINALS
+from .nav import PLACE_REACH, overlaps_player_aabb
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
@@ -338,7 +341,10 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
     st = state.refresh_status(ex.client, max_age_s=0)
     hits = scan["entities" if entity else "blocks"]
     if buried_kind is not None:
-        hits = filter_cave_targets(ex, st, buried_kind, hits, entity=entity)
+        filtered = filter_cave_targets(ex, st, buried_kind, hits, entity=entity)
+        if buried_kind == "trial_chambers" and len(filtered) != len(hits):
+            card_hit("C-1184", "刮蜡跳过隔层铜块，使用试炼密室地下通路")
+        hits = filtered
     if not entity:
         if not hits:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
@@ -616,6 +622,14 @@ def _dry_nest_fire_support(block):
             and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
 
 
+def _dry_nest_platform_support(block):
+    name = bare(block.get("name"))
+    info = BLOCK_TABLE.get(name)
+    # The existing footing whitelist includes mud, which is not a full cube.
+    return (info is not None and info.collision == "block" and not info.falling
+            and not info.danger and name != "mud" and _dry_nest_fire_support(block))
+
+
 def _clearable_nest_cover(block, *, soil):
     name = bare(block.get("name"))
     return ((name in _NEST_SURFACE_COVER if soil else name.endswith("_leaves"))
@@ -639,7 +653,7 @@ def _nest_fire_site(ex, npos):
             leaves.append((pos, False))
             continue
         if i < depth and name in _CAMPFIRES and _lit_campfire(terrain.block(pos)):
-            return pos, leaves[::-1], [], True
+            return pos, leaves[::-1], [], True, None
         if i < 2 and name in _NEST_SURFACE_COVER:
             for j in range(i + 1, i + 3):
                 if terrain.name(column[j]) in _NEST_SURFACE_COVER:
@@ -648,24 +662,60 @@ def _nest_fire_site(ex, npos):
                         and all(_clearable_nest_cover(terrain.block(p), soil=True) for p in column[i:j])):
                     # Dig soil top-down so a sand/gravel layer can't fall into the next target.
                     clear = [(p, True) for p in column[i:j]] + leaves[::-1]
-                    return column[j - 1], clear, [], False
+                    return column[j - 1], clear, [], False, None
                 break
         if i == 0 or not _nest_fire_support(name):
-            break
+            return None
         if terrain.used_section:
             card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
-        return column[min(i, depth) - 1], leaves[::-1], column[depth:i][::-1], False
-    return None
+        return column[min(i, depth) - 1], leaves[::-1], column[depth:i][::-1], False, None
+    return _nest_platform_site(ex, column[:depth], leaves)
 
 
-def _nest_pad_supplies(ex, state, npos):
+def _nest_platform_site(ex, smoke_column, leaves):
+    # Only an otherwise suspended column reaches this branch. A cantilever
+    # may have at most two non-falling blocks, at the same height as its anchor.
+    layers = [((x, y, z), (x, y - 1, z)) for x, y, z in reversed(smoke_column)]
+    terrain = SkillTerrain(ex, (
+        (x + dx, y, z + dz) for _, (x, y, z) in layers
+        for dx in range(-_NEST_PAD_BUDGET, _NEST_PAD_BUDGET + 1)
+        for dz in range(-_NEST_PAD_BUDGET + abs(dx), _NEST_PAD_BUDGET - abs(dx) + 1)
+    ), fresh=True)
+
+    def neighbors(pos):
+        x, y, z = pos
+        return ((x + dx, y, z + dz) for dx, dz in CARDINALS)
+
+    def is_anchor(pos):
+        return (_nest_fire_support(terrain.name(pos)) and not is_protected_cell(pos)
+                and _dry_nest_platform_support(terrain.block(pos)))
+
+    two_pad_site = None
+    for fire, pad in layers:
+        clear = [(pos, soil) for pos, soil in reversed(leaves) if pos[1] >= fire[1]]
+        if (terrain.name(pad) not in AIR or is_protected_cell(pad) or is_protected_cell(fire)
+                or any(is_protected_cell(pos) or not _clearable_nest_cover(terrain.block(pos), soil=soil)
+                       for pos, soil in clear)):
+            continue
+        for side in neighbors(pad):
+            if is_anchor(side):
+                return fire, clear, [pad], False, side
+            if two_pad_site is None and terrain.name(side) in AIR and not is_protected_cell(side):
+                for anchor in neighbors(side):
+                    if anchor != pad and is_anchor(anchor):
+                        two_pad_site = fire, clear, [side, pad], False, anchor
+                        break
+    return two_pad_site
+
+
+def _nest_pad_supplies(ex, state, npos, required):
     refresh_inventory(ex, state)
     supplies = []
     for item in _NEST_PAD_ITEMS:
-        supplies.extend([item] * min(state.count(item), _NEST_PAD_BUDGET - len(supplies)))
-        if len(supplies) == _NEST_PAD_BUDGET:
+        supplies.extend([item] * min(state.count(item), required - len(supplies)))
+        if len(supplies) == required:
             return supplies
-    raise _nest_fire_blocked(state, npos, "高挂蜂巢需要至少 2 块不受重力影响的垫块")
+    raise _nest_fire_blocked(state, npos, f"高挂蜂巢需要至少 {required} 块不受重力影响的垫块")
 
 
 def _nest_fire_blocked(state, npos, reason):
@@ -696,17 +746,59 @@ def _approach_nest_fire(ex, state, npos, pos):
     return st
 
 
+def _nest_platform_reachable(ex, source, pos, support):
+    return (not overlaps_player_aabb(feet_pos(source), pos)
+            and all(can_reach_block(ex, source, target, reach=PLACE_REACH, sneaking=True, passable=_PASSABLE,
+                                    reject_waterlogged=True) for target in (pos, support)))
+
+
+def _place_nest_platform_block(ex, state, npos, pos, item, support, anchor, *, lighting=False):
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not _nest_platform_reachable(ex, st, pos, support):
+        cells = tuple(_stance_cells(block_center(pos), target_block=pos))
+        terrain = SkillTerrain(ex, standing_cells(cells))
+        dest = min((p for cell in cells if section_standable_cell(ex, terrain, cell)
+                    and _nest_platform_reachable(ex, p := cell_point(cell), pos, support)),
+                   key=lambda p: math.dist(p, st["pos"]), default=None)
+        if dest is None:
+            raise _nest_fire_blocked(state, npos, "侧接营火平台附近无可达站位")
+        try:
+            yield from move_local(ex, state, dest, rng=0)
+        except LocalMoveMiss as exc:
+            raise _nest_fire_blocked(state, npos, "侧接营火平台附近无可达站位") from exc
+
+    def check_status(now):
+        if not _grounded(ex, now, force=True) or not _nest_platform_reachable(ex, now, pos, support):
+            raise _nest_fire_blocked(state, npos, "未确认可安全操作侧接营火平台")
+        if any(is_protected_cell(cell) for cell in (pos, support, anchor)):
+            raise _nest_fire_blocked(state, npos, "侧接营火平台涉及受保护位置")
+        if (not _dry_nest_platform_support(observe_block(ex, support, force=True))
+                or (anchor != support and not _dry_nest_platform_support(observe_block(ex, anchor, force=True)))):
+            raise _nest_fire_blocked(state, npos, "侧接营火平台缺少干燥整块支撑")
+        if lighting and not _nest_smoke_clear(ex, npos, pos):
+            raise _nest_fire_blocked(state, npos, "点燃前烟路未确认净空")
+
+    return (yield from place_block(ex, state, item, pos, check_status=check_status))
+
+
+def _nest_smoke_clear(ex, npos, cpos):
+    smoke_cells = [(npos[0], y, npos[2]) for y in range(cpos[1] + 1, npos[1])]
+    terrain = SkillTerrain(ex, smoke_cells, fresh=True)
+    return all(terrain.name(pos) in AIR for pos in smoke_cells)
+
+
 def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
     site = _nest_fire_site(ex, npos)
     if site is None:
         raise _nest_fire_blocked(state, npos, "蜂巢正下方缺少安全营火位置")
-    cpos, clear, pads, existing = site
+    cpos, clear, pads, existing, anchor = site
     excavate = any(soil for _, soil in clear)
-    base = pads[0] if pads else cpos
-    floor = (base[0], base[1] - 1, base[2])
+    floor = (cpos[0], cpos[1] - 1, cpos[2])
     if not existing:
         campfire_item = yield from _ensure_campfire(ex, state)
-    pad_items = _nest_pad_supplies(ex, state, npos) if pads else ()
+    # C-955 deliberately reserves two blocks for a vertical pedestal. The
+    # lateral platform needs precisely the chosen cantilever's length.
+    pad_items = _nest_pad_supplies(ex, state, npos, len(pads) if anchor else _NEST_PAD_BUDGET) if pads else ()
     for pos, soil in clear:
         st = yield from _approach_nest_fire(ex, state, npos, pos)
         block = observe_block(ex, pos, force=True)
@@ -715,6 +807,7 @@ def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
             continue
         if (not _clearable_nest_cover(block, soil=soil)
                 or pos in _support_cells(st["pos"])
+                or (anchor is not None and is_protected_cell(pos))
                 or (soil and not _dry_nest_fire_support(observe_block(ex, floor, force=True)))):
             raise _nest_fire_blocked(state, npos, "营火烟路覆土或树叶不可安全清理")
         receipt = ex.dig(list(pos), collect=False, stop_on=("hurt", "death"))
@@ -728,27 +821,57 @@ def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
             raise _nest_fire_blocked(state, npos, "清理后未确认营火烟路净空")
         if soil:
             card_hit("C-955", f"清除蜂巢 {npos} 下方浅层覆土 {pos}")
+    support = anchor
     for pos, item in zip(pads, pad_items):
+        if anchor is not None:
+            yield from _place_nest_platform_block(ex, state, npos, pos, item, support, anchor)
+            support = pos
+            continue
         yield from _approach_nest_fire(ex, state, npos, pos)
         if not _dry_nest_fire_support(observe_block(ex, (pos[0], pos[1] - 1, pos[2]), force=True)):
             raise _nest_fire_blocked(state, npos, "营火垫块下方缺少干燥实心支撑")
         yield from place_block(ex, state, item, pos)
         card_hit("C-955", f"为高悬蜂巢 {npos} 放置营火底座 {pos}")
     if not existing:
-        yield from _approach_nest_fire(ex, state, npos, cpos)
-        if (pads or excavate) and not _dry_nest_fire_support(
-                observe_block(ex, (cpos[0], cpos[1] - 1, cpos[2]), force=True)):
-            raise _nest_fire_blocked(state, npos, "营火下方缺少干燥实心支撑")
-        fire = yield from place_block(ex, state, campfire_item, cpos)
+        if anchor is not None:
+            fire = yield from _place_nest_platform_block(ex, state, npos, cpos, campfire_item, floor, anchor,
+                                                        lighting=True)
+        else:
+            yield from _approach_nest_fire(ex, state, npos, cpos)
+            if not _dry_nest_fire_support(observe_block(ex, floor, force=True)):
+                raise _nest_fire_blocked(state, npos, "营火下方缺少干燥实心支撑")
+            fire = yield from place_block(ex, state, campfire_item, cpos)
         if not _lit_campfire(fire):
             raise _nest_fire_blocked(state, npos, "放置后未确认营火点燃")
-    if pads or excavate:
-        smoke_cells = [(npos[0], y, npos[2]) for y in range(cpos[1] + 1, npos[1])]
-        terrain = SkillTerrain(ex, smoke_cells, fresh=True)
-        if any(terrain.name(pos) not in AIR for pos in smoke_cells):
-            raise _nest_fire_blocked(state, npos, "营火点燃后烟路未确认净空")
-    if npos[1] - cpos[1] >= 4:
+    if (pads or excavate) and not _nest_smoke_clear(ex, npos, cpos):
+        raise _nest_fire_blocked(state, npos, "营火点燃后烟路未确认净空")
+    if anchor is not None:
+        card_hit("C-1184", f"为悬空蜂巢 {npos} 侧接 {len(pads)} 格营火平台并确认点燃")
+    elif npos[1] - cpos[1] >= 4:
         card_hit("C-785", f"使用蜂巢正下方第 {npos[1] - cpos[1]} 格的营火")
+
+
+def _approach_full_nest(ex, state, npos, radius):
+    try:
+        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+    except Replan as err:
+        code, detail = failure(err)
+        if (not (isinstance(err, LocalMoveMiss) or code in ("path_not_found", "stalled"))
+                or detail.get("cause") or detail.get("interrupted_by") or detail.get("dimension_changed")):
+            raise
+        st = state.refresh_status(ex.client, max_age_s=0)
+        need, dest = _reach_dest(ex, st, npos, STATION_EYE_REACH, is_block=True)
+        if not need:
+            return
+        if dest is None or math.dist(feet_pos(st), dest) > approach_move_limit(radius, reach=STATION_EYE_REACH):
+            raise
+        memo = memo_for(state)
+        if memo.is_blocked(npos, dimension=_dim(state), category="landmark"):
+            raise
+        card_hit("C-1184", "近场蜂巢普通接近失败，改走可修路的精确站位")
+        yield from walk_to_landmark_anchor(ex, state, st, npos, label="bee_nest", rng=0, approach=block_cell(dest))
+        if not can_reach_block(ex, state.st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE):
+            raise Replan("地标修路后仍未确认可触及蜂巢")
 
 
 def _prepare_smoked_nest(ex, state, npos, radius):
@@ -767,7 +890,7 @@ def _prepare_smoked_nest(ex, state, npos, radius):
                     card_hit("C-939", "共用裕度放行原半径外的蜂巢采集站位")
         yield from move_local(ex, state, harvest_pos, rng=0, max_distance=move_limit, check_start=check_start)
         card_hit("C-785", f"营火就绪后返回蜂巢 {npos} 的可采集站位")
-    yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+    yield from _approach_full_nest(ex, state, npos, radius)
 
 
 def _pick_smelt_fuel(state, need_items: int) -> tuple[str, int, int] | None:
@@ -1813,8 +1936,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
         if state.count("shears") < 1:
             card_hit("C-829", "涂蜡仅凭铁锭开工，改为先探巢再合剪刀")
         npos = yield from self._find_full_nest(ex, state, radius)
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
+        yield from _approach_full_nest(ex, state, npos, radius)
         if state.count("shears") < 1:
             if not can_reach_block(ex, state.st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE):
                 raise _blocked("合剪刀前未确认可触及蜂巢", "standable_approach", "目标附近")
@@ -1893,7 +2015,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 if result["gained"] > 0:
                     card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
-            yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+            yield from _approach_full_nest(ex, state, npos, radius)
             yield from _prepare_smoked_nest(ex, state, npos, radius)
             before_hb = state.count("honey_bottle")
             yield from _use_check(ex, state, npos, "glass_bottle", lambda ev: state.count("honey_bottle") > before_hb or ev["receipt"].get("changed") is True, "采蜜后未确认获得蜂蜜瓶")
@@ -1919,6 +2041,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 hits = yield from _scan_req_or_landmark(
                     ex, state, _WAXED_COPPER, radius, "未找到已涂蜡铜方块", "visible_block:waxed_copper",
                     landmark=("waxed_copper", "bee_nest", "trial_chambers"), resume_key=self.goal,
+                    buried_kind="trial_chambers", allow_excavate=True,
                 )
                 wpos = tuple(hits[0]["pos"])
                 yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)

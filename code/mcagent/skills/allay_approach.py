@@ -10,7 +10,7 @@ from ..client import FATAL, ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure
 from .field import scan_entities
-from .landmark_nav import select_landmark_anchor, walk_to_landmark_anchor
+from .landmark_nav import LandmarkRouteBlocked, select_landmark_anchor, walk_to_landmark_anchor
 from .mine_return import has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine
 from .nav import NavRouteBlocked
 from .sightline import Cell, Point3, block_cell, point3
@@ -138,12 +138,12 @@ def approach_allay_outpost(ex: Executor, state: State):
     scope, epoch, hp = state.world_scope(), ex._preempt_epoch, state.hp
     dim, cell = anchor
     try:
-        yield from walk_to_landmark_anchor(ex, state, st, cell, label=OUTPOST)
+        yield from walk_to_landmark_anchor(ex, state, st, cell, label=OUTPOST, cool_on_failure=False)
     except Replan as err:
         code, extra = failure(err)
         watchdog = code == "stalled" and str(err) == "stalled_early"
         cause = extra.get("cause") or extra.get("interrupted_by")
-        if (not (isinstance(err, NavRouteBlocked) or code == "path_not_found" or watchdog)
+        if (not (isinstance(err, (NavRouteBlocked, LandmarkRouteBlocked)) or code == "path_not_found" or watchdog)
                 or (cause and not (watchdog and cause == "stop"))
                 or extra.get("target_unloaded") or extra.get("dimension_changed")):
             raise

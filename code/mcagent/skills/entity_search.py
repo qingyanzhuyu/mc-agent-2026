@@ -23,7 +23,7 @@ _EMPTY_COOLDOWN_S = 120
 _ARRIVAL_RANGE = 4
 
 
-def _rescan_route(ex, state, route, scan_local, check, before, pause):
+def _rescan_route(ex, state, route, scan_local, check, before, pause, kind, on_travel_leg):
     """Scan after successful move reports, closing the route before handoff."""
     with closing(route):
         while True:
@@ -40,6 +40,8 @@ def _rescan_route(ex, state, route, scan_local, check, before, pause):
             after = state.refresh_status(ex.client, max_age_s=0)
             check()
             _check_landmark_damage(before, after, pause)
+            if on_travel_leg is not None and after.get("on_ground") is not False:
+                on_travel_leg(kind, before)
             before = after
             if after.get("on_ground") is not False and (rows := scan_local()):
                 return True, rows
@@ -49,7 +51,7 @@ def search_entities(
     ex, state, types, radius: int, msg: str, pred: str, *, landmarks: str = "", select=None,
     wake_on: str = "chunk_moved", allow_excavate=False, before_travel=None,
     on_scan_miss=None, at_empty_anchor=None, max_distance: float = math.inf,
-    strict_cave_entry: bool = False,
+    strict_cave_entry: bool = False, on_travel_leg=None,
 ):
     """Use the caller's eligibility filter for every scan; never treat unready as empty."""
     scope = state.world_scope()
@@ -125,9 +127,12 @@ def search_entities(
                 ex, state, kind, rng=_ARRIVAL_RANGE, min_dist=0, only_anchor=cell,
                 allow_excavate=allow_excavate() if callable(allow_excavate) else allow_excavate,
                 respect_region_cooldown=False, strict_cave_entry=strict_cave_entry,
+                check_status=before_travel,
             )
             try:
-                arrived, rows = yield from _rescan_route(ex, state, route, lambda: scan(radius), check, state.st, pause)
+                arrived, rows = yield from _rescan_route(
+                    ex, state, route, lambda: scan(radius), check, state.st, pause, kind, on_travel_leg,
+                )
             except Replan as err:
                 check()
                 _, extra = failure(err)

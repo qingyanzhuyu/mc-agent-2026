@@ -30,6 +30,7 @@ from .survival_food import FOOD_RESERVE_LOW_WATER, TWO_DAY_FOOD_RESTORE, invento
 from .world_memo import memo_for
 
 VILLAGE_RADIUS = 12
+VILLAGE_WORK_MIN_HP = 14
 _HAY_LIMIT = 6
 _CANE_RADIUS = 24
 TRADE_HAY_RADIUS = 32
@@ -41,9 +42,9 @@ _LOGS = {plank: _ingredient_items(RECIPES[plank].ingredients[0][0]) for plank in
 _CRAFT_MISSES = {"missing_ingredients", "need_crafting_table", "no_recipe", "unknown_recipe", "no_window", "inventory_full"}
 
 
-def safe_village_work(state, status):
+def safe_village_work(state, status, *, min_hp=VILLAGE_WORK_MIN_HP):
     return (bare(status.get("dimension")) == "overworld" and _on_ground(status)
-            and safe_for_night_work(state, status, clear_dist=12))
+            and safe_for_night_work(state, status, clear_dist=12, min_hp=min_hp))
 
 
 def _known_miss(exc, codes):
