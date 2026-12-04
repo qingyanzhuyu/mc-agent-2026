@@ -23,10 +23,11 @@ from .home_room_bed import home_bed_ready, use_home_bed
 from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
 from .nav import overlaps_player_aabb
-from .night_shelter import safe_for_night_work, shelter_at_stance
+from .night_shelter import safe_for_night_work, shelter_at_stance, shelter_static_allowed
 from .observations import CachedTerrain, observe_block
 from .recipes import (
-    RECIPES, _ingredient_items, craft_item_verified, craft_recipe, craft_table_cooling, crafting_table_unavailable,
+    RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_item_verified, craft_recipe, craft_table_cooling,
+    craft_window_backoff_reason, crafting_table_unavailable,
 )
 from .registry import register
 from .sightline import (
@@ -68,6 +69,7 @@ _SLEEP_SKIP_BACKOFF: WeakKeyDictionary[State, str | None] = WeakKeyDictionary()
 _VILLAGE_BED_RADIUS = 16
 _VILLAGE_BED_TAG = "village_bed"
 _BED_FACING = {"east": (1, 0), "west": (-1, 0), "south": (0, 1), "north": (0, -1)}
+_STRING_PER_WOOL = 4
 _BED_OPEN = AIR | PASSABLE_COVER
 _HOSTILE_MOB_NAMES = frozenset({
     "zombie", "skeleton", "creeper", "spider", "cave_spider", "enderman", "witch",
@@ -290,10 +292,11 @@ def known_bed_for_sleep(state, *, memo=None, local_only=None) -> bool:
     except Replan:
         return False
     memo = memo_for(state) if memo is None else memo
-    if _nearby_village_beds(status, memo):
-        return True
+    on_local_stance = _local_sleep_beds_only(state, origin)
     if local_only is None:
-        local_only = _local_sleep_beds_only(state, origin)
+        local_only = on_local_stance
+    if memo.get_respawn_bed() is None and not local_only and not on_local_stance and _nearby_village_beds(status, memo):
+        return True
     borrowed = _village_bed_rows(memo, include_unreachable=True)
     for pos in _remembered_bed_cells(memo):
         if any(math.dist(pos, row.pos) <= 1.5 for row in borrowed):
@@ -542,7 +545,9 @@ def _nearby_village_beds(status, memo):
 
 def nearby_village_bed(state) -> bool:
     """Read-only dispatch hint; sleep rechecks the bed, landing and night safety."""
-    return bool(_nearby_village_beds(state.snapshot(), memo_for(state)))
+    status, memo = state.snapshot(), memo_for(state)
+    return (memo.get_respawn_bed() is None and not _local_sleep_beds_only(state, status.get("pos"))
+            and bool(_nearby_village_beds(status, memo)))
 
 
 def _recorded_bed_target(status, memo, *, local_only=False):
@@ -677,6 +682,100 @@ def _dye_mixed_wool_for_bed(ex, state):
     if state.count(plan.target_wool) < 3:
         raise Replan(f"染色后仍未凑齐 3 块 {plan.target_wool}")
     return plan.target_bed
+
+
+def _safe_string_wool_work(state, status):
+    if (status.get("ready") is not True or status.get("alive") is not True
+            or bare(status.get("dimension")) != "overworld" or _can_sleep_now(status) is None
+            or status.get("is_sleeping") or status.get("held_controls") or not _on_ground(status)
+            or state.safety_intent or state.active_escape_intent or state.get_in_wall()
+            or state.has_contact_fire(status)
+            or not safe_for_night_work(state, status, clear_dist=12.0)):
+        return False
+    if state.is_in_sealed_shelter():
+        info = shelter_at_stance(state, status)
+        if not info or not info.get("cap") or info.get("opening") or not shelter_static_allowed(state, status, info):
+            return False
+    return not _bed_craft_blocker(state, status)
+
+
+def _can_make_string_wool(state, status):
+    return (state.count("string") >= _STRING_PER_WOOL and needs_wool_for_bed(state)
+            and _safe_string_wool_work(state, status)
+            and not _craft_needs_empty_slot("white_wool", state.inventory)
+            and not craft_window_backoff_reason(state, "white_wool"))
+
+
+def bed_preparation_source(state, status):
+    if state.inventory_dirty:
+        return None
+    if _can_make_string_wool(state, status):
+        return "string"
+    from .village_run import village_bed_source
+
+    if village_bed_source(state, status) is not None:
+        return "village"
+    return None
+
+
+def bed_preparation(state, status):
+    """Supply actions are distinct from confirmed readiness to make or sleep in a bed."""
+    if source := bed_preparation_source(state, status):
+        return "@bed_wool_source", "gather_food", {"for_wool": True, "cook": False, "bed_source": source}
+    return None
+
+
+def string_wool_reservation(state):
+    batches = min(state.count("string") // _STRING_PER_WOOL, 3 - state.count("white_wool"))
+    return (("string", batches * _STRING_PER_WOOL, "consume"),) if batches > 0 else ()
+
+
+def craft_string_wool(ex, state, status):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    if not _can_make_string_wool(state, status):
+        raise Replan("现场未确认可安全将线合成羊毛")
+
+    sheltered = state.is_in_sealed_shelter()
+
+    def check():
+        check_preempted(ex, state, epoch)
+        fresh = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or state.is_in_sealed_shelter() != sheltered
+                or not _safe_string_wool_work(state, fresh)):
+            raise Replan("线制羊毛前已离开安全工位或世界已变化")
+        if sheltered:
+            from .shelter_work import require_shelter_worksite
+
+            require_shelter_worksite(ex, state)
+
+    for _ in range(3 - state.count("white_wool")):
+        if not _can_make_string_wool(state, state.snapshot()):
+            break
+        work = craft_recipe(ex, state, "white_wool", goal_qty=state.count("white_wool") + 1,
+                            shelter_only=sheltered, empty_retries=0, allow_slot_clear=False,
+                            check_request=check)
+        try:
+            while True:
+                step = next(work)
+                yield step
+                receipt = step["result"] or {}
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan("线制羊毛被安全层或世界变更中断")
+        except StopIteration as done:
+            result = done.value
+        finally:
+            work.close()
+        if state.world_scope() != scope or result["gained"] != 1:
+            raise Replan("未核实合成后收到 1 块白色羊毛")
+        consumed = result["consumed"]
+        if consumed == {"string": _STRING_PER_WOOL}:
+            card_hit("C-1298", "背包核实每 4 根线手搓 1 块白色羊毛")
+        elif (len(consumed) == 2 and consumed.get("white_dye") == 1
+              and any(item != "white_wool" and item in _WOOLS and qty == 1 for item, qty in consumed.items())):
+            # §4.8 can select a same-output dye recipe. Count the actual wool, not any unspent string.
+            card_hit("C-1298", "网关改走同产物染色配方，核实白色羊毛入包且未扣线")
+        else:
+            raise Replan("白色羊毛合成未确认合法线配方或染色配方的材料扣除")
 
 
 def _bed_half_supported(terrain, pos):
@@ -1015,16 +1114,20 @@ def _borrow_village_bed(ex, state, status, choices, *, already_achieved):
     def check(fresh):
         if state.world_scope() != scope:
             raise Replan("接近村庄床位时世界已变化")
+        if memo.get_respawn_bed() is not None:
+            raise Replan("已绑定重生床，不点其他村床")
+        if _local_sleep_beds_only(state, fresh.get("pos")):
+            raise Replan("矿道或避难所内不外出借用村床")
         _sleep_window(fresh, state)
+        if not safe_for_night_work(state, fresh, clear_dist=sleep_clearance(state)):
+            raise Replan("当前村床附近未确认安全")
 
     for row in choices[:4]:
         pos, bed = row.pos, row.block
         block = observe_block(ex, pos, force=True)
         name = bare(block.get("name"))
-        if name and name != bed:
-            if not _is_camp_bed(memo, pos):
-                memo.remove_station(bed, pos)
-                memo.forget_seen("station", pos)
+        if name and name != bed and name not in ("unknown", "occluded"):
+            _forget_missing_bed(memo, pos, name)
             continue
         stand = (_stand_for(ex, status, reach=STATION_EYE_REACH, block_pos=pos)
                  if _village_bed_pair(ex, pos, bed, block) is not None else None)
@@ -1041,15 +1144,17 @@ def _borrow_village_bed(ex, state, status, choices, *, already_achieved):
         status = state.refresh_status(ex.client, max_age_s=0)
         check(status)
         if (stand is None or not _standable_cell(ex, status["pos"])
-                or not can_reach_block(ex, status, pos, reach=STATION_EYE_REACH)
+                or not can_reach_block(ex, status, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
                 or _village_bed_pair(ex, pos, bed, observe_block(ex, pos, force=True)) is None):
             memo.mark_unreachable(pos, category="station", error_code="borrowed_bed_unavailable")
             continue
+        since = _since_seq(ex, state)
+        status = state.refresh_status(ex.client, max_age_s=0)
+        check(status)
         if status.get("is_sleeping") is True:
             return
-        since = _since_seq(ex, state)
         try:
-            receipt = ex.interact(pos=list(pos), stop_on=("hurt", "death"))
+            receipt = ex.interact(pos=list(pos), stop_on=("hurt", "death"), retries=0)
         except Replan as exc:
             if failure(exc)[0] == "cannot_sleep":
                 if daytime_sleep_denial(exc) is None:
@@ -1064,6 +1169,7 @@ def _borrow_village_bed(ex, state, status, choices, *, already_achieved):
         evidence = {"receipt": receipt, "after": {"status": after}}
         verified = _sleep_confirmed(ex, evidence, since, already_achieved=already_achieved)
         card_hit("C-258", "借用已登记的村庄床位并确认睡眠")
+        card_hit("C-1298", "无已绑重生床时直接使用并核实村床睡眠")
         yield rec("verify_sleep", verified)
         return
     raise Replan("附近村庄床位已不可用或不可达")
@@ -1185,7 +1291,8 @@ class SleepInBed(Skill):
                 if bound is None or not _clear_destroyed_bound_bed(ex, state, memo, bound):
                     raise
             status = _fresh_sleep_status(ex, state)
-        if memo.get_respawn_bed() is None and not sheltered and (choices := _nearby_village_beds(status, memo)):
+        if (memo.get_respawn_bed() is None and not sheltered
+                and not _local_sleep_beds_only(state, status.get("pos")) and (choices := _nearby_village_beds(status, memo))):
             yield from _borrow_village_bed(ex, state, status, choices, already_achieved=already_achieved)
             return
         if already_achieved and not self.args["repeat"]:
@@ -1240,9 +1347,9 @@ class SleepInBed(Skill):
                 dye_plan = plan_wool_dyeing(state) if bed is None else None
                 far_bed_retry = (bed is None and dye_plan is None and not state.count("shears")
                                  and _cool_sleep_after_missing_far_bed(state, craft_status, memo))
-                if self.ready_materials_only and not sheltered and bed is None:
-                    card_hit("C-372", "现场复核无床或同色羊毛不足，不转染色或剪羊")
-                    raise Replan("首镐前只用已核实的床或 3 块同色羊毛")
+                if self.ready_materials_only and not sheltered and bed is None and dye_plan is None:
+                    card_hit("C-372", "现场复核无床且没有足够现成的同色或可染床料，不另觅羊")
+                    raise Replan("首镐前只用已核实的床或可备齐的 3 块同色羊毛")
                 if far_bed_retry:
                     raise Replan(_MISSING_BED_WOOL)
                 if not _plank_plan(state, 3):

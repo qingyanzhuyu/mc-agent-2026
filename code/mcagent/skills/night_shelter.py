@@ -2804,6 +2804,8 @@ class NightShelter(Skill):
     @classmethod
     def failure_scope(cls, goal: str, state: "State") -> str:
         if goal == cls.goal and (info := shelter_at_stance(state, state_snap(state))) is not None:
+            if info.get("hunt_window"):
+                return f"{goal}:hunt_window"
             if info.get("kind") == "spawn_shelter":
                 return _spawn_shelter_exit_scope(goal, state, info)
             if info.get("exit_pick_blocked"):
@@ -2837,6 +2839,8 @@ class NightShelter(Skill):
     def _normal_blocked(state: "State") -> str:
         st = state_snap(state)
         if (info := shelter_at_stance(state, st)) is not None:
+            if info.get("hunt_window") and not shelter_hazard(state, st):
+                return ""
             if shelter_exit_needs_pick(state, info) and (info.get("opening") or should_open_shelter(state, st)):
                 card_hit("C-1261", "启动检查拦下无镐的硬块出口")
                 return "避难所出口需先补镐"
@@ -5613,6 +5617,12 @@ class NightShelter(Skill):
             if not self.can_start(state):
                 raise Replan("紧急速埋仅限本夜确认死亡后、无甲无可用镐且可安全起步")
         if (info := shelter_at_stance(state, st)) is not None:
+            if info.get("hunt_window") and not shelter_hazard(state, st):
+                from .first_hunt import reclose_hunt_window
+
+                yield from reclose_hunt_window(ex, state, info)
+                self._completed_safely = True
+                return
             if not info.get("exit_plan"):
                 raise Replan("缺少当前避难所的安全出口")
             if info.get("kind") == "mine":

@@ -273,7 +273,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         post_smelt.set_inventory({"items": [*post_smelt.inventory["items"], {"name": "bucket", "count": 1}]})
         memo_for(post_smelt).record_seen("lava_source", "lava", [3, 64, 0])
         ranked_no_pick = rank_actionable_goals(post_smelt, GOALS, completed_advs=completed, is_day=True)
-        self.assertEqual(ranked_no_pick[0].root_goal.id, "iron_tools")
+        self.assertEqual(ranked_no_pick[0].root_goal.id, "obtain_armor")
+        self.assertEqual(ranked_no_pick[0].step_goal.args_dict["item"], "iron_boots")
         idx_no_pick = {s.root_goal.id: i for i, s in enumerate(ranked_no_pick)}
         self.assertLess(idx_no_pick["iron_tools"], idx_no_pick["lava_bucket"])
 
@@ -324,7 +325,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             s.root_goal.id for s in ranked_naked if s.step_goal.id == "mine_diamond"
         )
         self.assertEqual(diamond_slot_root, "shiny_gear")
-        self.assertLess(idx_naked[diamond_slot_root], idx_naked["obtain_armor"])
+        self.assertLess(idx_naked["obtain_armor"], idx_naked[diamond_slot_root])
         for side_gid in ("deflect_arrow", "lava_bucket"):
             self.assertLess(idx_naked[diamond_slot_root], idx_naked[side_gid])
 

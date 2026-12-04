@@ -51,7 +51,7 @@ from ..skills.iron import (
     SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease,
     mine_fuel_log_shortfall, mine_fuel_stock_requests,
 )
-from ..skills.iron_gear import EARLY_IRON_GEAR, FIRST_IRON_HELMET_INGOTS, IRON_ARMOR, CraftIronGear, first_iron_helmet_due
+from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR, CraftIronGear, opening_iron_armor
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, landmark_route_cooling, landmark_travel_ready,
@@ -91,7 +91,7 @@ from ..skills.night_shelter import (
 from ..skills.ocean_departure import DepartOceanSpawn, OceanDepartureBlocked
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, bucket_kit_priority, iron_pick_count, iron_pick_replacement_due,
-    iron_pick_replacement_urgent, iron_pick_reserve, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
+    iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES, _ingredient_items
@@ -112,7 +112,7 @@ from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     defer_pending_return, landing_retry_remaining, return_deferred,
 )
-from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
+from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
@@ -190,7 +190,9 @@ from .objective_opportunities import (
     BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready, lodestone_chest_supply, lodestone_inputs_ready,
     opening_iron_nearby,
 )
-from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
+from .opportunity import (
+    OBSERVATION_WAKES, OpportunityWait, choose_guarded_hunt, choose_open_hunt_priority, guarded_hunt_skill,
+)
 from .pick_restore import iron_pick_restore_needed
 from .post_diamond import (
     choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_daytime_recheck, post_diamond_field_ready,
@@ -690,6 +692,9 @@ def _uses_pick_reserve(skill: Skill) -> bool:
 def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
     if goal.id == "sleep_in_bed":
         st = state.snapshot()
+        if (prep := bed_preparation(state, st)) is not None:
+            yield prep
+            return
         if (not state.inventory_dirty and not bed_shears_funded(state)
                 and nearby_wool_top_up(state, st) is not None):
             yield "same_color_wool", "gather_food", {"for_wool": True, "cook": False}
@@ -2008,6 +2013,8 @@ class RulePlanner:
             if (mode == FIELD_STASH_MODE or (mode == "withdraw" and args.get("item", "auto") != "auto")
                     or (mode == "deposit" and inventory_pressure(state))):
                 return False
+        if name == "gather_food" and args and args.get("bed_source") == "string":
+            return False
         if name == DecoratedPotSherds.name:
             return (DecoratedPotSherds.archaeology_pending(state)
                     and not DecoratedPotSherds.has_underground_pot_route(state))
@@ -2919,7 +2926,7 @@ class RulePlanner:
 
     def _chest_smelting_input(self, state: State, args: Mapping[str, Any]) -> Optional[Skill]:
         # A live lease already owns the furnace. Otherwise, check stock before collecting inputs.
-        if (args.get("collect_only") or state.inventory_dirty
+        if (args.get("collect_only") or args.get("stock_only") or state.inventory_dirty
                 or not memo_for(state).has_chest_stock(dimension=state.world_scope()[0]) or has_active_iron_lease(state)):
             return None
         for requests in smelting_requests(state, args.get("count", 3)):
@@ -2930,7 +2937,7 @@ class RulePlanner:
     def _diagnose_supply(
         self, goal: GoalSpec, requirement: str, name: str, args: dict, state: State,
     ) -> tuple[Optional[Skill], str, Optional[float], str]:
-        if skill := self._chest_prerequisite(state, (requirement,)):
+        if not args.get("stock_only") and (skill := self._chest_prerequisite(state, (requirement,))):
             return skill, f"从附近箱子补齐 {requirement}", None, goal.id
         if name == SmeltIron.name and (skill := self._chest_smelting_input(state, args)):
             return skill, "从附近箱子补齐冶炼物资", None, goal.id
@@ -3362,6 +3369,9 @@ class RulePlanner:
             if (not urgent and not hostile_isolated and (not self.target_goal or self._autonomous_target)
                     and (hunt := choose_open_hunt_priority(self, state, st, night_only=True)) is not None):
                 return hunt
+            if (underground and not hostile_isolated and not covered_water_recovery_pending(state)
+                    and (hunt := choose_guarded_hunt(self, state, st, tunnel=True)) is not None):
+                return hunt
             urgent_escape = self._choose_safety_escape(
                 state, close_only=not urgent, read_block=read_block, hostile_isolated=hostile_isolated,
             )
@@ -3379,7 +3389,7 @@ class RulePlanner:
             return PlanDecision(None, "idle", "跳夜超时，等待确认下床")
         mine = shelter is not None and shelter.get("kind") == MINE_SHELTER
         if shelter is not None and (not mine or shelter.get("opening") or shelter.get("pending_cut")
-                                    or should_open_shelter(state, st)):
+                                    or shelter.get("hunt_window") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
 
         hp = float(st.get("health", 20))
@@ -3411,6 +3421,8 @@ class RulePlanner:
         if shelter is not None:
             defer_corpse_for_safety(state, st, "封口避难和开口撤离优先")
             if mine and defer_mine_work and not state.in_safe_mode and not state.safety_intent:
+                if (hunt := choose_guarded_hunt(self, state, st)) is not None:
+                    return hunt
                 return None  # After food, let strategic work use the covered work slot.
             return self._choose_shelter_work(state, st, shelter)
         respawn_refuge = not underground and night_respawn_eligible(state)
@@ -3615,6 +3627,8 @@ class RulePlanner:
         deferred = {gid for gid in self.ledger_map.keys() - FIRST_IRON_GOALS if not end_goal_bypasses_iron(gid, state)}
         if first_iron_can_sleep(state):
             deferred.discard("sleep_in_bed")
+        if self._first_armor_pending(state):
+            deferred.discard("obtain_armor")
         if portal_frame_supplied(state):
             deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
         if "summon_iron_golem" in deferred and golem_opportunity_ready(state, self.completed_advancements):
@@ -3722,7 +3736,7 @@ class RulePlanner:
                 and goal.id not in self._hub_suspensions
                 and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
                 and not diamond_milestone_reached(state, self.completed_advancements)
-                and first_iron_helmet_due(state, self.completed_advancements)
+                and opening_iron_armor(state, self.completed_advancements) is not None
                 and not self._block_for_goal(goal.for_state(state), state))
 
 
@@ -3750,9 +3764,11 @@ class RulePlanner:
         if (armor_only and not armor_upgrade) or (not has_worktable and not armor_upgrade):
             upgrade = None
         pick_first = iron_pick_replacement_urgent(state)
+        if upgrade is not None and upgrade[3] == "obtain_armor" and not iron_pick_count(state):
+            pick_first = False  # next_core_gear_upgrade already checked the first-pick budget.
         if not armor_only and pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
             return pick
-        if upgrade is not None and self.first_iron_rush(state):
+        if upgrade is not None and upgrade[3] != "obtain_armor" and self.first_iron_rush(state):
             card_hit("C-372", "首镐前推迟非铁镐装备升级")
             return None if pick_first or armor_only else self._choose_funded_iron_pick(state, local_table, night_mining)
         if (not armor_upgrade and diamond is not None and upgrade is not None
@@ -3776,6 +3792,8 @@ class RulePlanner:
                     continue
                 if (skill := self._try_make(name, args, state)) is not None:
                     card_hit("C-397", f"材料已齐，派发核心装备 {args['item']}")
+                    if gid == "obtain_armor" and not iron_pick_count(state):
+                        card_hit("C-1298", f"首镐前已有铁料，优先合成 {args['item']} 计分")
                     if armor_upgrade and name == "craft_diamond_gear" and (
                         gid is None or (diamond is not None and diamond.name == "mine_diamond")
                     ):
@@ -4474,7 +4492,9 @@ class RulePlanner:
         self._extract_pos(state)
         active_goals = self.active_goals
         if probe_first_iron:
-            active_goals = tuple(g for g in active_goals if g.id in FIRST_IRON_GOALS)
+            armor_ready = self._first_armor_pending(state)
+            active_goals = tuple(g for g in active_goals
+                                 if g.id in FIRST_IRON_GOALS or (armor_ready and g.id == "obtain_armor"))
         elif not state.inventory_dirty and state.count("bucket") and "lava_bucket" in normalize_goal_ids(self.target_goal):
             pruned = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
             lava = self.ledger_map["lava_bucket"]
@@ -4715,10 +4735,14 @@ class RulePlanner:
         if self._environment_blocks:
             self.refresh_environment_blocks(state)
         if (info.get("kind") != BURY_MODE and not info.get("pending_cut") and not info.get("opening")
-                and not self.target_goal and (sleep := choose_sleep_priority(
+                and (not self.target_goal or "sleep_in_bed" in normalize_goal_ids(self.target_goal))
+                and (sleep := choose_sleep_priority(
                     self, state, state.snapshot(), first_iron=self.first_iron_rush(state), sealed_stance=True,
                 )) is not None):
             return sleep.skill.name
+        if (not (info.get("opening") or info.get("pending_cut"))
+                and (hunt := guarded_hunt_skill(self, state, state.snapshot())) is not None):
+            return hunt.name
         work = self._select_shelter_work(state, state.snapshot(), info, now=now)
         if work is not None:
             return work[0].name
@@ -4728,12 +4752,19 @@ class RulePlanner:
         opening = info.get("opening") or should_open_shelter(state, st)
         mine = info.get("kind") == MINE_SHELTER
         pending_cut = info.get("pending_cut")
-        if (info.get("kind") != BURY_MODE and not self.target_goal and not info.get("opening")
+        if info.get("hunt_window") and not shelter_hazard(state, st):
+            if (repair := self._try_make(NightShelter.name, {}, state)) is not None:
+                return PlanDecision(repair, "rule", "优先补封被抢占的战斗窗口")
+            return PlanDecision(None, "idle", "战斗窗口尚未补封，暂缓避难所内作业")
+        if (info.get("kind") != BURY_MODE and not info.get("opening")
+                and (not self.target_goal or "sleep_in_bed" in normalize_goal_ids(self.target_goal))
                 and (not mine or not (opening or pending_cut)) and not shelter_hazard(state, st)):
             if (sleep := choose_sleep_priority(
                 self, state, st, first_iron=self.first_iron_rush(state), sealed_stance=True,
             )) is not None:
                 return sleep
+        if not (opening or pending_cut) and (hunt := choose_guarded_hunt(self, state, st)) is not None:
+            return hunt
         need_exit_pick = (opening or pending_cut) and shelter_exit_needs_pick(state, info)
         if need_exit_pick and shelter_exit_pick_work_safe(state, st):
             for item in ("iron_pickaxe", "stone_pickaxe", "wooden_pickaxe"):
@@ -5068,12 +5099,13 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         """通过夜间安全检查后，先兑现就地铁甲，再推进已知矿道的钻石阶段。"""
         quota = self._post_diamond_quota(state)
-        helmet_iron = None
-        if self._first_armor_pending(state):
-            helmet_iron = max(0, FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
-                             - state.count("iron_ingot"))
-            if helmet_iron and not opening_iron_nearby(state):
-                helmet_iron = None
+        armor_iron = None
+        armor_item = "iron_helmet"
+        if self._first_armor_pending(state) and (armor := opening_iron_armor(state, self.completed_advancements)):
+            armor_item, required = armor
+            armor_iron = max(0, required - state.count("iron_ingot"))
+            if armor_iron and not opening_iron_nearby(state):
+                armor_iron = None
         if covered and shelter is not None and shelter.get("kind") == MINE_SHELTER:
             if (recovery := self._choose_mine_inventory_recovery(state)) is not None:
                 return recovery
@@ -5086,20 +5118,22 @@ class RulePlanner:
                 state, state.st, shelter, diamond_count=diamond_count,
                 iron_count=8 if needs_gear else shield_iron, bucket_prep_only=quota is not None,
                 first_iron=self._first_iron_phase(state),
-                armor_iron_count=helmet_iron,
+                armor_iron_count=armor_iron, armor_item=armor_item,
                 client=self.station_client,
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == CraftIronGear.name and args["item"] == "iron_pickaxe":
                         card_hit("C-1229", "炉后留在原矿道用已核验工位合成首把铁镐")
-                    if helmet_iron == 0 and name == CraftIronGear.name and args.get("item") == "iron_helmet":
+                    if armor_iron == 0 and name == CraftIronGear.name and args.get("item") == armor_item:
                         self._last_selected_goal_id = "obtain_armor"
                         card_hit("C-1234", "封口矿道内先就地合成首件铁甲")
-                        return self._goal_decision(skill, "封口矿道内先合铁头盔再下钻")
-                    if helmet_iron and name == SmeltIron.name and args.get("count") == helmet_iron:
+                        if not iron_pick_count(state):
+                            card_hit("C-1298", f"矿道内首镐前用已有铁锭合成 {armor_item}")
+                        return self._goal_decision(skill, f"封口矿道内先合 {armor_item} 再下钻")
+                    if armor_iron and name == SmeltIron.name and args.get("count") == armor_iron:
                         self._last_selected_goal_id = "obtain_armor"
-                        card_hit("C-1234", f"封口矿道内先为头盔补 {helmet_iron} 铁锭")
-                        return self._goal_decision(skill, "先为铁头盔开短铁批，再继续采钻")
+                        card_hit("C-1234", f"封口矿道内先为 {armor_item} 补 {armor_iron} 铁锭")
+                        return self._goal_decision(skill, f"先为 {armor_item} 开短铁批，再继续采钻")
                     if quota is not None and name != MineDiamond.name:
                         card_hit("C-1021", f"封口矿道内补桶套件：{name} {args}")
                     return PlanDecision(skill, "rule", "封口矿道内采钻或补基础铁器")
@@ -5109,11 +5143,11 @@ class RulePlanner:
         ) is not None):
             return choice
         if not covered and diamond is not None:
-            if (diamond[0].name == MineDiamond.name and helmet_iron
-                    and (iron := self._try_make(SmeltIron.name, {"count": helmet_iron}, state)) is not None
+            if (diamond[0].name == MineDiamond.name and armor_iron
+                    and (iron := self._try_make(SmeltIron.name, {"count": armor_iron}, state)) is not None
                     and (work := self._night_iron_work(iron, state, state.snapshot(), covered=False, shelter=None))):
                 self._last_selected_goal_id = "obtain_armor"
-                card_hit("C-1234", f"夜间采钻前，先派发头盔补料 {work.skill.name}")
+                card_hit("C-1234", f"夜间采钻前，先派发 {armor_item} 补料 {work.skill.name}")
                 return replace(work, goal_work_for="obtain_armor")
             if diamond[0].name == "mine_diamond" and self._hold_night_diamond_for_iron(state):
                 return PlanDecision(

@@ -17,15 +17,18 @@ from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
     BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BED_RADIUS, _BEDS, _CAMP_BED_RADIUS, _can_sleep_now, _held_bed,
-    _local_sleep_beds_only, _sleep_window, bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip,
-    dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
+    _local_sleep_beds_only, _sleep_window, bed_day_tick, bed_preparation, bed_reclaim_ready, daytime_sleep_denial,
+    defer_sleep_skip, dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
     shelter_sleep_ready, sleep_clearance, sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
-from ..skills.wool_surface import nearby_shearable_sheep
+from ..skills.village_run import village_bed_source
+from ..skills.wool_surface import WOOL_DIRECT_LANDMARK_RADIUS, flock_stance, nearby_shearable_sheep, wool_opportunity
 from ..skills.world_memo import memo_for
 from .diamond_push import IMMEDIATE_OPPORTUNITY_GOALS
-from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied
+from .goals import (
+    check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids,
+)
 from .objective_opportunities import immediate_opportunity_ready
 
 
@@ -262,6 +265,11 @@ def choose_sleep_priority(
         )
         if not ready and bound is not None:
             card_hit("C-860", "封口内绑定床超出交互眼距或无法确认无遮挡，留在避难所")
+        if (not ready and not repeat and bound is None and info is not None and not info.get("pending_cut")
+                and (prep := bed_preparation(state, st)) is not None and prep[2]["bed_source"] == "string"
+                and (skill := rules._try_make(prep[1], prep[2], state)) is not None):
+            rules._last_selected_goal_id = goal.id
+            return PlanDecision(skill, "rule", "封口内原地将线手搓成床料", goal_work_for=goal.id)
     else:
         existing = held is not None or known_bed_for_sleep(state, memo=memo, local_only=local_only)
         ready = first_iron_can_sleep(state) if first_iron else existing or (
@@ -359,16 +367,28 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
             or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
         return None
     for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
-        if (args.get("for_wool") and not state.count("shears")
+        source = args.get("bed_source")
+        if (source == "village"
+                and (rules._autonomous_target or goal.id not in normalize_goal_ids(rules.target_goal))
+                and village_bed_source(state, st, allow_discovery=False) is None):
+            continue  # A discovery-only lead must not preempt known food or village work.
+        if (not source and args.get("for_wool") and not state.count("shears")
                 and state.count("iron_ingot") >= IRON_PICK_INGOTS and iron_pick_replacement_urgent(state)):
             card_hit("C-1272", "铁料先制作急用铁镐，暂不派捕羊备床")
             return None
-        nearby_wool = args.get("for_wool") and nearby_shearable_sheep(state, st, radius=12)
-        if first_iron and not nearby_wool:
-            card_hit("C-372", f"首镐前跳过备床料 {requirement}")
-            return None
+        nearby_wool = not source and args.get("for_wool") and nearby_shearable_sheep(state, st, radius=12)
+        if first_iron and not nearby_wool and source is None:
+            opportunity = wool_opportunity(state, st, allow_landmark=True) if args.get("for_wool") else None
+            if (opportunity is None or opportunity.flock is None
+                    or math.dist(feet_pos(st), flock_stance(opportunity.flock)) <= WOOL_DIRECT_LANDMARK_RADIUS):
+                card_hit("C-372", f"首镐前跳过备床料 {requirement}")
+                return None
+            card_hit("C-1298", "首镐前白天派发 64 格外已记忆且未冷却的羊群路线")
         if (skill := rules._try_make(name, args, state)) is not None:
             rules._last_selected_goal_id = goal.id
+            if source is not None:
+                reason = "将可用线手搓成床料" if source == "string" else "白天向已知村庄安全取床"
+                return PlanDecision(skill, "rule", reason, goal_work_for=goal.id)
             if name == "craft_iron_gear" and args.get("item") == "shears":
                 card_hit("C-1272", "用两块余铁优先派发备床剪刀，不需工作台")
             if first_iron and nearby_wool:

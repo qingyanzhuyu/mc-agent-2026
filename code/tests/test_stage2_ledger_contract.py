@@ -201,6 +201,9 @@ class Stage2LedgerContractTests(unittest.TestCase):
                     self.assertIn(pid, GOAL_MAP)
                 resolved = resolve_active_goals(GOALS, target_goal=goal.id)
                 expected = closure(goal.id)
+                if goal.id == "obtain_armor":
+                    # A state-agnostic focus retains the potential lost-pick recovery chain.
+                    expected |= closure("iron_tools")
                 self.assertEqual({row.id for row in resolved}, expected)
                 self.assertEqual(len(resolved), len(expected))
 
