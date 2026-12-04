@@ -21,7 +21,7 @@ from .field import (
 from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
 from .nav import overlaps_player_aabb
-from .night_shelter import safe_for_night_work
+from .night_shelter import safe_for_night_work, shelter_at_stance
 from .observations import observe_block
 from .recipes import (
     RECIPES, _ingredient_items, craft_item_verified, craft_recipe, craft_table_cooling, crafting_table_unavailable,
@@ -367,13 +367,12 @@ def bed_planks_available(state):
     total = sum(stock)
     if total < 3 or state.count("crafting_table"):
         return total
-    if state.is_in_sealed_shelter():
-        info = state.get_sealed_shelter()
-        if info and info.get("exit_plan", {}).get("bed_cells"):
-            table = info.get("work_stations", {}).get("crafting_table")
-            if table is not None and not craft_table_cooling(state, table):
-                return total
     status = state.snapshot()
+    if (info := shelter_at_stance(state, status)) is not None and state.is_in_sealed_shelter():
+        table = info.get("work_stations", {}).get("crafting_table")
+        if table is not None and not craft_table_cooling(state, table):
+            return total
+        return total - 4 if max(stock, default=0) >= 4 else 0
     memo = memo_for(state)
     try:
         if any(eye_to_block_dist(status, pos) <= 16
@@ -383,6 +382,13 @@ def bed_planks_available(state):
     except Replan:
         pass  # No valid player position for a remembered table.
     return total - 4 if max(stock, default=0) >= 4 else 0
+
+
+def shelter_sleep_ready(state, status):
+    """Cheap first-poll hint; the planner and the live geometry still decide."""
+    return _can_sleep_now(status) is True and bool(
+        _held_bed(state) or (_wool_bed(state) and _plank_plan(state, 3)) or _nearby_known_bed(state, status)
+    )
 
 
 def bed_shelter_supply(state, status):
@@ -727,15 +733,15 @@ def _bed_head(status, foot):
     return x, y, z + (1 if dz > 0 else -1)
 
 
-def _bed_placement(ex, status, *, accepts=None, pair=None):
-    """Pick two same-height cells, or recheck a shelter's reserved bed pair."""
+def _bed_placement(ex, status, *, accepts=None, pair=None, sheltered=False):
+    """Pick two supported cells, using only immediate side bays inside a seal."""
     origin = _cell(status["pos"])
     if pair is not None:
         pairs = [pair] if _bed_head(status, pair[0]) == pair[1] else []
         feet = (pair[0],)
     else:
         x, y, z = origin
-        feet = dict.fromkeys((*_neighbors(origin, radius=2), *(
+        feet = _neighbors(origin) if sheltered else dict.fromkeys((*_neighbors(origin, radius=2), *(
             (x + dx, y, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz
         )))
         pairs = [(foot, head) for foot in feet if (head := _bed_head(status, foot)) is not None]
@@ -743,6 +749,8 @@ def _bed_placement(ex, status, *, accepts=None, pair=None):
 
     def open_slot(cell):
         name = terrain.geometry_name(cell)
+        if sheltered:
+            return name in AIR and _bed_half_supported(terrain, cell)
         return (name in _BED_OPEN and _bed_half_supported(terrain, cell)
                 and (name in AIR or is_placement_space(terrain.block(cell))))
 
@@ -750,25 +758,30 @@ def _bed_placement(ex, status, *, accepts=None, pair=None):
         return {"name": terrain.geometry_name(cell)}
 
     for foot, head in pairs:
-        if (not overlaps_player_aabb(status["pos"], foot) and open_slot(foot) and open_slot(head)
+        if (not any(overlaps_player_aabb(status["pos"], cell) for cell in (foot, head))
+                and open_slot(foot) and open_slot(head)
                 and (accepts is None or accepts(foot, head))
                 and can_reach_block(ex, status, foot, reach=STATION_EYE_REACH, passable=_BED_OPEN,
                                     read_block=read_geometry)):
+            if sheltered:
+                card_hit("C-679", "从原站位确认可达的双格封口床位")
             if terrain.used_section:
                 card_hit("C-712", "用区块段选中有承重和净空的两格床位")
             return foot, head
     raise _site_missing("未观察到可安全容纳两格床的平面，请换平坦位置", "supported_bed_space", 3, len(pairs))
 
 
-def _place_bed(ex, state, bed, foot, head, *, check_site=None, on_confirmed=None):
+def _place_bed(ex, state, bed, foot, head, *, check_site=None, on_confirmed=None, check_shelter=None):
     scope = state.world_scope()
-    if check_site is None:
+    if check_site is None and check_shelter is None:
         for cell in (foot, head):
             if bare(observe_block(ex, cell, force=True).get("name")) in PASSABLE_COVER:
                 yield from clear_placement_cover(ex, state, cell, _fresh_sleep_status(ex, state))
 
     def check_placement(stance):
-        if check_site is None:
+        if check_shelter is not None:
+            stance, _ = check_shelter()
+        elif check_site is None:
             _sleep_window(stance, state)
         else:
             check_site(stance, foot, head)
@@ -852,10 +865,11 @@ def _defer_bed_craft_after_hurt(state):
     card_hit("C-451", "合成床受击中断，暂停自制床 30 秒")
 
 
-def _craft_bed(ex, state, bed, table, *, shelter_only):
+def _craft_bed(ex, state, bed, table, *, shelter_only, check_request=None):
     crafted = False
     try:
-        for step in craft_recipe(ex, state, bed, table_pos=table, shelter_only=shelter_only):
+        for step in craft_recipe(ex, state, bed, table_pos=table, shelter_only=shelter_only,
+                                 check_request=check_request):
             receipt = step["result"] or {}
             if receipt.get("interrupted_by") == "hurt":
                 _defer_bed_craft_after_hurt(state)
@@ -1087,6 +1101,14 @@ class SleepInBed(Skill):
                 if bound is None or not _clear_destroyed_bound_bed(ex, state, memo, bound):
                     raise
             status = _fresh_sleep_status(ex, state)
+        check_shelter = None
+        if sheltered:
+            from .shelter_bed import clear_shelter_bed_table, prepare_shelter_bed_site, require_shelter_sleep
+
+            def check_shelter():
+                return require_shelter_sleep(ex, state)
+
+            status, _ = check_shelter()
         if memo.get_respawn_bed() is None and not sheltered and (choices := _nearby_village_beds(status, memo)):
             yield from _borrow_village_bed(ex, state, status, choices, already_achieved=already_achieved)
             return
@@ -1144,26 +1166,35 @@ class SleepInBed(Skill):
                 bed = _wool_bed(state)
                 if bed is None and plan_wool_dyeing(state) is not None:
                     bed = yield from _dye_mixed_wool_for_bed(ex, state)
-                if bed is None and state.count("shears"):
+                if bed is None and not sheltered and state.count("shears"):
                     bed = yield from _shear_for_wool(ex, state, _partial_wool(state))
                 if bed is None:
                     raise Replan("自制床需要 3 块同色羊毛，请剪同色羊或补齐同色羊毛")
-                _bed_placement(ex, _fresh_bed_craft_status(ex, state), pair=room_pair)
-                sheltered = state.is_in_sealed_shelter()
+                status = _fresh_bed_craft_status(ex, state)
                 table = None
                 if sheltered:
                     card_hit("C-451", "封闭掩体内自制床仅使用避难所工作站")
+                    if room_pair:
+                        _bed_placement(ex, status, pair=room_pair)
+                    else:
+                        yield from prepare_shelter_bed_site(ex, state, needs_table=True)
                 else:
+                    _bed_placement(ex, status)
                     from .mine_return import ensure_crafting_table_ready
 
                     table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True)
                     _fresh_bed_craft_status(ex, state)
                     if table is None:
                         raise crafting_table_unavailable()
-                yield from _craft_bed(ex, state, bed, table, shelter_only=sheltered)
-            pos, head = _bed_placement(ex, _fresh_sleep_status(ex, state), pair=room_pair)
+                yield from _craft_bed(ex, state, bed, table, shelter_only=sheltered, check_request=check_shelter)
+            elif sheltered and not room_pair:
+                yield from prepare_shelter_bed_site(ex, state, needs_table=False)
+            if sheltered and not room_pair:
+                yield from clear_shelter_bed_table(ex, state)
+            pos, head = _bed_placement(ex, _fresh_sleep_status(ex, state), pair=room_pair,
+                                       sheltered=sheltered and not room_pair)
             before = state.count(bed)
-            yield from _place_bed(ex, state, bed, pos, head)
+            yield from _place_bed(ex, state, bed, pos, head, check_shelter=check_shelter)
             _fresh_inventory(ex, state)
             if before - state.count(bed) != 1:
                 raise Replan("摆床后未确认消耗一张床")
@@ -1179,6 +1210,8 @@ class SleepInBed(Skill):
             raise _site_missing("未复核到床边可达安全站位", "reachable_bed", _BED_RADIUS, 8)
         fresh = yield from _approach(ex, state, status, stand, bed_target, block_pos=pos)
         _sleep_window(fresh, state)
+        if check_shelter is not None:
+            check_shelter()
         if not _bed_observed(ex, pos, bed, head):
             raise Replan("点床前未确认两格床体、承重与上方净空")
         if fresh.get("is_sleeping") is True:
@@ -1195,6 +1228,8 @@ class SleepInBed(Skill):
                 yield from _reclaim_bed_if_safe(ex, state, pos, bed, after_wake)
                 return
             _sleep_window(after_wake, state)
+            if check_shelter is not None:
+                check_shelter()
             if not _bed_observed(ex, pos, bed, head):
                 raise Replan("下床后复读未确认两格床体、承重与上方净空")
             since = _since_seq(ex, state)
