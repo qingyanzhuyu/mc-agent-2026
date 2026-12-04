@@ -11,16 +11,15 @@ from .field import scan_blocks
 from .items import AIR, bare
 from .mine_return import has_open_mine_ceiling, is_in_known_mine
 from .mining import SOLID_SUPPORT, dry_footing
-from .nether_mining import _water_source
 from .night_shelter import safe_for_night_work, shelter_at_stance
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .recipes import RECIPES, _table_position, craft_recipe, craft_window_backoff_reason
 from .sightline import STATION_EYE_REACH, block_cell, can_reach_block
 from .surface_return import confirmed_surface
+from .water_source import WATER_TYPES, is_water_source, remember_scoop
 from .world_memo import memo_for
 
 _MILESTONES = {"story/lava_bucket", "story/form_obsidian"}
-_WATER_TYPES = ("water", "water_cauldron")
 _STOP = ("hurt", "death")
 _BUCKET_INGOTS = RECIPES["bucket"].ingredients[0][1]
 
@@ -47,9 +46,12 @@ def _at_descent_entry(ex, state, pos, cell):
 
 
 def _source_at(ex, st, pos):
-    return (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
-                            passable=AIR - {"void_air"}, reject_waterlogged=True)
-            and _water_source(observe_block(ex, pos, force=True)))
+    if can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
+                       passable=AIR - {"void_air"}, reject_waterlogged=True):
+        block = observe_block(ex, pos, force=True)
+        if is_water_source(block):
+            return block
+    return None
 
 
 def _local_miss(exc, codes):
@@ -135,7 +137,7 @@ def prepare_mine_water(ex, state, status):
         return
     if _MILESTONES <= completed_advancements(ex):
         return
-    scan = scan_blocks(ex, state, _WATER_TYPES, radius=5, limit=12, verify=False)
+    scan = scan_blocks(ex, state, WATER_TYPES, radius=5, limit=12, verify=False)
     st = check()
     if (not scan["ready"] or bare(scan["dimension"]) != "overworld" or not scan["origin"]
             or block_cell(scan["origin"]) != stance):
@@ -155,7 +157,7 @@ def prepare_mine_water(ex, state, status):
     empty = state.count("bucket")
     st = check()
     if (not empty or state.count("water_bucket") or (empty > 1 and inv.get("empty_slots") == 0)
-            or not _source_at(ex, st, source) or not dry_footing(ex, stance, SOLID_SUPPORT, surface=True)):
+            or not (block := _source_at(ex, st, source)) or not dry_footing(ex, stance, SOLID_SUPPORT, surface=True)):
         return
     try:
         receipt = ex.interact(pos=list(source), item="bucket", stop_on=_STOP, retries=0)
@@ -170,4 +172,5 @@ def prepare_mine_water(ex, state, status):
     check()
     refresh_inventory(ex, state)
     if state.count("water_bucket") == 1 and state.count("bucket") == empty - 1:
+        remember_scoop(state, source, block)
         card_hit("C-982", "下矿前装好一桶水")

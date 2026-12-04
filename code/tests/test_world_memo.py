@@ -185,6 +185,21 @@ class WorldMemoModuleContractTests(unittest.TestCase):
             [("crying_obsidian", (0, 64, 0))],
         )
 
+    def test_passive_water_hints_require_a_source_or_full_cauldron_in_the_overworld(self):
+        state = State()
+        rows = [
+            {"name": "water", "pos": (12, 63, 0), "properties": {"level": 0}},
+            {"name": "water", "pos": (24, 63, 0), "properties": {"level": 2}},
+            {"name": "water", "pos": (36, 63, 0)},
+            {"name": "water_cauldron", "pos": (48, 64, 0), "properties": {"level": "3"}},
+            {"name": "water_cauldron", "pos": (60, 64, 0), "properties": {"level": 1}},
+        ]
+        harvest_passive_landmarks(state, snapshot={"dimension": "overworld"}, blocks=rows)
+        harvest_passive_landmarks(state, snapshot={"dimension": "the_nether"}, blocks=rows)
+        memo = memo_for(state)
+        self.assertEqual(memo.landmarks("water_source"), [(12, 63, 0), (48, 64, 0)])
+        self.assertEqual(memo.landmarks("water_source", dimension="the_nether"), [])
+
     def test_passive_block_hits_supply_golem_targets_and_enchanting_materials(self):
         state = State()
         state.set_status({"pos": [0.5, 64, 0.5], "dimension": "overworld", "ready": True})

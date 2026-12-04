@@ -3816,6 +3816,12 @@ def is_lava_bucket_source(name: str, properties: Any) -> bool:
     )
 
 
+def is_water_bucket_source(name: str, properties: Any) -> bool:
+    """§4.4: only a source water block or a full cauldron can fill a bucket."""
+    level = str(properties.get("level")) if isinstance(properties, Mapping) else None
+    return (name == "water" and level == "0") or (name == "water_cauldron" and level == "3")
+
+
 def is_ripe_bee_nest(name: str, properties: Any) -> bool:
     """Require explicit full honey; callers may still accept legacy scans with no honey level."""
     return (
@@ -3848,12 +3854,15 @@ def harvest_passive_landmarks(
             tag = tags.get(name)
             category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
             is_station = is_block and name in _PASSIVE_STATIONS
+            bucket_water = is_block and _norm_dim(dim) == "overworld" and is_water_bucket_source(
+                name, row.get("properties"),
+            )
             if tag is not None and (
                 (tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld")
                 or (is_block and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints)
             ):
                 tag = None
-            if tag is None and category is None and not is_station:
+            if tag is None and category is None and not is_station and not bucket_water:
                 continue
             pos = row.get("pos")
             if tag == "surface_lava" and (
@@ -3872,6 +3881,9 @@ def harvest_passive_landmarks(
                     if name in ("lodestone", "stonecutter"):
                         card_hit("C-1228", f"登记已观察的磁石绑定工作站 {name}")
                     card_hit("C-1125", "复用扫描命中登记工作站")
+                if bucket_water and memo.record_landmark("water_source", pos, dimension=dim,
+                                                         meta={"block": name, "source": "passive_scan"}):
+                    card_hit("C-1219", "复用已有扫描登记静水或满水炼药锅")
                 if tag is not None:
                     meta = {source: name, "source": "passive_scan"}
                     memo.record_landmark(tag, pos, dimension=dim, meta=meta)

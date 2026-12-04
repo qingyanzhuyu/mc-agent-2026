@@ -18,7 +18,7 @@ from .iron_lava import (
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare
 from .landmark_nav import (
-    _ANCHOR_CLUSTER_RADIUS, _MAX_ANCHOR_CLUSTERS, _ROUTE_COOLDOWN_S, SURFACE_LAVA_MIN_Y,
+    _ANCHOR_CLUSTER_HEIGHT, _ANCHOR_CLUSTER_RADIUS, _MAX_ANCHOR_CLUSTERS, _MAX_LEG, _ROUTE_COOLDOWN_S, SURFACE_LAVA_MIN_Y,
     LandmarkRouteBlocked, available_landmark_anchors, goto_known_landmark_or_biome, walk_to_landmark_anchor,
 )
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
@@ -38,6 +38,9 @@ from .recipes import RECIPES, craft_recipe
 from .ruined_portal import ruined_portal_site, visit_ruined_portal
 from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_to_block_dist, ray_clear_to_point, voxel_line_cells
 from .structure_loot import RUINED_PORTAL_LOOTED
+from .water_source import (
+    WATER_SEARCH_RADIUS, WATER_TYPES, is_water_source, remember_scoop, remembered_water, scan_surface_water,
+)
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for
 
@@ -51,7 +54,7 @@ _LAVA_RADIUS = 32
 _LAVA_LIMIT = 48
 _OBSIDIAN_RADIUS = 24
 _WATER_PREP_RADIUS = 12
-_WATER_TYPES = ("water", "water_cauldron")
+_WATER_PREP_COOLDOWN_S = 90.0
 
 
 def _durable_pick(state):
@@ -258,13 +261,6 @@ def _ore_environment(ex, pos, *, force=False):
     return "wet" if "water" in names.values() else "dry"
 
 
-def _water_source(block) -> bool:
-    """§4.4 / §8 1.3.10 ③：支持水源格(level=0)本身或满水炼药锅(water_cauldron, level=3)本身。"""
-    name = bare(block.get("name"))
-    level = str((block.get("properties") or {}).get("level"))
-    return (name == "water" and level == "0") or (name == "water_cauldron" and level == "3")
-
-
 def _water_bank_route(ex, status, pos):
     start = _cell(_pos(status))
     stands = _neighbors((pos[0], start[1], pos[2]))
@@ -277,31 +273,32 @@ def _water_bank_route(ex, status, pos):
 
 def _water_candidates(state, blocks):
     st = state.st
-    memo = memo_for(state)
     candidates = dict.fromkeys(chain(
-        (tuple(block["pos"]) for block in blocks if _water_source(block)),
-        (entry.pos for entry in memo.query("water")),
-        memo.landmarks("water_source"),
+        (tuple(block["pos"]) for block in blocks if is_water_source(block)),
+        remembered_water(state),
     ))
     return sorted((p for p in candidates if _near(st, p, radius=_WATER_PREP_RADIUS)),
                   key=lambda p: eye_to_block_dist(st, p))[:12]
 
 
-def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False):
+def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, source=None):
     if state.count("water_bucket"):
         return True
     if not state.count("bucket"):
         return False
     radius, limit = (_WATER_PREP_RADIUS, 12) if approach else (8, 6)
-    found = scan_blocks(ex, state, _WATER_TYPES, radius=radius, limit=limit)
+    found = scan_blocks(ex, state, WATER_TYPES, radius=radius, limit=limit)
     status = state.st
     if not found["ready"] or _dimension(status) != dimension or not _work_standing(ex, status):
         return False
     positions = (_water_candidates(state, found["blocks"]) if approach else
-                 (tuple(block["pos"]) for block in found["blocks"] if _water_source(block)))
+                 (tuple(block["pos"]) for block in found["blocks"] if is_water_source(block)))
+    if source is not None:
+        positions = chain((source,), (p for p in positions if p != source))
     reach = 3.25 if approach else 3.75
     for pos in positions:
-        if not _water_source(observe_block(ex, pos, force=True)):
+        block = observe_block(ex, pos, force=True)
+        if not is_water_source(block):
             continue
         if not _at_work_site(ex, state, dimension, pos, reach=reach):
             status = state.st
@@ -309,15 +306,20 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False):
                     or not (route := _water_bank_route(ex, status, pos))):
                 continue
             yield from _walk(ex, state, route, dimension)
-            if (not _at_work_site(ex, state, dimension, pos, reach=reach)
-                    or not _water_source(observe_block(ex, pos, force=True))):
+            if not _at_work_site(ex, state, dimension, pos, reach=reach):
+                continue
+            block = observe_block(ex, pos, force=True)
+            if not is_water_source(block):
                 continue
         old_empty, old_full = state.count("bucket"), state.count("water_bucket")
         try:
             evidence = yield from use_item_on(ex, state, list(pos), "bucket", stop_on=("hurt", "death"))
         except Replan as exc:
-            if failure(exc)[0] == "cannot_interact":
-                yield rec("interact", pos=list(pos), item="bucket", error_code="cannot_interact")
+            code, detail = failure(exc)
+            if code in ("cannot_interact", "out_of_range", "out_of_reach", "inventory_full") and not (
+                detail.get("interrupted_by") or detail.get("dimension_changed")
+            ):
+                yield rec("interact", pos=list(pos), item="bucket", error_code=code)
                 continue
             raise
         check_interrupted(evidence["receipt"])
@@ -327,6 +329,7 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False):
         if (evidence["receipt"].get("changed") is False
                 or state.count("bucket") != old_empty - 1 or state.count("water_bucket") != old_full + 1):
             raise Replan("舀水后未确认空桶变为水桶")
+        remember_scoop(state, pos, block)
         return True
     return False
 
@@ -345,39 +348,61 @@ def _require_cast_water(ex, state):
         if _obsidian_underground(ex, state):
             card_hit("C-1067", "地下浇铸前就地舀水并确认水桶入包")
         return
-    status = state.st
     underground = _obsidian_underground(ex, state)
-    memo = memo_for(state)
-    water = dict.fromkeys(chain((e.pos for e in memo.query("water", origin=status)),
-                                memo.landmarks("water_source")))
-    # Surface water needs a verified dry bank, not the default landmark arrival at the water cell.
-    candidates = list(available_landmark_anchors(
-        memo, sorted(water, key=lambda p: (underground and p[1] >= SURFACE_LAVA_MIN_Y,
-                                          eye_to_block_dist(status, p))), dimension="overworld",
-    ))
-
-    def already_checked(cell):
-        # The near-field collector only covered the original stance and level.
-        return (state.st["pos"] == status["pos"] and _near(status, cell, radius=_WATER_PREP_RADIUS)
-                and (cell[1] < SURFACE_LAVA_MIN_Y or not underground))
-
-    exited = False
-    for _ in range(_MAX_ANCHOR_CLUSTERS):
-        cell = next((p for p in candidates if not already_checked(p)), None)
-        if cell is None:
-            break
-        buried = cell[1] < SURFACE_LAVA_MIN_Y
-        if not buried and not exited and _obsidian_underground(ex, state):
-            if not (yield from walk_recorded_lava_route(ex, state, None)):
-                break  # All remaining surface leads share the same exit.
-            exited = True
+    from_surface = not underground
+    remembered = remembered_water(state)
+    reason = "未确认可通行的出井路线，无法搜索地表水源"
+    if underground:
+        buried = (p for p in remembered if p[1] < SURFACE_LAVA_MIN_Y)
+        if (yield from _visit_water_anchors(ex, state, buried, buried=True)):
+            return
+        if (yield from walk_recorded_lava_route(ex, state, None)) and not _obsidian_underground(ex, state):
             card_hit("C-1077", "井下缺水，沿主井踏格出井后走地表水源")
+            underground = False
             if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
                 return
-        x, _, z = cell
+
+    if not underground:
+        departure = state.st
+        surface = (p for p in remembered if p[1] >= SURFACE_LAVA_MIN_Y or
+                   abs(p[1] - departure["pos"][1]) <= 6)
+        filled = yield from _visit_water_anchors(ex, state, surface)
+        if not filled:
+            sources = scan_surface_water(ex, state)
+            card_hit("C-1219", "近场与台账未装水，回退到 96 格静水扫描")
+            filled = yield from _visit_water_anchors(ex, state, sources, scanned=True)
+            reason = "96 格内未发现露面静水" if not sources else "未从 96 格内静水确认干燥岸位并舀水入包"
+        if filled:
+            # The underground caster already handles re-entry via the recorded shaft.
+            if from_surface:
+                yield from _return_from_water_bank(ex, state, departure)
+            return
+
+    card_hit("C-1219", f"备水失败，冷却 {_WATER_PREP_COOLDOWN_S:g} 秒：{reason}")
+    raise EnvBlocked(f"浇铸需要水桶：{reason}", missing_predicate="water_bucket",
+                     searched_volume="近场 12 格、水源台账与可出井时的地表 96 格",
+                     wake_on="cooldown", retry_after_s=_WATER_PREP_COOLDOWN_S)
+
+
+def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False):
+    memo = memo_for(state)
+    status = state.st
+    candidates = list(available_landmark_anchors(
+        memo, sorted((p for p in anchors if buried or _near(status, p, radius=WATER_SEARCH_RADIUS + 1)),
+                     key=lambda p: eye_to_block_dist(status, p)), dimension="overworld",
+    ))
+    # A fresh scan can see more sources than the near-field pass's bounded result.
+    if not scanned:
+        candidates = [p for p in candidates if not _near(status, p, radius=_WATER_PREP_RADIUS)]
+    for _ in range(_MAX_ANCHOR_CLUSTERS):
+        if not candidates:
+            break
+        cell = candidates[0]
+        x, y, z = cell
         cluster, alternate = [], []
         for anchor in candidates:
-            same_bank = max(abs(anchor[0] - x), abs(anchor[2] - z)) <= _ANCHOR_CLUSTER_RADIUS
+            same_bank = (max(abs(anchor[0] - x), abs(anchor[2] - z)) <= _ANCHOR_CLUSTER_RADIUS
+                         and abs(anchor[1] - y) <= _ANCHOR_CLUSTER_HEIGHT)
             (cluster if same_bank else alternate).append(anchor)
         candidates = alternate
         if len(cluster) > 1:
@@ -388,23 +413,50 @@ def _require_cast_water(ex, state):
                     continue
             else:
                 yield from walk_to_landmark_anchor(
-                    ex, state, state.st, cell, label="water_source", surface=True, cool_on_failure=False,
+                    ex, state, state.st, cell, label="water_source", surface=True,
+                    follow_surface_grade=scanned or not _near(state.st, cell, radius=_MAX_LEG),
+                    cool_on_failure=False,
                 )
         except (LandmarkRouteBlocked, NavRouteBlocked):
-            for anchor in cluster:
-                memo.mark_unreachable(anchor, dimension="overworld", category="landmark",
-                                      error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
-            card_hit("C-1113", "远距水源路线失败，冷却同簇地标")
-            continue
-        if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
-            card_hit("C-1077", "抵达记忆中的水源并确认水桶入包")
-            return
+            pass
+        except Replan as exc:
+            code, detail = failure(exc)
+            if code not in NAV_FAIL_CODES + ("timeout", "read_timeout") or (
+                detail.get("interrupted_by") or detail.get("dimension_changed") or detail.get("cause") == "stop"
+            ):
+                raise
+        else:
+            # A scoop timeout is not a route miss. Let Executor's ambiguous
+            # outcome stop this trip instead of interacting at another bank.
+            if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
+                                       source=cell if scanned else None)):
+                card_hit("C-1077", "抵达水源附近并确认水桶入包")
+                if not buried and not scanned:
+                    card_hit("C-1219", "复核台账水域线索并装好水桶")
+                return True
+        for anchor in cluster:
+            memo.mark_unreachable(anchor, dimension="overworld", category="landmark",
+                                  error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+        card_hit("C-1113", "水源路线或岸边舀水失败，冷却同簇地标")
     else:
-        if any(not already_checked(p) for p in candidates):
-            card_hit("C-1113", "远距水源簇预算耗尽，跳过剩余水源并挂起")
-    raise EnvBlocked("浇铸需要水桶，近场与可达水源均未确认舀水",
-                     missing_predicate="water_bucket", searched_volume="近场 12 格与水源台账",
-                     wake_on="cell_or_inventory_changed")
+        if candidates:
+            card_hit("C-1113", "远距水源簇预算耗尽，跳过剩余同类线索")
+    return False
+
+
+def _return_from_water_bank(ex, state, departure):
+    start = _cell(_pos(departure))
+    if _cell(_pos(state.st)) == start:
+        return
+    card_hit("C-1219", "完成地表装水后沿干地航点返回出发格")
+    try:
+        yield from walk_to_landmark_anchor(
+            ex, state, state.st, start, label="water_bucket_return", surface=True,
+            final_stands=lambda _: [start], follow_surface_grade=True, cool_on_failure=False,
+        )
+    except (LandmarkRouteBlocked, NavRouteBlocked) as exc:
+        # Keep the verified water and safe bank; the next skill rechecks its worksite.
+        yield rec("water_bucket_return_blocked", pos=list(start), reason=str(exc))
 
 
 def obsidian_cast_missing_buckets(state):
@@ -639,7 +691,7 @@ def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75):
         time.sleep(0.15)
 
     source = mining_block(ex, water, force=True)
-    if (bare(source.get("name")) != "water" or not _water_source(source)
+    if (bare(source.get("name")) != "water" or not is_water_source(source)
             or not _near(status, water, radius=reach) or not _line_clear(ex, status, water, wet=True)):
         raise Replan("未确认可从干地收回刚倒出的水源，停止采掘")
     evidence = yield from use_item_on(ex, state, water, "bucket", stop_on=("hurt", "death"))
@@ -1017,6 +1069,9 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             if (pos in tried or expedition_cooling(memo, pos)
                     or not can_depart_for_memo_lava(ex, state, state.st)):
                 continue
+            if not state.count("water_bucket") and state.count("bucket") and not _obsidian_underground(ex, state):
+                yield from _require_cast_water(ex, state)
+                card_hit("C-1219", "沿已登记矿道下矿前已装好浇铸水桶")
             if not (yield from walk_recorded_lava_route(
                 ex, state, pos, join_cache=join_cache,
                 on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
