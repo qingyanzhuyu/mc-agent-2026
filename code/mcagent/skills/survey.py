@@ -23,7 +23,7 @@ from .registry import register
 from .scout_breakout import forward_waypoint
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
-from .stronghold import BRICKS, PORTAL_SCAN_BLOCKS
+from .stronghold import STRONGHOLD_SCAN_BLOCKS, stronghold_detail_types
 from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -163,27 +163,19 @@ def _sweep_blocks(
         if not bname or hpos is None:
             continue
         for tag in structure_tags_for((bname,), dimension=dim):
+            if tag == "stronghold":
+                continue  # Memo ingestion owns mixed fingerprints and separate portal evidence.
             try:
                 if not memo.is_blocked(hpos, dimension=dim) and memo.record_landmark(tag, hpos, dimension=dim, meta={"block": bname, **(landmark_meta or {})}):
                     new_tags.add(tag)
             except (Replan, ValueError):
                 continue
     ingested = memo.ingest_find_blocks(payload, dimension=dim, origin=origin, discoveries=new_tags)
-    if dim == "overworld" and types is None:
-        names = {hit["name"] for hit in hits}
-        # §3.3 summaries give one position per kind; count clusters or eyes
-        # in a detail scan. Dense masonry must not crowd out nearby frames.
-        detail = ()
-        if "end_portal" not in names:
-            if "end_portal_frame" in names:
-                detail = PORTAL_SCAN_BLOCKS
-            elif not names.isdisjoint(BRICKS):
-                detail = BRICKS
-        if detail:
-            _, confirmed, extra = _sweep_blocks(ex, state, types=detail, radius=eff_r, limit=eff_l,
-                                                landmark_meta=landmark_meta)
-            new_tags.update(confirmed)
-            ingested += extra
+    if dim == "overworld" and types is None and (detail := stronghold_detail_types(hits)):
+        _, confirmed, extra = _sweep_blocks(ex, state, types=detail, radius=eff_r, limit=eff_l,
+                                            landmark_meta=landmark_meta)
+        new_tags.update(confirmed)
+        ingested += extra
     return hits, new_tags, ingested
 
 def _sweep_entities(ex: Any, state: Any, dim: str) -> set[str]:
@@ -969,7 +961,7 @@ class DiscoverStructure(Skill):
         return not self.blocked(state) and _norm_dim((state.st or {}).get("dimension")) == _REQUIRED_DIM[self.args["structure"]]
 
     def _collect_targets(self, ex: Any, state: Any, structure: str, dim: str, radius: int) -> list[tuple[int, int, int]]:
-        fp_blocks = STRUCTURE_FINGERPRINTS.get(structure, ())
+        fp_blocks = STRONGHOLD_SCAN_BLOCKS if structure == "stronghold" else STRUCTURE_FINGERPRINTS.get(structure, ())
         hits, _, _ = _sweep_blocks(ex, state, types=fp_blocks or None, radius=radius, limit=64)
         anchors = memo_for(state).landmarks(structure, dimension=dim)
         cells: dict[tuple[int, int, int], None] = dict.fromkeys(anchors)

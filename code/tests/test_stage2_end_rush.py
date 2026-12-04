@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.loop.goals import GOAL_MAP
@@ -20,7 +22,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survey import _sweep_blocks
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
-from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
 
 
 def _flat(x0: int, x1: int, z0: int, z1: int, y: int = 63, block: str = "end_stone") -> dict:
@@ -223,36 +225,96 @@ class EnterTheEndTests(EndRushTestBase):
         ledger = (GOAL_MAP["follow_ender_eye"], GOAL_MAP["mine_stone"], goal)
         planner = RulePlanner(REGISTRY, ledger=ledger, gate_campaign_tiers=True)
         self.assertFalse(any(step.step_goal.id == goal.id for step in planner._rank(state)))
+        self.assertNotIn(goal.id, [c.goal_id for c in collect_objective_candidates(state, ledger=ledger)[0]])
 
         memo_for(state).record_landmark("end_portal", (2, 64, 0))
         self.assertEqual(planner._rank(state)[0].step_goal.id, goal.id)
         candidates, _ = collect_objective_candidates(state, ledger=ledger)
-        candidate = next(c for c in candidates if c.goal_id == goal.id)
-        self.assertTrue(candidate.prereqs_met)
+        self.assertEqual(candidates[0].goal_id, goal.id)
+        self.assertTrue(candidates[0].prereqs_met)
         self.assertEqual(state.count("ender_eye"), 0)
 
     def test_mining_scan_records_structures_without_treating_them_as_ore(self):
-        for blocks, expected in (
-            ({(2, 64, 0): "end_portal_frame"}, ("stronghold", "end_portal_frame")),
-            ({(2, 64, 0): "stone_bricks", (3, 64, 0): "cracked_stone_bricks",
-              (3, 65, 0): "mossy_stone_bricks", (2, 65, 0): "stone_bricks"}, ("stronghold",)),
-            ({(2, 64, 0): "stone_bricks", (5, 64, 0): "stone_bricks"}, ()),
+        for y, blocks, expected in (
+            (60, {(2, 60, 0): "end_portal_frame"}, {"stronghold", "end_portal_frame"}),
+            (60, {(x, 60, 0): "stone_bricks" for x in range(2, 6)}, set()),
+            (60, {(2, 60, 0): "stone_bricks", (3, 60, 0): "mossy_stone_bricks",
+                  (4, 60, 0): "iron_bars"}, set()),
+            (20, {(x, 20, 0): "stone_bricks" for x in range(2, 6)}, set()),
+            (20, {(2, 20, 0): "iron_bars"}, set()),
+            (20, {(2, 20, 0): "stone_bricks", (3, 20, 0): "mossy_stone_bricks",
+                  (4, 20, 0): "iron_bars"}, {"stronghold"}),
         ):
             with self.subTest(blocks=blocks):
-                blocks = {**blocks, (1, 64, 0): "iron_ore"}
-                ex, state = EndWorld(dimension="overworld", blocks=blocks).session()
+                blocks = {**blocks, (1, y, 0): "iron_ore"}
+                ex, state = EndWorld(pos=(0.5, y, 0.5), dimension="overworld", blocks=blocks).session()
                 scans = _scan_and_collect_bonus(
-                    ex, state, state.st, (0, 64, 0), target_ores=("iron_ore",), bonus_ores=(),
-                    allowed_picks=frozenset(), scan_radius=8, dimension="overworld",
+                    ex, state, state.st, (0, y, 0), target_ores=("iron_ore",), bonus_ores=(),
+                    allowed_picks=frozenset({"stone_pickaxe"}), scan_radius=16, dimension="overworld",
                     excluded_set=set(), tried_bonus=set(), collect_bonus=False, skip_target=None,
                     excluded_bonus_ores=(), solid=frozenset(), protected=(), before_dig=None, side_sweep=None,
                 )
                 with self.assertRaises(StopIteration) as done:
                     next(scans)
-                self.assertEqual(done.exception.value, ([[1, 64, 0]], False))
+                self.assertEqual(done.exception.value, ([[1, y, 0]], False))
                 memo = memo_for(state)
                 self.assertEqual({tag for tag in ("stronghold", "end_portal_frame") if memo.has_landmark(tag)},
-                                 set(expected))
+                                 expected)
+
+    def test_survey_uses_nearby_underground_evidence_and_excludes_other_structures(self):
+        bricks = {(2, 20, 0): "stone_bricks", (3, 20, 0): "infested_mossy_stone_bricks",
+                  (4, 20, 0): "oak_door"}
+        cases = (
+            ({(2, 20, 0): "infested_stone_bricks"}, None, False),
+            ({(2, 20, 0): "stone_bricks", (25, 20, 0): "mossy_stone_bricks"}, None, False),
+            ({(2, 40, 0): "stone_bricks", (3, 40, 0): "cracked_stone_bricks"}, None, True),
+            ({(2, 41, 0): "stone_bricks", (3, 41, 0): "cracked_stone_bricks"}, None, False),
+            (bricks, None, True),
+            ({**bricks, (4, 20, 1): "crying_obsidian"}, None, False),
+            ({**bricks, (5, 20, 0): "end_portal_frame"}, "village", True),
+            *((bricks, tag, False) for tag in ("ruined_portal", "ocean_ruins", "warm_ocean_ruins",
+                                               "igloo", "trail_ruins", "village")),
+        )
+        for blocks, nearby, expected in cases:
+            with self.subTest(blocks=blocks, nearby=nearby):
+                ex, state = EndWorld(pos=(0.5, 20, 0.5), dimension="overworld", blocks=blocks).session()
+                memo = memo_for(state)
+                if nearby:
+                    memo.record_landmark(nearby, (34, 20, 0))
+                _sweep_blocks(ex, state, radius=32)
+                self.assertEqual(memo.has_landmark("stronghold"), expected)
+
+    def test_mixed_scan_records_ruined_portal_before_classifying_masonry(self):
+        memo = WorldResourceMemo()
+        memo.ingest_find_blocks({"blocks": [
+            {"name": name, "pos": (x, 20, 0)}
+            for x, name in enumerate(("stone_bricks", "mossy_stone_bricks", "crying_obsidian"))
+        ]})
+        self.assertEqual(memo.landmarks("ruined_portal"), [(2, 20, 0)])
+        self.assertFalse(memo.has_landmark("stronghold"))
+
+    def test_checkpoint_drops_false_surface_anchors_without_removing_portal_evidence(self):
+        old = WorldResourceMemo()
+        for pos, block in (
+            ((0, 60, 0), "stone_bricks"), ((20, 64, 0), "iron_bars"),
+            ((40, 51, 0), "infested_stone_bricks"),
+            ((60, 20, 0), "stone_bricks"), ((80, 64, 0), "end_portal_frame"),
+            ((100, 64, 0), "stone_bricks"), ((120, 64, 0), "end_portal"),
+        ):
+            old.record_landmark("stronghold", pos, meta={"block": block})
+        old.record_landmark("end_portal_frame", (101, 64, 0))
+        old.record_landmark("end_portal", (120, 64, 0))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            old.save_checkpoint(path)
+            restored = WorldResourceMemo()
+            self.assertTrue(restored.load_checkpoint(path))
+
+        self.assertEqual(restored.landmarks("stronghold"), [
+            (60, 20, 0), (80, 64, 0), (100, 64, 0), (120, 64, 0),
+        ])
+        self.assertEqual(restored.landmarks("end_portal_frame"), [(101, 64, 0)])
+        self.assertEqual(restored.landmarks("end_portal"), [(120, 64, 0)])
 
     def test_survey_complete_ring_prioritizes_entry_but_requires_live_portal_to_cross(self):
         center = (4, 64, 0)

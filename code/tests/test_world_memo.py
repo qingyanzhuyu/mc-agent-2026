@@ -47,6 +47,15 @@ class RadarDirectionTests(unittest.TestCase):
         memo.mark_grid_visited((0, 64, -101))
         self.assertIsNone(memo.query_unvisited_radar_direction(origin, dimension="overworld"))
 
+    def test_portal_frame_from_radar_is_also_a_navigation_hint(self):
+        memo = WorldResourceMemo()
+        frame = (40, 20, 0)
+        memo.ingest_find_blocks({"blocks": [{"name": "end_portal_frame", "pos": frame}]},
+                                radar_tags={"end_portal_frame": ("stronghold",)})
+        target = memo.query_unvisited_radar_direction((0.5, 20, 0.5))
+        self.assertEqual((target.kind, target.pos), ("stronghold", frame))
+        self.assertEqual(memo.landmarks("end_portal_frame"), [frame])
+
 
 class WorldMemoModuleContractTests(unittest.TestCase):
     def setUp(self):
@@ -126,8 +135,8 @@ class WorldMemoModuleContractTests(unittest.TestCase):
         self.assertEqual(structure_tags_for([
             "minecraft:clay", "dark_oak_log", "end_stone", "bone_block", "magma_block",
             "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "emerald_ore", "obsidian",
+            "infested_stone_bricks", "iron_bars", "oak_door",
         ]), {})
-        self.assertEqual(structure_tags_for(["infested_stone_bricks"]), {"stronghold": ["infested_stone_bricks"]})
         self.assertEqual(structure_tags_for(["white_wall_banner"]), {"pillager_outpost": ["white_wall_banner"]})
         workstations = ["blast_furnace", "smoker", "smithing_table", "grindstone"]
         self.assertEqual(structure_tags_for(workstations), {"village": workstations})

@@ -29,7 +29,7 @@ from .sightline import (
     ENTITY_EYE_REACH, Cell, block_cell, can_reach_block, can_see_block, eye_pos,
     eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
-from .stronghold import BRICKS, STRONGHOLD_SCAN_BLOCKS
+from .stronghold import BRICKS, PORTAL_SCAN_BLOCKS, STRONGHOLD_MASONRY
 from .terrain_scan import OCCLUDED
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
@@ -42,7 +42,7 @@ CAVE_LANDMARK_FINGERPRINTS = {
 }
 FINGERPRINTS = {
     "trial_chambers": (*STRUCTURE_FINGERPRINTS["trial_chambers"], "tuff_bricks"),
-    "stronghold": (*STRONGHOLD_SCAN_BLOCKS, "infested_stone_bricks"),
+    "stronghold": (*PORTAL_SCAN_BLOCKS, *STRONGHOLD_MASONRY, "iron_bars"),
     "ancient_city": ("reinforced_deepslate",),
     **CAVE_LANDMARK_FINGERPRINTS,
 }

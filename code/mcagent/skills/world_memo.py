@@ -31,7 +31,7 @@ from .items import bare
 from .items import norm_dim as _norm_dim
 from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
-from .stronghold import record_stronghold
+from .stronghold import PORTAL_SCAN_BLOCKS, discard_legacy_surface_strongholds, record_stronghold
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
@@ -86,7 +86,7 @@ _TRIAL_CHAMBER_COPPER_BULB = "waxed_oxidized_copper_bulb"
 _BEE_NEST_BLOCKS = ("bee_nest", "beehive")
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
-    "stronghold": ("end_portal_frame", "end_portal", "infested_stone_bricks"),
+    "stronghold": PORTAL_SCAN_BLOCKS,
     "ruined_portal": ("crying_obsidian", "gold_block"),
     "bee_nest": _BEE_NEST_BLOCKS,
     "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB),
@@ -2393,8 +2393,6 @@ class WorldResourceMemo:
         if rows is None:
             return 0
         dim, ingested = _norm_dim(dimension), 0
-        record_stronghold(self, ((name, pos, props) for name, pos, _, props in rows),
-                          dimension=dim, discoveries=discoveries)
         with self._lock:
             prot_depl_cells = {
                 ec for (ed, _, ec), e in self._entries.items()
@@ -2437,7 +2435,7 @@ class WorldResourceMemo:
                     if saved.status not in ("protected", "depleted") and cell not in prot_depl_cells:
                         if cat == "station":
                             self._record_station_locked(bname, cell, dim)
-                        elif cat == "structure" and tag:
+                        elif cat == "structure" and tag and tag != "stronghold":
                             meta = {"block": bname}
                             if radar_tags is not None:
                                 meta["radar"] = True
@@ -2451,6 +2449,9 @@ class WorldResourceMemo:
                 if targets:
                     self._entries.pop((dim, _FALLBACK_CAT, cell), None)
                     ingested += 1
+            # Excluding lookalikes also requires landmarks found in this same scan.
+            record_stronghold(self, ((name, pos, props) for name, pos, _, props in rows),
+                              dimension=dim, discoveries=discoveries, radar=radar_tags is not None)
         return ingested
 
     def summarize(self, dimension: str = "overworld", origin: Any = None, categories: Optional[Iterable[str]] = None, max_items: int = 6, *, unreachable_cooldown_s: Optional[float] = None) -> str:
@@ -2732,6 +2733,7 @@ class WorldResourceMemo:
                         parsed_items.append((cell, dict(meta)))
                     if parsed_items:
                         new_landmarks[(dim, k)] = parsed_items
+            lv += discard_legacy_surface_strongholds(new_landmarks)
 
             new_portals: dict[str, list[Cell]] = {}
             for raw_dim, cells_raw in portals_raw.items():
