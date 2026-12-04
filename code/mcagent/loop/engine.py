@@ -725,6 +725,11 @@ class MainLoop:
         self._observe_breakout(force=True)
 
     def _breakout_failure(self, skill, decision, goal, code, reason, start) -> None:
+        if code == "envblocked" and skill.name == "breakout_terrain" and getattr(skill, "breakout_level", 0) == 4:
+            self._breakout.hold_skill(self._clock(), skill.name, chunk_of(self.state),
+                                      self.config.breakout.remedy_retry_s)
+            card_hit("C-1353", "L4 未确认安全脱困，按区块冷却")
+            return
         if decision.safety_escape and skill.name != "emergency_escape":
             return
         if skill.name == "breakout_travel":

@@ -7,8 +7,9 @@ from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, SoakObserver
 from mcagent.loop.breakout_dispatch import choose_breakout, choose_breakout_defense, isolated_breakout_hostile
 from mcagent.loop.policy import PlanDecision
 from mcagent.skills import Skill, rec
+from mcagent.skills.base import failure
 from tests.test_cooldown_state_machine import _FakeClock
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -131,12 +132,39 @@ class BreakoutDispatchTests(unittest.TestCase):
         self.observe(2700)
         self.assertTrue(choose_breakout(self.rules, self.state).skill.landmark)
 
+    def test_blocked_l4_does_not_redispatch_until_chunk_changes_or_cooldown_expires(self):
+        loop = MainLoop(self.world, self.state, self.ex, self.planner, clock=self.clock, log=lambda *_: None)
+        self.control = self.rules.breakout
+
+        def raise_l4():
+            for _ in range(self.control.config.small_moves):
+                self.control.move(self.pos, self.pos, 'stalled')
+
+        raise_l4()
+        decision = choose_breakout(self.rules, self.state)
+        with self.assertRaises(EnvBlocked) as blocked:
+            list(decision.skill.run(self.ex, self.state))
+        code, _ = failure(blocked.exception)
+        loop._breakout_failure(decision.skill, decision, decision.skill.goal, code, str(blocked.exception), self.pos)
+        raise_l4()
+        self.state.set_status({**self.state.st, "pos": [self.pos[0] + 2, *self.pos[1:]]})
+        self.assertIsNone(choose_breakout(self.rules, self.state))
+        self.clock.sleep(self.control.config.remedy_retry_s)
+        self.assertEqual("breakout_terrain", choose_breakout(self.rules, self.state).skill.name)
+
+        self.state.set_status({**self.state.st, "pos": list(self.pos)})
+        loop._breakout_failure(decision.skill, decision, decision.skill.goal, code, str(blocked.exception), self.pos)
+        raise_l4()
+        self.state.set_status({**self.state.st, "pos": [self.pos[0] + 16, *self.pos[1:]]})
+        self.assertEqual("breakout_terrain", choose_breakout(self.rules, self.state).skill.name)
+
     def test_five_retreat_stalls_choose_sword_or_cover(self):
-        for item, hp, weapon in (('stone_sword', 20, 'stone_sword'), ('stone_sword', 5, None),
-                                 ('cobblestone', 20, None)):
-            with self.subTest(item=item, hp=hp):
+        for items, hp, weapon in (({'stone_sword': 1}, 20, 'stone_sword'),
+                                  ({'stone_sword': 1, 'dirt': 16}, 5, None),
+                                  ({'cobblestone': 16}, 20, None)):
+            with self.subTest(items=items, hp=hp):
                 self.setUp()
-                self.world.items[item] = 16
+                self.world.items.update(items)
                 self.state.set_inventory(self.world.inventory())
                 self.state.set_status({**self.state.st, 'health': hp,
                                        'nearest_hostile': {'name': 'zombie', 'id': 8, 'dist': 2.8}})

@@ -104,6 +104,7 @@ class BreakoutControl:
         self._anchor: Point | None = None
         self._flee_attempts: deque[float] = deque(maxlen=config.flee_count)
         self._flee_until = -inf
+        self._flee_retry_after = -inf
         self._counts: dict[str, int] | None = None
         self._score: int | None = None
         self._score_at: float | None = None
@@ -137,6 +138,7 @@ class BreakoutControl:
             self._moves = 0
             self._flee_attempts.clear()
             self._flee_until = -inf
+            self._flee_retry_after = -inf
         self._scope = scope
         if counts is not None:
             self._counts = counts
@@ -194,6 +196,8 @@ class BreakoutControl:
             self._flee_attempts.clear()
             self._flee_until = -inf
             return
+        if now < self._flee_retry_after:
+            return
         if ("水平位移不足" not in reason and "未找到可确认的安全退路" not in reason
                 and "远距撤退未产生" not in reason):
             return
@@ -205,6 +209,11 @@ class BreakoutControl:
             self._flee_until = now + window
             card_hit('C-1342', '破局阶梯 L5：同地逃跑反复无水平位移')
             self.incident(5, {'chunk': self._scope, 'attempts': len(self._flee_attempts)})
+
+    def clear_flee(self, now: float, cooldown_s: float = 15.0) -> None:
+        self._flee_attempts.clear()
+        self._flee_until = -inf
+        self._flee_retry_after = now + cooldown_s
 
     def flee_pending(self, now: float) -> bool:
         return now < self._flee_until
@@ -233,8 +242,11 @@ class BreakoutControl:
         if level == 6:
             self._pending.discard(3)
 
+    def hold_skill(self, now: float, name: str, scope: Chunk, duration_s: float) -> None:
+        self._skills[name, scope] = now + duration_s
+
     def timed_out(self, now: float, name: str, scope: Chunk) -> None:
-        self._skills[name, scope] = now + self.config.skill_hold_s
+        self.hold_skill(now, name, scope, self.config.skill_hold_s)
         card_hit('C-1342', f'技能 {name} 无动作超时，按区块冷却')
         self.incident(0, {'skill': name, 'chunk': scope, 'timeout_s': self.config.action_timeout_s})
 

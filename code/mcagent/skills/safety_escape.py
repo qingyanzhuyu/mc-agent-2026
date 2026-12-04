@@ -259,6 +259,7 @@ class EmergencyEscape(Skill):
     stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
     counter_target: tuple[str, int] | None = None
     breakout_defense: tuple[str | None, float, float] | None = None
+    finish_breakout_defense: Callable[[], None] | None = None
     _stalled_defense: StalledDefense | None = None
     _hostiles_cleared = False
 
@@ -455,10 +456,18 @@ class EmergencyEscape(Skill):
                 consume_close_flee_stalls(state)
                 if self.counter_target is not None and callable(setter):
                     setter(STALLED_COUNTER_ESCAPE)
-                if (yield from self._defend_stall(ex, state)):
-                    return True
+                try:
+                    defended = yield from self._defend_stall(ex, state)
+                finally:
+                    if self.finish_breakout_defense is not None:
+                        self.finish_breakout_defense()
                 if self.breakout_defense is not None:
-                    raise Replan("破局 L5 无法核验原地防守，不重发寻路")
+                    if not defended:
+                        card_hit("C-1353", "L5 未确认封口或击杀，结束本次防守并冷却")
+                        raise Replan("破局 L5 无法核验原地防守，不重发寻路")
+                    card_hit("C-1353", "L5 确认封口或击杀，解除撤退锁定")
+                if defended:
+                    return True
                 if self.counter_target is not None and callable(setter):
                     setter(intent)
             cooling_resurfaces = 0
