@@ -7,20 +7,18 @@ from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
 from .iron_lava import stationary_lava_footing
-from .landmark_nav import LandmarkRouteBlocked
-from .mine_return import ensure_crafting_table_ready
 from .nether_cast import cast_supplied
-from .nether_cast_access import approach_lava_pool
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
     _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
     _require_cast_water, _take_available, _work_standing,
 )
 from .nether_portal import (
-    Entry, _cast_portal_frame_from_lava, _choose_build_plan, _find_activated_portal, _material_scaffold,
+    Entry, _choose_build_plan, _find_activated_portal, _material_scaffold,
     build_pattern, build_shaped_portal, cast_scaffold,
     nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
+from .nether_portal_recovery import cast_portal, prepare_portal_buckets
 from .nether_portal_site import record_site_failure
 from .nether_site import (
     FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
@@ -29,7 +27,6 @@ from .nether_site import (
 from .observations import completed_advancements
 from .observations import refresh_inventory as _inventory
 from .reach import settle_dry_landing
-from .recipes import craft_recipe
 from .registry import register
 from .ruined_portal import ruined_portal_site
 from .spawn_shelter import _blast_block_count, build_nether_bunker_flow
@@ -282,11 +279,12 @@ class BuildAndEnterPortal(Skill):
             return
         if _dimension(status) != "overworld":
             raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
-        if not _standing(ex, status, through_portal=True):
+        unstable_start = not _standing(ex, status, through_portal=True)
+        if unstable_start:
             status = yield from _recover_portal_start(ex, state, status)
             if status is None:
                 card_hit("C-1324", "恢复后仍无安全建门站位，挂起至离开当前区域")
-                raise EnvBlocked("未确认主世界的安全站位，请先离开流体或危险边缘",
+                raise EnvBlocked("站位不稳：未确认主世界的安全站位，请先离开流体或危险边缘",
                                  missing_predicate="safe_portal_start",
                                  searched_volume="当前站位及适用时的同层四向邻格",
                                  wake_on="chunk_moved")
@@ -298,7 +296,7 @@ class BuildAndEnterPortal(Skill):
         entry = _find_activated_portal(ex, state, start)
         constructed = entry is None
         if constructed:
-            entry = yield from self._prepare_portal(ex, state, start)
+            entry = yield from self._prepare_portal(ex, state, start, unstable_start=unstable_start)
         memo = memo_for(state)
         memo.record_active_portal(entry.foot, dimension="overworld")
         if build_only:
@@ -315,7 +313,7 @@ class BuildAndEnterPortal(Skill):
         if self.args.get("auto_bunker") and _blast_block_count(state) >= 20:
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 
-    def _prepare_portal(self, ex, state, start):
+    def _prepare_portal(self, ex, state, start, *, unstable_start):
         cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
         igniter = portal_igniter(state)
         build_from_stock = state.count(OBSIDIAN) >= 10 and igniter == "flint_and_steel"
@@ -349,64 +347,19 @@ class BuildAndEnterPortal(Skill):
             card_hit("C-1249", "用库存优先补齐已有残框")
             cast = False
         elif cast:
+            yield from prepare_portal_buckets(ex, state)
             if not state.count("water_bucket"):
                 yield from _require_cast_water(ex, state)
                 card_hit("C-908", "前往岩浆池之前装好铸门水桶")
             start = _cell(_pos(state.st))
-            try:
-                prepared = yield from _cast_portal_frame_from_lava(ex, state, start, ruins_only=True)
-            except EnvBlocked as err:
-                if err.missing_predicate != "portal_lava_sources":
-                    raise
-                prepared = None
-            if prepared is None:
-                start = _cell(_pos(state.st))
-                try:
-                    prepared = yield from _cast_portal_frame_from_lava(ex, state, start, pool_only=True)
-                except EnvBlocked as err:
-                    if err.missing_predicate != "portal_lava_sources":
-                        raise
-                    prepared = None
-                start = _cell(_pos(state.st))
+            prepared = yield from cast_portal(ex, state, start, recover_standing=_recover_portal_start,
+                                              unstable_start=unstable_start)
         else:
             prepared = None
-        if prepared is None and (cast or state.count(OBSIDIAN) >= 10):
-            prepared = yield from build_shaped_portal(ex, state, start, cast=cast)
+        if prepared is None and state.count(OBSIDIAN) >= 10:
+            prepared = yield from build_shaped_portal(ex, state, start, cast=False)
         if prepared is not None:
             foot, stand = prepared
-        elif cast:
-            if (state.count("iron_ingot") >= 3
-                    and sum(state.count(i) for i in ("bucket", "water_bucket", "lava_bucket")) == 1):
-                table = yield from ensure_crafting_table_ready(ex, state, local_only=True)
-                if table is not None:
-                    yield from craft_recipe(ex, state, "bucket", goal_qty=1, table_pos=table, allow_slot_clear=False)
-                    card_hit("C-984", "就地合成第二个桶，水与岩浆分桶")
-            scope, epoch = state.world_scope(), ex._preempt_epoch
-            hurt_at, health = state.last_hurt_at, state.hp
-            route_blocked = None
-            try:
-                start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
-            except LandmarkRouteBlocked as err:
-                status = state.refresh_status(ex.client, max_age_s=0)
-                if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                        or state.last_hurt_at > hurt_at or state.hp < health
-                        or (state.safety_intent or {}).get("severity") == "urgent"
-                        or not _work_standing(ex, status, force=True)):
-                    raise Replan("岩浆路线受阻后未确认安全铸门站位，交由避险") from err
-                route_blocked = err
-                start = _cell(_pos(status))
-                card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
-            try:
-                foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
-            except EnvBlocked as err:
-                if route_blocked is None or err.missing_predicate != "portal_lava_sources":
-                    raise
-                card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")
-                raise EnvBlocked(
-                    f"{route_blocked}；近场和随身岩浆不足，可用 mine_obsidian 补齐门框",
-                    missing_predicate=err.missing_predicate, searched_volume=err.searched_volume,
-                    wake_on="cell_or_inventory_changed",
-                ) from err
         else:
             plan = _choose_build_plan(ex, state, start)
             foot, stand = yield from self._place_portal_plan(ex, state, start, plan)

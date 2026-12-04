@@ -1,4 +1,4 @@
-"""Bring one verified lava bucket back to the existing portal construction stance."""
+"""Bring verified lava buckets back to the existing portal construction stance."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -18,12 +18,12 @@ from .ore_ledger import _dry_edge
 from .world_memo import memo_for
 
 
-def fetch_portal_lava(ex, state, home, health):
-    """From dry Overworld home, fill one empty bucket and return to that exact cell.
+def fetch_portal_lava(ex, state, home, health, *, needed):
+    """Fill up to the needed number of empty buckets and return to the exact dry cell.
 
     Only use after the caller's local dry source search fails. A safe route miss
     blocks casting; damage, displacement during a checked step, and preemption
-    instead replan. A filled bucket stays in inventory if the return is blocked.
+    instead replan. Filled buckets stay in inventory if the return is blocked.
     """
     from .nether_cast import _LIMIT, _collect_lava, _lava_routes
 
@@ -48,7 +48,7 @@ def fetch_portal_lava(ex, state, home, health):
         check_context()
         if (_dimension(status) != dim or status.get("dimension_changing")
                 or not _grounded_status(status) or status.get("health", 20) < health):
-            raise Replan("铸门运岩浆途中未确认安全干燥落脚")
+            raise Replan("站位不稳：铸门运岩浆途中未确认安全干燥落脚")
 
     def standing(expected=None):
         check_context()
@@ -56,7 +56,7 @@ def fetch_portal_lava(ex, state, home, health):
         check_travel(status)
         here = _cell(_pos(status))
         if (expected is not None and here != expected) or not _work_standing(ex, status, force=True):
-            raise Replan("铸门运岩浆未确认指定的干燥承重站位")
+            raise Replan("站位不稳：铸门运岩浆未确认指定的干燥承重站位")
         check_context()
         return status, here
 
@@ -82,7 +82,7 @@ def fetch_portal_lava(ex, state, home, health):
         return here != entry and (lava_underground(state, ex) or is_underground_in_mine(ex, state))
 
     def return_miss():
-        return EnvBlocked("未确认回到原铸门站位的干燥路线", missing_predicate="portal_lava_return",
+        return EnvBlocked("站位不稳：未确认回到原铸门站位的干燥路线", missing_predicate="portal_lava_return",
                           searched_volume="近场干路、已登记矿道或原地表站位", wake_on="cell_or_inventory_changed")
 
     def local_return(here):
@@ -149,7 +149,7 @@ def fetch_portal_lava(ex, state, home, health):
         if standing()[1] != home:
             raise return_miss()
 
-    def scoop():
+    def scoop(target):
         try:
             bank = yield from checked(approach_lava_pool(ex, state, home))
         except (LandmarkRouteBlocked, NavRouteBlocked) as exc:
@@ -157,36 +157,52 @@ def fetch_portal_lava(ex, state, home, health):
                              searched_volume="已登记岩浆池锚点和矿道", wake_on="chunk_moved") from exc
         standing(bank)
         reserved = set()
-        for _ in range(_LIMIT):
-            rows = _lava_routes(ex, state, bank, 1, reserved)
+        rows = []
+        filled = state.count("lava_bucket")
+        while filled < target:
             if not rows:
-                raise Replan("选择岩浆源时背包状态已经变化")
-            source = rows[0][0]
-            if memo.is_blocked(source, dimension=dim, category="lava_source"):
-                reserved.add(source)
-                continue
+                if len(reserved) == _LIMIT:
+                    break
+                wanted = min(target, filled + _LIMIT - len(reserved))
+                rows = _lava_routes(ex, state, bank, wanted, reserved, require_all=False)
+                if not rows:
+                    break
+                # Collection consumes rows through its first successful fill.
+                # Reuse the remaining routes and never replan a selected source.
+                reserved.update(source for source, _ in rows)
+                rows = [row for row in rows if not memo.is_blocked(row[0], dimension=dim, category="lava_source")]
+                if not rows:
+                    continue
             standing(bank)
-            yield from checked(_collect_lava(ex, state, bank, rows, health))
+            yield from checked(_collect_lava(ex, state, bank, rows, health, required=False))
             standing(bank)
-            return bank
-        raise EnvBlocked("已登记池岸附近的静止源格已耗尽", missing_predicate="portal_lava_sources",
+            filled = state.count("lava_bucket")
+        if filled:
+            return bank, filled
+        raise EnvBlocked("挡流没确认：已登记池岸附近没有可安全往返的静止岩浆源",
+                         missing_predicate="portal_lava_sources",
                          searched_volume=f"池岸附近最多 {_LIMIT} 个静止源格", wake_on="chunk_moved")
 
     standing(home)
     state.refresh_inventory(ex.client)
-    if not state.count("water_bucket") or not state.count("bucket") or state.count("lava_bucket"):
-        raise Replan("远程铸门补给需要保留已装水桶，并用一个空桶装岩浆")
+    target = min(needed, state.count("bucket"))
+    if not state.count("water_bucket") or target <= 0 or state.count("lava_bucket"):
+        raise Replan("远程铸门补给需要保留已装水桶，并用空桶装岩浆")
     shaft = memo.get_mine_shaft(dimension=dim)
     entry = tuple(shaft["entry"]) if shaft else None
     home_buried = below_surface(home)
     try:
-        bank = yield from scoop()
+        bank, filled = yield from scoop(target)
     except EnvBlocked as exc:
         if exc.missing_predicate == "portal_lava_sources":
             yield from return_home()
         raise
     yield from return_home()
-    if not state.count("water_bucket") or state.count("lava_bucket") != 1:
+    state.refresh_inventory(ex.client)
+    check_context()
+    if not state.count("water_bucket") or state.count("lava_bucket") != filled:
         raise Replan("回到铸门站位后未确认水桶与新装岩浆桶")
     if bank != home:
-        card_hit("C-1249", "从已登记岩浆池装满一桶并沿干路返回原铸门站位")
+        card_hit("C-1249", "从已登记岩浆池装浆并沿干路返回原铸门站位")
+    if filled > 1:
+        card_hit("C-1322", f"一趟桶运带回 {filled} 桶岩浆，连续浇铸门框")
