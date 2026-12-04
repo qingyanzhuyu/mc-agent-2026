@@ -6,7 +6,10 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result, take_flee_fallback_reason
+from mcagent.loop.flee_retry import (
+    flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result, stalled_counter_target,
+    take_flee_fallback_reason,
+)
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan, SafetyMonitor
 from mcagent.skills.base import Param, Skill, _COOLDOWN, rec
@@ -246,7 +249,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
 
     def test_third_matching_failure_switches_to_scout_even_when_retreats_are_slow(self):
         world, ex, state, planner = self.setup_session()
-        world.mob["pos"][0] = state.pos[0] + 3.3  # Outside the standing counterattack range.
+        world.mob["pos"][0] = state.pos[0] + 3.3  # Outside the immediate stall-defense range.
         now = 0.0
         logs = []
 
@@ -306,6 +309,93 @@ class FleeStuckFightBackTests(unittest.TestCase):
                 self.assertEqual(cooldown.call_args.args[1], interval)
                 self.assertIn("minecraft:adventure/kill_a_mob", state.completed_advancements)
                 self.assertEqual(state.pos, [1.5, 64.0, 1.5])
+
+    def test_fast_stalls_lock_zombie_at_3_6m_without_chasing(self):
+        world, ex, state, planner = self.setup_session(health=9, items={"iron_sword": 1})
+        world.mob["pos"][0] = state.pos[0] - 3.6
+        state.set_status(world.status())
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now in (0.1, 0.2, 0.3):
+                clock.monotonic.return_value = now
+                self.assertIsNone(stalled_counter_target(state, world))
+                record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED,
+                                   fast=True, client=world)
+            self.assertEqual(stalled_counter_target(state, world), ("zombie", 7))
+            skill = planner.select(state, []).skill
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["attack"])
+        hit, = [args for action, args in world.calls if action == "attack"]
+        self.assertEqual((hit["entity_id"], hit["chase"]), (7, False))
+
+    def test_locked_zombie_waits_for_reach_or_seals_when_wait_expires(self):
+        for closes_gap in (True, False):
+            with self.subTest(closes_gap=closes_gap):
+                world, ex, state, planner = self.setup_session(health=9, items={"dirt": 10})
+                start = tuple(state.pos)
+                world.mob["pos"][0] = start[0] - 4.4
+                state.set_status(world.status())
+                for _ in range(3):
+                    record_flee_result(state, flee_retry_scope(state), start, STALLED, fast=True, client=world)
+                skill = planner.select(state, []).skill
+                now = 100.0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+                    self.assertEqual(ex.acts, [])
+                    if closes_gap and now >= 101.5:
+                        world.mob["pos"][0] = start[0] - 3.6
+
+                with patch("mcagent.skills.stalled_defense.time") as clock:
+                    clock.monotonic.side_effect = lambda: now
+                    clock.sleep.side_effect = sleep
+                    drive(skill, ex, state)
+                self.assertEqual(tuple(state.pos), start)
+                if closes_gap:
+                    self.assertEqual(ex.acts, ["attack"])
+                else:
+                    self.assertAlmostEqual(now, 102.0)
+                    self.assertEqual(ex.acts, ["place"] * 10)
+                    self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_fast_stalls_against_unfightable_threats_arm_both_backoffs(self):
+        for name in ("enderman", "zombie"):
+            with self.subTest(name=name):
+                world, _, state, _ = self.setup_session(mob=name, health=9)
+                start = tuple(state.pos)
+                world.mob["pos"][0] = start[0] - 3.8
+                state.set_status(world.status())
+                rows = [world.mob]
+                if name == "zombie":
+                    rows += [
+                        {**world.mob, "id": 8, "pos": [start[0] - 4, start[1], start[2] + 1]},
+                        {**world.mob, "id": 9, "pos": [start[0] - 4, start[1], start[2] - 1]},
+                    ]
+                with patch.object(world, "get_entities", return_value={"entities": rows}), \
+                        patch("mcagent.loop.flee_retry.time") as clock:
+                    for now, reason in ((0.1, "path_not_found"),
+                                        (0.2, "脱离未完成：未找到可确认的安全退路"), (0.3, STALLED)):
+                        clock.monotonic.return_value = now
+                        record_flee_result(state, flee_retry_scope(state), start, reason, fast=True, client=world)
+                        self.assertEqual(flee_stall_active(state), now >= 0.2)
+                        self.assertEqual(flee_oscillation_active(state), now == 0.3)
+                    self.assertIsNone(stalled_counter_target(state, world))
+                    clock.monotonic.return_value = 15.29
+                    self.assertTrue(flee_oscillation_active(state))
+                    clock.monotonic.return_value = 15.3
+                    self.assertFalse(flee_stall_active(state))
+
+    def test_fast_cell_backoff_reopens_immediately_after_damage(self):
+        world, _, state, _ = self.setup_session(mob="skeleton", health=9)
+        world.mob["pos"][0] = state.pos[0] - 4.0
+        state.set_status(world.status())
+        for _ in range(2):
+            record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED,
+                               fast=True, client=world)
+        self.assertTrue(flee_stall_active(state))
+        world.st["health"] = 8
+        state.set_status(world.status())
+        self.assertFalse(flee_stall_active(state))
 
     def test_status_only_rounded_distance_still_dispatches_counterattack(self):
         world, ex, state, planner = self.setup_session(health=11, items={"iron_pickaxe": 1})
@@ -599,6 +689,21 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["place", "place"])
         self.assertEqual(state.pos[1], 66.0)
         self.assertFalse(world.st["jumping"])
+
+    def test_fast_creeper_stalls_at_four_blocks_dispatch_cover(self):
+        world, ex, state, planner = self.setup_session(mob="creeper", items={"cobblestone": 4})
+        world.mob["pos"][0] = state.pos[0] + 4.0
+        state.set_status(world.status())
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now in (0.1, 0.2):
+                clock.monotonic.return_value = now
+                record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED,
+                                   fast=True, client=world)
+            skill = planner.select(state, []).skill
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(ex.acts, ["place", "place"])
+        self.assertEqual(state.pos[1], 66.0)
 
     def test_moving_retreat_resets_consecutive_short_failures(self):
         world, ex, state, planner = self.setup_session(items={"iron_sword": 1})

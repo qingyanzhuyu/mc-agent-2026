@@ -669,7 +669,7 @@ class RelogLoopTests(unittest.TestCase):
         self.loop.config.idle_sleep_s = 0.0
         return self.loop.run()
 
-    def test_instant_close_flee_failures_reach_third_attempt_before_scout(self):
+    def test_two_instant_close_flee_failures_switch_to_scout(self):
         self.dispatch_escape()
         self.world.st["health"] = 1.0
         self.world.set_mobs([mob("zombie", 1, 4.7)])
@@ -682,7 +682,7 @@ class RelogLoopTests(unittest.TestCase):
         with patch("time.monotonic", side_effect=lambda: self.world.now):
             result = self.loop.run()
 
-        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(result.skills_replan, 2)
         self.assertEqual(result.stop_reason, "max_steps_reached")
         self.assertEqual([args["pos"] for name, args in self.world.calls if name == "move_to"],
                          [[ORIGIN[0] - 2, *ORIGIN[1:]]])
