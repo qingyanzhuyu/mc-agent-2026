@@ -3,6 +3,7 @@ from math import dist
 import unittest
 
 from mcagent.client import ApiError
+from mcagent.runtime import EnvBlocked
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.diamond_wall import mine_wall_ore, wall_plan
 from mcagent.skills.testing import GridWorld, drive
@@ -60,6 +61,14 @@ class WallWorld(GridWorld):
         return {"blocks": [{"name": name, "pos": pos} for pos, name in self.blocks.items()
                            if name in types and dist(self.st["pos"], pos) <= radius][:limit]}
 
+    def craft(self, item, count=1, *, stop_on=None):
+        assert item == "torch" and count == 1
+        for material in ("coal", "stick"):
+            self._need(material)
+            self.items[material] -= 1
+        self.items["torch"] = self.items.get("torch", 0) + 4
+        return {"crafted": item, "gained": 4, "used_table": False}
+
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         self.assert_no_pathing_pickup(collect)
         result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
@@ -92,6 +101,20 @@ class DiamondWallTest(unittest.TestCase):
         self.assertEqual(world.st["pos"], [0.5, -56, 0.5])
         self.assertEqual(world.blocks[ORE], "cobblestone")
         self.assertEqual(world.items["diamond"], 1)
+
+    def test_crafts_torches_in_the_gallery_before_opening_and_sealing(self):
+        world = WallWorld()
+        del world.items["torch"]
+        world.items.update(coal=1, stick=1)
+
+        steps = self.work(world)
+
+        crafted = next(i for i, row in enumerate(steps) if row["op"] == "craft")
+        self.assertEqual(steps[crafted]["item"], "torch")
+        self.assertEqual([row.get("reason") for row in steps[crafted + 1:crafted + 4]],
+                         ["diamond_wall_light", "diamond_wall_opening", "diamond_wall_seal"])
+        self.assertEqual(world.items["diamond"], 1)
+        self.assertEqual(world.blocks[ORE], "cobblestone")
 
     def test_minimum_hp_and_cobblestone_open_and_reseal_without_armor_or_shield(self):
         world = WallWorld(hp=14, cobble=8, equipped=False)
@@ -171,6 +194,47 @@ class DiamondWallTest(unittest.TestCase):
         self.assertEqual(steps[opened]["pos"], list(ore))
         self.assertEqual(steps[opened + 1]["reason"], "diamond_wall_seal")
         self.assertEqual(world.st["pos"], [-0.5, -56.0, 0.5])
+        self.assertEqual(world.blocks[ore], "cobblestone")
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_blocked_descent_does_not_retry_for_another_lower_ore(self):
+        ores = ((10, -50, 0), (-12, -51, 0))
+        world = WallWorld(start_y=-47, ore=ores[0], second=ores[1])
+        for x, z in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+            for y in range(-49, -44):
+                world.blocks[x, y, z] = "bedrock"
+        ex, state = world.session()
+        for ore in ores:
+            memo_for(state).record_exposed_ore("diamond_ore", "deepslate_diamond_ore", ore, cave_adjacent=True)
+
+        def attempt():
+            with self.assertRaises(EnvBlocked) as blocked:
+                yield from MineDiamond(count=1).run(ex, state)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+
+        steps = drive(attempt(), ex)
+
+        vetoes = [row["result"]["reasons"] for row in steps if row["op"] == "descent_blocked"]
+        self.assertEqual(len(vetoes), 1)
+        self.assertEqual(set(vetoes[0]), {"north", "east", "south", "west"})
+        self.assertEqual(world.st["pos"], [0.5, -47, 0.5])
+
+    def test_unenclosed_north_stance_does_not_hide_ore_from_lower_south_gallery(self):
+        ore = (2, -55, 1)
+        world = WallWorld(start_y=-55, ore=ore)
+        world.blocks[0, -55, -1] = "cave_air"
+        for x, z in ((0, -1), (1, 0), (-1, 0)):
+            world.blocks[x, -57, z] = "air"  # Only the south stair has footing.
+        ex, state = world.session()
+        memo_for(state).record_exposed_ore("diamond_ore", "deepslate_diamond_ore", ore, cave_adjacent=True)
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        first_move = next(row["pos"] for row in steps if row["op"] == "move_to")
+        self.assertEqual(first_move, [0.5, -56, 1.5])
+        opened = next(i for i, row in enumerate(steps) if row.get("reason") == "diamond_wall_opening")
+        self.assertEqual(steps[opened]["pos"], list(ore))
+        self.assertEqual(steps[opened + 1]["reason"], "diamond_wall_seal")
         self.assertEqual(world.blocks[ore], "cobblestone")
         self.assertEqual(state.count("diamond"), 1)
 

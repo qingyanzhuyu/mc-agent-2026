@@ -1,6 +1,7 @@
 """Approach through an enclosed 1×2 gallery, not through the cave being surveyed."""
 from __future__ import annotations
 
+from enum import Enum, auto
 from itertools import chain
 import math
 from time import monotonic, sleep
@@ -167,18 +168,24 @@ def _hazard(ex, st, ore):
                for hit in lava) or _hostiles(ex, st, ore)
 
 
+class WallResult(Enum):
+    MINED = auto()
+    ROUTE_BLOCKED = auto()
+    DEFERRED = auto()
+
+
 def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
-    """Return whether the ore was removed, always closing before walking away."""
+    """Return the wall outcome, or None if the guard stopped work before opening."""
     start = _safe_status(ex, state, "overworld", force=True)
     refresh_inventory(ex, state)
     if not _opening_supplies(state, start):
         card_hit("C-1259", "洞壁钻矿入账，血量或封口圆石不足不开口")
-        return False
+        return WallResult.DEFERRED
     origin = block_cell(start["pos"])
     air = known_air
     air.update(_body(origin))
     if not _enclosed(ex, origin, air):
-        return False
+        return WallResult.ROUTE_BLOCKED
     scope, epoch = state.world_scope(), ex._preempt_epoch
     hurt = state.last_hurt_at
     trail = [origin]
@@ -231,7 +238,7 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
         for tread in route:
             if guard() is False:
                 yield from retreat()
-                return False
+                return None
             st = stance(trail[-1])
             cuts = tuple(reversed(_body(tread)))
             if ore in cuts or not _enclosed(ex, tread, air, cut=cuts):
@@ -239,7 +246,7 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
             for cell in cuts:
                 if guard() is False:
                     yield from retreat()
-                    return False
+                    return None
                 st = stance(trail[-1])
                 if not _enclosed(ex, tread, air, cut=cuts):
                     break
@@ -261,7 +268,7 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
             tread = trail[-1]
             if guard() is False:
                 yield from retreat()
-                return False
+                return None
             if ore in protected or cave_face(ex, ore, air) is not True:
                 yield from retreat()
                 continue
@@ -269,7 +276,7 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
             if _hazard(ex, st, ore):
                 card_hit("C-1259", "洞壁目标十六格内近敌、幽匿或岩浆，换目标")
                 yield from retreat()
-                return False
+                return WallResult.DEFERRED
             if state.count("shield") and not _offhand_shield(state):
                 yield rec("equip", ex.equip("shield", slot="offhand"), item="shield")
             lamp = next((p for dy in (0, 1) for dx, dz in CARDINALS
@@ -279,28 +286,37 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
                          and can_reach_block(ex, st, p, passable=AIR | _GALLERY_AIR)), None)
             if lamp is None:
                 yield from retreat()
-                return False
+                continue
             # §3.4 has no guaranteed light field; light the tunnel side before opening.
             if bare(mining_block(ex, lamp).get("name")) not in {"torch", "wall_torch"}:
                 if not state.count("torch"):
                     if not state.count("stick") or not (state.count("coal") or state.count("charcoal")):
                         yield from retreat()
-                        return False
-                    yield from craft_recipe(ex, state, "torch", 1)
+                        return WallResult.DEFERRED
+                    card_hit("C-1373", "洞壁矿道缺火把，使用随身煤与木棍合成")
+                    yield from craft_recipe(ex, state, "torch", goal_qty=1)
                 yield rec("place", ex.place("torch", list(lamp), stop_on=_STOP, retries=0),
                           pos=list(lamp), reason="diamond_wall_light")
             st = stance(tread)
             refresh_inventory(ex, state)
-            outside = tuple(c for c in faces(ore) if c not in air)
+            floor_cell = offset(ore, dy=-1)
+            outside = tuple(c for c in faces(ore) if c == floor_cell or c not in air)
             samples = mining_blocks(ex, outside, force=True)
-            dry = (all(samples.get(c, {}).get("name") and not matches_fluid(samples[c]) for c in outside)
-                   and _obstacle(samples.get(offset(ore, dy=-1), {})))
-            if (guard() is False or not dry or not _opening_supplies(state, st)
-                    or _hazard(ex, st, ore) or not _enclosed(ex, tread, air)
+            floor = samples.get(floor_cell) or {}
+            if guard() is False:
+                yield from retreat()
+                return None
+            if (any(matches_fluid(block) for block in samples.values())
+                    or (floor.get("name") and not _obstacle(floor))
+                    or not _opening_supplies(state, st) or _hazard(ex, st, ore)):
+                yield from retreat()
+                return WallResult.DEFERRED
+            if (not floor.get("name") or any(not samples.get(c, {}).get("name") for c in outside)
+                    or not _enclosed(ex, tread, air)
                     or not can_reach_block(ex, st, ore, passable=AIR | _GALLERY_AIR, reject_waterlogged=True)
                     or bare(mining_block(ex, ore, force=True).get("name")) not in DIAMOND_ORES):
                 yield from retreat()
-                return False
+                continue
             before = state.count("diamond")
             attempted_seal = False
             try:
@@ -337,6 +353,10 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
                 if not attempted_seal and state.world_scope() == scope and ex._preempt_epoch == epoch:
                     seal()
             yield from retreat()
-            return bare(receipt.get("dug")) in DIAMOND_ORES
+            if state.count("diamond") <= before:
+                refresh_inventory(ex, state)
+            if bare(receipt.get("dug")) in DIAMOND_ORES and state.count("diamond") > before:
+                return WallResult.MINED
+            return WallResult.DEFERRED
         yield from retreat()
-    return False
+    return WallResult.ROUTE_BLOCKED
