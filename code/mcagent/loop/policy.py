@@ -133,6 +133,7 @@ from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
+from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
 from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_idle_work
 from .bed_dispatch import (
     BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
@@ -4315,6 +4316,8 @@ class RulePlanner:
         count_for_stop_loss: bool = True,
     ) -> Optional[str]:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
+        if ok:
+            reopen_shelter_after_canopy_descent(self, skill_name, NightShelter.goal)
         if completed_advs:
             self.completed_advancements.update(completed_advs)
         self._day_shelter.finish_attempt(skill_name, ok, elapsed_s, self.completed_advancements, self.active_goals)
@@ -4602,6 +4605,9 @@ class RulePlanner:
                     self._night_medium_scout_cells.add(cell)
                     card_hit("C-529", "夜间短程外迁额度已用尽，派发一次 24 格探路")
                     return PlanDecision(scout, "rule", "夜间短程外迁额度已用尽，尝试寻找可封洞的干地")
+        if canopy_site and relocation_safe:
+            if (descent := choose_night_canopy_descent(self, state, st, NightShelter.goal)) is not None:
+                return descent
         if exposed_site and relocation_safe:
             # A safe exposed stance may use regular planning and bounded recovery, even at low HP.
             if canopy_site and (canopy_route_blocked or state.hp < 14.0):
