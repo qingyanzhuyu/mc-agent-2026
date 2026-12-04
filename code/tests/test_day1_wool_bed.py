@@ -381,7 +381,7 @@ class Day1WoolBedTests(unittest.TestCase):
         for needs_dye in (False, True):
             with self.subTest(needs_dye=needs_dye):
                 world = FullCraftWorld({
-                    "cobblestone": 256, "raw_copper": 64, "poppy": 4,
+                    "cobblestone": 128, "raw_copper": 64, "poppy": 4,
                     "white_wool": 2, "blue_wool": 1, "blue_dye": 1 if needs_dye else 2,
                     "oak_planks": 3, **({"cornflower": 2} if needs_dye else {}),
                 })

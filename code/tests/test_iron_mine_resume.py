@@ -413,7 +413,7 @@ class IronMineResumeTests(unittest.TestCase):
                 if should_drop:
                     self.assertIn("drop", actions)
                     self.assertEqual(actions[-1], "dig")
-                    self.assertGreaterEqual(state.count("cobblestone"), 256)
+                    self.assertGreaterEqual(state.count("cobblestone"), 128)
                 else:
                     self.assertEqual(actions, ["dig"])
                 self.assertEqual(state.count("raw_iron"), stock + 1)

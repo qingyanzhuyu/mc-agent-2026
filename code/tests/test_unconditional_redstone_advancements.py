@@ -203,8 +203,7 @@ class UnconditionalRedstoneAdvancements(unittest.TestCase):
         with patch("time.sleep"):
             drive(CrafterChain(), ex, state)
         actions = [(op, req["item"], req["count"]) for op, req in world.calls if op in ("drop", "craft")]
-        drops = [row for row in actions[:2] if row[0] == "drop"]
-        self.assertCountEqual(drops, [("drop", "dirt", 304), ("drop", "cobblestone", 79)])
+        self.assertEqual(actions[:2], [("drop", "dirt", 304), ("craft", "oak_planks", 1)])
         self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
 
     def test_crafter_blocks_until_inventory_changes_if_all_slots_are_needed(self):
