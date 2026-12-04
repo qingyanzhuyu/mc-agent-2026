@@ -6,7 +6,7 @@ from itertools import chain, islice
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import rec
+from .base import failure, rec
 from .field import place_block, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, bare
@@ -70,8 +70,8 @@ def _blocked(reason, predicate):
                       wake_on="chunk_moved")
 
 
-def _reach(ex, status, pos):
-    return can_reach_block(ex, status, pos, reach=_REACH, reject_waterlogged=True,
+def _reach(ex, status, pos, *, passable=AIR):
+    return can_reach_block(ex, status, pos, reach=_REACH, passable=passable, reject_waterlogged=True,
                            read_block=lambda cell: _fresh(ex, cell))
 
 
@@ -86,13 +86,13 @@ def _put(ex, state, pos, item, owned, check):
     check()
 
 
-def _remove(ex, state, pos, item, check):
+def _remove(ex, state, pos, item, check, *, passable=AIR):
     status = check()
-    if mining_name(ex, pos, force=True) != item or not _reach(ex, status, pos):
+    if mining_name(ex, pos, force=True) != item or not _reach(ex, status, pos, passable=passable):
         raise Replan(f"临时模具 {pos} 已变更或从 {_pos(status)} 不可安全触达，不拆除")
     yield rec("dig", ex.dig(list(pos), collect=True, stop_on=_STOP), pos=list(pos), purpose="portal_cast_mold")
     check()
-    if mining_name(ex, pos, force=True) not in AIR:
+    if mining_name(ex, pos, force=True) not in passable:
         raise Replan("未确认临时模具拆除")
 
 
@@ -125,9 +125,10 @@ def _bucket(ex, state, pos, used, gained, check, *, target=None):
     evidence = yield from use_item_on(ex, state, pos, used, stop_on=_STOP)
     check()
     receipt = evidence["receipt"]
+    reported = receipt.get("target")
     if (receipt.get("changed") is False or state.count(used) != before_used - 1
             or state.count(gained) != before_gained + 1
-            or (receipt.get("target") is not None and receipt["target"] != list(target or pos))):
+            or ((target is not None or reported is not None) and reported != list(target or pos))):
         raise Replan("铸门桶操作未确认预期的流体位置或背包变化")
 
 
@@ -267,35 +268,59 @@ def _mold(ex, state, pos, front, item, owned, check):
     yield from _put(ex, state, rear, item, owned, check)
     for wall in (*sides, rear):
         yield from _put(ex, state, _above(wall), item, owned, check)
-    return _above(rear)
+    back = _above(_above(rear))
+    yield from _put(ex, state, back, item, owned, check)
+    return back
 
 
 def _water_face(ex, pos, back, front, stance):
-    water = _above(pos)
+    drop = _above(pos)
+    water = _above(drop)
     eye, center = eye_pos(stance), block_center(back)
-    axis = 0 if front[0] else 2
-    face = center[axis] + front[axis // 2] * 0.5
-    fraction = (face - eye[axis]) / (center[axis] - eye[axis])
-    hit_y = eye[1] + fraction * (center[1] - eye[1])
-    # §4.4: click the inward face of the upper back wall, not its top.
-    if (not back[1] + 0.02 < hit_y < back[1] + 0.98 or not _near(stance, back, radius=_REACH)
-            or not ray_clear_to_point(ex, eye, center, read_block=lambda cell: _fresh(ex, cell))
-            or not all(_solid(ex, p) for p in _neighbors(water)) or mining_name(ex, water, force=True) not in AIR):
-        raise Replan("未确认模具上层四壁及朝内倒水面")
+    dx, dy, dz = (eye[i] - center[i] for i in range(3))
+    ax, ay, az = abs(dx), abs(dy), abs(dz)
+    # §4.4 / session.js useBucket: the top override precedes axis selection;
+    # X wins horizontal ties and either horizontal axis must beat or tie Y.
+    inward = (dx * front[0] > 0 and ax >= max(ay, az) if front[0]
+              else dz * front[1] > 0 and az > ax and az >= ay)
+    aim = (center[0] + 0.49 * front[0], center[1], center[2] + 0.49 * front[1])
+    if (dy > 0.5 or not inward or _shift(back, front) != water
+            or not _near(stance, back, radius=_REACH) or not _solid(ex, back)
+            or not ray_clear_to_point(ex, eye, aim, read_block=lambda cell: _fresh(ex, cell))
+            or mining_name(ex, water, force=True) not in AIR
+            or mining_name(ex, drop, force=True) not in AIR
+            or not all(_solid(ex, p) for p in _neighbors(drop))):
+        raise Replan("未确认模具上层四壁、下流水道及朝内倒水面")
+    return water
 
 
 def _cool(ex, state, pos, back, front, lower_check):
-    _water_face(ex, pos, back, front, lower_check())
+    water = _water_face(ex, pos, back, front, lower_check())
     if not _lava(_fresh(ex, pos)):
         raise Replan("倒水前未确认模具中的静止岩浆")
-    yield from _bucket(ex, state, back, "water_bucket", "bucket", lower_check, target=_above(pos))
-    for attempt in range(5):
+    yield from _bucket(ex, state, back, "water_bucket", "bucket", lower_check, target=water)
+    card_hit("C-1012", "高一格水源下流冷却岩浆")
+    deadline = time.monotonic() + 1.5
+    while True:
         lower_check()
         if mining_name(ex, pos, force=True) == OBSIDIAN:
             break
-        if attempt < 4:
-            yield rec("wait_portal_cast", pos=list(pos))
-            time.sleep(0.15)
+        if time.monotonic() >= deadline:
+            raise Replan("未确认目标格的静止岩浆凝成黑曜石")
+        yield rec("wait_portal_cast", pos=list(pos))
+        if (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.15, remaining))
+    try:
+        yield from _fill(ex, state, water, "water_bucket", lower_check, _water)
+    except Replan as err:
+        code, _ = failure(err)
+        if "抢占" in str(err) or code not in ("replan", "cannot_interact", "out_of_reach", "out_of_range"):
+            raise
+        lower_check()
+        yield rec("portal_cast_water_pending", pos=list(water), error_code=code, error=str(err))
+    else:
+        card_hit("C-1012", "冷却后收回水源")
+        card_hit("C-908", "门框格确认凝成黑曜石并收回水桶")
 
 
 def _work_steps(ex, pos, home, front):
@@ -353,16 +378,15 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
         for a, b in zip(stairs, stairs[1:-1]):
             yield from _step(ex, state, a, b, health)
     yield from _cool(ex, state, pos, back, front, lower_check)
-    yield from _step(ex, state, lower, near, health, aim=aim)
-    yield from _fill(ex, state, _above(pos), "water_bucket", near_check, _water)
-    if mining_name(ex, pos, force=True) != OBSIDIAN:
-        raise Replan("未确认目标格的静止岩浆凝成黑曜石")
-    card_hit("C-908", "门框格确认凝成黑曜石并收回水桶")
+    # Use the center on return so a missed scoop cannot wet us across the tread edge.
+    yield from _step(ex, state, lower, near, health)
     floor = _ground(pos)
     remove_floor = floor in owned
+    # Cleanup can see through receding water, but the working step must stay dry.
+    mold_passable = AIR | {"water"}
     for p in reversed(owned):
         if p != floor:
-            yield from _remove(ex, state, p, item, near_check)
+            yield from _remove(ex, state, p, item, near_check, passable=mold_passable)
     for a, b, placed in zip(reversed(stairs[1:]), reversed(stairs[:-1]), reversed(treads)):
         yield from _step(ex, state, a, b, health)
         for p in reversed(placed):
@@ -374,19 +398,25 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
 
 def plan_cast_access(ex, start, front, missing):
     side = (front[1], -front[0])
+    # The gateway's interact calls goNear(s, p, 3) before choosing the face.
+    # The lower step stays inside its 3.5-block no-walk radius on the negative
+    # side; on the positive side the anchor's integer corner can be too far.
+    cast_front = (-abs(front[0]), -abs(front[1]))
     for distance in (3, -3):
         approach = _work_route_to(ex, start, (_shift(start, side, distance),), max_steps=4)
         if not approach:
             continue
-        work = [_work_steps(ex, pos, approach[-1], front) for pos in missing]
+        work = [_work_steps(ex, pos, approach[-1], cast_front) for pos in missing]
         if all(step is not None for step in work):
-            return approach, work
+            if cast_front != front:
+                card_hit("C-1012", "从负轴侧施工，避免倒水前网关自动寻路")
+            return approach, work, cast_front
     return None
 
 
 def cast_frame_cells(ex, state, frame, start, front, item, missing, access):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
-    approach, work = access
+    approach, work, cast_front = access
     if missing and not state.count("water_bucket"):
         if not (yield from _fetch_water(ex, state, "overworld")):
             raise _blocked("空桶没有可安全舀取的近场水源", "portal_cast_water")
@@ -399,7 +429,7 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access):
     if rows and not (state.count("lava_bucket") or state.count("bucket")):
         reservoir = yield from _reservoir(ex, state, home, front, frame, rows, work, item, owned, health)
     for pos, work_step in zip(missing, work):
-        yield from _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work_step)
+        yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
     if reservoir is not None:
         bank = reservoir[1]
         yield from _walk(ex, state, (bank,), "overworld")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from math import dist
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
@@ -14,6 +15,7 @@ from mcagent.skills import REGISTRY
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
+from mcagent.skills.nether_cast import _cool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -97,6 +99,25 @@ def _place(world, *, item, pos, **kwargs):
     if not any(world.blocks.get(p) in {"stone", "obsidian", "cobblestone"} for p in adjacent):
         raise AssertionError(f"fixture 未安排 {pos} 的放置贴面")
     return GridWorld.place(world, item, pos, **kwargs)
+
+
+def _gateway_pour_target(world, pos):
+    """Official session.js useBucket: air over a full block or the eye-selected face."""
+    x, y, z = pos
+    if world.get_block(pos)["name"] == "air" and world.blocks.get((x, y - 1, z)) in {
+        "stone", "obsidian", "cobblestone", "dirt",
+    }:
+        return pos
+    px, py, pz = world.st["pos"]
+    dx, dy, dz = px - (x + 0.5), py + 1.62 - (y + 0.5), pz - (z + 0.5)
+    ax, ay, az = abs(dx), abs(dy), abs(dz)
+    if dy > 0.5:
+        return x, y + 1, z
+    if ax >= ay and ax >= az:
+        return x + (dx > 0) - (dx < 0), y, z
+    if az >= ay:
+        return x, y, z + (dz > 0) - (dz < 0)
+    return x, y + (dy > 0) - (dy < 0), z
 
 
 def _activate(frame):
@@ -940,17 +961,101 @@ class PortalTests(unittest.TestCase):
     def test_casts_with_one_bucket_and_nearby_lava_pool(self):
         self._cast_and_enter(pool=True)
 
+    def test_cast_cools_without_gateway_auto_walk_when_entering_from_positive_side(self):
+        self._cast_and_enter(positive_entry=True)
+
     def test_cast_stops_before_pouring_water_if_hurt(self):
         self._cast_and_enter(hurt=True)
 
-    def _cast_and_enter(self, *, pool=False, hurt=False):
+    def test_scoop_failure_does_not_discard_a_cast_cell_or_stop_portal_ignition(self):
+        self._cast_and_enter(scoop_fails=True)
+
+    def _cooling_mold(self):
+        lava, back = (0, 64, 0), (0, 66, 1)
+        world = NetherWorld(items={"water_bucket": 1}, extra={
+            lava: "lava", back: "dirt", (0, 65, 1): "dirt", (0, 65, -1): "dirt",
+            (-1, 65, 0): "dirt", (1, 65, 0): "dirt",
+        })
+        world.st["pos"] = [0.5, 65, -1.5]
+        world.properties[lava] = {"level": 0}
+        return world, lava, back
+
+    def test_cast_rejects_top_face_before_pouring(self):
+        world, lava, back = self._cooling_mold()
+        old_back = (0, 65, 1)
+        self.assertEqual(_gateway_pour_target(world, old_back), (0, 66, 1))
+        world.st["pos"] = [0.5, 66, -0.5]
+        self.assertEqual(_gateway_pour_target(world, back), (0, 67, 1))
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "倒水面"):
+            drive(_cool(ex, state, lava, back, (0, -1), world.status), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block(lava)["name"], "lava")
+
+    def test_cast_waits_for_obsidian_but_rejects_wrong_target_or_no_conversion(self):
+        for outcome in ("delayed_obsidian", "wrong_target", "still_lava"):
+            with self.subTest(outcome=outcome):
+                world, lava, back = self._cooling_mold()
+                water, drop = (0, 66, 0), (0, 65, 0)
+                elapsed = 0.0
+
+                def pour(w, *, pos, item, **kwargs):
+                    self.assertEqual(item, "water_bucket")
+                    self.assertEqual(_gateway_pour_target(w, tuple(pos)), water)
+                    w.blocks[water] = "water"
+                    w.properties[water] = {"level": 0}
+                    w.items.update(water_bucket=0, bucket=1)
+                    if outcome == "wrong_target":
+                        w.blocks[lava] = "obsidian"
+                        return {"target": [0, 67, 1], "changed": True}
+                    return {"target": list(water), "changed": True}
+
+                def tick(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+                    if outcome == "delayed_obsidian" and elapsed >= 0.3:
+                        world.blocks.update({drop: "water", lava: "obsidian"})
+                        world.properties[drop] = {"level": 8}
+
+                def scoop(w, *, pos, item, **kwargs):
+                    self.assertEqual((tuple(pos), item), (water, "bucket"))
+                    self.assertEqual(w.get_block(lava)["name"], "obsidian")
+                    self.assertEqual(w.blocks.pop(water), "water")
+                    w.items.update(water_bucket=1, bucket=0)
+                    return {"target": pos, "changed": True}
+
+                world.queue("interact", pour)
+                if outcome == "delayed_obsidian":
+                    world.queue("interact", scoop)
+                ex, state = world.session()
+                flow = _cool(ex, state, lava, back, (0, -1), world.status)
+                clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=tick)
+                with patch("mcagent.skills.nether_cast.time", clock):
+                    if outcome == "delayed_obsidian":
+                        drive(flow, ex)
+                        self.assertEqual(state.count("water_bucket"), 1)
+                        self.assertEqual(ex.acts, ["interact", "interact"])
+                    else:
+                        text = "预期的流体位置" if outcome == "wrong_target" else "凝成黑曜石"
+                        with self.assertRaisesRegex(Replan, text):
+                            drive(flow, ex)
+                        self.assertEqual(ex.acts, ["interact"])
+                        self.assertAlmostEqual(elapsed, 0 if outcome == "wrong_target" else 1.5)
+                world.assert_exhausted()
+
+    def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False):
+        existing = _FRAME.ring[:2] if positive_entry else ()
+        missing = set(_FRAME.ring) - set(existing)
         sources = {(x, 63, z) for x in range(-2, 3) for z in (5, 6)} if pool else set()
         water = (-2, 63, 1)
         world = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=0 if pool else 1,
-                                                       bucket=int(pool), lava_bucket=0 if pool else 10, dirt=32),
-                            observed=(*sources, water) if pool else ())
+                                                       bucket=int(pool), lava_bucket=0 if pool else len(missing), dirt=32),
+                            observed=(*existing, *sources, water) if pool else existing)
         world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
         floor = world.blocks.copy()
+        if positive_entry:
+            world.st["pos"] = [0.5, 64, 2.5]
+            world.blocks.update(dict.fromkeys(existing, "obsidian"))
         for pos in sources:
             world.blocks[pos] = "lava"
             world.properties[pos] = {"level": 0}
@@ -960,6 +1065,7 @@ class PortalTests(unittest.TestCase):
         fetched = set()
         poured = set()
         recovered = set()
+        remaining_water = set()
 
         def neighbors(pos):
             x, y, z = pos
@@ -968,6 +1074,7 @@ class PortalTests(unittest.TestCase):
         def bucket_action(world, *, pos, item, **kwargs):
             x, y, z = at = tuple(pos)
             if item == "lava_bucket":
+                self.assertEqual(_gateway_pour_target(world, at), at)
                 self.assertNotIn(at, world.blocks)
                 self.assertTrue(all(cell in world.blocks for cell in (*neighbors(at), (x, y - 1, z))))
                 target, old, new = at, "lava_bucket", "bucket"
@@ -977,15 +1084,23 @@ class PortalTests(unittest.TestCase):
                 if hurt:
                     world.st["health"] -= 1
             elif item == "water_bucket":
-                # §4.4: the back wall's exposed side faces the lower working step.
-                target = (x, y, z - 1) if at in world.blocks else at
+                target = _gateway_pour_target(world, at)
                 self.assertNotIn(target, world.blocks)
-                self.assertTrue(all(cell in world.blocks for cell in neighbors(target)))
                 if target != at:
-                    below = (x, y - 1, z - 1)
-                    self.assertEqual(world.blocks.get(below), "lava")
-                    world.blocks[below] = "obsidian"
-                target, old, new = target, "water_bucket", "bucket"
+                    # session.js interact calls goNear(s, p, 3) before useBucket.
+                    self.assertLessEqual(dist(world.st["pos"], at), 3.5)
+                    lava = next(p for p in poured if world.blocks[p] == "lava")
+                    lx, ly, lz = lava
+                    self.assertEqual(target, (lx, ly + 2, lz))
+                    drop = (lx, ly + 1, lz)
+                    self.assertNotIn(drop, world.blocks)
+                    self.assertTrue(all(cell in world.blocks for cell in neighbors(drop)))
+                    self.assertEqual(_gateway_pour_target(world, (x, y - 1, z)), at)
+                    world.blocks[lava] = "obsidian"
+                    del world.properties[lava]
+                else:
+                    self.assertTrue(all(cell in world.blocks for cell in neighbors(target)))
+                old, new = "water_bucket", "bucket"
                 world.blocks[target] = "water"
                 world.properties[target] = {"level": 0}
             else:
@@ -995,24 +1110,37 @@ class PortalTests(unittest.TestCase):
                     target, old, new = at, "bucket", "lava_bucket"
                     fetched.add(at)
                 else:
+                    lava = (x, y - 2, z)
+                    if lava in poured:
+                        self.assertEqual(world.get_block(lava)["name"], "obsidian")
+                        if scoop_fails and lava == _FRAME.ring[-1]:
+                            remaining_water.add(at)
+                            raise ApiError("cannot_interact", "fixture scoop missed the source")
+                        recovered.add(at)
                     self.assertEqual(world.blocks.pop(at), "water")
                     target, old, new = at, "bucket", "water_bucket"
-                    if (x, y - 1, z) in _FRAME.ring:
-                        recovered.add(at)
+                    del world.properties[at]
             world.items[old] -= 1
             world.items[new] = world.items.get(new, 0) + 1
-            world.properties.pop((target[0], target[1] - 1, target[2]), None)
             return {"target": list(target), "changed": True}
 
         def cross(world, *, pos, **kwargs):
             if world.blocks.get(tuple(map(int, pos))) == "nether_portal":
                 self.assertEqual({p: name for p, name in world.blocks.items() if p not in floor},
                                  {**dict.fromkeys(_FRAME.ring, "obsidian"),
-                                  **dict.fromkeys(_FRAME.inside, "nether_portal")})
+                                  **dict.fromkeys(_FRAME.inside, "nether_portal"),
+                                  **dict.fromkeys(remaining_water, "water")})
                 return _arrive()(world, pos=pos)
+            # Feet can be in the dry tread cell while the player overlaps the water next to it.
+            px, py, pz = pos
+            world.st["in_water"] = any(
+                x - 0.3 < px < x + 1.3 and y == py and z - 0.3 < pz < z + 1.3
+                for x, y, z in remaining_water
+            )
             return GridWorld.move_to(world, pos=pos, **kwargs)
 
-        world.queue("interact", *([bucket_action] * (61 if pool else 30)), _activate(_FRAME))
+        bucket_count = 61 if pool else 3 * len(missing)
+        world.queue("interact", *([bucket_action] * bucket_count), _activate(_FRAME))
         # Navigate the fixture normally until stepping into an actual active portal.
         world.move_to = lambda x=None, z=None, **kw: cross(world, x=x, z=z, **kw)
         world.queue("advancements", {"advancements": [
@@ -1031,9 +1159,13 @@ class PortalTests(unittest.TestCase):
             return
         steps = drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
         self.assertEqual(fetched, sources)
-        self.assertEqual(poured, set(_FRAME.ring))
-        self.assertEqual(recovered, {(x, y + 1, z) for x, y, z in _FRAME.ring})
-        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(poured, missing)
+        self.assertEqual(recovered | remaining_water, {(x, y + 2, z) for x, y, z in missing})
+        self.assertEqual(len(remaining_water), int(scoop_fails))
+        self.assertEqual(state.count("water_bucket"), int(not scoop_fails))
+        if scoop_fails:
+            self.assertTrue(any(step["op"] == "portal_cast_water_pending"
+                                and tuple(step["pos"]) in remaining_water for step in steps))
         self.assertFalse(state.count("obsidian"))
         self.assertTrue(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
