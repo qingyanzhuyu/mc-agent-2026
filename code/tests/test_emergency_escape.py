@@ -265,7 +265,7 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                 blocks = _basin_blocks(fy=44 - depth, depth=depth)
                 blocks.update({(x, 44, z): "bedrock" for x in range(-1, 2) for z in range(-1, 2)})
                 # The eastern water column reaches air above the route search's ascent limit.
-                blocks.update({(1, y, 0): "water" for y in range(44, 47)})
+                blocks.update({(1, y, 0): "water" for y in range(44, 48)})
                 blocks.update({(0, y, 0): material for y, material in enumerate(roof, 44)})
                 world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, items={"iron_pickaxe": 1},
                                     in_water=True, submerged=True)
@@ -276,7 +276,7 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                         _swim_one_block(world, req)
                     elif req.get("jump") and world.st["submerged"]:
                         self.assertAlmostEqual(world.st["pos"][0], 1.5)
-                        world.st["pos"][1] = 46.5
+                        world.st["pos"][1] = 47.5
                         world.st.update(submerged=False, oxygen=20)
 
                 world.on_control = swim

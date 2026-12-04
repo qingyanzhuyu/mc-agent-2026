@@ -63,6 +63,8 @@ _COVERED_ROCK = frozenset({
 _COVERED_ROOF = _COVERED_SOIL | _COVERED_ROCK | {"gravel"}
 _COVERED_LOCAL_RADIUS = 4  # Five columns from the starting column, inclusive.
 _COVERED_SWIM_RADIUS = 10
+_COVERED_LOCAL_RISE = 2
+_COVERED_EXTENDED_RISE = 4
 _COVERED_MAX_DIVE = 2
 _COVERED_MAX_PROBES = 2
 _UNSTABLE_SHORE = frozenset({"sand", "red_sand", "gravel"})
@@ -1240,10 +1242,10 @@ def _covered_water_support(
     return "deep_water"
 
 
-def _in_covered_bounds(cell: Cell, origin: Cell, radius: int) -> bool:
+def _in_covered_bounds(cell: Cell, origin: Cell, radius: int, *, rise: int = _COVERED_LOCAL_RISE) -> bool:
     x, y, z = cell
     ox, oy, oz = origin
-    return max(abs(x - ox), abs(z - oz)) <= radius and oy - 3 <= y <= oy + 2
+    return max(abs(x - ox), abs(z - oz)) <= radius and oy - 3 <= y <= oy + rise
 
 
 def _covered_edge(
@@ -1305,7 +1307,8 @@ def _find_covered_water_exit(
     start = block_cell(pos)
     origin = start if origin is None else origin
     radius = _COVERED_SWIM_RADIUS if extended else _COVERED_LOCAL_RADIUS
-    if not _in_covered_bounds(start, origin, radius):
+    rise = _COVERED_EXTENDED_RISE if extended else _COVERED_LOCAL_RISE
+    if not _in_covered_bounds(start, origin, radius, rise=rise):
         return None
     ox, oy, oz = origin
     view_enabled = has_terrain_view(ex.client)
@@ -1313,7 +1316,7 @@ def _find_covered_water_exit(
     read = _terrain_reader(
         ex.client, cache, dim,
         ((x, y, z) for x in range(ox - radius - 1, ox + radius + 2) for z in range(oz - radius - 1, oz + radius + 2)
-         for y in range(oy - 6, oy + 5)),
+         for y in range(oy - 6, oy + rise + 3)),
         reason="有顶水路与第一安全转移格",
     )
     exact = None
@@ -1322,10 +1325,11 @@ def _find_covered_water_exit(
     else:
         read = memoize(read)
 
-    queue = deque([(start, start)])
+    short_top = oy + _COVERED_LOCAL_RISE
+    queue = deque([(start, start, start[1] > short_top)])
     seen = {start}
     while queue:
-        cell, first = queue.popleft()
+        cell, first, high_route = queue.popleft()
         x, y, z = cell
         headroom = math.floor(pos[1] + 1.8) - y if cell == start else 1
         neighbors = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINALS for dy in (0, -1)]
@@ -1333,20 +1337,22 @@ def _find_covered_water_exit(
         if extended and y > oy - _COVERED_MAX_DIVE:
             neighbors.append((x, y - 1, z))
         for target in neighbors:
-            if target in seen or not _in_covered_bounds(target, origin, radius) or (excluded and (cell, target) in excluded):
+            if (target in seen or not _in_covered_bounds(target, origin, radius, rise=rise)
+                    or (excluded and (cell, target) in excluded)):
                 continue
             if _covered_edge(read, cell, target, headroom=headroom, exact=exact, allow_dive=extended) is None:
                 continue
             first_step = target if cell == start else first
-            if _covered_block_name(read(target)) in _COVERED_AIR:
-                if _is_dry_standable(cache, ex.client, target, dim,
-                                     read=read if view_enabled else None):
-                    return first_step
-                continue
-            if _covered_breathing(read, target):
+            needs_extra_rise = high_route or target[1] > short_top
+            dry = _covered_block_name(read(target)) in _COVERED_AIR
+            if (_is_dry_standable(cache, ex.client, target, dim, read=read if view_enabled else None)
+                    if dry else _covered_breathing(read, target)):
+                if needs_extra_rise:
+                    card_hit("C-1092", "找到超过原两格上升范围的已核验换气路线")
                 return first_step
-            seen.add(target)
-            queue.append((target, first_step))
+            if not dry:
+                seen.add(target)
+                queue.append((target, first_step, needs_extra_rise))
     return None
 
 

@@ -746,6 +746,41 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
         self.assertEqual(ex.acts[:7], ["control"] * 7)
 
+    def test_surface_reaches_air_four_treads_above_covered_water_floor(self) -> None:
+        blocks = _basin_blocks(fy=58, depth=5, radius=0)
+        for x in range(4):
+            for y in range(57, 66):
+                for z in (-1, 0, 1):
+                    blocks[x, y, z] = "bedrock"
+        # Low entry, then a riser and a second lateral transfer to the air pocket.
+        water = {(x, y, 0) for x, heights in enumerate((range(58, 60), range(58, 62), range(60, 63)))
+                 for y in heights}
+        blocks.update(dict.fromkeys(water, "water"))
+        blocks.update({(2, 63, 0): "air", (2, 64, 0): "air"})
+        world = EscapeWorld(pos=(0.5, 58, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st.update(on_ground=False, oxygen=7)
+
+        def swim(req):
+            if req.get("jump"):
+                world.st["pos"][1] += 1
+            else:
+                _swim_one_block(world, req)
+            cell = tuple(map(math.floor, world.st["pos"]))
+            self.assertIn(cell, water)
+            if cell == (2, 62, 0):
+                world.st.update(submerged=False, oxygen=20)
+
+        world.on_control = swim
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(tuple(map(math.floor, state.pos)), (2, 62, 0))
+        self.assertEqual(ex.acts, ["control"] * 6)
+
     def test_no_complete_route_probes_water_toward_overhead_clearance(self) -> None:
         blocks = _basin_blocks(depth=2, radius=1)
         for x in range(-1, 2):
@@ -770,7 +805,7 @@ class TestEscapeWater(unittest.TestCase):
         for x in range(-1, 2):
             for z in range(-1, 2):
                 blocks[(x, 66, z)] = "bedrock"
-        for y in range(66, 69):
+        for y in range(66, 70):
             blocks[(0, y, 1)] = "water"  # The surface is above the covered route's ascent limit.
         world = EscapeWorld(pos=(0.7, 64, 0.0), blocks=blocks, in_water=True, submerged=True)
 
@@ -780,7 +815,7 @@ class TestEscapeWater(unittest.TestCase):
                 world.st["pos"] = [0.5, 64.0, 1.5]
             elif req.get("jump"):
                 self.assertEqual(world.st["pos"], [0.5, 64.0, 1.5])
-                world.st.update(pos=[0.5, 68.0, 1.5], submerged=False)
+                world.st.update(pos=[0.5, 69.0, 1.5], submerged=False)
 
         world.on_control = swim
         world.on_move = _unreachable_shore
