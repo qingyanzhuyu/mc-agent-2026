@@ -8,6 +8,7 @@ from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class FireWorld(GridWorld):
@@ -45,6 +46,33 @@ class FireWorld(GridWorld):
         return {"moved": 1.0}
 
 
+class LedgerWaterWorld(FireWorld):
+    water = (2, 64, 0)
+
+    def __init__(self, *, bucket=False):
+        super().__init__(bucket=bucket)
+        self.blocks[self.water] = {"name": "water", "properties": {"level": 0}}
+
+    def get_block(self, pos):
+        block = self.blocks.get(tuple(pos), "air")
+        return block if isinstance(block, dict) else {"name": block}
+
+    def session(self):
+        ex, state = super().session()
+        memo_for(state).ingest_find_blocks(
+            {"blocks": [{"name": "water", "pos": self.water, "properties": {"level": 0}}]},
+            dimension="overworld", origin=self.st["pos"],
+        )
+        return ex, state
+
+    def control(self, **keys):
+        result = super().control(**keys)
+        if (tuple(math.floor(v) for v in self.st["pos"]) == self.water
+                and self.get_block(self.water).get("name") == "water"):
+            self.st.update(on_fire=False, in_water=True)
+        return result
+
+
 class EscapeFireTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(_COOLDOWN, clear=True))
@@ -58,7 +86,7 @@ class EscapeFireTests(unittest.TestCase):
         return steps
 
     def test_water_bucket_is_poured_onto_support_not_used_in_air(self):
-        world = FireWorld(bucket=True)
+        world = LedgerWaterWorld(bucket=True)
         ex, state = world.session()
         self.douse(world, ex, state)
         self.assertEqual(ex.acts, ["interact"])
@@ -66,6 +94,57 @@ class EscapeFireTests(unittest.TestCase):
         self.assertIn(pour["pos"], ([0, 63, 0], [0, 64, 0]))
         self.assertEqual(pour["item"], "water_bucket")
         self.assertFalse(state.st["on_fire"])
+
+    def test_valid_nearby_ledger_water_douses_before_existing_retreat(self):
+        world = LedgerWaterWorld()
+        ex, state = world.session()
+        steps = self.douse(world, ex, state)
+        self.assertTrue(state.st["in_water"])
+        self.assertFalse(state.st["on_fire"])
+        self.assertEqual(tuple(math.floor(v) for v in state.pos), world.water)
+        self.assertEqual(ex.acts, ["control", "control"])
+        self.assertEqual([step.get("reason") for step in steps if step["op"] == "control"],
+                         ["ledger_douse", "ledger_douse"])
+        self.assertFalse(any(step["op"] == "wait_for_fire" for step in steps))
+
+    def test_stale_or_unsafe_ledger_water_falls_back_to_retreat_and_wait(self):
+        for cell, block in (
+            (LedgerWaterWorld.water, "air"),
+            (LedgerWaterWorld.water, "water"),  # missing level evidence
+            (LedgerWaterWorld.water, {"name": "water", "properties": {"level": 1}}),
+            ((2, 63, 0), "air"),               # no shallow footing
+            ((2, 65, 0), "water"),             # no breathing space
+            ((1, 64, 0), "stone"),             # obstructed route
+            ((1, 63, 0), "unknown"),           # unverified route support
+            ((2, 64, 1), "lava"),              # lava beside the destination
+        ):
+            with self.subTest(cell=cell, block=block):
+                world = LedgerWaterWorld()
+                ex, state = world.session()
+                world.blocks[cell] = block
+                world.burn_out_at = 101.0
+                steps = self.douse(world, ex, state)
+                self.assertFalse(state.st["in_water"])
+                self.assertNotIn("ledger_douse", [step.get("reason") for step in steps])
+                self.assertTrue(any(step["op"] == "wait_for_fire" for step in steps))
+
+    def test_damage_during_water_recheck_keeps_existing_fallback(self):
+        world = LedgerWaterWorld()
+        ex, state = world.session()
+        get_block = world.get_block
+
+        def hurt_during_read(pos):
+            if tuple(pos) == world.water:
+                world.st["health"] = state.config.hp_crit
+            return get_block(pos)
+
+        world.get_block = hurt_during_read
+        world.burn_out_at = 101.0
+        steps = self.douse(world, ex, state)
+        commands = [step.get("reason") for step in steps if step["op"] == "control"]
+        self.assertEqual(commands, ["burn_retreat"])
+        self.assertEqual(state.st["health"], state.config.hp_crit)
+        self.assertFalse(state.st["in_water"])
 
     def test_residual_fire_retreats_from_lava_once_then_waits_in_same_dispatch(self):
         world = FireWorld()

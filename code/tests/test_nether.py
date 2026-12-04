@@ -944,7 +944,9 @@ class ObsidianTests(unittest.TestCase):
         self.assertIs(caught.exception, ambiguous)
         self.assertEqual(interact.call_args.kwargs["pos"], list(source))
         interact.assert_called_once()
-        self.assertEqual(memo_for(state).query("water"), [])
+        entries = memo_for(state).query("water")
+        self.assertEqual([(entry.pos, entry.status, entry.water_access) for entry in entries],
+                         [(source, "untested", None)])
 
     def test_surface_water_miss_is_not_retried_after_small_moves(self):
         flow = (5, 63, 0)

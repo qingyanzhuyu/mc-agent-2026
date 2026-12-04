@@ -173,7 +173,37 @@ _PASSIVE_RESOURCE_CATEGORIES = {
     "sugar_cane": "sugar_cane",
     "bookshelf": "bookshelf",
     "crying_obsidian": "obsidian",
+    "water": "water",
 }
+_WATER_UNDERGROUND_Y = 50
+_WATER_PER_CHUNK_LAYER = 2
+_WATER_FAILURE_LIMIT = 3
+_WATER_ACCESS = ("surface", "mine", "local")
+
+
+def _water_cluster(cell: Cell) -> tuple[int, int, int, bool]:
+    x, y, z = cell
+    return x // 8, y // 8, z // 8, y < _WATER_UNDERGROUND_Y
+
+
+def _water_chunk_layer(cluster: tuple[int, int, int, bool]) -> tuple[int, int, bool]:
+    x, _, z, deep = cluster
+    return x // 2, z // 2, deep
+
+
+def _water_kind(cells: Collection[Cell], *, underground: bool) -> str:
+    if underground:
+        return "aquifer" if len(cells) >= 4 else "groundwater"
+    if len(cells) >= 24:
+        return "sea"
+    if len(cells) >= 4:
+        x, _, z = zip(*cells)
+        width, depth = max(x) - min(x), max(z) - min(z)
+        if max(width, depth) >= 2 * (1 + min(width, depth)):
+            return "river"
+    return "lake"
+
+
 _PASSIVE_STATIONS = frozenset({
     "crafting_table", "furnace", "blast_furnace", "enchanting_table", "brewing_stand", "lodestone", "stonecutter",
 })
@@ -729,6 +759,8 @@ class ResourceEntry:
     tag: Optional[str] = None
     stall_streak: int = 0  # Segment-local; never serialized.
     stall_cooldown_s: float = 0.0
+    water_access: str | None = None
+    water_confirmed_at: float | None = None  # Epoch time, independent of route cooldown.
 
 
 GoalEnvScope = tuple[str, str, str]  # server, username, dimension; checkpoint scopes the episode
@@ -989,6 +1021,7 @@ class WorldResourceMemo:
             category, block or prev.block, cell, dim, next_status, next_err,
             dist_val if dist_val is not None else prev.last_dist, prev.attempts, next_at, tag if tag is not None else prev.tag,
             stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
+            water_access=prev.water_access, water_confirmed_at=prev.water_confirmed_at,
         ))
         if used_fb and drop_fb:
             self._entries.pop((dim, _FALLBACK_CAT, cell), None)
@@ -1003,10 +1036,110 @@ class WorldResourceMemo:
         with self._lock:
             return self._upsert_seen(category, bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist), tag, status, True)
 
+    def _water_entries(self, dim: str):
+        return (e for (d, cat, _), e in self._entries.items()
+                if d == dim and cat == "water" and e.water_confirmed_at is not None)
+
+    def record_water_scan(self, rows: Iterable[tuple[Any, Any, Any]], *, dimension: str) -> int:
+        """Record one source per 8³ cluster; a scan does not prove a route."""
+        dim = _norm_dim(dimension)
+        groups: dict[tuple[int, int, int, bool], dict[Cell, float | None]] = {}
+        for pos, props, dist in rows:
+            if is_water_bucket_source("water", props) and (cell := _parse_cell(pos)) is not None:
+                groups.setdefault(_water_cluster(cell), {})[cell] = _finite_float(dist)
+        if not groups:
+            return 0
+        now = time.time()
+        recorded = 0
+        with self._lock:
+            clusters = {_water_cluster(e.pos): e for e in self._water_entries(dim)}
+            counts: dict[tuple[int, int, bool], int] = {}
+            for cluster in clusters:
+                chunk = _water_chunk_layer(cluster)
+                counts[chunk] = counts.get(chunk, 0) + 1
+            for cluster, cells in groups.items():
+                entry = clusters.get(cluster)
+                deep = cluster[-1] or (entry is not None and entry.water_access == "mine")
+                kind = _water_kind(cells.keys(), underground=deep)
+                if entry is not None:
+                    if entry.pos not in cells or entry.status == "depleted":
+                        continue  # A neighbor does not reconfirm the representative.
+                    old_kind, last_seen = entry.tag, entry.water_confirmed_at
+                    if kind == "sea" or old_kind in (None, "lake", "groundwater"):
+                        entry.tag = kind
+                    if entry.tag != old_kind or now // 60 != last_seen // 60:
+                        self.checkpoint_revision += 1
+                    entry.water_confirmed_at = now
+                else:
+                    chunk = _water_chunk_layer(cluster)
+                    if counts.get(chunk, 0) >= _WATER_PER_CHUNK_LAYER:
+                        continue
+                    cell = next(iter(cells))
+                    self._put(ResourceEntry("water", "water", cell, dim, last_dist=cells[cell],
+                                            updated_at=self._clock(), tag=kind, water_confirmed_at=now))
+                    counts[chunk] = counts.get(chunk, 0) + 1
+                    self.checkpoint_revision += 1
+                    card_hit("C-1193", f"自然静水簇入账：{kind}")
+                recorded += 1
+        return recorded
+
+    def _water_cluster_entry(self, cell: Cell, dim: str) -> ResourceEntry | None:
+        cluster = _water_cluster(cell)
+        return next((e for e in self._water_entries(dim) if _water_cluster(e.pos) == cluster), None)
+
+    def water_source_blocked(self, pos: Cell, *, dimension: str) -> bool:
+        with self._lock:
+            entry = self._water_cluster_entry(pos, _norm_dim(dimension))
+            return entry is not None and self._is_entry_blocked(entry, self._clock(), self._default_cooldown_s)
+
+    def confirm_water_source(self, pos: Cell, *, dimension: str = "overworld", access: str) -> None:
+        """Promote the exact cell scooped, not an adjacent scan representative."""
+        dim, cluster = _norm_dim(dimension), _water_cluster(pos)
+        with self._lock:
+            entry = self._water_cluster_entry(pos, dim)
+            if entry is None:
+                chunk = _water_chunk_layer(cluster)
+                peers = [e for e in self._water_entries(dim) if _water_chunk_layer(_water_cluster(e.pos)) == chunk]
+                if len(peers) >= _WATER_PER_CHUNK_LAYER:
+                    victim = min((e for e in peers if e.status != "depleted"),
+                                 key=lambda e: (e.status == "reachable", e.water_confirmed_at), default=None)
+                    if victim is None:
+                        return
+                    del self._entries[(dim, "water", victim.pos)]
+            elif entry.pos != pos:
+                del self._entries[(dim, "water", entry.pos)]
+            if access == "local" and entry is not None and entry.pos == pos and entry.water_access is not None:
+                access = entry.water_access
+            kind = entry.tag if entry else None
+            if access == "mine" and kind not in ("aquifer", "groundwater"):
+                kind = "groundwater"
+            self._put(ResourceEntry("water", "water", pos, dim, status="reachable",
+                                    updated_at=self._clock(), tag=kind or _water_kind((pos,), underground=cluster[-1]),
+                                    water_access=access, water_confirmed_at=time.time()))
+            self.checkpoint_revision += 1
+            card_hit("C-1193", "舀水确认自然水可达，刷新水源台账")
+
+    def fail_water_source(self, pos: Cell, *, dimension: str = "overworld") -> None:
+        """Cool a tried cluster, then retire it after three failures even if scans still see water."""
+        with self._lock:
+            entry = self._water_cluster_entry(pos, _norm_dim(dimension))
+            now = self._clock()
+            if entry is None or self._is_entry_blocked(entry, now, self._default_cooldown_s):
+                return
+            entry.attempts += 1
+            entry.status = "depleted" if entry.attempts >= _WATER_FAILURE_LIMIT else "unreachable"
+            entry.updated_at = now
+            entry.error_code = "water_route_blocked"
+            entry.stall_cooldown_s = _STALL_COOLDOWNS_S[entry.attempts - 1] if entry.status == "unreachable" else 0.0
+            self.checkpoint_revision += 1
+            card_hit("C-1193", "自然水源路线受阻，冷却或淘汰该簇")
+
     def forget_seen(self, category: str, pos: Any, *, dimension: str = "overworld") -> None:
         """Remove an observation disproved by a fresh block read."""
         with self._lock:
-            self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
+            removed = self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
+            if removed is not None and removed.water_confirmed_at is not None:
+                self.checkpoint_revision += 1
 
     def _update_status(
         self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None,
@@ -1056,6 +1189,8 @@ class WorldResourceMemo:
                     cat, bname or (prev.block if prev else ""), cell, dim, eff, err, prev.last_dist if prev else None,
                     (prev.attempts if prev else 0) + (1 if count_attempt else 0), now, prev.tag if prev else None,
                     stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
+                    water_access=prev.water_access if prev else None,
+                    water_confirmed_at=prev.water_confirmed_at if prev else None,
                 ))
             assert last_saved is not None
             return last_saved
@@ -2877,6 +3012,11 @@ class WorldResourceMemo:
             return 0
         dim, ingested = _norm_dim(dimension), 0
         with self._lock:
+            if category in (None, "water") and (radar_tags is None or "water" in radar_tags):
+                ingested += self.record_water_scan(
+                    ((pos, props, dist) for name, pos, dist, props in rows if bare(name) == "water"),
+                    dimension=dim,
+                )
             prot_depl_cells = {
                 ec for (ed, _, ec), e in self._entries.items()
                 if ed == dim and e.status in ("protected", "depleted")
@@ -2887,7 +3027,7 @@ class WorldResourceMemo:
                     cell = block_cell(raw_pos)
                 except Exception:
                     continue
-                if not bname:
+                if not bname or bname == "water":
                     continue
                 if radar_tags is not None and bname not in radar_tags:
                     continue
@@ -3073,6 +3213,8 @@ class WorldResourceMemo:
                     "updated_at": e.updated_at,
                     "tag": e.tag,
                     **({"stall_cooldown_s": e.stall_cooldown_s} if e.stall_cooldown_s else {}),
+                    **({"water_confirmed_at": e.water_confirmed_at, "water_access": e.water_access}
+                       if e.water_confirmed_at is not None else {}),
                 }
                 for e in self._entries.values()
             ]
@@ -3292,9 +3434,16 @@ class WorldResourceMemo:
                 stall_cooldown_s = _finite_float(item.get("stall_cooldown_s", 0.0))
                 if stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
                     return False
+                access = item.get("water_access")
+                confirmed_raw = item.get("water_confirmed_at")
+                confirmed_at = _finite_float(confirmed_raw)
+                if ((access is not None and access not in _WATER_ACCESS)
+                        or (confirmed_raw is not None and (confirmed_at is None or confirmed_at < 0))):
+                    return False
                 new_entries[(dim, cat, cell)] = ResourceEntry(
                     cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,
                     stall_cooldown_s=stall_cooldown_s,
+                    water_access=access, water_confirmed_at=confirmed_at,
                 )
 
             biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
@@ -3828,6 +3977,29 @@ def is_water_bucket_source(name: str, properties: Any) -> bool:
     return (name == "water" and level == "0") or (name == "water_cauldron" and level == "3")
 
 
+def water_source_rank(entry: ResourceEntry, prefer_layer: float | None) -> int:
+    if prefer_layer is not None and abs(entry.pos[1] - prefer_layer) <= 4:
+        return 0
+    if entry.water_access == "surface" or (entry.water_access is None and entry.pos[1] >= _WATER_UNDERGROUND_Y):
+        return 1
+    return 2 if entry.water_access == "mine" else 3
+
+
+def nearest_water_source(
+    memo: WorldResourceMemo, pos: Any, dim: str, prefer_layer: float | None,
+    *, max_dist: float = math.inf,
+) -> ResourceEntry | None:
+    """Same layer, then surface leads, then confirmed mine access; nearest within each."""
+    best, best_rank = None, (3, math.inf)
+    for entry in memo.query("water", dimension=dim):
+        if entry.water_confirmed_at is None or (rank := water_source_rank(entry, prefer_layer)) == 3:
+            continue
+        key = rank, eye_to_block_dist(pos, entry.pos)
+        if key < best_rank and key[1] <= max_dist:
+            best, best_rank = entry, key
+    return best
+
+
 def is_ripe_bee_nest(name: str, properties: Any) -> bool:
     """Require explicit full honey; callers may still accept legacy scans with no honey level."""
     return (
@@ -3850,6 +4022,7 @@ def harvest_passive_landmarks(
     dim = st.get("dimension") or "overworld"
     fingerprints = structure_fingerprints_for(dim) if blocks is not None else ()
     memo = None
+    water = []
     for rows, tags, source in (
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
         (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
@@ -3860,17 +4033,19 @@ def harvest_passive_landmarks(
             tag = tags.get(name)
             category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
             is_station = is_block and name in _PASSIVE_STATIONS
-            bucket_water = is_block and _norm_dim(dim) == "overworld" and is_water_bucket_source(
-                name, row.get("properties"),
-            )
+            bucket_cauldron = (is_block and name == "water_cauldron" and _norm_dim(dim) == "overworld"
+                               and is_water_bucket_source(name, row.get("properties")))
             if tag is not None and (
                 (tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld")
                 or (is_block and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints)
             ):
                 tag = None
-            if tag is None and category is None and not is_station and not bucket_water:
+            if tag is None and category is None and not is_station and not bucket_cauldron:
                 continue
             pos = row.get("pos")
+            if category == "water":
+                water.append((pos, row.get("properties"), row.get("dist")))
+                continue
             if tag == "surface_lava" and (
                 not isinstance(pos, (list, tuple)) or len(pos) != 3
                 or (y := _finite_float(pos[1])) is None or y < 50
@@ -3887,9 +4062,9 @@ def harvest_passive_landmarks(
                     if name in ("lodestone", "stonecutter"):
                         card_hit("C-1228", f"登记已观察的磁石绑定工作站 {name}")
                     card_hit("C-1125", "复用扫描命中登记工作站")
-                if bucket_water and memo.record_landmark("water_source", pos, dimension=dim,
-                                                         meta={"block": name, "source": "passive_scan"}):
-                    card_hit("C-1219", "复用已有扫描登记静水或满水炼药锅")
+                if bucket_cauldron and memo.record_landmark("water_source", pos, dimension=dim,
+                                                            meta={"block": name, "source": "passive_scan"}):
+                    card_hit("C-1219", "复用已有扫描登记满水炼药锅")
                 if tag is not None:
                     meta = {source: name, "source": "passive_scan"}
                     memo.record_landmark(tag, pos, dimension=dim, meta=meta)
@@ -3897,6 +4072,11 @@ def harvest_passive_landmarks(
                         memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
             except (Replan, ValueError):
                 continue  # Invalid coordinates must not interrupt the scan caller.
+
+    if water:
+        if memo is None:
+            memo = memo_for(state)
+        memo.record_water_scan(water, dimension=dim)
 
     if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
         if memo is None:
@@ -3930,5 +4110,5 @@ __all__ = [
     "BARREN_MIGRATION_RANGE", "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
     "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
     "structure_fingerprints_for", "structure_tags_for", "harvest_passive_landmarks",
-    "memo_for", "reset_all_world_memos", "format_memo_summary",
+    "memo_for", "nearest_water_source", "reset_all_world_memos", "format_memo_summary",
 ]

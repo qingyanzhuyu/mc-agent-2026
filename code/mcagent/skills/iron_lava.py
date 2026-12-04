@@ -746,6 +746,12 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
         yield from _fill_source(ex, state, source, underground=True)
         return True
 
+    if state.count("bucket") > 1 and not state.count("water_bucket"):
+        from .nether_mining import _try_memo_cast_water  # nether_mining also uses this module's lava helpers.
+
+        if (yield from _try_memo_cast_water(ex, state, local_only=True)):
+            card_hit("C-1193", "前往地下岩浆前顺路装水，保留一个空桶装浆")
+
     memo = memo_for(state)
     entries = (memo.query("lava_source", dimension="overworld", origin=state.st)
                if not covered_only and can_depart_for_memo_lava(ex, state, state.st) else ())

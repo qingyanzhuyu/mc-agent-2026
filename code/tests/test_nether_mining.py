@@ -1,8 +1,10 @@
+from math import dist
 import unittest
 from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import lava_expedition, lava_mine_route
+from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.nether import MineObsidian
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
@@ -133,3 +135,75 @@ class ObsidianExpeditionTests(unittest.TestCase):
         self.assertTrue(lava_expedition.expedition_cooling(memo, world.source))
         self.assertFalse(lava_expedition.expedition_cooling(memo, alternate))
         self.assertGreaterEqual(state.count("obsidian"), 1)
+
+
+class WaterBankWorld(ScriptedWorld):
+    def __init__(self, water):
+        blocks = {(x, 63, z): "stone" for x in range(-2, 33) for z in (-1, 0, 1)}
+        blocks.update(dict.fromkeys(water, "water"))
+        super().__init__(blocks=blocks, items={"bucket": 1})
+        self.water = water
+        self.st.update(dimension="overworld", is_day=True, time_of_day=6000)
+        self.queue("interact", self.scoop)
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block["name"] == "water":
+            block["properties"] = {"level": self.water[tuple(pos)]}
+        return block
+
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, **_):
+        self.calls.append(("find_blocks", {"radius": radius}))
+        hits = [(dist(self.st["pos"], [v + 0.5 for v in p]), p)
+                for p, level in self.water.items() if self.blocks.get(p) in types
+                and (not properties or level == properties["level"])]
+        return {"blocks": [{"pos": p, **self.get_block(p)} for distance, p in sorted(hits)
+                           if distance <= radius][:limit]}
+
+    @staticmethod
+    def scoop(world, *, pos, item, **_):
+        x, y, z = block_cell(world.st["pos"])
+        assert item == "bucket" and world.water[tuple(pos)] == 0
+        assert world.get_block((x, y, z))["name"] == "air"
+        assert world.get_block((x, y - 1, z))["name"] == "stone"
+        world.items.update(bucket=0, water_bucket=1)
+        del world.blocks[tuple(pos)]
+        return {"target": pos, "changed": True}
+
+
+class ObsidianWaterLedgerTests(unittest.TestCase):
+    def test_reuses_a_distant_water_bank_or_discovers_it_with_the_existing_wide_scan(self):
+        source = (28, 63, 0)
+        for remembered in (False, True):
+            with self.subTest(remembered=remembered):
+                world = WaterBankWorld({(20, 63, 0): 1, source: 0})
+                ex, state = world.session()
+                memo = memo_for(state)
+                if remembered:
+                    memo.ingest_find_blocks({"blocks": [
+                        {"name": "water", "pos": source, "properties": {"level": 0}},
+                    ]})
+
+                drive(MineObsidian(fill_bucket=True), ex, state)
+
+                self.assertEqual(state.count("water_bucket"), 1)
+                self.assertEqual([(e.pos, e.water_access) for e in memo.query("water")], [(source, "surface")])
+                self.assertEqual(block_cell(world.st["pos"]), (0, 64, 0))
+                radii = [req["radius"] for op, req in world.calls if op == "find_blocks"]
+                self.assertEqual(96 in radii, not remembered)
+                if remembered:
+                    self.assertFalse(radii)
+                world.assert_exhausted()
+
+    def test_a_dried_representative_does_not_poison_a_live_source_in_the_same_cluster(self):
+        dry, refill = (2, 63, 0), (3, 63, 0)
+        world = WaterBankWorld({refill: 0})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.ingest_find_blocks({"blocks": [{"name": "water", "pos": dry, "properties": {"level": 0}}]})
+
+        drive(MineObsidian(fill_bucket=True), ex, state)
+
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual([e.pos for e in memo.query("water")], [refill])
+        world.assert_exhausted()

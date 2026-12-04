@@ -24,6 +24,7 @@ from mcagent.skills.world_memo import (
     format_memo_summary,
     harvest_passive_landmarks,
     memo_for,
+    nearest_water_source,
     reset_all_world_memos,
     structure_tags_for,
 )
@@ -185,10 +186,12 @@ class WorldMemoModuleContractTests(unittest.TestCase):
             [("crying_obsidian", (0, 64, 0))],
         )
 
-    def test_passive_water_hints_require_a_source_or_full_cauldron_in_the_overworld(self):
+    def test_passive_water_clusters_require_static_water_and_preserve_scan_dimension(self):
         state = State()
         rows = [
             {"name": "water", "pos": (12, 63, 0), "properties": {"level": 0}},
+            {"name": "water", "pos": (13, 63, 0), "properties": {"level": "0"}},
+            {"name": "water", "pos": (19, 35, 0), "properties": {"level": 0}},
             {"name": "water", "pos": (24, 63, 0), "properties": {"level": 2}},
             {"name": "water", "pos": (36, 63, 0)},
             {"name": "water_cauldron", "pos": (48, 64, 0), "properties": {"level": "3"}},
@@ -197,8 +200,12 @@ class WorldMemoModuleContractTests(unittest.TestCase):
         harvest_passive_landmarks(state, snapshot={"dimension": "overworld"}, blocks=rows)
         harvest_passive_landmarks(state, snapshot={"dimension": "the_nether"}, blocks=rows)
         memo = memo_for(state)
-        self.assertEqual(memo.landmarks("water_source"), [(12, 63, 0), (48, 64, 0)])
+        self.assertEqual({(e.pos, e.tag, e.water_access) for e in memo.query("water")},
+                         {((12, 63, 0), "lake", None), ((19, 35, 0), "groundwater", None)})
+        self.assertEqual(memo.landmarks("water_source"), [(48, 64, 0)])  # Legacy cauldron hints only.
         self.assertEqual(memo.landmarks("water_source", dimension="the_nether"), [])
+        self.assertEqual({e.pos for e in memo.query("water", dimension="the_nether")},
+                         {(12, 63, 0), (19, 35, 0)})
 
     def test_passive_block_hits_supply_golem_targets_and_enchanting_materials(self):
         state = State()
@@ -275,13 +282,55 @@ class WorldMemoIngestAndQueryTests(unittest.TestCase):
         self.now = [100.0]
         self.memo = WorldResourceMemo(clock=lambda: self.now[0])
 
+    def test_water_caps_each_chunk_layer_and_persists_access_and_route_retirement(self):
+        surface, deep = (1, 63, 1), (1, 35, 1)
+        cells = [surface, (2, 63, 1), deep, (1, 27, 1), (1, 19, 1), (1, 11, 1)]
+        rows = [{"name": "water", "pos": cell, "properties": {"level": 0}} for cell in cells]
+        rows += [{"name": "water", "pos": (1, 35, 12), "properties": {"level": 2}},
+                 {"name": "water", "pos": (1, 35, 20)}]
+        memo = self.memo
+        memo.ingest_find_blocks({"blocks": rows}, radar_tags={"water": ()})
+        memo.confirm_water_source(surface, access="surface")
+        memo.confirm_water_source(deep, access="mine")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            memo.save_checkpoint(path)
+            memo = WorldResourceMemo(clock=lambda: self.now[0])
+            self.assertTrue(memo.load_checkpoint(path))
+
+        entries = {entry.pos: entry for entry in memo.query("water")}
+        self.assertEqual(set(entries), {surface, deep, (1, 27, 1)})
+        self.assertEqual((entries[deep].water_access, entries[deep].tag), ("mine", "groundwater"))
+        self.assertGreater(entries[deep].water_confirmed_at, 0)
+        self.assertIsNone(nearest_water_source(memo, deep, "the_nether", 35))
+        self.assertEqual(nearest_water_source(memo, (0, 35, 0), "overworld", 35).pos, deep)
+        self.assertEqual(nearest_water_source(memo, (0, 25, 0), "overworld", 25).pos, (1, 27, 1))
+        self.assertEqual(nearest_water_source(memo, (0, 18, 0), "overworld", 18).pos, surface)
+
+        for _ in range(3):
+            memo.fail_water_source(deep)
+            memo.ingest_find_blocks({"blocks": rows})
+            self.assertEqual(nearest_water_source(memo, (0, 35, 0), "overworld", 35).pos, surface)
+            self.now[0] += 1000
+        self.assertTrue(memo.water_source_blocked((2, 35, 1), dimension="overworld"))
+        self.assertNotIn(deep, {e.pos for e in memo.query("water")})
+
+    def test_water_classifies_observed_geometry_without_claiming_access(self):
+        cells = [(x, 63, z) for x in range(5) for z in range(5)]
+        cells += [(x, 63, 0) for x in range(16, 21)]
+        cells += [(x, 30, z) for x in (0, 1) for z in (0, 1)]
+        self.memo.record_water_scan(((p, {"level": 0}, None) for p in cells), dimension="overworld")
+        self.assertEqual({(e.tag, e.water_access) for e in self.memo.query("water")},
+                         {("sea", None), ("river", None), ("aquifer", None)})
+
     def test_ingest_detail_and_summary_modes(self):
         detail_resp = {
             "total": 6,
             "blocks": [
                 {"name": "minecraft:spruce_log", "pos": [35.2, 65.0, 0.8], "dist": 35.0},
                 {"name": "lava", "pos": [52, 62, 0], "dist": 52.0},
-                {"name": "water", "pos": [12, 63, 4], "dist": 12.6},
+                {"name": "water", "pos": [12, 63, 4], "dist": 12.6, "properties": {"level": "0"}},
                 {"name": "iron_ore", "pos": [8, 50, -3], "dist": 16.2},
                 {"name": "crafting_table", "pos": [4, 64, 2], "dist": 4.5},
                 {"name": "stone", "pos": [1, 63, 0], "dist": 1.0},

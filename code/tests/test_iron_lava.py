@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.iron_lava import FillLavaBucket, _fill_underground
 from mcagent.skills.mine_water import prepare_mine_water
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
@@ -87,6 +87,21 @@ class PrepareMineWaterTests(unittest.TestCase):
         self.assertEqual((state.count("bucket"), state.count("water_bucket"), state.count("iron_ingot")), (1, 1, 0))
         self.assertEqual(world.blocks[_TABLE], "crafting_table")
         marker.assert_called_once_with("C-982", "下矿前装好一桶水")
+        world.assert_exhausted()
+
+    def test_mine_descent_scoops_remembered_water_without_scanning(self):
+        world = WaterWorld()
+        del world.items["iron_ingot"]
+        world.queue("interact", world.fill_bucket)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.ingest_find_blocks({"blocks": [{"pos": _SOURCE, "name": "water", "properties": {"level": 0}}]})
+
+        drive(prepare_mine_water(ex, state, state.st), ex)
+
+        self.assertEqual((state.count("water_bucket"), state.count("bucket")), (1, 0))
+        self.assertNotIn("find_blocks", [op for op, _ in world.calls])
+        self.assertEqual(memo.query("water")[0].water_access, "surface")
         world.assert_exhausted()
 
     def test_reclaims_only_the_portable_table_it_placed(self):
@@ -258,6 +273,36 @@ class ExpeditionWorld(GridWorld):
 
 
 class LavaExpeditionTests(unittest.TestCase):
+    def test_underground_lava_route_packs_water_before_leaving(self):
+        start, water, lava = (0, 36, 0), (0, 36, 2), (3, 35, 0)
+
+        class WaterThenLava(ExpeditionWorld):
+            def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+                cell = tuple(pos)
+                if cell == water:
+                    assert item == "bucket" and self.get_block(cell)["name"] == "water"
+                    self.calls.append(("interact", {"pos": pos, "item": item}))
+                    self.items.update(water_bucket=1, bucket=1)
+                    self.blocks[cell] = "air"
+                    return {"target": pos, "changed": True}
+                assert self.items["water_bucket"] == 1
+                return super().interact(pos=pos, entity_id=entity_id, item=item, stop_on=stop_on)
+
+        world = WaterThenLava(start, lava, bucket=2)
+        world.open_stance((0, 36, 1))
+        world.open_stance((1, 36, 0))
+        world.open_stance((2, 36, 0))
+        world.blocks[water] = "water"
+        ex, state = world.session()
+        memo_for(state).ingest_find_blocks({"blocks": [
+            {"pos": water, "name": "water", "properties": {"level": 0}},
+        ]})
+
+        drive(_fill_underground(ex, state, (lava,), covered_only=True), ex, state)
+
+        self.assertEqual((state.count("water_bucket"), state.count("lava_bucket")), (1, 1))
+        self.assertEqual([tuple(q["pos"]) for op, q in world.calls if op == "interact"], [water, lava])
+
     def test_long_route_uses_saved_shaft_then_cuts_at_the_lowest_tread(self):
         start, source = (0, 46, 0), (70, -60, 0)
         world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)

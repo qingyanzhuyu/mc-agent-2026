@@ -177,6 +177,7 @@ _RADAR_SECONDARY_STRUCTURES = frozenset({
     "powder_snow", "lush_caves", "swamp", "mangrove_swamp", "cold_biome", "amethyst_geode",
 })
 _RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS) | {"pale_garden"}
+_RADAR_WATER_TAGS: dict[str, tuple[str, ...]] = {"water": ()}
 
 # 沿途低频增量扫描：高价值机会实体白名单
 _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
@@ -313,7 +314,7 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._radar_pending: Future | None = None
-        self._radar_scanned: tuple[set[_RadarCell], set[_RadarCell]] = (set(), set())
+        self._radar_scanned: tuple[set[_RadarCell], set[_RadarCell], set[_RadarCell]] = (set(), set(), set())
         self._radar_scope: tuple[str, int, int] | None = None
         self._radar_pos: tuple[float, float, float] | None = None
         self._radar_dist = 0.0
@@ -1162,7 +1163,10 @@ class MainLoop:
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
         cell = (dim, gx, gy, gz)
         panorama = self._radar_needs_panorama
-        lanes = _roadside_structure_blocks(dim)
+        lanes: tuple[dict[str, tuple[str, ...]], ...] = _roadside_structure_blocks(dim)
+        if dim == "overworld" and self.state.count("bucket") > 0:
+            # Dense water must not share either structure lane's hit limit.
+            lanes = (*lanes, _RADAR_WATER_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             if (
                 prev is not None
@@ -1213,11 +1217,17 @@ class MainLoop:
                 for i, (lane, tags) in enumerate(routes):
                     if self.state.world_scope() != scope:
                         break
-                    if i:
-                        card_hit("C-304", "同一后台雷达续发独立的次级请求")
-                    elif dim != "overworld":
-                        card_hit("C-304", "雷达只请求当前非主世界维度的结构指纹")
-                    payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
+                    if lane == 2:
+                        if self.state.count("bucket") <= 0:
+                            continue
+                        card_hit("C-1193", "携带空桶时独立扫描附近的天然水源")
+                        payload = self._read_roadside_blocks(find_blocks, list(tags), min(radius, 48), 48)
+                    else:
+                        if i:
+                            card_hit("C-304", "同一后台雷达续发独立的次级请求")
+                        elif dim != "overworld":
+                            card_hit("C-304", "雷达只请求当前非主世界维度的结构指纹")
+                        payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     if payload is not None:
                         scans.append((lane, tags, payload))
             except Exception as exc:
