@@ -55,7 +55,7 @@ class TempStationTests(unittest.TestCase):
                 with patch.object(world, "dig", side_effect=dig):
                     steps = drive(_temp_position(
                         ex, state, state.st, "furnace", world.status, lambda cell: cell in (snow, fallback),
-                        excavate=True, hand_stone=False, placed=[], excavation_tool=None, on_carve=None,
+                        excavate=True, hand_stone=False, placed=[], excavation_tool=None,
                         on_carve=None,
                     ), ex)
 
