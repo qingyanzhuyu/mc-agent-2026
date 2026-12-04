@@ -18,13 +18,13 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .buried_landmark import (
-    DEFAULT_BURIED_MIN_HP, GEODE_APPROACH_BUDGET_S, PASSIVE_GEODE_MIN_HP,
+    CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, GEODE_APPROACH_BUDGET_S, PASSIVE_GEODE_MIN_HP,
     BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS, GEODE_UNDERGROUND_Y,
-    access_route, blocked_access, buried_work_ready, is_buried, is_buried_route_failure,
-    nearby_shaft_route, underground_start,
+    access_route, blocked_access, buried_access_retry_remaining, buried_work_ready, is_buried,
+    is_buried_route_failure, nearby_shaft_route, shallow_cave_anchor, underground_start,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
-from .mine_return import is_underground_in_mine
+from .mine_return import is_in_known_mine, is_underground_in_mine
 from .mining import dry_footing
 from .night_shelter import covered_landmark_mine, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .reach_check import move_or_fallback
@@ -110,9 +110,8 @@ def _landmark_dimension(state: State) -> str:
 
 
 def _collect_anchor_cells(
-    state: State, kinds: str | Sequence[str], *, dimension: str, underground_lava: bool = False,
+    memo: WorldResourceMemo, kinds: str | Sequence[str], *, dimension: str, underground_lava: bool = False,
 ) -> list[Cell]:
-    memo = memo_for(state)
     reqs = (kinds,) if isinstance(kinds, str) else tuple(kinds)
     cells: list[tuple[int, int, int]] = []
     seen: set[tuple[int, int, int]] = set()
@@ -142,7 +141,7 @@ def _nearby_landmark_anchors(
     state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str, underground_lava: bool = False,
 ) -> Iterator[Cell]:
     x, y, z = cell
-    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension, underground_lava=underground_lava):
+    for neighbor in _collect_anchor_cells(memo_for(state), kinds, dimension=dimension, underground_lava=underground_lava):
         nx, ny, nz = neighbor
         if (neighbor != cell and abs(ny - y) <= _ANCHOR_CLUSTER_HEIGHT
                 and max(abs(nx - x), abs(nz - z)) <= _ANCHOR_CLUSTER_RADIUS):
@@ -162,21 +161,79 @@ def available_landmark_anchors(
 def select_landmark_anchor(
     state: State, st: dict, kinds: str | Sequence[str], *, min_dist: float = 8.0,
     max_distance: float = math.inf, excluded: Collection[Cell] = (), only_anchor: Cell | None = None,
+    cave_kind: str | None = None, memo: WorldResourceMemo | None = None,
 ) -> tuple[str, tuple[int, int, int]] | None:
-    """Select the nearest available anchor in (min_dist, max_distance] without refreshing status."""
+    """Select the nearest available anchor; buried caves can require travel even within min_dist."""
     dim = _landmark_dimension(state)
     best_dist = float("inf")
     best_cell = None
-    cells = (cell for cell in _collect_anchor_cells(state, kinds, dimension=dim)
+    memo = memo_for(state) if memo is None else memo
+    cells = (cell for cell in _collect_anchor_cells(memo, kinds, dimension=dim)
              if cell not in excluded and (only_anchor is None or cell == only_anchor))
-    for cell in available_landmark_anchors(memo_for(state), cells, dimension=dim):
+    for cell in available_landmark_anchors(memo, cells, dimension=dim):
         try:
             distance = eye_to_block_dist(st, cell)
         except Replan:
             continue
-        if min_dist < distance <= max_distance and distance < best_dist:
+        if (distance <= max_distance and distance < best_dist
+                and (distance > min_dist or (cave_kind is not None and is_buried(cave_kind, st, cell)))):
             best_dist, best_cell = distance, cell
     return (dim, best_cell) if best_cell is not None else None
+
+
+def _cave_entry_blocker(state: State, st: dict, dim: str) -> str:
+    if (dim == "overworld" and safe_for_night_work(state, st, clear_dist=8, min_hp=CAVE_ENTRY_MIN_HP)
+            and buried_work_ready(state, st, min_hp=CAVE_ENTRY_MIN_HP)):
+        return ""
+    return f"地下通路需要主世界安全站位、生命至少 {CAVE_ENTRY_MIN_HP} 且 8 格内无威胁"
+
+
+def cave_landmark_blocked(
+    state: State, st: dict, memo: WorldResourceMemo, kind: str, *,
+    kinds: str | Sequence[str] | None = None, max_distance: float = math.inf,
+    max_horizontal: float = math.inf, require_anchor: bool = False,
+) -> str:
+    """Check the anchor used by the live scan's excavation fallback, without RPCs."""
+    kinds = kind if kinds is None else kinds
+    dim = _landmark_dimension(state)
+    try:
+        here = block_cell(feet_pos(st))
+    except Replan:
+        return "缺少当前位置，无法确认洞穴入口"
+    if landmark_route_cooling(state, st, kind, memo):
+        return f"洞穴地标 {kind} 本区块路线冷却中"
+    anchor = select_landmark_anchor(state, st, kinds, max_distance=max_distance, cave_kind=kind, memo=memo)
+    missing = f"附近没有已记录且未受阻的洞穴地标：{kind}"
+    if anchor is None:
+        cells = _collect_anchor_cells(memo, kinds, dimension=dim)
+        if cells and all(memo.is_blocked(cell, dimension=dim, category="landmark", error_code="buried_route_blocked")
+                         for cell in cells):
+            card_hit("C-972", f"{kind} 地下通路锚点均在冷却，暂缓启动")
+            return f"洞穴地标 {kind} 地下通路冷却中"
+        # A near same-layer anchor can be scanned without traveling to it.
+        if require_anchor and not any(
+            eye_to_block_dist(st, cell) <= min(8, max_distance)
+            for cell in available_landmark_anchors(memo, cells, dimension=dim)
+        ):
+            return missing
+        return ""
+    target = anchor[1]
+    if _horizontal_distance(here, target) > max_horizontal:
+        return missing
+    buried = is_buried(kind, st, target)
+    route = access_route(state, here, kind, target, partial=True)
+    if not (buried or route or is_in_known_mine(state, here, require_record=True)):
+        return ""
+    reason = _cave_entry_blocker(state, st, dim)
+    if not reason:
+        if buried_access_retry_remaining(state, dim, kind, target) > 0:
+            reason = "地下结构入口仍在冷却"
+        elif ((buried or route) and not (route and route[2])
+              and not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS)):
+            reason = "地下通路需要石镐或更好的镐，或已记录的完整入口"
+    if reason:
+        card_hit("C-972", f"{kind} 地下通路门控：{reason}")
+    return reason
 
 
 def _landmark_leg(
@@ -728,7 +785,7 @@ def _cave_connection(
 
 def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
-    force_descent: bool = False,
+    force_descent: bool = False, strict_cave_entry: bool = False,
 ) -> Generator[dict, None, bool | None]:
     """None leaves normal landmark navigation in charge; a bool means the recorded route handled it."""
     dim = _landmark_dimension(state)
@@ -740,6 +797,7 @@ def approach_buried_structure(
         excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
+    shallow = shallow_cave_anchor(kind, st, target)
     covered = covered_landmark_mine(state, st)
     cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and (covered or is_underground_in_mine(ex, state))
     local_start = excavate and not (access and current in access[1]) and (
@@ -747,13 +805,18 @@ def approach_buried_structure(
         or underground_start(ex, current, target)
         or (kind == "stronghold" and is_underground_in_mine(ex, state) and _horizontal_distance(current, target) <= 128)
     )
-    if not (cave_underground or local_geode_descent or local_start or access or is_buried(kind, st, target)
+    buried = is_buried(kind, st, target) and (excavate or not shallow)
+    if not (cave_underground or local_geode_descent or local_start or access or buried
             or (excavate and force_descent and target[1] < current[1])):
         return None
+    strict_cave = strict_cave_entry and kind in ("deep_dark", "lush_caves")
+    if strict_cave and (reason := _cave_entry_blocker(state, st, dim)):
+        card_hit("C-972", f"{kind} 地下通路门控：{reason}")
+        raise blocked_access(kind, reason, route_failed=False, target=target)
     passive_geode = excavate and kind == "amethyst_geode"
     travel = BuriedTravel(
         ex, state, kind, st, target=target, check_now=False,
-        min_hp=PASSIVE_GEODE_MIN_HP if passive_geode else DEFAULT_BURIED_MIN_HP,
+        min_hp=CAVE_ENTRY_MIN_HP if strict_cave else (PASSIVE_GEODE_MIN_HP if passive_geode else DEFAULT_BURIED_MIN_HP),
         budget_s=GEODE_APPROACH_BUDGET_S if passive_geode else None,
     )
     if not access and not excavate and not cave_underground:
@@ -814,7 +877,7 @@ def approach_buried_structure(
             if local_only:
                 travel.clear_backoff()
                 return joined
-        elif cave_underground and current in shaft and not is_buried(kind, st, target):
+        elif cave_underground and current in shaft and not buried:
             card_hit("C-940", f"{kind} 井下近层地标复用脚下已知通路")
         if path:
             approached = current not in path
@@ -876,6 +939,8 @@ def approach_buried_structure(
         anchor = access[0] if access and path else target
         if kind in CAVE_LANDMARK_FINGERPRINTS:
             card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if route[-1][1] <= anchor[1] else '阶梯下掘'}")
+        if shallow:
+            card_hit("C-972", f"{kind} 浅埋锚点从已核实的安全入口 {route[-1]} 下探")
         yield from travel.excavate(route, anchor, underground=bool(path) or local_start or local_geode_descent)
         travel.clear_backoff()
         return True
@@ -898,6 +963,7 @@ def approach_buried_structure(
 def walk_or_excavate_landmark(
     ex: Executor, state: State, st: dict, cell: Cell, *, label: str, rng: int, approach: Cell | None = None,
     dig_kind: str | None = None, passive_geode: bool = False, resume_key: str | None = None,
+    strict_cave_entry: bool = False,
 ) -> Generator[dict, None, bool]:
     """Try a normal route, but defer its cooldown while a downhill dig is possible."""
     dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
@@ -917,7 +983,7 @@ def walk_or_excavate_landmark(
         if feet_pos(after)[1] > cell[1]:
             card_hit("C-1079", f"{dig_kind} 直达路线受阻，先尝试开凿阶梯再冷却")
             entered = yield from approach_buried_structure(ex, state, after, dig_kind, cell, excavate=True,
-                                                          force_descent=True)
+                                                          force_descent=True, strict_cave_entry=strict_cave_entry)
             if entered is not None:
                 return entered
         raise _cool_landmark_route(state, after, cell, dim, label) from err
@@ -937,11 +1003,12 @@ def goto_known_landmark_or_biome(
     only_anchor: Cell | None = None,
     resume_key: str | None = None,
     respect_region_cooldown: bool = True,
+    strict_cave_entry: bool = False,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
     - 严格复用 `sightline.eye_to_block_dist` 排序与测距（AGENTS.md §9.2 #8）；
-    - 若最近锚点已在 `min_dist` 格内，不发多余 `move_to`，返回 `False`；
+    - 近于 `min_dist` 的地标不移动，除非已允许开凿且近处锚点是埋藏洞穴。
     - 不使用超过 `max_distance` 眼距的锚点（含备选）。
     - 指定 `only_anchor` 时，只尝试该已记录锚点，不改选其他地标。
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
@@ -952,14 +1019,17 @@ def goto_known_landmark_or_biome(
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = _landmark_label(kinds)
+    tags = tuple(bare(req).strip().lower() for req in label_check.replace("|", ",").split(","))
+    cave_kind = next(("lush_caves" if tag == "axolotl" else tag for tag in tags
+                      if tag in CAVE_LANDMARK_FINGERPRINTS or tag == "axolotl"), None) if allow_excavate else None
+    memo = memo_for(state)
 
     def buried_kind_for(dim: str, cell: Cell) -> str | None:
         if dim == "overworld":
-            for req in label_check.replace("|", ",").split(","):
-                tag = bare(req).strip().lower()
+            for tag in tags:
                 kind = "lush_caves" if allow_excavate and tag == "axolotl" else tag
                 if kind in FINGERPRINTS and (
-                    cell in _collect_anchor_cells(state, tag, dimension=dim)
+                    cell in _collect_anchor_cells(memo, tag, dimension=dim)
                     or access_route(state, block_cell(feet_pos(st)), kind, cell, partial=allow_excavate) is not None
                 ):
                     if tag != kind:
@@ -975,8 +1045,9 @@ def goto_known_landmark_or_biome(
                 dig_kind=buried_kind_for(dim, saved.anchor) if allow_excavate else None,
                 passive_geode=allow_excavate and label_check == "amethyst_geode" and dim == "overworld",
                 resume_key=resume_key,
+                strict_cave_entry=strict_cave_entry,
             ))
-    if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo_for(state)):
+    if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo):
         card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
         raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
@@ -984,6 +1055,7 @@ def goto_known_landmark_or_biome(
     failed_clusters = 0
     while (anchor := select_landmark_anchor(
         state, st, kinds, min_dist=min_dist, max_distance=max_distance, excluded=tried, only_anchor=only_anchor,
+        cave_kind=cave_kind, memo=memo,
     )) is not None:
         if blocked is not None:
             card_hit("C-414", f"绕过受阻地标，改试 {label_check} 备选锚点")
@@ -996,6 +1068,7 @@ def goto_known_landmark_or_biome(
             if buried_kind is not None:
                 entered = yield from approach_buried_structure(
                     ex, state, st, buried_kind, anchor[1], excavate=allow_excavate,
+                    strict_cave_entry=strict_cave_entry,
                 )
                 if entered is not None:
                     return entered
@@ -1003,6 +1076,7 @@ def goto_known_landmark_or_biome(
                 ex, state, st, anchor[1], label=label_check, rng=rng,
                 dig_kind=buried_kind if allow_excavate else None, passive_geode=geode_attempt,
                 resume_key=resume_key,
+                strict_cave_entry=strict_cave_entry,
             ))
         except LandmarkRouteBlocked as err:
             if not try_alternate_anchors:
@@ -1040,12 +1114,10 @@ def goto_known_landmark_or_biome(
     if blocked is not None:
         raise blocked
     if allow_excavate and (dim := _landmark_dimension(state)) == "overworld":
-        tags = (bare(req).strip().lower() for req in label_check.replace("|", ",").split(","))
         kind = next(("lush_caves" if tag == "axolotl" else tag
                      for tag in tags if tag in FINGERPRINTS or tag == "axolotl"), None)
         if kind is not None:
-            memo = memo_for(state)
-            cells = (only_anchor,) if only_anchor is not None else _collect_anchor_cells(state, kinds, dimension=dim)
+            cells = (only_anchor,) if only_anchor is not None else _collect_anchor_cells(memo, kinds, dimension=dim)
             if cells and all(memo.is_blocked(cell, dimension=dim, category="landmark",
                                              error_code="buried_route_blocked") for cell in cells):
                 card_hit("C-803", f"{label_check} 全部锚点地下通路仍在冷却，不尝试地表导航")

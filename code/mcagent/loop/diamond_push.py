@@ -7,7 +7,8 @@ import math
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import ARCHAEOLOGY_LANDMARKS
-from ..skills.axolotl_hunt import axolotl_hunt_blocked
+from ..skills.axolotl_hunt import axolotl_capture_blocked, axolotl_hunt_blocked
+from ..skills.deep_dark import AVOID_GOAL, GOALS as DEEP_DARK_GOALS, deep_dark_target_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
@@ -26,10 +27,10 @@ from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, SummonIronGolem,
+    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, BiomeQuickAction, CatchAquaticMob, SummonIronGolem,
     fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
 )
-from ..skills.t3_biomes import SilkTouchBeeNest
+from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -73,16 +74,14 @@ IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
-    "axolotl_in_a_bucket": ("axolotl",),
-    "kill_axolotl_target": ("axolotl",),
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
     "tame_an_animal": TAMING_ENTITY_TYPES,
     "breed_an_animal": tuple(_FEEDS),
 }
-EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "heart_transplanter"))
-_SURFACE_GOALS = (frozenset(_ANIMAL_TARGETS) - {"axolotl_in_a_bucket", "kill_axolotl_target"}) | HIVE_GOALS | {
+EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "axolotl_in_a_bucket", "kill_axolotl_target", "heart_transplanter"))
+_SURFACE_GOALS = frozenset(_ANIMAL_TARGETS) | HIVE_GOALS | {
     "heart_transplanter", "plant_seed",
 }
 _SURFACE_LANDMARKS = frozenset({
@@ -359,6 +358,15 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         if reason and memo.has_landmark("lush_caves", dimension=state.world_scope()[0]):
             card_hit("C-906", f"战略暂缓协助美西螈：{reason}")
         return reason
+    if gid == "axolotl_in_a_bucket":
+        radius = goal.args_dict.get("radius", CatchAquaticMob.params["radius"].default)
+        return axolotl_capture_blocked(state, status, memo, radius, require_anchor=True)
+    if gid in DEEP_DARK_GOALS:
+        if gid == AVOID_GOAL:
+            radius = goal.args_dict.get("radius", BiomeQuickAction.params["radius"].default)
+            return deep_dark_target_blocked(state, status, memo, gid, radius, require_anchor=True)
+        radius = goal.args_dict.get("radius", KillNearSculkCatalyst.params["radius"].default)
+        return KillNearSculkCatalyst.blocked(state, status=status, memo=memo, radius=radius, require_anchor=True)
     if gid == "prep_ominous_bottle":
         from .objective_opportunities import local_opportunity_reason
 

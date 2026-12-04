@@ -8,10 +8,11 @@ from weakref import WeakSet
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
-from .buried_landmark import DEFAULT_BURIED_MIN_HP
+from .buried_landmark import CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, cached_cave_blocks
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, standing_cells
+from .landmark_nav import cave_landmark_blocked
 from .mine_return import recorded_workings
 from .mine_shaft import CARDINALS, _dig_and_record, horizontal_step, safe_horizontal_cell
 from .mining import (
@@ -80,13 +81,31 @@ def covered_avoid_ready(state):
 def entry_block(state, *, allow_covered=False):
     if state in _ALARMED:
         return "本段深暗之域已因监守者迹象封锁"
-    if state.hp < DEFAULT_BURIED_MIN_HP:
-        return f"深暗之域需要至少 {DEFAULT_BURIED_MIN_HP:g} 点生命"
-    if state.in_safe_mode or return_pending(state) or (
-        state.is_in_sealed_shelter() and not (allow_covered and covered_avoid_ready(state))
-    ):
+    if state.in_safe_mode or return_pending(state):
+        return "避难或返表期间不进入深暗之域"
+    covered = allow_covered and covered_avoid_ready(state)
+    min_hp = DEFAULT_BURIED_MIN_HP if covered or is_underground(state) else CAVE_ENTRY_MIN_HP
+    if state.hp < min_hp:
+        if min_hp == CAVE_ENTRY_MIN_HP and state.hp >= DEFAULT_BURIED_MIN_HP:
+            card_hit("C-972", "地表深暗之域在扫描和导航前拦截不足 14 点生命")
+        return f"深暗之域需要至少 {min_hp:g} 点生命"
+    if state.is_in_sealed_shelter() and not covered:
         return "避难或返表期间不进入深暗之域"
     return ""
+
+
+def deep_dark_target_blocked(state, st, memo, mode, radius, *, require_anchor=False):
+    avoid = mode == AVOID_GOAL
+    if reason := entry_block(state, allow_covered=avoid):
+        return reason
+    if is_underground(state) or (avoid and covered_avoid_ready(state)):
+        if mode == KILL_GOAL and not underground_catalyst_ready(state, radius):
+            return "地下未发现近场催发体和可引导的敌怪"
+        return ""
+    if cached_cave_blocks(state, st, memo, SENSORS if avoid else (CATALYST,), radius):
+        return ""
+    return cave_landmark_blocked(state, st, memo, "deep_dark", max_horizontal=48 if require_anchor else math.inf,
+                                 require_anchor=require_anchor)
 
 
 def _dry_status(st):

@@ -10,10 +10,14 @@ import time
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
+from .axolotl_hunt import AXOLOTL_LANDMARKS, axolotl_capture_blocked, live_axolotl
 from .base import Param, Skill, failure, rec
-from .buried_landmark import filter_buried_hits
+from .buried_landmark import filter_cave_targets
 from .combat_control import entity_dead, world_stamp
-from .deep_dark import AVOID_GOAL, SENSORS, covered_avoid_ready, entry_block as deep_dark_entry_block, underground_trip
+from .deep_dark import (
+    AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
+    entry_block as deep_dark_entry_block, underground_trip,
+)
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
@@ -334,7 +338,7 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
     st = state.refresh_status(ex.client, max_age_s=0)
     hits = scan["entities" if entity else "blocks"]
     if buried_kind is not None:
-        hits = filter_buried_hits(st, buried_kind, hits)
+        hits = filter_cave_targets(ex, st, buried_kind, hits, entity=entity)
     if not entity:
         if not hits:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
@@ -353,7 +357,7 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         def select(rows, scan_radius):
             st = state.st
             if buried_kind is not None:
-                rows = filter_buried_hits(st, buried_kind, rows)
+                rows = filter_cave_targets(ex, st, buried_kind, rows, entity=True)
             ent = _select_entity(ex, st, rows, scan_radius, reach=reach, filt=filt)
             return [ent] if ent is not None else []
 
@@ -361,6 +365,7 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         hits = yield from search_entities(
             ex, state, types, radius, msg, pred, landmarks=landmarks, select=select,
             wake_on=wake_on, allow_excavate=allow_excavate,
+            strict_cave_entry=buried_kind is not None,
         )
         return hits[0]
 
@@ -368,13 +373,16 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         return _scan_req(ex, state, types, radius, msg, pred, buried_kind=buried_kind, wake_on=wake_on)
 
     if landmark and pending_landmark_route(state, resume_key, landmark):
-        yield from goto_known_landmark_or_biome(ex, state, landmark, resume_key=resume_key)
+        yield from goto_known_landmark_or_biome(
+            ex, state, landmark, resume_key=resume_key, strict_cave_entry=buried_kind is not None,
+        )
         return nearby()
     try:
         return nearby()
     except EnvBlocked:
         if not landmark or not (yield from goto_known_landmark_or_biome(
             ex, state, landmark, allow_excavate=allow_excavate, resume_key=resume_key,
+            strict_cave_entry=buried_kind is not None,
         )):
             raise
         return nearby()
@@ -930,12 +938,12 @@ def _smelt_copper_ingots(ex, state, target_ingots: int, radius: int):
 class _OverworldSkill(Skill):
     verified, _done_msg = "offline", "未确认技能完成"
 
-    def _begin(self, ex, state):
+    def _begin(self, ex, state, *, check_start=True):
         self._done = False
         refresh_inventory(ex, state)
         if reason := self.blocked(state):
             raise Replan(reason)
-        if not self.can_start(state):
+        if check_start and not self.can_start(state):
             raise Replan(f"{self.name} 当前条件不满足")
 
     def verify_done(self, state, before_counts=None) -> str:
@@ -1371,7 +1379,9 @@ class CatchAquaticMob(_OverworldSkill):
 
     def can_start(self, state) -> bool:
         if not state.inventory_dirty and (state.count("water_bucket") or state.count("bucket")):
-            return True
+            return self.args["target"] == "fish" or not axolotl_capture_blocked(
+                state, state.st, memo_for(state), self.args["radius"],
+            )
         return self.args["target"] == "fish" and fishing_stance_safe(state, state.st) and not self.blocked(state)
 
     def _craft_fishing_bucket(self, ex, state):
@@ -1393,9 +1403,12 @@ class CatchAquaticMob(_OverworldSkill):
         return sum(state.count(b) for b in buckets) > sum(before.get(b, 0) for b in buckets)
 
     def run(self, ex, state):
-        self._begin(ex, state)
         target, radius = self.args["target"], self.args["radius"]
         fish = target == "fish"
+        # A fresh scan can find a local axolotl absent from the planning cache.
+        self._begin(ex, state, check_start=fish)
+        if not fish and not (state.count("water_bucket") or state.count("bucket")):
+            raise Replan("捕捉美西螈需要已备好的水桶或空桶")
         species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if fish else (("axolotl",), ("axolotl_bucket",))
         msg, pred = f"未找到可达的 {target}", f"visible_entity:{target}"
         entity_wake = "entity_seen" if fish else "chunk_moved"
@@ -1405,8 +1418,8 @@ class CatchAquaticMob(_OverworldSkill):
         def find_target():
             return (yield from _scan_req_or_landmark(
                 ex, state, species, radius, msg, pred, entity=True,
-                landmark="water|river|ocean" if fish else "axolotl|lush_caves",
-                wake_on=entity_wake, filt=live_fish if fish else None,
+                landmark="water|river|ocean" if fish else AXOLOTL_LANDMARKS,
+                wake_on=entity_wake, filt=live_fish if fish else live_axolotl,
                 buried_kind=None if fish else "lush_caves", allow_excavate=not fish,
             ))
 
@@ -1918,7 +1931,7 @@ class BiomeQuickAction(_OverworldSkill):
     def can_start(self, state) -> bool:
         a = self.args["action"]
         if a == "avoid_vibration":
-            return not deep_dark_entry_block(state, allow_covered=True)
+            return not deep_dark_target_blocked(state, state.st, memo_for(state), AVOID_GOAL, self.args["radius"])
         if a == "powder_snow":
             return _can_get_leather_boots(state)
         if a == "brush_armadillo":
@@ -1938,6 +1951,7 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
+        state.refresh_status(ex.client, max_age_s=0)
         if reason := deep_dark_entry_block(state, allow_covered=True):
             raise Replan(reason)
         if is_underground(state) or covered_avoid_ready(state):
@@ -2090,6 +2104,8 @@ class BiomeQuickAction(_OverworldSkill):
         yield from shoot_projectile(ex, state, entity=ent, weapon="crossbow", charge_ms=1300, retreat_pos=retreat, max_distance=32)
 
     def run(self, ex, state):
-        self._begin(ex, state); action, radius = self.args["action"], self.args["radius"]
+        action, radius = self.args["action"], self.args["radius"]
+        # A fresh scan can find a local sensor absent from the planning cache.
+        self._begin(ex, state, check_start=action != "avoid_vibration")
         yield from getattr(self, f"_{action}")(ex, state, radius)
         self._done = True
