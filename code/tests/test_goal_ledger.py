@@ -367,6 +367,78 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     if pick == "diamond_pickaxe":
                         self.assertEqual(step.path_cost, cost)
 
+    def test_ready_score_goals_overtake_a_diamond_pickaxe_that_still_needs_diamonds(self):
+        core = "prep_diamond_pickaxe"
+        completed = {
+            f"minecraft:story/{adv}" for adv in
+            ("upgrade_tools", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", "obtain_armor")
+        }
+        base = {"iron_pickaxe": 1, "shield": 1, "bucket": 1, "cooked_beef": 6,
+                "oak_log": 4, "stick": 2, "crafting_table": 2, "iron_boots": 1}
+        crafter = {"crafter": 1, "hopper": 1, "iron_ingot": 5, "dropper": 1, "redstone": 2, "lever": 1}
+        enchant = {"diamond": 2, "obsidian": 4, "book": 1, "lapis_lazuli": 1}
+        for goal_id, stock, missing, xp, hostile in (
+            ("use_lodestone", {"compass": 1, "lodestone": 1}, None, 1, None),
+            ("use_lodestone", {"compass": 1, "lodestone": 1}, "lodestone", 1, None),
+            ("use_lodestone", {"compass": 1, "lodestone": 1}, None, 1, {"dist": 5}),
+            ("crafters_crafting_crafters", crafter, None, 1, None),
+            ("crafters_crafting_crafters", crafter, "redstone", 1, None),
+            ("crafters_crafting_crafters", crafter, None, 1, {"dist": 5}),
+            ("enchant_item", enchant, None, 1, None),
+            ("enchant_item", enchant, "book", 1, None),
+            ("enchant_item", enchant, None, 1, {"dist": 5}),
+            ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, None, 1, None),
+            ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, None, 0, None),
+            ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, "lapis_lazuli", 1, None),
+        ):
+            with self.subTest(goal=goal_id, stock=stock, missing=missing, xp=xp, hostile=hostile):
+                state = self._empty_state()
+                state.set_status({**state.st, "dimension": "overworld", "is_day": True, "time_of_day": 6000,
+                                  "on_ground": True, "xp_level": xp, "nearest_hostile": hostile})
+                state.set_inventory({"items": [
+                    {"name": name, "count": count, **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
+                    for name, count in {**base, **stock}.items() if name != missing
+                ]})
+                planner = RulePlanner(target_goal=core)
+                planner.completed_advancements.update(completed)
+                skill, why = planner.expand_objective_skill(state)
+                self.assertEqual(skill.name if skill else why, "mine_diamond")
+
+                candidates, suspended = collect_objective_candidates(state, completed_advs=completed)
+                eligible = [c.goal_id for c in candidates]
+                ranked = [s.step_goal.id for s in rank_actionable_goals(state, GOALS, completed_advs=completed)]
+                self.assertIn(core, eligible)
+                ready = missing is None and xp > 0 and hostile is None
+                if ready:
+                    self.assertIn(goal_id, eligible, suspended)
+                    self.assertLess(eligible.index(goal_id), eligible.index(core))
+                    self.assertLess(ranked.index(goal_id), ranked.index(core))
+                else:
+                    self.assertNotIn(goal_id, eligible)
+                    self.assertIn(goal_id, [s.goal_id for s in suspended])
+                    self.assertNotIn(goal_id, ranked[:ranked.index(core)])
+
+    def test_ready_score_goal_does_not_overtake_sleep_or_pick_restoration(self):
+        completed = {
+            f"minecraft:story/{adv}" for adv in
+            ("upgrade_tools", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", "obtain_armor")
+        }
+        for expected_first, is_day, extra in (
+            ("sleep_in_bed", False, {"white_bed": 1, "iron_pickaxe": 1}),
+            ("iron_tools", True, {"iron_ingot": 3}),
+        ):
+            with self.subTest(first=expected_first):
+                state = self._empty_state()
+                state.set_status({**state.st, "dimension": "overworld", "is_day": is_day,
+                                  "time_of_day": 6000 if is_day else 15000, "on_ground": True, "xp_level": 1})
+                stock = {"enchanting_table": 1, "lapis_lazuli": 1, "iron_boots": 1, "stick": 2,
+                         "crafting_table": 1, **extra}
+                state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
+                candidates, _ = collect_objective_candidates(state, completed_advs=completed)
+                ranked = rank_actionable_goals(state, GOALS, completed_advs=completed)
+                for ordered in ([c.goal_id for c in candidates], [s.step_goal.id for s in ranked]):
+                    self.assertLess(ordered.index(expected_first), ordered.index("enchant_item"))
+
     def test_iron_stage_ranks_pickaxe_then_diamonds_ahead_of_armor_and_lava(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()

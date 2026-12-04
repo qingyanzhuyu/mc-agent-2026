@@ -11,6 +11,7 @@ from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_host
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
 )
+from ..skills.enchant import _enchant_crafts, _enchant_input
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
 from ..skills.lodestone import AttuneLodestone
@@ -27,7 +28,7 @@ from ..skills.t2_overworld import (
 )
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
-    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, _surface_blocked,
+    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
 )
 from .goal_environment import record_goal_env_failure
@@ -200,6 +201,19 @@ def _natural_opportunity_ready(goal_id, state, status, memo):
     return False
 
 
+def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
+    """Enough in-bag supplies for both the station and the enchantment."""
+    if state.inventory_dirty or not state.count("lapis_lazuli") or (status.get("xp_level") or 0) < 1:
+        return False
+    if not state.count("enchanting_table") and (
+        state.count("obsidian") < 4 or state.count("diamond") < 2 or not state.count("book")
+    ):
+        return False
+    item = _enchant_input(state)
+    # If a book is the target, it must be available after any table recipe consumes one.
+    return item is not None and not _enchant_crafts(state, item).missing
+
+
 def immediate_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
 ) -> bool:
@@ -223,6 +237,16 @@ def immediate_opportunity_ready(
         return _breeding_opportunity_ready(state, status, memo, animal)
     if goal_id in NATURAL_OPPORTUNITY_GOALS:
         return _natural_opportunity_ready(goal_id, state, status, memo)
+    if goal_id in READY_SCORE_OPPORTUNITY_GOALS:
+        if (state.inventory_dirty or state.safety_intent or status.get("ready") is not True
+                or status.get("on_ground") is not True or status.get("is_sleeping")
+                or not safe_for_night_work(state, status, clear_dist=8, min_hp=10)):
+            return False
+        if goal_id == "use_lodestone":
+            return AttuneLodestone.materials_ready(state)
+        if goal_id == "crafters_crafting_crafters":
+            return not CrafterChain.blocked(state)
+        return enchant_inputs_ready(state, status)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,

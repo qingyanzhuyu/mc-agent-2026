@@ -62,7 +62,8 @@ _DIAMOND_PRIORITY = {
 QUICK_OPPORTUNITY_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
-QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | {"tactical_fishing", "breed_an_animal"}
+READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
+QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | {"tactical_fishing", "breed_an_animal"}
 # Sleep has its own timed opportunity.
 IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket"}
 _ANIMAL_TARGETS = {

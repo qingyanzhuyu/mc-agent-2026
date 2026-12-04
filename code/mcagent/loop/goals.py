@@ -46,14 +46,16 @@ from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
-    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
+    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS,
     diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
-from .objective_opportunities import has_ominous_bottle_source, immediate_opportunity_ready, nearby_hostile_observed
+from .objective_opportunities import (
+    enchant_inputs_ready, has_ominous_bottle_source, immediate_opportunity_ready, nearby_hostile_observed,
+)
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
     can_afford_gear,
@@ -150,6 +152,8 @@ class GoalSpec:
         if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
                 and mine_pick_prep_item(state) is None):
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
+        if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
+            return ()  # Already holding all inputs; don't expand their acquisition chain.
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
@@ -3695,14 +3699,20 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
-            if root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS and immediate_opportunity_ready(
-                root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
+            if (
+                root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
+                and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
+                and immediate_opportunity_ready(
+                    root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
+                )
             ):
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                 if root_id == "breed_an_animal":
                     card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")
                 elif root_id in NATURAL_OPPORTUNITY_GOALS:
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
+                elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
+                    card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
             return (step.root_goal is restore, prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 

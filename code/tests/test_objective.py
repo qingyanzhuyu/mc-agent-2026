@@ -97,19 +97,28 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertNotIn("obtain_armor", by_id)
         self.assertEqual(planner.rule_objective(state).goal_id, "iron_tools")
 
-        after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=2,
-                               stone_sword=1, furnace=1, stick=2, iron_ingot=7, shield=1, compass=1,
-                               crafter=1, hopper=1, dropper=1, redstone=2, lever=1)
-        after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": {"name": "skeleton", "dist": 12}})
+        stock = dict(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=2,
+                     stone_sword=1, furnace=1, stick=2, iron_ingot=7, shield=1, compass=1,
+                     crafter=1, hopper=1, dropper=1, lever=1)
+        after_pickaxe = _state(**stock, redstone=2)
+        hostile = {"name": "skeleton", "dist": 12}
+        after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": hostile})
         # No diamond observation: the mine itself is how we get that evidence.
         candidates, suspended = collect_objective_candidates(after_pickaxe)
-        self.assertEqual(candidates[0].goal_id, "shiny_gear")
-        self.assertFalse(candidates[0].unscouted_resource)
+        self.assertEqual([c.goal_id for c in candidates[:2]], ["crafters_crafting_crafters", "shiny_gear"])
+        self.assertFalse(candidates[1].unscouted_resource)
         deferred = {c.goal_id for c in suspended if c.wake_on == "diamond_stage_blocked_or_done"}
-        self.assertTrue({"obtain_armor", "deflect_arrow", "crafters_crafting_crafters", "use_lodestone"} <= deferred,
-                        deferred)
-        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "shiny_gear")
+        self.assertTrue({"obtain_armor", "deflect_arrow", "use_lodestone"} <= deferred, deferred)
+        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "crafters_crafting_crafters")
         self.assertFalse(validate_objective({"goal_id": "obtain_armor"}, after_pickaxe)[0])
+
+        # Without the redstone, the first-diamond path is still the next objective.
+        after_pickaxe = _state(**stock)
+        after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": hostile})
+        candidates, suspended = collect_objective_candidates(after_pickaxe)
+        self.assertEqual(candidates[0].goal_id, "shiny_gear")
+        self.assertIn("crafters_crafting_crafters", {c.goal_id for c in suspended})
+        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "shiny_gear")
 
         # A cooling mine is not an executable diamond stage.
         make("mine_diamond", {"count": 4}).mark_failed(cooldown_s=60)
