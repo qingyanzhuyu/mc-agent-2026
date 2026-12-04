@@ -2,6 +2,7 @@
 from math import dist
 import unittest
 
+from mcagent.client import ApiError
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.diamond_wall import mine_wall_ore, wall_plan
 from mcagent.skills.testing import GridWorld, drive
@@ -52,6 +53,9 @@ class WallWorld(GridWorld):
         return {"entities": [{"name": mob, "pos": [5, -56, 0]} for mob in self.mobs]}
 
     def find_blocks(self, *, types, radius, limit, properties=None, mature=None):
+        for name in types:
+            if name.startswith("flowing_"):
+                raise ApiError("bad_args", f"unknown block {name}")
         self.calls.append(("find_blocks", {"types": types, "radius": radius}))
         return {"blocks": [{"name": name, "pos": pos} for pos, name in self.blocks.items()
                            if name in types and dist(self.st["pos"], pos) <= radius][:limit]}

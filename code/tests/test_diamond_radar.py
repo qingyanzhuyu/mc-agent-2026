@@ -23,6 +23,9 @@ class _Gateway:
         self.section_error = None
 
     def find_blocks(self, *, types, radius, limit):
+        for name in types:
+            if name.startswith("flowing_"):
+                raise ApiError("bad_args", f"unknown block {name}")
         self.find_calls.append((types, radius, limit))
         return {"blocks": [{"name": name, "pos": list(cell)} for cell, name in self.hits
                            if name in types or name in ("occluded", "nether_gold_ore")]}
