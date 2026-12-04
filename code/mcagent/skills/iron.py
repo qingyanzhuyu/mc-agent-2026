@@ -827,15 +827,15 @@ def stations_for_item(item: str) -> tuple[str, ...]:
     return ("furnace",)
 
 
-def _nearby_smelting_stations(ex: "Executor", kinds: tuple[str, ...]) -> list[dict]:
-    return ex.client.find_blocks(types=list(kinds), radius=16, limit=8).get("blocks") or []
+def _nearby_smelting_stations(ex: "Executor", kinds: tuple[str, ...], *, radius: int = 16) -> list[dict]:
+    return ex.client.find_blocks(types=list(kinds), radius=radius, limit=8).get("blocks") or []
 
 
-def _missing_iron_furnace() -> EnvBlocked:
+def _missing_iron_furnace(*, nearby_radius: int = 16) -> EnvBlocked:
     return EnvBlocked(
         "背包缺熔炉，附近及台账没有可用的熔炉",
         missing_predicate="station_ready:furnace",
-        searched_volume="半径 16 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
+        searched_volume=f"半径 {nearby_radius} 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
         wake_on="cell_or_inventory_changed",
     )
 
@@ -5172,6 +5172,35 @@ class SmeltIron(Skill):
                          missing_predicate="station_ready:furnace", searched_volume="当前站位的触及范围及相邻落点",
                          wake_on="cell_or_inventory_changed")
 
+    def _craft_mine_furnace(
+        self, ex: "Executor", state: "State", st: dict, epoch: int, scope: tuple[str, int, int],
+    ) -> Generator[dict, None, dict]:
+        origin = block_cell(st["pos"])
+
+        def check_context() -> None:
+            _check_ore_context(ex, state, epoch, scope)
+            if state.in_safe_mode or state.get_recent_hurt():
+                raise SmeltSafetyInterrupted("井下补炉被安全层中断")
+
+        def check_stance(status: dict) -> None:
+            check_context()
+            if (block_cell(status["pos"]) != origin or not _dry_furnace_stance(status)
+                    or not dry_trip_status(status, state=state, client=ex.client)):
+                raise SmeltSafetyInterrupted("井下补炉未确认安全干地站位")
+
+        check_stance(st)
+        reserve = MIN_EXIT_USES
+        if not is_in_known_mine(state, st["pos"], require_record=True):
+            if (surface_y := _reference_surface_y(state, scope[0])) is not None:
+                reserve = max(reserve, 3 * math.ceil(surface_y - st["pos"][1]))
+        with closing(craft_trip_gear(ex, state, "furnace", reserve=reserve)) as craft:
+            for step in craft:
+                yield step
+                check_context()
+        st = _furnace_stance(ex, state, scope[0])
+        check_stance(st)
+        return st
+
     def _furnace(
         self, ex: "Executor", state: "State", *, item: str = "raw_iron", excluded: Collection[Cell] = (),
     ) -> Iterator[dict]:
@@ -5180,6 +5209,7 @@ class SmeltIron(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         dim = _station_dimension(st)
         scope = state.world_scope()
+        epoch = ex._preempt_epoch
         book = lease_book_for(state)
         vc = voxel_cache_for(state)
 
@@ -5194,7 +5224,13 @@ class SmeltIron(Skill):
 
         stance = st if st.get("pos") is not None else state.pos
         origin = block_cell(st.get("pos") or state.pos)
-        found = _nearby_smelting_stations(ex, valid_stations)
+        # Look for an exposed furnace out to the ledger radius before making a duplicate underground.
+        search_for_craft = (
+            "furnace" in valid_stations and state.count("cobblestone") >= 8
+            and not any(state.count(kind) for kind in valid_stations) and is_underground_in_mine(ex, state)
+        )
+        nearby_radius = 32 if search_for_craft else 16
+        found = _nearby_smelting_stations(ex, valid_stations, radius=nearby_radius)
         valid_pos_list = [
             pos for b in found
             if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and available(pos, origin)
@@ -5249,8 +5285,15 @@ class SmeltIron(Skill):
                 return pos
         station_item = next((kind for kind in valid_stations if state.count(kind) >= 1), None)
         if station_item is None:
-            raise _missing_iron_furnace()
-        st = _furnace_stance(ex, state, dim)
+            if not search_for_craft or state.count("cobblestone") < 8 or not is_underground_in_mine(ex, state):
+                raise _missing_iron_furnace(nearby_radius=nearby_radius)
+            st = yield from self._craft_mine_furnace(ex, state, _furnace_stance(ex, state, dim), epoch, scope)
+            if not state.count("furnace"):
+                raise _missing_iron_furnace(nearby_radius=nearby_radius)
+            station_item = "furnace"
+            card_hit("C-930", "无可用熔炉时在矿道就地合成一座熔炉")
+        else:
+            st = _furnace_stance(ex, state, dim)
         shaft = memo.get_mine_shaft(dimension=dim) or {}
         camp = memo.get_camp(dimension=dim) or {}
         keep_clear: set[tuple[int, int]] = {
@@ -5714,6 +5757,12 @@ class SmeltIron(Skill):
         while True:
             if not stationary:
                 pos = yield from self._furnace(ex, state, excluded=failed_furnaces)
+                if any(state.count(fuel) < amount for fuel, amount, _ in plan):
+                    # Making a table can spend the wood earmarked as fuel.
+                    yield from self._prepare_fuel(ex, state, count)
+                    plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
+                    if not plan:
+                        raise _fuel_shortfall(count, remaining)
             target = {"pos": pos}
             station_kind = getattr(self, "_station_kind", "furnace")
             scope = state.world_scope()

@@ -130,6 +130,46 @@ class IronWorld(GridWorld):
         return {}
 
 
+class MineFurnaceWorld(IronWorld):
+    table = (-1, 40, 0)
+
+    def __init__(self, items, *, local_table=False, full=False):
+        blocks = {(x, 39, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
+        blocks.update(dict.fromkeys(((0, 42, 0), (-1, 41, 0), (-2, 40, 0),
+                                     (-1, 40, -1), (-1, 40, 1)), "stone"))
+        if local_table:
+            blocks[self.table] = "crafting_table"
+        super().__init__(items=items, blocks=blocks, views=[view(), view(output=3), view()])
+        self.st.update(dimension="overworld", pos=[0.5, 40.0, 0.5])
+        self.full = full
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        if self.full:
+            inv["empty_slots"] = int(not self.items.get("leaf_litter"))
+        return inv
+
+    def drop(self, item, count=1, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"dropped": item, "count": count}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if item not in ("crafting_table", "furnace"):
+            return super().craft(item, count, stop_on=stop_on)
+        self.calls.append(("craft", {"item": item, "count": count}))
+        if item == "furnace" and not self.find_blocks(types=["crafting_table"], radius=4)["blocks"]:
+            raise ApiError("need_crafting_table", "no table at the scripted worksite")
+        material, cost = ("oak_planks", 4) if item == "crafting_table" else ("cobblestone", 8)
+        if self.items.get(material, 0) < cost * count:
+            raise ApiError("missing_ingredients", item)
+        if self.inventory()["empty_slots"] == 0:
+            raise ApiError("inventory_full", item)
+        self.items[material] -= cost * count
+        self.items[item] = self.items.get(item, 0) + count
+        return {"crafted": item, "gained": count}
+
+
 class VeinWorld(IronWorld):
     def __init__(self, blocks, *, uses=40, slots=2, items=None):
         super().__init__(blocks=blocks, items=items)
@@ -3050,14 +3090,71 @@ class SmeltIronTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "place" for c in world.calls))
 
     def test_smelt_iron_without_furnace_reports_missing_station(self):
-        world = IronWorld(items={"raw_iron": 7, "coal": 8, "cobblestone": 64, "birch_planks": 3, "stick": 3})
-        world.st.update(dimension="overworld", is_day=True, pos=[0.5, 35.0, 0.5])
+        for stock in ({"cobblestone": 16, "oak_planks": 3}, {"cobblestone": 7, "crafting_table": 1}):
+            with self.subTest(stock=stock):
+                world = MineFurnaceWorld({"raw_iron": 7, "coal": 8, **stock})
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=2), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(world.items["raw_iron"], 7)
+                self.assertFalse(ex.acts)
+
+    def test_crafts_and_places_missing_furnace_in_mine(self):
+        for stock, local, full, expected_crafts in (
+            ({"crafting_table": 1, "leaf_litter": 1}, False, True, ["furnace"]),
+            ({"oak_log": 2}, False, False, ["oak_planks", "crafting_table", "furnace"]),
+            ({}, True, False, ["furnace"]),
+        ):
+            with self.subTest(stock=stock, local_table=local):
+                world = MineFurnaceWorld(
+                    {"raw_iron": 3, "coal": 1, "cobblestone": 16, **stock}, local_table=local, full=full,
+                )
+                ex, state = world.session()
+                steps = drive(SmeltIron()._furnace(ex, state), ex)
+
+                self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], expected_crafts)
+                self.assertEqual([s["item"] for s in steps if s["op"] == "place"],
+                                 ["furnace"] if local else ["crafting_table", "furnace"])
+                self.assertIn("furnace", world.blocks.values())
+                self.assertEqual(state.count("cobblestone"), 8)
+                self.assertNotIn("move_to", ex.acts)
+                if full:
+                    self.assertEqual([s["item"] for s in steps if s["op"] == "drop"], ["leaf_litter"])
+
+    def test_mine_furnace_craft_rechecks_fuel_spent_on_worktable(self):
+        world = MineFurnaceWorld({"raw_iron": 3, "cobblestone": 16, "oak_log": 2})
+        steps, ex, state = self.run_skill(world)
+
+        fuel = [op for verb, args in world.calls if verb == "window_act" for op in args["ops"]
+                if op.get("to") == "fuel"]
+        self.assertEqual(fuel, [{"op": "put", "item": "oak_planks", "count": 2, "to": "fuel"}])
+        self.assertTrue(any(s["op"] == "place" and s["item"] == "furnace" for s in steps))
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_mine_furnace_craft_does_not_start_when_worksite_is_unsafe(self):
+        for danger in ({"submerged": True}, {"on_fire": True}, {"nearest_hostile": {"dist": 3.0}}):
+            with self.subTest(danger=danger):
+                world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
+                world.st.update(danger)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "井下补炉未确认安全干地站位"):
+                    drive(SmeltIron()._furnace(ex, state), ex)
+                self.assertFalse(ex.acts)
+
+    def test_mine_furnace_craft_stops_at_safety_preemption_between_actions(self):
+        world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
         ex, state = world.session()
-        with self.assertRaises(EnvBlocked) as caught:
-            drive(SmeltIron(count=2), ex, state)
-        self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
-        self.assertEqual(world.items["raw_iron"], 7)
-        self.assertFalse(ex.acts)
+        flow = SmeltIron()._furnace(ex, state)
+        first = next(flow)
+        self.assertEqual((first["op"], first["item"]), ("place", "crafting_table"))
+
+        state.set_safety_intent({"severity": "urgent"})
+        with self.assertRaisesRegex(Replan, "被安全层抢占"):
+            drive(flow, ex)
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(state.count("cobblestone"), 16)
 
     def side_iron_planner(self, *, items=None, blocks=None, target=None, other_goals=()):
         world = IronWorld(items={"stone_pickaxe": 1, "coal": 1, "cobblestone": 8, **(items or {})},
