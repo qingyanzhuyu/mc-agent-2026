@@ -48,7 +48,7 @@ from .ore_ledger import (
 )
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_entries
 from .sightline import (
-    DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
+    DIG_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
     ray_clear_to_point, voxel_line_cells,
 )
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
@@ -1064,9 +1064,9 @@ def _descent_plug_footing(ex: Executor, origin: Cell, status: Mapping[str, Any])
 def plug_descent_fluids(
     ex: Executor, state: State, origin: Cell, landing: Cell, *,
     protected: Collection[Cell], max_blocks: int, guard: Callable[[Mapping[str, Any], Cell], bool] | None,
-    shaft_clearance: Collection[Cell] = (),
+    shaft_clearance: Collection[Cell] = (), allow_scoop: bool = True,
 ) -> Generator[dict, None, set[str] | None]:
-    """Plug liquids in the landing envelope from the current dry tread."""
+    """Clear liquids in the landing envelope from the current dry tread."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     cells = _mine_column_cells(landing)
     remaining = max_blocks
@@ -1079,8 +1079,11 @@ def plug_descent_fluids(
         # A section name alone cannot distinguish a source from flowing water.
         return name in _PLUG_WATER or WATERLOGGABLE_OR_SNOW_PROPS(name)
 
-    def read_targets():
-        return {cell: block for cell, block in mining_blocks(ex, cells, force=True, need_props=need_props).items()
+    def read_column():
+        return mining_blocks(ex, cells, force=True, need_props=need_props)
+
+    def fluid_targets(blocks):
+        return {cell: block for cell, block in blocks.items()
                 if matches_fluid(block) or bare(block.get("name")) in _DESCENT_WET_PLANTS}
 
     def skip(why):
@@ -1104,20 +1107,98 @@ def plug_descent_fluids(
         return (bare(block.get("name")) in _PLUG_WATER
                 and str((block.get("properties") or {}).get("level")) == "0")
 
-    targets = read_targets()
+    def has_flow(blocks):
+        return any(bare(block.get("name")) in _PLUG_WATER and not is_source(block)
+                   for block in blocks.values())
+
+    def lava_isolated(stance, blocks):
+        return all(_lava_plug_isolated(ex, stance, origin, cell)
+                   for cell, block in blocks.items() if bare(block.get("name")) in _PLUG_LAVA)
+
+    def reachable_source(stance):
+        for cell, block in targets.items():
+            if not is_source(block) or overlaps_player_aabb(stance["pos"], cell):
+                continue
+            if not can_reach_block(ex, stance, cell, reach=STATION_EYE_REACH,
+                                   passable=_CLEAR_AIR, reject_waterlogged=True, face_fallback=False):
+                continue
+            x, y, z = cell
+            # A source on the side of the envelope can touch lava outside the plug scan.
+            neighbors = [(x + dx, y + dy, z + dz) for dx, dy, dz in _FACES]
+            fringe = [neighbor for neighbor in neighbors if neighbor not in cells]
+            extra = mining_blocks(ex, fringe, force=True, need_props=False) if fringe else {}
+            if (any(not extra.get(neighbor, {}).get("name") for neighbor in fringe)
+                    or not lava_isolated(stance, extra)):
+                continue
+            if not is_source(mining_block(ex, cell, force=True, need_props=need_props)):
+                continue
+            if guard is None or guard(stance, cell):
+                return cell
+        return None
+
+    targets = fluid_targets(read_column())
     if not targets:
         return set()  # The caller still rechecks the entire descent column.
     stock = read_stock()
+    empty = state.count("bucket") if allow_scoop and not state.count("water_bucket") else 0
+    can_scoop = empty > 0 and any(is_source(block) for block in targets.values())
+    if not can_scoop:
+        if remaining <= 0:
+            return (yield from skip("budget"))
+        if not stock:
+            return (yield from skip("no_stock"))
+    status = current_stance()
+    if status is None:
+        return (yield from skip("stance"))
+    if not lava_isolated(status, targets):
+        return (yield from skip("lava_isolation"))
+
+    if (can_scoop and not any(cell in protected or bare(block.get("name")) not in _PLUG_FLUIDS
+                             for cell, block in targets.items())
+            and (source_cell := reachable_source(status)) is not None):
+        if not _same_descent_context(ex, state, scope, epoch):
+            raise Replan("下探舀水期间中断或切换维度")
+        had_flow = has_flow(targets)
+        pos = list(source_cell)
+        try:
+            with track_local_mutation(ex, state, source_cell, kind="fluid", dimension=scope[0]):
+                receipt = ex.interact(pos=pos, item="bucket", stop_on=("hurt", "death"), retries=0)
+        except Replan as exc:
+            if _is_preemption(exc):
+                raise
+            yield rec("scoop_water", {"error_code": failure(exc)[0]}, pos=pos, item="bucket")
+        else:
+            yield rec("scoop_water", receipt, pos=pos, item="bucket")
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("下探舀水期间中断或切换维度")
+        status = current_stance()
+        if status is None:
+            return (yield from skip("stance"))
+        stock = read_stock()  # Executor invalidates inventory on every interact attempt.
+        column = read_column()
+        after = column.get(source_cell, {})
+        targets = fluid_targets(column)
+        name = bare(after.get("name"))
+        level = (after.get("properties") or {}).get("level")
+        if (state.count("water_bucket") == 1 and state.count("bucket") == empty - 1 and name
+                and (name not in _PLUG_WATER or (level is not None and not is_source(after)))):
+            card_hit("C-1073", "下探遇水源先舀进空桶")
+            if has_flow(targets) and not any(is_source(block) for block in targets.values()):
+                sleep(0.5)  # Same flow update window as source plugs.
+                targets = fluid_targets(read_column())
+                status = current_stance()
+                if status is None:
+                    return (yield from skip("stance"))
+            if had_flow and not targets:
+                card_hit("C-1073", "舀水后余水退去免堵")
+        if not targets:
+            return set()
+        if not lava_isolated(status, targets):
+            return (yield from skip("lava_isolation"))
     if remaining <= 0:
         return (yield from skip("budget"))
     if not stock:
         return (yield from skip("no_stock"))
-    status = current_stance()
-    if status is None:
-        return (yield from skip("stance"))
-    if any(not _lava_plug_isolated(ex, status, origin, cell)
-           for cell, block in targets.items() if bare(block.get("name")) in _PLUG_LAVA):
-        return (yield from skip("lava_isolation"))
 
     plugged = set()
     retry_cell = None
@@ -1128,10 +1209,10 @@ def plug_descent_fluids(
         if any(bare(block.get("name")) not in _PLUG_FLUIDS for block in targets.values()):
             return (yield from skip("verify"))  # Waterlogged blocks, bubble columns and plants are not plugs.
         sources = [cell for cell, block in targets.items() if is_source(block)]
-        if settle_flow and not sources and any(bare(block.get("name")) in _PLUG_WATER for block in targets.values()):
+        if settle_flow and not sources and has_flow(targets):
             # Neighboring flow updates can arrive after the source placement receipt.
             sleep(0.5)
-            targets = read_targets()
+            targets = fluid_targets(read_column())
             settle_flow = False
             status = current_stance()
             if status is None:
@@ -1200,7 +1281,7 @@ def plug_descent_fluids(
                 if source:
                     if pressure:
                         card_hit("C-1011", "堵水独立预算先堵水源")
-                    targets = read_targets()
+                    targets = fluid_targets(read_column())
                     settle_flow = True
                 else:
                     del targets[cell]

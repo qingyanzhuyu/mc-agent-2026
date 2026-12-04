@@ -3615,10 +3615,11 @@ class MineDiamond(Skill):
         yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
         remaining_patch = _MAX_STAIR_PATCH
         remaining_fluid = _MAX_DESCENT_FLUID_PLUGS
+        allow_scoop = True
         fluid_vetoes = ("cut_fluid", "face_fluid")
 
         def bounded_patch(flow, *, fluid=False):
-            nonlocal remaining_patch, remaining_fluid
+            nonlocal remaining_patch, remaining_fluid, allow_scoop
             with closing(flow):
                 while True:
                     try:
@@ -3630,6 +3631,9 @@ class MineDiamond(Skill):
                             remaining_fluid -= 1
                         else:
                             remaining_patch -= 1
+                    elif action["op"] == "scoop_water":
+                        # Do not retry the optional bucket action from the same tread.
+                        allow_scoop = False
                     yield action
 
         for dx, dz in dirs:
@@ -3650,7 +3654,7 @@ class MineDiamond(Skill):
                                    | set(patch_air or known_air or ())) - protected
                 plugged = yield from bounded_patch(plug_descent_fluids(
                     ex, state, origin, landing, protected=protected, max_blocks=remaining_fluid, guard=fluid_guard,
-                    shaft_clearance=shaft_clearance,
+                    shaft_clearance=shaft_clearance, allow_scoop=allow_scoop,
                 ), fluid=True)
                 if plugged is None:
                     continue

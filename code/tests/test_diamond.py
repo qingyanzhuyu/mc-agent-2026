@@ -1606,6 +1606,38 @@ class DiamondTests(unittest.TestCase):
         self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in plugged[:3]))
         self.assertEqual(world.st["pos"], [1.5, 48.0, 0.5])
 
+    def test_south_descent_scoops_water_and_reprobes_without_placing(self):
+        origin, landing = (0, 49, 0), (0, 48, 1)
+        source, flow = (0, 50, 1), (0, 49, 1)
+        world = self._blocked_stair_world(y=49, fill=10, hazard="stone")
+        world.items["bucket"] = 1
+        world.blocks.update({source: "water", flow: "water"})
+        get_block = world.get_block
+
+        def observe(pos, **kwargs):
+            block = get_block(pos, **kwargs)
+            if block["name"] == "water":
+                block["properties"] = {"level": "0" if tuple(pos) == source else 1}
+            return block
+
+        def collect(world, *, pos, item, **_):
+            self.assertEqual((tuple(pos), item), (source, "bucket"))
+            world.items["bucket"], world.items["water_bucket"] = 0, 1
+            world.blocks[source] = world.blocks[flow] = "air"
+            return {"target": pos, "gained": {"water_bucket": 1}, "used": {"bucket": 1}}
+
+        world.get_block = observe
+        world.queue("interact", collect)
+        ex, state = world.session()
+        steps = drive(MineDiamond(count=1)._down_step(
+            ex, state, origin, [origin], {(0, 0)}, (0, 1), lambda *_: None,
+            directions=((0, 1),), recover_water=False,
+        ), ex)
+        self.assertEqual(steps[0]["result"]["reasons"]["south"], "cut_fluid")
+        self.assertEqual(ex.acts, ["interact", "dig", "move_to"])
+        self.assertEqual((state.count("bucket"), state.count("water_bucket"), state.count("cobblestone")), (0, 1, 10))
+        self.assertEqual(tuple(map(floor, state.pos)), landing)
+
     def test_descent_plugs_inflow_beside_shaft_even_with_no_face_patch_budget(self):
         world = self._fluid_stair_world(fill=10)
         origin, landing = (0, 49, 0), (1, 48, 0)
