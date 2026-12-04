@@ -28,6 +28,7 @@ from ..skills.brake_remedies import RemedyCondition
 from ..skills.camp_access import restart_deposit_site, withdraw_requests, withdraw_targets
 from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_full_recent, inventory_pressure
+from ..skills.canopy_escape import can_rework_canopy
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
@@ -963,7 +964,7 @@ class _EnvironmentBlock:
             return None if error.expired() else failure
         if isinstance(error, CanopyLogRouteBlocked):
             if error.landed_outside(state, status):
-                if not read_only:
+                if not read_only and not error.local_exit:
                     card_hit("C-209", "确认站稳并离开旧树冠，提前重开补木")
                 return None
             if state.world_scope() != error.scope:
@@ -3806,6 +3807,16 @@ class RulePlanner:
             if scout is not None:
                 card_hit("C-326", "补镐等待释放后，交给探路技能优先尝试安全返表")
                 return PlanDecision(scout, "rule", "返表补镐暂缓，优先沿安全路线撤离")
+        wood_block = self.environment_block(GatherWood.goal)
+        if ((not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked)
+                and wood_block.local_exit and not wood_block.local_exit_attempted and can_rework_canopy(state, st)):
+            scout = self._try_make("scout_island", {"radius": 12}, state, ignore_cooldown=True, ignore_environment=True)
+            if isinstance(scout, ScoutIsland):
+                scout.wood_descent = wood_block
+                scout.goal = "survive:wood_canopy_exit"
+                card_hit("C-1188", "铁炉和目标推进前优先派发非树木支撑站位的近场脱困")
+                return PlanDecision(scout, "rule", "补木受阻，先恢复相邻干地落脚", environment_recovery=True)
+
         hp = float(st.get("health", 20))
 
         hostile = st.get("nearest_hostile") or {}
@@ -3852,15 +3863,14 @@ class RulePlanner:
             if (return_skill := self._try_make(ReturnToOverworld.name, {}, state)) is not None:
                 card_hit("C-609", "下界缺补给且主世界营地有存货，先派发返门")
                 return PlanDecision(return_skill, "rule", "先经下界门返回主世界营地补给")
-        wood_block = self.environment_block(GatherWood.goal)
-        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked):
+        if (meal := choose_day_food(self, state, st)) is not None:
+            return meal
+        if ((not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked) and not wood_block.local_exit):
             scout = self._try_make("scout_island", {"radius": 12}, state)
             if isinstance(scout, ScoutIsland):
                 scout.wood_descent = wood_block
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
-        if (meal := choose_day_food(self, state, st)) is not None:
-            return meal
         # Inventory recovery is shared with focused objectives, which skip routine camp banking.
         # A focused iron run can load already-carried inputs, or prospect until its pickup gate.
         if (inventory_pressure(state) and not field_work_blocker(state, st)
