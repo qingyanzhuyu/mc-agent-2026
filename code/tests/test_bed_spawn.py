@@ -164,6 +164,61 @@ class SleepSafetyTests(unittest.TestCase):
                 self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
                 self.assertFalse(BindSpawnBed.blocked(state))
 
+    def test_sleep_timeout_uses_confirmed_bed_outside_two_block_scan(self):
+        for clicked_part in ("head", "foot"):
+            with self.subTest(clicked_part=clicked_part):
+                now = 0.0
+                world = SleepingBedWorld()
+                world.head = (-1, 64, 0) if clicked_part == "foot" else (0, 64, 0)
+                world.foot = (0, 64, 0) if clicked_part == "foot" else (-1, 64, 0)
+                clicked = getattr(world, clicked_part)
+                world.install_bed(world.foot, world.head)
+                world.block_props[world.head]["occupied"] = True
+                world.st.update(pos=[3.5, 64, 0.5], food=8)
+                world.items["bread"] = 1
+                ex, state = world.session()
+                rules = RulePlanner(clock=lambda: now, station_client=world)
+                rules._sleep_wait.observe_step(state, {"op": "interact", "pos": list(clicked),
+                                                       "result": {"slept": True}})
+                self.assertIsNone(rules.choose(state).skill)
+                now = _MAX_SLEEP_WAIT_S
+                decision = rules.choose(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+
+                def wake(pos=None, *args, **kwargs):
+                    self.assertEqual(tuple(pos), clicked)
+                    return SleepingBedWorld.interact(world, world.head, *args, **kwargs)
+
+                with patch.object(world, "interact", side_effect=wake):
+                    drive(decision.skill, ex, state)
+                self.assertEqual(ex.acts, ["interact"])
+                self.assertFalse(state.st["is_sleeping"])
+                self.assertEqual(rules.choose(state).skill.name, "eat_food")
+
+    def test_sleep_timeout_does_not_click_another_bed_or_resume_while_sleep_event_is_live(self):
+        now = 0.0
+        world = SleepingBedWorld()
+        world.st["food"] = 8
+        world.items["bread"] = 1
+        ex, state = world.session()
+        rules = RulePlanner(clock=lambda: now, station_client=world)
+        state.drain(world)
+        with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
+            state.drain(world)
+        rules._sleep_wait.observe_step(state, {"op": "interact", "pos": [3, 64, 0],
+                                               "result": {"slept": True}})
+        self.assertIsNone(rules.choose(state).skill)
+        now = _MAX_SLEEP_WAIT_S
+        decision = rules.choose(state)
+        self.assertIsNotNone(decision.skill, decision.reason)
+        drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(rules.choose(state).skill)
+
+        with patch.object(world, "events", return_value={"events": [{"type": "wake", "seq": 2}], "last_seq": 2}):
+            state.drain(world)
+        self.assertEqual(rules.choose(state).skill.name, "eat_food")
+
     def test_approaching_creeper_wakes_and_moves_before_damage(self):
         world = SleepingBedWorld()
         ex, state = world.session()
