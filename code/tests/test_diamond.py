@@ -905,6 +905,12 @@ class DiamondTests(unittest.TestCase):
         world = BagWorld([*(("cobblestone", 64),) * 5, *(("stone", 64),) * 31], pos=START)
         full_bag = deepcopy(world.stacks)
         ex, state = world.session()
+        clock = _Clock()
+        clock_patch = patch("mcagent.skills.declutter.monotonic", new=clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        planner = RulePlanner(ledger=(), clock=clock)
+        skill = MineDiamond(count=1)
 
         drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
 
@@ -915,9 +921,57 @@ class DiamondTests(unittest.TestCase):
 
         world.stacks = full_bag
         state.set_inventory(world.inventory())
-        with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+        clock.advance(2)
+        pickup_at = clock.now
+        with self.assertRaises(EnvBlocked) as blocked:
             drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
-        self.assertEqual(ex.acts, ["drop", "drop"])
+        error = blocked.exception
+        self.assertEqual((error.missing_predicate, error.wake_on, error.retry_after_s),
+                         ("inventory:space", "cooldown", 25))
+        planner.record_environment_block(skill, error, state)
+
+        for elapsed in (8, 16, 24):
+            with self.subTest(elapsed=elapsed):
+                clock.now = pickup_at + elapsed
+                planner.refresh_environment_blocks(state)
+                self.assertIsNotNone(planner.environment_block(skill.attempted_scope))
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+                self.assertEqual(blocked.exception.retry_after_s, 25 - elapsed)
+                self.assertEqual(ex.acts, ["drop", "drop"])
+
+        clock.now = pickup_at + 25
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.attempted_scope))
+        drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+        self.assertEqual(ex.acts, ["drop"] * 4)
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+
+    def test_full_bag_without_safe_junk_waits_for_inventory_but_skips_optional_ore(self):
+        world = BagWorld([("stone", 64)] * 36, pos=START)
+        ex, state = world.session()
+        clock = _Clock()
+        planner = RulePlanner(ledger=(), clock=clock)
+        skill = MineDiamond(count=1)
+
+        with self.assertRaises(StopIteration) as skipped:
+            next(_ensure_ore_space(ex, state, "lapis_lazuli", optional=True))
+        self.assertIs(skipped.exception.value, False)
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+        error = blocked.exception
+        self.assertEqual((error.missing_predicate, error.wake_on, error.retry_after_s),
+                         ("inventory:space", "inventory_changed", 0))
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, error, state)
+        clock.advance(25)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(skill.attempted_scope))
+        world.stacks.pop()
+        state.set_inventory(world.inventory())
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.attempted_scope))
 
     def test_mine_accepts_a_real_merge_stack_but_not_a_named_diamond(self):
         for named in (False, True):
@@ -936,8 +990,9 @@ class DiamondTests(unittest.TestCase):
                         return inv
 
                     with patch.object(world, "inventory", side_effect=inventory):
-                        with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+                        with self.assertRaises(EnvBlocked) as blocked:
                             drive(MineDiamond(count=2), ex, state)
+                    self.assertEqual(blocked.exception.wake_on, "inventory_changed")
                     self.assertIn(ORE, world.blocks)
                     self.assertEqual(ex.acts, [])
                 else:
@@ -1012,8 +1067,9 @@ class DiamondTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["equip", "drop", "drop", "drop", "drop", "dig"])
                     self.assertEqual(state.count("diamond"), 1)
                 else:
-                    with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+                    with self.assertRaises(EnvBlocked) as blocked:
                         drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(blocked.exception.wake_on, "cooldown")
                     self.assertIn(ORE, world.blocks)
                     self.assertEqual(ex.acts, ["equip", "drop", "drop"])
                 world.assert_exhausted()

@@ -101,17 +101,17 @@ def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str, rem
         _RECENT_DROPS[state] = recent._replace(drops={item: (remaining, now)}, until=None)
 
 
-def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str, int]]:
-    """Suspend all drops at a site once any recently dropped item reappears."""
-    if not plan or state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
-        return plan
+def pickup_backoff_remaining(state: State) -> float:
+    """Observe recent pickup evidence and return the remaining site-wide delay."""
+    if state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
+        return 0.0
     recent = _nearby_drop(state, state.world_scope(), pos)
     if recent is None:
-        return plan
+        return 0.0
 
     now = monotonic()
     if recent.until is not None:
-        return [] if now < recent.until else plan
+        return max(0.0, recent.until - now)
 
     for item, (remaining, dropped_at) in recent.drops.items():
         if now - dropped_at < _PICKUP_WINDOW_S and state.count(item) > remaining:
@@ -120,8 +120,8 @@ def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str
             _RECENT_DROPS[state] = recent._replace(hits=hits, until=now + delay)
             card_hit("C-942", f"检测到 {item} 回吸，整站清包冷却 {delay:g} 秒")
             card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
-            return []
-    return plan
+            return delay
+    return 0.0
 
 
 def select_junk(
@@ -251,11 +251,9 @@ def drop_junk_in_place(
             st = state.refresh_status(ex.client, max_age_s=0)
             if state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("就地清包被安全状态或世界变更中断")
-        plan = _pickup_backoff(
-            state, [row for row in select_junk(state, aggressive=aggressive)
-                    if row[0] not in attempted and row[0] not in protected],
-        )
-        if not plan:
+        plan = [row for row in select_junk(state, aggressive=aggressive)
+                if row[0] not in attempted and row[0] not in protected]
+        if not plan or pickup_backoff_remaining(state) > 0:
             return
         if not aimed:
             aimed = True
@@ -318,7 +316,7 @@ class DropJunk(Skill):
         plan = select_junk(state)
         if not plan:
             return "没有可安全丢弃的杂物"
-        return "" if _pickup_backoff(state, plan) else "疑似在原地吸回刚丢的杂物，暂缓重复清包"
+        return "疑似在原地吸回刚丢的杂物，暂缓重复清包" if pickup_backoff_remaining(state) > 0 else ""
 
     def run(self, ex: Executor, state: State):
         yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)

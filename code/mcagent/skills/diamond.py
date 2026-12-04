@@ -15,7 +15,7 @@ from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count, full_without_pickup_stack
 from .deep_dark import diamond_opportunity
-from .declutter import drop_junk_in_place
+from .declutter import drop_junk_in_place, pickup_backoff_remaining, select_junk
 from .diamond_branch import nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
@@ -334,6 +334,16 @@ def _ensure_ore_space(ex, state, item, *, optional=False):
         return True
     if optional:
         return False
+    if slots == 0:
+        remaining = pickup_backoff_remaining(state)
+        if remaining > 0 or not select_junk(state, aggressive=True):
+            reason = f"回吸冷却剩余 {remaining:g} 秒" if remaining > 0 else "无合法可丢物，等待背包变化"
+            card_hit("C-1038", f"两轮清包后仍无处拾取 {item}，挂起采集：{reason}")
+            raise EnvBlocked(
+                "背包已满且当前站位暂无法清包，请先换位/返表存仓或等待回吸冷却结束",
+                missing_predicate="inventory:space", searched_volume="当前站位与已同步背包",
+                wake_on="cooldown" if remaining > 0 else "inventory_changed", retry_after_s=remaining,
+            )
     raise Replan("背包已满，先腾格再挖钻")
 
 
