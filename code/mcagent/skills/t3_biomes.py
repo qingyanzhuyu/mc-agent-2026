@@ -23,7 +23,7 @@ from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
 from .observations import refresh_inventory
 from .reach_check import _protected
-from .recipes import RECIPES, craft_recipe, crafting_table_unavailable
+from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
@@ -260,22 +260,20 @@ def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = Tru
         st = state.refresh_status(ex.client, max_age_s=0)
         tables = _ready(scan_blocks(ex, state, "crafting_table", radius=16, limit=5))["blocks"]
         if tables:
-            tcell = block_cell(min(tables, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-            record_placed_station(state, "crafting_table", tcell, dimension=_dim(state))
-            if not can_reach_block(ex, st, tcell, reach=STATION_EYE_REACH):
-                yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
+            tpos = block_cell(min(tables, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+            record_placed_station(state, "crafting_table", tpos, dimension=_dim(state))
+            if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+                yield from _approach_block(ex, state, tpos, reach=STATION_EYE_REACH)
         elif (known := find_known_station(ex, state, "crafting_table", max_dist=16.0)) is not None:
             if not can_reach_block(ex, st, known, reach=STATION_EYE_REACH):
                 yield from _approach_block(ex, state, known, reach=STATION_EYE_REACH)
+            tpos = known
         elif state.count("crafting_table") >= 1:
             if (pcell := _find_place_cell(ex, st)) is not None:
                 yield from place_block(ex, state, "crafting_table", pcell)
                 tpos = pcell
                 newly_placed = True
-    before = state.count(item)
-    yield rec("craft", ex.craft(item, 1), item=item, count=1)
-    refresh_inventory(ex, state)
-    if state.count(item) <= before:
+    if not (yield from craft_item_verified(ex, state, item, table_pos=tpos)):
         raise Replan(err_msg or f"合成 {item} 后背包数量未增加")
     if tpos is not None and newly_placed:
         yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)

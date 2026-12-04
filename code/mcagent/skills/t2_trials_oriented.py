@@ -21,7 +21,7 @@ from .landmark_nav import (
 from .night_shelter import _hostile_dist, is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import craft_recipe, crafting_table_unavailable
+from .recipes import craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -141,10 +141,7 @@ def _find_place_cell(ex: Executor, st: dict, radius: int = 3) -> tuple[int, int,
     return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
 
 def _craft_item(ex: Executor, state: State, item: str, *, err_msg: str | None = None) -> Generator[dict, None, None]:
-    before = state.count(item)
-    yield rec("craft", ex.craft(item, 1), item=item, count=1)
-    refresh_inventory(ex, state)
-    if state.count(item) <= before:
+    if not (yield from craft_item_verified(ex, state, item)):
         raise Replan(err_msg or f"合成 {item} 后背包数量未增加")
 
 def _dig_pale_garden_block(

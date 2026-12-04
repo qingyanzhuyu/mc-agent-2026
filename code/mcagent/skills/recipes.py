@@ -140,6 +140,12 @@ RECIPES: dict[str, Recipe] = {
 
 # stick_from_bamboo_item.json；后端可在两个分支都有材料时自行选配方。
 _BAMBOO_STICK = Recipe((("bamboo", 2),), requires_table=False)
+# 调用方自备材料的 2×2 配方；只登记窗口，不把它们加入 T1 备料规划。
+_OTHER_INVENTORY_CRAFTS = frozenset({
+    "wheat", "wind_charge",
+    *(f"{wood}_button" for wood in _WOODS),
+    *(f"{color}_{kind}" for color in _BED_COLORS for kind in ("dye", "wool")),
+})
 _TABLE_RADIUS = 16
 _TABLE_LIMIT = 5
 _TABLE_REACH = STATION_EYE_REACH
@@ -411,7 +417,7 @@ class EmptyCraftReceipt(Replan):
 def _craft_window(item: str) -> str:
     # §4.8 /craft 不接收工作台坐标或窗口 ID，按配方使用的窗口类型共享退避。
     recipe = RECIPES.get(item)
-    return "2×2" if recipe is not None and not recipe.requires_table else "3×3"
+    return "2×2" if item in _OTHER_INVENTORY_CRAFTS or (recipe is not None and not recipe.requires_table) else "3×3"
 
 
 def _craft_chunk(state: State) -> tuple[int, int]:
@@ -619,6 +625,29 @@ def _poll_craft_inventory(
             return gained, spent
         spent = spent or any(state.count(name) < qty for name, qty in bag_before.items())
     return 0, spent
+
+
+def craft_item_verified(
+    ex: Executor, state: State, item: str, *, table_pos: Sequence[int] | None = None, count: int = 1,
+) -> Generator[dict, None, int]:
+    """材料与站位由调用方准备；逐批确认背包净增，未确认则停止，不补发。"""
+    inventory = state.refresh_inventory(ex.client)
+    gained = 0
+    for _ in range(count):
+        before = state.count(item)
+        receipt = craft_once(ex, state, item, before, craft_bag_counts(state, inventory), table_pos=table_pos)
+        if receipt.get("recovered") and receipt.get("crafted") == item:
+            card_hit("C-458", f"迁移后的 {item} 合成经库存核对确认迟到产物")
+        yield rec("craft", receipt, item=item, count=1)
+        if cause := receipt.get("interrupted_by"):
+            raise Replan(f"合成 {item} 中断：{cause}")
+        if receipt.get("dimension_changed"):
+            raise Replan(f"合成 {item} 时切换维度")
+        inventory = state.refresh_inventory(ex.client)
+        if (delta := state.count(item) - before) <= 0:
+            break
+        gained += delta
+    return gained
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:

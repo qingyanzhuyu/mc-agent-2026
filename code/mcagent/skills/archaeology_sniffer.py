@@ -13,6 +13,7 @@ from .interaction import _clear_posture, use_item_on
 from .items import AIR, SkillTerrain, bare
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import completed_advancements, refresh_inventory
+from .recipes import craft_item_verified
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
@@ -125,8 +126,7 @@ def _ensure_brush(ex: Executor, state: State, skill_name: str) -> Generator[dict
     else:
         raise _env_blocked("合成刷子缺少可达工作台", "station_ready:crafting_table", "半径 16 格")
     yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
-    yield rec("craft", ex.craft("brush", 1), item="brush", count=1)
-    refresh_inventory(ex, state)
+    yield from craft_item_verified(ex, state, "brush", table_pos=tcell)
     if state.count("brush") < 1: raise Replan("工作台合成刷子后背包未确认新增 brush")
 
 def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, radius: int = 24,

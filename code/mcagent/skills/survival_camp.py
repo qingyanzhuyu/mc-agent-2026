@@ -23,7 +23,7 @@ from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
 from .nav import overlaps_player_aabb
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
-from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
+from .recipes import RECIPES, _ingredient_items, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
@@ -495,10 +495,7 @@ def _craft_until(ex, state, item: str, target_qty: int, max_steps: int, fail_lab
     for _ in range(max_steps):
         if state.count(item) >= target_qty:
             break
-        before = state.count(item)
-        yield rec("craft", ex.craft(item, 1), item=item, count=1)
-        _fresh_inventory(ex, state)
-        if state.count(item) <= before:
+        if not (yield from craft_item_verified(ex, state, item)):
             raise Replan(f"{fail_label} {item} 后背包未确认增加")
 
 

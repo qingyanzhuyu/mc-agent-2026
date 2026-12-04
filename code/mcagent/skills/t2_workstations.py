@@ -18,7 +18,7 @@ from .items import AIR, PASSABLE_COVER, bare, first_armor_trim_template
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, craft_recipe
+from .recipes import RECIPES, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
@@ -488,8 +488,7 @@ class SmithNetheriteHoe(Skill):
                 yield from craft_recipe(ex, state, "diamond_hoe", goal_qty=1)
             else:
                 table_pos, table_new = yield from _ensure_station_tracked(ex, state, "crafting_table", radius, skill_name=self.name)
-                yield rec("craft", ex.craft("diamond_hoe", 1), item="diamond_hoe", count=1)
-                refresh_inventory(ex, state)
+                yield from craft_item_verified(ex, state, "diamond_hoe", table_pos=table_pos)
                 if state.count("diamond_hoe") < 1:
                     raise Replan("合成 diamond_hoe 后背包未确认产出")
                 yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=table_new)
@@ -599,10 +598,7 @@ class CureZombieVillager(Skill):
             raise Replan(reason)
         if state.count("golden_apple") < 1:
             table_pos, table_new = yield from _ensure_station_tracked(ex, state, "crafting_table", radius, skill_name=self.name, landmark="village")
-            before_ga = state.count("golden_apple")
-            yield rec("craft", ex.craft("golden_apple", 1), item="golden_apple", count=1)
-            refresh_inventory(ex, state)
-            if state.count("golden_apple") <= before_ga:
+            if not (yield from craft_item_verified(ex, state, "golden_apple", table_pos=table_pos)):
                 raise Replan("合成 golden_apple 后背包未确认产出")
             self._crafted_golden_apple = True
             yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=table_new)

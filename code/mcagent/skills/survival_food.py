@@ -34,7 +34,7 @@ from .mine_return import is_underground_in_mine
 from .night_shelter import hostile_clear, is_night_shelter_window, shelter_at_stance, shelter_static_allowed
 from .observations import observe_block
 from .reach_check import DIRECT_SEGMENT_RETRY_RANGE, move_or_fallback
-from .recipes import CraftWindowFault, EmptyCraftReceipt
+from .recipes import CraftWindowFault, EmptyCraftReceipt, craft_item_verified
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -1487,12 +1487,8 @@ class GatherFood(Skill):
     def _craft_hay(self, ex, state, deadline: float):
         if not _hay_restore(state) or self._target_reached(state) or monotonic() >= deadline:
             return
-        if (wheat := state.count("wheat")) < 3:
-            if not (yield from self._try_food_craft(ex, "wheat")):
-                return
-            _refresh_inv(ex, state)
-            if state.count("wheat") <= wheat:
-                return
+        if state.count("wheat") < 3 and not (yield from self._try_food_craft(ex, state, "wheat")):
+            return
         if monotonic() >= deadline:
             return
         placed: set[tuple[int, int, int]] = set()
@@ -1504,19 +1500,12 @@ class GatherFood(Skill):
             if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)):
                 continue
             while monotonic() < deadline and not self._target_reached(state):
-                if (wheat := state.count("wheat")) < 3:
+                if state.count("wheat") < 3:
                     if not state.count("hay_block"):
                         break
-                    if not (yield from self._try_food_craft(ex, "wheat")):
+                    if not (yield from self._try_food_craft(ex, state, "wheat")) or monotonic() >= deadline:
                         break
-                    _refresh_inv(ex, state)
-                    if state.count("wheat") <= wheat or monotonic() >= deadline:
-                        break
-                bread = state.count("bread")
-                if not (yield from self._try_food_craft(ex, "bread")):
-                    break
-                _refresh_inv(ex, state)
-                if state.count("bread") <= bread:
+                if not (yield from self._try_food_craft(ex, state, "bread", table_pos=pos)):
                     break
             if pos in placed and monotonic() < deadline:
                 yield from reclaim_field_station(
@@ -1525,9 +1514,9 @@ class GatherFood(Skill):
             return
 
     @staticmethod
-    def _try_food_craft(ex, item):
+    def _try_food_craft(ex, state, item, *, table_pos=None):
         try:
-            res = ex.craft(item, 1)
+            gained = yield from craft_item_verified(ex, state, item, table_pos=table_pos)
         except Replan as exc:
             code, extra = failure(exc)
             if (code not in {"need_crafting_table", "no_window", "missing_ingredients", "inventory_full"}
@@ -1536,10 +1525,9 @@ class GatherFood(Skill):
                 raise
             yield rec("craft", item=item, count=1, error_code=code)
             return False
-        yield rec("craft", res, item=item, count=1)
-        if res.get("interrupted_by") or res.get("dimension_changed"):
-            raise Replan("食物合成中断或切换维度")
-        return True
+        if item == "bread" and not gained:
+            card_hit("C-458", "面包未确认入包，停止余下合成批次")
+        return gained > 0
 
     def _gather_hay_and_berries(self, ex, state, deadline: float, *, hay_only=False, berries_only=False, local_only=False):
         """Finish a nearby hay pile once started; the stock cap is a gate, not a mid-pile cutoff."""

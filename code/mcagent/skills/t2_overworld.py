@@ -28,7 +28,7 @@ from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, craft_recipe
+from .recipes import RECIPES, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -392,12 +392,10 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
 
 
 def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+    table_pos = None
     if require_table:
-        yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
-    before = state.count(item)
-    yield rec("craft", ex.craft(item, 1), item=item, count=1)
-    refresh_inventory(ex, state)
-    if state.count(item) <= before:
+        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
+    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
         raise Replan(err_msg)
 
 

@@ -7,7 +7,9 @@ from mcagent.loop.starter_skills import CraftGear, _craft_with_space
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.recipes import craft_once, craft_recipe, craft_window_backoff_reason
+from mcagent.skills.survival_camp import _craft_until
 from mcagent.skills.survival_farm import _craft_wooden_hoe
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_camp_chest_mixed_planks import camp_setup_fixture
@@ -22,6 +24,68 @@ class CraftWindowBackoffTests(TestCase):
         self.now = 100.0
         self.enterContext(patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: self.now))
         self.enterContext(patch("mcagent.skills.recipes.time.sleep"))
+        self.enterContext(patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: self.now))
+
+    def _arrive_after_50ms(self, world, item):
+        def advance(delay):
+            self.now += delay
+            if any(op == "craft" and args["item"] == item for op, args in world.calls) and self.now >= 100.05:
+                world.items[item] = 1
+
+        return patch("mcagent.skills.recipes.time.sleep", side_effect=advance)
+
+    def test_bed_dye_and_wool_confirm_delayed_two_by_two_output(self):
+        for item, stock in (("white_dye", {"bone_meal": 1}), ("blue_wool", {"white_wool": 1, "blue_dye": 1})):
+            with self.subTest(item=item):
+                self.now = 100.0
+                world = CraftWorld(items=stock, crafts=[({"gained": 0}, dict.fromkeys(stock, -1))])
+                ex, state = world.session()
+                with self._arrive_after_50ms(world, item):
+                    steps = drive(_craft_until(ex, state, item, 1, 1, "合成床材料"), ex)
+
+                self.assertEqual(state.count(item), 1)
+                self.assertEqual([(step["op"], step["result"]["gained"]) for step in steps], [("craft", 1)])
+                self.assertEqual(ex.acts, ["craft"])
+
+    def test_hay_to_bread_confirms_delayed_three_by_three_output_without_resubmitting(self):
+        table = (2, 64, 0)
+        world = CraftWorld(items={"hay_block": 1}, tables=[table], crafts=[
+            ({"gained": 9}, {"hay_block": -1, "wheat": 9}),
+            ({"gained": 0}, {"wheat": -3}),
+        ])
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table, dimension="overworld")
+        with self._arrive_after_50ms(world, "bread"):
+            steps = drive(GatherFood(cook=False, target_restore=5)._craft_hay(ex, state, deadline=110), ex)
+
+        self.assertEqual((state.count("bread"), state.count("wheat")), (1, 6))
+        self.assertEqual([(step["item"], step["result"]["gained"]) for step in steps], [("wheat", 9), ("bread", 1)])
+        self.assertEqual(ex.acts, ["craft", "craft"])
+
+    def test_spent_dye_receipt_backs_off_hay_unpacking_in_the_same_inventory_window(self):
+        world = CraftWorld(items={"bone_meal": 1, "hay_block": 1}, crafts=[
+            ({"gained": 0}, {"bone_meal": -1}),
+        ])
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "gained=0.*材料减少"):
+            drive(_craft_until(ex, state, "white_dye", 1, 1, "合成染料"), ex)
+        with self.assertRaisesRegex(Replan, "2×2 槽位确认故障退避"):
+            drive(GatherFood(cook=False, target_restore=5)._craft_hay(ex, state, deadline=110), ex)
+
+        self.assertEqual(state.count("hay_block"), 1)
+        self.assertEqual(ex.acts, ["craft"])
+
+    def test_hay_to_bread_stops_batching_when_output_is_not_confirmed(self):
+        table = (2, 64, 0)
+        world = CraftWorld(items={"wheat": 9}, tables=[table], crafts=[({"gained": 0}, {"wheat": -3})])
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table, dimension="overworld")
+
+        drive(GatherFood(cook=False, target_restore=5)._craft_hay(ex, state, deadline=110), ex)
+
+        self.assertEqual((state.count("bread"), state.count("wheat")), (0, 6))
+        self.assertEqual(ex.acts, ["craft"])
 
     def test_spent_update_slot_latches_the_inventory_window_after_two_chunks(self):
         fail = (ApiError("window_timeout", _SLOT_TIMEOUT), {"jungle_log": -1})
