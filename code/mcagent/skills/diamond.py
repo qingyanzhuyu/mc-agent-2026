@@ -508,7 +508,7 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
     for pos in _nearby(ex, state, CONTAINERS, radius=4, limit=3):
         dimension = bare(status.get("dimension"))
         current = _safe_status(ex, state, dimension or None)
-        if not _in_reach(ex, current, pos, reach=3, allow_ground_cover=False):
+        if not _in_reach(ex, current, pos, reach=3):
             continue
         block = _dry_name(mining_block(ex, pos))
         if block not in CONTAINERS:
@@ -524,7 +524,7 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
             raise
         current = _safe_status(ex, state, dimension or None)
         if (not is_storage_window(view, block) or _cell(current["pos"]) != _cell(status["pos"])
-                or not _in_reach(ex, current, pos, reach=3, allow_ground_cover=False)):
+                or not _in_reach(ex, current, pos, reach=3)):
             continue
         for item, goal_qty in goals.items():
             available = window_amount(view, "container", item)
@@ -814,7 +814,6 @@ def collect_bonus_ores(
                 drop=drop_item,
                 count=1,
                 max_blocks=1,
-                allow_ground_cover=True,
             )
         except DropNotCollected:
             recovered = yield from _recover_ore_drop(
@@ -2911,7 +2910,7 @@ class MineDiamond(Skill):
                     hp, last_hurt = state.hp, state.last_hurt_at
                     try:
                         yield from mine_block_batch(ex, state, (ore,), block_types=DIAMOND_ORES,
-                                                    drop="diamond", count=1, max_blocks=1, allow_ground_cover=True)
+                                                    drop="diamond", count=1, max_blocks=1)
                     except DropNotCollected:
                         if not (yield from _recover_ore_drop(
                             ex, state, ore, "diamond", before, _cell(stand["pos"]), path,

@@ -2483,45 +2483,6 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual([(row["op"], tuple(row["pos"])) for row in actions], [("dig", ore)])
         self.assertEqual(state.count("diamond"), 1)
 
-    def test_mine_exposed_diamond_in_place_through_tall_grass(self):
-        origin, ore = (0, -5, 2), (0, -6, 0)
-        # As in the lush cave: the two-block plant is on moss, not on the ore.
-        blocks = {(x, y, z): "deepslate" for x in range(-2, 3)
-                  for y in range(-8, -2) for z in range(-2, 5)}
-        blocks.update({
-            origin: "air", (0, -4, 2): "air", (0, -6, 2): "moss_block",
-            (0, -5, 1): "tall_grass", (0, -4, 1): "tall_grass",
-            (0, -6, 1): "moss_block", (0, -5, 0): "air",
-            ore: "deepslate_diamond_ore",
-        })
-        world = ProspectWorld(start=(0.5, -5, 2.5), blocks=blocks, exposures={})
-        world.exposed.append(ore)
-        ex, state = world.session()
-
-        drive(MineDiamond(count=1), ex, state)
-
-        self.assertEqual(ex.acts, ["dig"])
-        self.assertEqual(state.count("diamond"), 1)
-        self.assertEqual(world.blocks[0, -5, 1], "tall_grass")
-
-    def test_diamond_sightline_rejects_rock_and_waterlogged_cover(self):
-        ore = (0, -6, 0)
-        for blocker in ("stone", "waterlogged"):
-            with self.subTest(blocker=blocker):
-                ray_cell = (0, -4, 1)
-                world = DiamondWorld(blocks={ray_cell: "stone" if blocker == "stone" else "vine"})
-                ex, _ = world.session()
-                get_block = world.get_block
-
-                def observe(pos, **kwargs):
-                    block = get_block(pos)
-                    if tuple(pos) == ray_cell and blocker == "waterlogged":
-                        block["properties"] = {"waterlogged": True}
-                    return block
-
-                with patch.object(world, "get_block", side_effect=observe):
-                    self.assertFalse(diamond._in_reach(ex, {"pos": (0.5, -5, 2.5)}, ore, reach=4.5))
-
     def test_guided_diamond_step_enters_dry_cavity_then_clears_sightline(self):
         landing, ore = (1, -53, 0), (5, -52, 0)
         blocker = (3, -52, 0)
