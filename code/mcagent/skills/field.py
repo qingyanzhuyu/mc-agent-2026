@@ -622,15 +622,27 @@ def _has_silk_touch(entry) -> bool:
     )
 
 
-def _local_mine_target(ex, state, pos, names, *, force=False):
+def _local_mine_target(ex, state, pos, names, *, force=False, allow_ground_cover=False):
     status = state.refresh_status(ex.client, max_age_s=0)
     cur = _position(status.get("pos"))
     if _cell(cur)[::2] == pos[::2] and pos[1] < cur[1]:
         return {}
-    if not can_reach_block(ex, status, pos, reach=_MINE_EYE_REACH, face_fallback=True):
-        return {}
+    ray_cache = {} if allow_ground_cover else None
+    through_cover = False
+    if not can_reach_block(ex, status, pos, reach=_MINE_EYE_REACH,
+                           reject_waterlogged=allow_ground_cover, cache=ray_cache):
+        if not allow_ground_cover or not can_reach_block(
+            ex, status, pos, reach=_MINE_EYE_REACH, passable=_PASSABLE,
+            reject_waterlogged=True, cache=ray_cache,
+        ):
+            return {}
+        through_cover = True
     block = _observed_block(ex, pos, force=force)
-    return block if _block_matches(block, names) else {}
+    if not _block_matches(block, names):
+        return {}
+    if through_cover:
+        card_hit("C-1211", "矿石原地挖掘射线穿过已确认干燥的可通行地被")
+    return block
 
 
 class DropNotCollected(Replan):
@@ -638,7 +650,7 @@ class DropNotCollected(Replan):
 
 
 def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16,
-                     skill_name: str = "", keep_equipped_tool=False):
+                     skill_name: str = "", keep_equipped_tool=False, allow_ground_cover=False):
     """§3.2、§3.4、§4.2：逐格复核眼距和实收；keep_equipped_tool 禁止自动换掉主手工具。"""
     _bounded(count, 1, 64, "本批采集数量")
     _bounded(max_blocks, 1, 64, "本批采集格数")
@@ -659,7 +671,7 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
     for pos in candidates:
         if skill_name and cache.is_unreachable(skill_name, pos, dimension=dim):
             continue
-        block = _local_mine_target(ex, state, pos, names, force=equipped)
+        block = _local_mine_target(ex, state, pos, names, force=equipped, allow_ground_cover=allow_ground_cover)
         if not block:
             continue
         if not equipped:
@@ -667,7 +679,7 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
             inv = state.inventory
             equipped = True
             # §3.4 harvest_tool_ok describes the currently held item, not the block alone.
-            block = _local_mine_target(ex, state, pos, names, force=True)
+            block = _local_mine_target(ex, state, pos, names, force=True, allow_ground_cover=allow_ground_cover)
             if not block:
                 continue
         if block.get("diggable") is False or block.get("harvest_tool_ok") is False:
