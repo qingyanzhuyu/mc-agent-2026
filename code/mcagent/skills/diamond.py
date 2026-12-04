@@ -16,7 +16,9 @@ from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count, full_without_pickup_stack
 from .deep_dark import diamond_opportunity
 from .declutter import drop_junk_in_place, pickup_backoff_remaining, select_junk
-from .diamond_branch import nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin
+from .diamond_branch import (
+    SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin,
+)
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
     _above, _approach, _cell, _center,
@@ -1378,6 +1380,8 @@ class MineDiamond(Skill):
                         "bonus_ore_pickup", "bonus_ore_pickup_return",
                         "gravel_pickup",
                     )
+                    if deep_spine and action.get("reason") == "dig_position_resync":
+                        card_hit("C-1005", "深层鱼骨挖掘未确认，回原脚格后再核验")
                     yield action
 
         goal_qty = self.args["count"]
@@ -1609,7 +1613,7 @@ class MineDiamond(Skill):
                     and start_cell not in shaft_route and start_cell[1] < entry_pos[1]
                     and (tread := nearby_shaft_tread(start_cell, shaft_route)) is not None):
                 if (yield from within_budget(walk_dry_ore_route(
-                    ex, state, tread, max_radius=6.0,
+                    ex, state, tread, max_radius=SHAFT_TREAD_JOIN_RADIUS,
                 ), preserve_prospect=True)):
                     start = _safe_status(ex, state, "overworld")
                     card_hit("C-968", "地下通过同层干路接回主井，不绕行地表井口")
@@ -1697,6 +1701,8 @@ class MineDiamond(Skill):
         descent_reasons = {}
         hollow_detours = 0
         branch_progress = BranchProgress()
+        branch_resync_stances: set[Cell] = set()
+        branch_intermediate: list[Cell] = []
         branches_done = 0
         branch_level = branch_heading = None
         branched = False
@@ -1875,7 +1881,7 @@ class MineDiamond(Skill):
                 remember_trail(checkpoint=True)
 
         def observe_branch_stance():
-            nonlocal branched, marked_group, mark_extended_branch, mark_diamond_branch, deadline, deep_cut_cells
+            nonlocal deadline, deep_cut_cells
             status = _safe_status(ex, state, "overworld")
             check_worksite(status)
             cell = _cell(status["pos"])
@@ -1884,6 +1890,18 @@ class MineDiamond(Skill):
                 # Confirmed new cuts count as progress even through a barren interval.
                 # Walking existing tunnels or retrying the same ore does not prolong the run.
                 deadline = monotonic() + _PROSPECT_BUDGET_S
+            for tread in branch_intermediate:
+                record_branch_stance(tread, _center(tread))
+            branch_intermediate.clear()
+            record_branch_stance(cell, status["pos"])
+
+        def record_intermediate_branch_landing(_source, cell):
+            # A checked bulk walk reports every traversed edge but observes only the end.
+            if cell != _cell(state.pos):
+                branch_intermediate.append(cell)
+
+        def record_branch_stance(cell, pos):
+            nonlocal branched, marked_group, mark_extended_branch, mark_diamond_branch
             if cell != path[-1]:
                 if cell in path:
                     # A rib return rejoins the verified route; don't retain a loop.
@@ -1892,7 +1910,7 @@ class MineDiamond(Skill):
                         waypoints.pop()
                 else:
                     path.append(cell)
-                    waypoints.append(status["pos"])
+                    waypoints.append(pos)
                     visited_columns.add((cell[0], cell[2]))
                     branched = True
                     group = branches_done + 1
@@ -2351,6 +2369,7 @@ class MineDiamond(Skill):
                 excluded=tried_ores,
                 skip_target=skip_branch_target,
                 observe_stance=observe_branch_stance,
+                on_landing=record_intermediate_branch_landing if deep_spine else None,
                 prepare_picks=prepare_branch_picks,
                 before_dig=guard_enclosed_cut if night_work else None,
                 on_scan=branch_scan,
@@ -2360,6 +2379,7 @@ class MineDiamond(Skill):
                 ),
                 heading_override=branch_heading,
                 progress=branch_progress,
+                dig_resync_stances=branch_resync_stances if deep_spine else None,
             ), preserve_prospect=True)
             end = path[-1]
             hx, hz = branch_heading
@@ -2381,8 +2401,14 @@ class MineDiamond(Skill):
                     card_hit("C-968", "主井脊柱实走满 3 格，保存下一组鱼骨断点")
                     return True
                 tried_spine_headings.add(branch_heading)
+                turn = branch_progress.turn
+                if turn in tried_spine_headings and branch_progress.turn_cut_cells >= HERRINGBONE_RIB_SPACING:
+                    tx, tz = turn
+                    if (origin[0] + tx, origin[1], origin[2] + tz) not in deep_spine:
+                        tried_spine_headings.remove(turn)
+                        card_hit("C-1005", "已在曾封锁方向实掘并踏入至少三格，将新支道接为脊柱")
                 branch_heading = next(
-                    (h for h in (branch_progress.turn, (-hz, hx), (hz, -hx), (-hx, -hz))
+                    (h for h in (turn, (-hz, hx), (hz, -hx), (-hx, -hz))
                      if h is not None and h not in tried_spine_headings
                      and (origin[0] + h[0], origin[1], origin[2] + h[1]) not in deep_spine),
                     None,
@@ -2994,7 +3020,8 @@ class MineDiamond(Skill):
                                 and not shaft_entry_cooling(state, primary["entry"], dimension="overworld")):
                             shaft_retry = True
                             joined = tread == origin or (yield from within_budget(
-                                walk_dry_ore_route(ex, state, tread, max_radius=6.0), preserve_prospect=True,
+                                walk_dry_ore_route(ex, state, tread, max_radius=SHAFT_TREAD_JOIN_RADIUS),
+                                preserve_prospect=True,
                             ))
                             if joined:
                                 remember_trail()

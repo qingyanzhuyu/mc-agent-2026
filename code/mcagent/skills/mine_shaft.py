@@ -1564,6 +1564,7 @@ class BranchProgress:
     cut_failed: bool = False
     turn: tuple[int, int] | None = None
     advanced: bool = False
+    turn_cut_cells: int = 0
 
 
 def branch_mine_level(
@@ -1605,6 +1606,7 @@ def branch_mine_level(
     progress 跨轮复用已核验的矿道空气；只有确实挖开且踏入的新格计入 cut_cells。
     advanced 记录本轮是否完成过水平步进，包括走过已开凿的格。
     脊柱原地受阻时，turn 指向走通较远的肋骨；无可走肋骨则回头试未探的方向。
+    turn_cut_cells 只统计本组在 turn 支道实际挖开并踏入的新格。
     """
     memo = memo_for(state) if track_primary_shaft else None
     shaft = {}
@@ -1620,6 +1622,7 @@ def branch_mine_level(
     known_air_cells.update(interior_air)
     if progress is not None:
         progress.turn = None
+        progress.turn_cut_cells = 0
         progress.cut_failed = False
         progress.advanced = False
     for key in ("entry", "lowest_pos"):
@@ -1884,11 +1887,13 @@ def branch_mine_level(
             progress.groups_started += 1
         if memo is not None:
             memo.next_mine_branch(level_y, dimension=dimension)
+        before_left = progress.cut_cells if progress is not None else 0
         if (hits := (yield from _dig_straight_corridor(left_dir, rib_len))):
             return hits
         _, after_left = _cur_cell(ex, state)
         if not (yield from _return_to_spine(spine_node)):
             return []
+        before_right = progress.cut_cells if progress is not None else 0
         if (hits := (yield from _dig_straight_corridor(right_dir, rib_len))):
             return hits
         _, after_right = _cur_cell(ex, state)
@@ -1899,7 +1904,12 @@ def branch_mine_level(
         if progress is not None:
             left_reach = abs(after_left[0] - spine_node[0]) + abs(after_left[2] - spine_node[2])
             right_reach = abs(after_right[0] - spine_node[0]) + abs(after_right[2] - spine_node[2])
-            progress.turn = (left_dir if left_reach >= right_reach else right_dir) if rib_dug else (-hx, -hz)
+            if not rib_dug:
+                progress.turn, progress.turn_cut_cells = (-hx, -hz), 0
+            elif left_reach >= right_reach:
+                progress.turn, progress.turn_cut_cells = left_dir, before_right - before_left
+            else:
+                progress.turn, progress.turn_cut_cells = right_dir, progress.cut_cells - before_right
         # 孤立矿桥两翼均无岩体时不盲目前推。
         if not rib_dug:
             perp_cells = [
