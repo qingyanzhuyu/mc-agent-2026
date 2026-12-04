@@ -1,12 +1,76 @@
-"""合成失败后材料延迟退回的离线回归。"""
+"""合成腾格与失败后材料延迟退回的离线回归。"""
+from math import pi
 from unittest import TestCase
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
-from mcagent.skills.recipes import craft_recipe
+from mcagent.skills.recipes import craft_recipe, ensure_craft_slot
 from mcagent.skills.testing import drive
 from test_t1_recipes import FullCraftWorld
+
+
+class ShaftCraftWorld(FullCraftWorld):
+    def __init__(self, *, rear_open):
+        super().__init__({"cobblestone": 320, "stick": 8, "leaf_litter": 3})
+        self.st.update(pos=[0.5, 12, 0.5], yaw=0.0, pitch=-0.3)
+        for dx, dz in ((0, -1), (1, 0), (-1, 0), (0, 1)):
+            if dz == 1 and rear_open:
+                continue
+            for step in (1, 2):
+                for y in (12, 13):
+                    self.blocks[dx * step, y, dz * step] = "stone"
+        self.blocks[0, 12, -1] = "crafting_table"
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"yaw": yaw, "pitch": pitch}))
+        self.st.update(yaw=yaw, pitch=pitch)
+        return {"yaw": yaw, "pitch": pitch}
+
+
+class CraftSlotThrowTests(TestCase):
+    def test_faces_rear_corridor_and_waits_before_clearing_two_slots(self):
+        world = ShaftCraftWorld(rear_open=True)
+        ex, state = world.session()
+
+        def settle(delay):
+            self.assertGreaterEqual(delay, 0.1)
+            world.calls.append(("settle", {}))
+
+        with patch("mcagent.skills.declutter.sleep", side_effect=settle):
+            drive(ensure_craft_slot(ex, state, state.inventory, None, item="stone_pickaxe", target_slots=2), ex)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("settle", {}),
+            ("drop", {"item": "leaf_litter", "count": 3}),
+            ("drop", {"item": "cobblestone", "count": 64}),
+        ])
+        self.assertEqual(state.inventory["empty_slots"], 2)
+
+    def test_fully_enclosed_shaft_drops_without_turning_or_waiting(self):
+        world = ShaftCraftWorld(rear_open=False)
+        ex, state = world.session()
+
+        with patch("mcagent.skills.declutter.sleep") as settle:
+            drive(ensure_craft_slot(ex, state, state.inventory, None, item="stone_pickaxe"), ex)
+
+        self.assertEqual(world.calls, [("drop", {"item": "leaf_litter", "count": 3})])
+        settle.assert_not_called()
+        self.assertEqual(state.inventory["empty_slots"], 1)
+
+    def test_rechecks_safety_after_turning_before_dropping(self):
+        world = ShaftCraftWorld(rear_open=True)
+        ex, state = world.session()
+
+        def check_safety():
+            if world.st["yaw"] == pi:
+                raise Replan("工作台已不安全")
+
+        with patch("mcagent.skills.declutter.sleep"), self.assertRaisesRegex(Replan, "工作台已不安全"):
+            drive(ensure_craft_slot(ex, state, state.inventory, check_safety, item="stone_pickaxe"), ex)
+
+        self.assertEqual(world.calls, [("look", {"yaw": pi, "pitch": 0.0})])
 
 
 class DelayedCraftReturnWorld(FullCraftWorld):

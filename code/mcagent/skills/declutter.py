@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from math import cos, dist, inf, isfinite, pi, sin, tau
-from time import monotonic
+from time import monotonic, sleep
 from typing import NamedTuple, TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
@@ -229,6 +229,30 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> flo
     return None
 
 
+def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
+    """Turn away from a wall using the caller's freshly observed stance."""
+    pos = _observed_pos(state)
+    yaw = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        raise Replan("抛投转向被安全状态或世界变更中断")
+    if yaw is None:
+        return False
+    try:
+        turn = ex.look(yaw=yaw, pitch=0.0)
+    except ApiError as err:
+        if err.code != "unsupported_api":
+            raise
+        return False
+    yield rec("look", turn, yaw=yaw, pitch=0.0)
+    if turn.get("interrupted_by") or turn.get("dimension_changed"):
+        raise Replan("抛投转向被安全状态或世界变更中断")
+    # /look can return before Mineflayer sends the rotation on its next 50 ms physics tick.
+    sleep(0.1)
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        raise Replan("抛投转向被安全状态或世界变更中断")
+    return True
+
+
 class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
@@ -248,7 +272,7 @@ def drop_junk_in_place(
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
         if not aimed:
-            st = state.refresh_status(ex.client, max_age_s=0)
+            state.refresh_status(ex.client, max_age_s=0)
             if state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("就地清包被安全状态或世界变更中断")
         plan = [row for row in select_junk(state, aggressive=aggressive)
@@ -257,22 +281,11 @@ def drop_junk_in_place(
             return
         if not aimed:
             aimed = True
-            pos = _observed_pos(state)
-            yaw = _open_throw_yaw(ex, state, pos, st.get("yaw")) if pos is not None else None
-            if state.world_scope() != scope or ex._preempt_epoch != epoch:
-                raise Replan("就地清包被安全状态或世界变更中断")
-            if yaw is not None:
-                try:
-                    turn = ex.look(yaw=yaw, pitch=0.0)
-                except ApiError as err:
-                    if err.code != "unsupported_api":
-                        raise
-                else:
-                    card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
-                    yield rec("look", turn, yaw=yaw, pitch=0.0)
-                    refresh_inventory(ex, state)
-                    slots = empty_slot_count(state)
-                    continue
+            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)):
+                card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+                refresh_inventory(ex, state)
+                slots = empty_slot_count(state)
+                continue
         item, count = plan[0]
         attempted.add(item)
         before = state.count(item)

@@ -19,6 +19,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
+from .observations import refresh_inventory
 from .sightline import Cell, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -339,7 +340,8 @@ def ensure_craft_slot(
                     for ingredient, _ in variant.ingredients for name in _ingredient_items(ingredient))
 
     recent = set(recent_pickups or ())
-    scope = state.world_scope()
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    aimed = False
     while slots < target_slots:
         rows = [row for row in inv.get("items") or () if isinstance(row, dict)]
         food = next(
@@ -372,6 +374,18 @@ def ensure_craft_slot(
             result = ex.use_item(food)
             yield rec("use_item", result, item=food)
         else:
+            if not aimed:
+                from .declutter import aim_open_throw_direction
+
+                aimed = True
+                state.refresh_status(ex.client, max_age_s=0)
+                if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)):
+                    card_hit("C-1045", "合成腾格抛投改朝开阔走廊，已等待视角同步")
+                    inv = refresh_inventory(ex, state)
+                    slots = inv.get("empty_slots")
+                    if type(slots) is not int or slots < 0:
+                        return None
+                    continue  # Re-select against the bag after the turn, and recheck safety before dropping.
             name, count = stack
             result = ex.drop(name, count)
             if aggressive:
