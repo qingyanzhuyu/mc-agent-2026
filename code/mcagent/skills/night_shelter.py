@@ -1255,6 +1255,20 @@ def _bury_mouth_dry(snap, cap: Cell) -> bool:
     )
 
 
+def _bury_stepouts(ex, cap: Cell, dim: str) -> tuple[Cell, ...]:
+    """Dry one-block jumps from the topmost foothold inside the shaft."""
+    x, y, z = cap
+    targets = tuple((x + dx, y, z + dz) for dx, dz in _CARDINAL_DIRS)
+    snap = _terrain(ex.client, ((sx, y + dy, sz) for sx, _, sz in targets for dy in (-1, 0, 1, 2)),
+                    dimension=dim, force=True, reason="速埋侧向出坑前核验实底及起跳净空")
+    return tuple(
+        cell for cell in targets for floor, feet, head in (_landing_cells(cell),)
+        if _bury_full(snap.get(floor)) and _has_dry_clearance(snap.get(feet), snap.get(head))
+        and _block_name(snap.get((cell[0], y + 2, cell[2]))) in AIR
+        and not (is_protected_cell(feet) or is_protected_cell(head))
+    )
+
+
 def _bury_shell(snap, cap: Cell, depth: int) -> bool:
     x, y, z = cap
     for d in (1, 2):
@@ -2393,6 +2407,15 @@ class NightShelterLandingBlocked(EnvBlocked):
             f"避难进场未确认安全落脚：{reason}（{wait}）",
             missing_predicate="confirmed_night_shelter_landing",
             searched_volume="短周期状态与相邻干地走廊", wake_on="night_shelter_landing",
+        )
+
+
+class _BuryExitBlocked(EnvBlocked):
+    def __init__(self, stock: int, height: int) -> None:
+        super().__init__(
+            f"速埋可用垫脚块 {stock}/{height}，未确认安全侧阶出口",
+            missing_predicate="barehand_bury_exit", searched_volume="速埋竖列与四向邻格",
+            wake_on="cell_inventory_or_night_changed",
         )
 
 
@@ -4804,8 +4827,9 @@ class NightShelter(Skill):
         for cell, item in ((cap, plan["cap_item"]), (anchor, plan["anchor_item"])):
             if reclaimable(snap.get(cell), item) and not is_protected_cell(cell):
                 available += bool(_bury_drop(_block_name(snap[cell])))
-        if available < height:
-            raise Replan("拆顶前无法证明仍有足量垫脚块")
+        if available < height and (available < height - 1 or not _bury_stepouts(ex, cap, dim)):
+            card_hit("C-1115", "速埋拆顶前缺料且无安全侧阶，挂起同坑出路")
+            raise _BuryExitBlocked(available, height)
         if prepare and not info.get("opening"):
             if _dawn_should_wait(ex, st):
                 raise Replan("破晓仍有近敌，保留速埋顶盖")
@@ -4825,14 +4849,46 @@ class NightShelter(Skill):
             yield from self._dig_at(ex, state, cell, target_name=name, collect=bool(_bury_drop(name)), dim=dim)
 
         yield from remove(cap, plan["cap_item"])
-        if sum(_bury_stock(state).values()) < height and _bury_drop(plan["anchor_item"] or ""):
+        stock = sum(_bury_stock(state).values())
+        if stock < height and _bury_drop(plan["anchor_item"] or ""):
             yield from remove(anchor, plan["anchor_item"])
             card_hit("C-664", "拆顶后垫脚料不足，只回收自放锚块")
-        if sum(_bury_stock(state).values()) < height:
-            raise Replan("未实收到足量速埋垫脚块")
-        for i in range(height):
+            stock = sum(_bury_stock(state).values())
+        side_exit = stock < height
+        if side_exit:
+            if stock < height - 1 or not _bury_stepouts(ex, cap, dim):
+                card_hit("C-1115", "速埋拆封未实收足量垫脚块且无安全侧阶，挂起同坑出路")
+                raise _BuryExitBlocked(stock, height)
+            card_hit("C-1115", "速埋少一块垫脚料，改从最高垫脚位侧跳出坑")
+        for i in range(height - side_exit):
             yield from self._bury_pillar_step(ex, state, column[i], column[i:], dim, scope)
-        card_hit("C-664", "确认沿原速埋竖列垫回地表")
+        if side_exit:
+            yield from self._jump_out_of_bury(ex, state, cap, dim, scope)
+        else:
+            card_hit("C-664", "确认沿原速埋竖列垫回地表")
+
+    def _jump_out_of_bury(self, ex, state, cap, dim, scope):
+        x, y, z = cap
+        origin = (x, y - 1, z)
+        for target in _bury_stepouts(ex, cap, dim):
+            st = self._cap_status(ex, state, origin, dim)
+            if state.world_scope() != scope or not st.get("ready") or shelter_hazard(state, st):
+                raise Replan("速埋侧跳前会话或险情已变化")
+            sx, sy, sz = target
+            yield from self._try_shelter_move(
+                ex, [sx + 0.5, float(sy), sz + 0.5], rng=0.15, timeout=4.0,
+                stop_on=("hurt", "death"), phase="bury_side_exit",
+            )
+            st = self._settle(ex, state)
+            here = self._ground_cell(ex, st)
+            if state.world_scope() != scope or not st.get("ready") or shelter_hazard(state, st):
+                raise Replan("速埋侧跳后会话或险情已变化")
+            if here == target:
+                return
+            if here != origin:
+                raise Replan("速埋侧跳后未确认安全落脚")
+        card_hit("C-1115", "未落到任何安全侧阶，保留速埋出路记录并挂起")
+        raise _BuryExitBlocked(0, 1)
 
     @staticmethod
     def _respawn_targets(ex, pos, types, *, rise=0):
@@ -5406,6 +5462,9 @@ class NightShelter(Skill):
             prepare = info["dawn_exit"] if info.get("opening") else outcome in ("exit", "food_exit")
             try:
                 yield from self._exit_shelter(ex, state, info, prepare=prepare)
+            except _BuryExitBlocked:
+                # No exit confirmed; keep the shaft record to resume on changed evidence.
+                raise
             except EnvBlocked:
                 # 出口已打开，解除避难优先派发，交还常规安全/脱困策略。
                 state.set_sealed_shelter(None)
