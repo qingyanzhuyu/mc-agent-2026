@@ -21,11 +21,12 @@ from .nether_portal import (
     nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
 from .nether_site import (
-    OBSIDIAN, PORTAL, _cell, _dimension, _ground, _name, _near, _pos, _standing, _walk,
+    FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
     portal_igniter,
 )
 from .observations import completed_advancements
 from .observations import refresh_inventory as _inventory
+from .reach import settle_dry_landing
 from .recipes import craft_recipe
 from .registry import register
 from .ruined_portal import ruined_portal_site
@@ -36,6 +37,36 @@ from .world_memo import memo_for
 def _ignite_with_lava(ex, state, pos):
     """Reserved for P8 coverage of ignition by lava."""
     raise Replan("岩浆引燃门框等待靶场验证")
+
+
+def _recover_portal_start(ex, state, status):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    health, hurt_at = status.get("health", 20), state.last_hurt_at
+
+    def safe(st):
+        return (st.get("ready") is True and _dimension(st) == "overworld" and not _hazard(st)
+                and state.world_scope() == scope and ex._preempt_epoch == epoch
+                and not state.safety_intent and not state.get_active_escape()
+                and st.get("health", 20) >= health and state.last_hurt_at <= hurt_at
+                and not state.get_recent_hurt())
+
+    if not safe(status):
+        return None
+    if status.get("on_ground") is False:
+        card_hit("C-1173", "主世界建门前短等干地落脚")
+        status = settle_dry_landing(ex, state)
+        if not safe(status):
+            return None
+        if _standing(ex, status, through_portal=True):
+            return status
+    if status.get("on_ground") is not True or _name(ex, _ground(_cell(_pos(status)))) in FLUID:
+        return None
+    if (yield from _recover_work_standing(ex, state, status, "overworld")):
+        landed = state.st
+        if safe(landed) and _standing(ex, landed, through_portal=True):
+            card_hit("C-1173", "主世界建门前横移一格并确认安全站位")
+            return landed
+    return None
 
 
 @register
@@ -247,8 +278,12 @@ class BuildAndEnterPortal(Skill):
             if isinstance(landing, dict) and landing.get("pos"):
                 memo_for(state).record_active_portal(landing["pos"], dimension="the_nether")
             return
-        if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
+        if _dimension(status) != "overworld":
             raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
+        if not _standing(ex, status, through_portal=True):
+            status = yield from _recover_portal_start(ex, state, status)
+            if status is None:
+                raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
         if not build_only and self.args["strict_preflight"]:
             missing = nether_preflight_missing(state)
             if missing:

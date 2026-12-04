@@ -62,27 +62,39 @@ def approach_lava_pool(ex, state, start):
     cooling = memo.is_region_blocked(key, chunk)
     hurt_at = state.last_hurt_at
 
-    def check(status):
-        if _hazard(status) or state.last_hurt_at > hurt_at or not _work_standing(ex, status, force=True):
-            raise Replan("岩浆池接近时未保持干燥实底或已受伤，交由避险")
+    def check_hazard(status):
+        if _hazard(status) or state.last_hurt_at > hurt_at:
+            raise Replan("岩浆池接近时进入危险状态或已受伤，交由避险")
+
+    def confirm_bank(status, here):
+        if not _work_standing(ex, status, force=True):
+            raise Replan("岩浆池边施工位未确认干燥实底，停止浇铸")
+        return here
 
     blocked = None
     for _ in range(_MAX_ANCHOR_CLUSTERS):
-        check(st)
+        check_hazard(st)
         available = list(available_landmark_anchors(
             memo, (p for p in sources if not memo.is_blocked(p, dimension=dim, category=_LAVA)), dimension=dim,
         ))
         here = block_cell(feet_pos(st))
         if any(_at_pool(st, here, p) and _visible_source(ex, p) for p in available):
-            return here
+            return confirm_bank(st, here)
         if cooling or not available:
             raise blocked or LandmarkRouteBlocked(_LAVA, cooling=True)
         anchor = min(available, key=lambda p: (eye_to_block_dist(st, p), p))
+
+        def check_transit(status):
+            check_hazard(status)
+            # Waypoints use the travel safety rules, not the casting footing whitelist.
+            if status["pos"] != st["pos"] and not _at_pool(status, block_cell(feet_pos(status)), anchor):
+                card_hit("C-1173", "岩浆池航段通过避险检查，不以施工站位拦截途中落点")
+
         try:
             card_hit("C-984", "走到已登记岩浆池边铸门")
             yield from walk_to_landmark_anchor(
                 ex, state, st, anchor, label=_LAVA, final_stands=lambda cur: _work_cells(anchor, cur),
-                check_status=check,
+                check_status=check_transit,
             )
         except LandmarkRouteBlocked as err:
             blocked = err
@@ -90,10 +102,10 @@ def approach_lava_pool(ex, state, start):
             blocked = _cool_landmark_route(state, state.st, anchor, dim, _LAVA, underground_lava=True)
         else:
             st = state.st
-            check(st)
+            check_hazard(st)
             here = block_cell(feet_pos(st))
             if _at_pool(st, here, anchor) and _visible_source(ex, anchor):
-                return here
+                return confirm_bank(st, here)
             blocked = _cool_landmark_route(state, st, anchor, dim, _LAVA, underground_lava=True)
         sources.pop(anchor)
         for neighbor in _nearby_landmark_anchors(state, _LAVA, anchor, dimension=dim, underground_lava=True):
