@@ -101,7 +101,8 @@ class ScriptedWorld(GridWorld):
         return self._reply("use_item", dict(item=item, target=target, ms=ms, timeout_ms=timeout_ms,
                                            source=source, stop_on=stop_on))
 
-    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None, chase=None):
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None, chase=None,
+               weapon=None):
         req = dict(entity_id=entity_id, timeout_ms=timeout_ms, stop_on=stop_on)
         if chase is not None:
             req["chase"] = chase
@@ -109,6 +110,8 @@ class ScriptedWorld(GridWorld):
             req["max_hits"] = max_hits
         if interval_ms is not None:
             req["interval_ms"] = interval_ms
+        if weapon is not None:
+            req["weapon"] = weapon
         return self._reply("attack", req)
 
     def control(self, **keys):

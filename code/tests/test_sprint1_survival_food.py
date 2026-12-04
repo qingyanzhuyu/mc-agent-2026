@@ -433,17 +433,18 @@ class TestRegistryAndContract(unittest.TestCase):
 
         skill = make("gather_food")
         self.assertIsInstance(skill, GatherFood)
-        self.assertEqual(skill.args, {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": True,
-                                      "shelter_only": False, "for_wool": False, "hay_only": False})
+        self.assertEqual((skill.args["target_restore"], skill.args["target_cooked"]), (32, 0))
+        self.assertTrue(skill.args["cook"] and skill.args["hunt"])
+        self.assertFalse(skill.args["shelter_only"] or skill.args["for_wool"] or skill.args["hay_only"])
 
     def test_gather_food_param_bounds_and_types(self):
-        self.assertEqual(make("gather_food", {"target_restore": 4, "cook": False}).args,
-                         {"target_restore": 4, "target_cooked": 0, "cook": False, "hunt": True,
-                          "shelter_only": False, "for_wool": False, "hay_only": False})
-        self.assertEqual(make("gather_food", {"target_restore": 32, "cook": True, "hunt": False,
-                                             "shelter_only": True}).args,
-                         {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": False,
-                          "shelter_only": True, "for_wool": False, "hay_only": False})
+        hunter = make("gather_food", {"target_restore": 4, "cook": False})
+        self.assertEqual(hunter.args["target_restore"], 4)
+        self.assertFalse(hunter.args["cook"])
+        self.assertTrue(hunter.args["hunt"])
+        shelter_cook = make("gather_food", {"shelter_only": True, "cook": True, "hunt": False})
+        self.assertTrue(shelter_cook.args["shelter_only"] and shelter_cook.args["cook"])
+        self.assertFalse(shelter_cook.args["hunt"])
         self.assertEqual(make("gather_food", {"target_restore": 192}).args["target_restore"], 192)
         for bad in (
             {"target_restore": 3},

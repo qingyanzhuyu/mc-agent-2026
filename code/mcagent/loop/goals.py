@@ -28,7 +28,8 @@ from ..skills.enchant_lapis import GatherEnchantLapis
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import (
-    FIRST_IRON_HELMET_INGOTS, IRON_ARMOR_REINFORCEMENT, first_iron_helmet_due, iron_armor_slot_protected, next_iron_armor,
+    FIRST_IRON_BOOTS_INGOTS, IRON_ARMOR_REINFORCEMENT, first_iron_helmet_due, iron_armor_slot_protected,
+    iron_pick_lost, next_iron_armor, opening_iron_armor,
 )
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
@@ -39,8 +40,7 @@ from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import (
-    BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count,
-    iron_pick_replacement_urgent, iron_pick_reserve,
+    BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, bucket_kit_priority, iron_pick_count, iron_pick_replacement_urgent,
 )
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
@@ -50,7 +50,7 @@ from ..skills.stronghold import known_end_entry
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
-    _can_sleep_now, bed_planks_available, can_shear_for_bed, dusk_bed_target, has_existing_bed,
+    _can_sleep_now, bed_planks_available, bed_preparation, can_shear_for_bed, dusk_bed_target, has_existing_bed,
     known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
@@ -101,8 +101,7 @@ DEFAULT_CAMPAIGN_STAGES: tuple[str, ...] = ("candidate", "graduated", "live")
 OFFICIAL_CAMPAIGN_STAGES: tuple[str, ...] = ("graduated", "live")
 GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
 PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
-_IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
-_IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
+_IRON_BOOTS_INPUT = f"iron_ingot>={FIRST_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 _WAX_ON_READY = "@wax_on_ready"
 _ENCHANT_LAPIS_INPUT = "lapis_lazuli>=1"
@@ -146,7 +145,8 @@ def first_iron_can_sleep(state: State) -> bool:
     return (
         bare(state.st.get("dimension")) == "overworld"
         and (_can_sleep_now(state.st) is True or dusk_bed_target(state, state.st) is not None)
-        and (has_existing_bed(state) or (same_color_wool_count(state) >= 3 and bed_planks_available(state) >= 3))
+        and (has_existing_bed(state) or (bed_planks_available(state) >= 3
+                                        and (same_color_wool_count(state) >= 3 or plan_wool_dyeing(state))))
     )
 
 
@@ -199,7 +199,9 @@ class GoalSpec:
     def args_dict(self) -> dict[str, Any]:
         return dict(self.skill_args)
 
-    def active_prereqs(self, state: State) -> tuple[str, ...]:
+    def active_prereqs(self, state: State, completed_advs: Collection[str] = ()) -> tuple[str, ...]:
+        if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and iron_pick_lost(state, completed_advs):
+            return ("iron_tools",)
         if self.id in (PICKAXE_PREP_GOAL, "upgrade_tools") and mine_pick_prep_item(
             state, stone_plus=self.id == "upgrade_tools",
         ) is not None:
@@ -244,16 +246,24 @@ class GoalSpec:
     def for_state(self, state: State) -> GoalSpec:
         if self.prereq_items and (supplies := dynamic_supplies(self.id, state)) is not None:
             return replace(self, gather_fallbacks=supplies)
+        if self.id == "sleep_in_bed" and bed_preparation(state, state.snapshot()) is not None:
+            return replace(self, gather_when_blocked=True)
         if (self.id == REINFORCE_IRON_ARMOR and not self.rebuild_armor
                 and (piece := next_iron_armor(state)) is not None):
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
-        if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and first_iron_helmet_due(state):
-            ingots = FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
+        if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and (plan := opening_iron_armor(state)):
+            item, ingots = plan
             need = f"iron_ingot>={ingots}"
-            return replace(self, skill_args=(("item", "iron_helmet"),), prereq_items=(need,),
-                           gather_fallbacks=((need, "smelt_iron", (("count", max(1, ingots - state.count("iron_ingot"))),)),))
+            shortage = ingots - state.count("iron_ingot")
+            fallbacks = ()
+            if shortage > 0:
+                args = (("count", shortage),)
+                if not iron_pick_count(state):
+                    args += (("stock_only", True), ("async_lease", False))
+                fallbacks = ((need, "smelt_iron", args),)
+            return replace(self, skill_args=(("item", item),), prereq_items=(need,), gather_fallbacks=fallbacks)
         spends_kit_iron = (self.id == "lava_bucket"
                            or (self.id == "obtain_armor" and self.skill == "craft_iron_gear")
                            or (self.id == "deflect_arrow" and not state.count("shield")
@@ -261,7 +271,7 @@ class GoalSpec:
         if spends_kit_iron and bucket_kit_priority(state):
             if _BUCKET_KIT_INPUT in self.prereq_items:
                 return self
-            if self.id == "obtain_armor" and state.count("iron_ingot") >= _IRON_BOOTS_INGOTS:
+            if self.id == "obtain_armor" and state.count("iron_ingot") >= FIRST_IRON_BOOTS_INGOTS:
                 card_hit("C-1084", "留铁做桶推迟铁甲目标")
             return replace(self, prereq_items=(_BUCKET_KIT_INPUT, *self.prereq_items),
                            gather_fallbacks=(_BUCKET_SMELT, _BUCKET_KIT_CRAFT, *self.gather_fallbacks))
@@ -462,12 +472,14 @@ def _day_bed_wool_opportunity(state: State, status: Mapping[str, Any]):
 
 
 def day_bed_prep_ready(state: State, status: Mapping[str, Any], completed_advs: Collection[str]) -> bool:
+    if bed_preparation(state, status) is not None:
+        return True
     if state.inventory_dirty or wool_hunt_blocker(state, status, dedicated=True) or has_existing_bed(state):
         return False
     if needs_wool_for_bed(state):
         if (opportunity := _day_bed_wool_opportunity(state, status)) is not None:
             if opportunity.flock is not None:
-                card_hit("C-430", "白天备床按 64 格内已知羊群放行")
+                card_hit("C-430", "白天备床按范围内已知羊群放行")
                 return True
             if (state.count("shears") or best_pickaxe(state) in STONE_OR_BETTER_PICKS
                     or "minecraft:story/upgrade_tools" in completed_advs):
@@ -638,7 +650,6 @@ GOALS: tuple[GoalSpec, ...] = (
         score=5,
         skill="craft_iron_gear",
         skill_args=(("item", "iron_boots"),),
-        prereq_goals=("smelt_iron",),
         prereq_items=(_IRON_BOOTS_INPUT,),
         done_advancements=("minecraft:story/obtain_armor",),
         done_items=("iron_helmet|iron_chestplate|iron_leggings|iron_boots>=1",),
@@ -2812,11 +2823,12 @@ def goal_opportunity_available(
                 return False
             if village_escort_ready(state, st, known):
                 card_hit("C-978", "安全白昼开放短程赴村的交易目标")
-    if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
-            and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
-            and not iron_pick_count(state)):
-        card_hit("C-569", "无铁级镐且铁靴预算不足，跳过铁甲目标及其补铁链")
-        return False
+    if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear" and not iron_pick_count(state)
+            and not iron_pick_lost(state, completed_advs)):
+        if (plan := opening_iron_armor(state, completed_advs)) is None:
+            card_hit("C-569", "未取得首镐且手头铁料不足以制作铁靴，不展开铁甲补料链")
+            return False
+        card_hit("C-1298", f"无需首把铁镐，现有铁料可筹齐 {plan[0]}，放行首件铁甲")
     if goal.id == "lava_bucket":
         dim = (state.st or {}).get("dimension") or "overworld"
         m = memo_for(state) if memo is None else memo
@@ -3199,6 +3211,8 @@ def resolve_active_goals(
 
         for gid in targets:
             _collect(gid)
+            if gid == "obtain_armor" and (state is None or not iron_pick_count(state)):
+                _collect("iron_tools")  # Only traversed by armor when a previously earned pick is lost.
         return tuple(g for g in ledger if g.id in needed)
 
     allowed = set(include_stages)
@@ -3365,7 +3379,7 @@ def _collect_unmet_chain(
             return False
         if node_available is not None and not node_available(node):
             return False
-        for pid in node.active_prereqs(state):
+        for pid in node.active_prereqs(state, completed_advs):
             parent = by_id.get(pid)
             if parent is not None and not _walk(parent, False):
                 return False
@@ -3875,11 +3889,13 @@ def rank_actionable_goals(
     if first_iron_only:
         sleep_ready = first_iron_can_sleep(state)
         frame_ready = portal_frame_supplied(state)
+        armor_ready = opening_iron_armor(state, completed_advs) is not None
         deferred_for_rush = False
 
         def allow_first_iron_node(node: GoalSpec) -> bool:
             nonlocal deferred_for_rush
             if (node.id in FIRST_IRON_GOALS or (node.id == "sleep_in_bed" and sleep_ready)
+                    or (node.id == "obtain_armor" and armor_ready)
                     or (node.id == "enter_the_nether" and frame_ready)
                     or end_goal_bypasses_iron(node.id, state)):
                 return allow_node(node)
@@ -4085,6 +4101,7 @@ def rank_actionable_goals(
         return portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR
 
     if core_active or diamond_ready:
+        has_iron_pick = bool(iron_pick_count(state))
         golem_ready = core_active and any(
             prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"
             and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
@@ -4122,9 +4139,13 @@ def rank_actionable_goals(
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
             opening_score = opening_score_ready(step.root_goal, step.step_goal, state, status,
                                                 resolved_memo, completed_advs)
+            # Four-ingot boots beat the diamond trip, not an already ready quick score after the first pick.
+            post_pick_boots = (opening_score and has_iron_pick and root_id == "obtain_armor"
+                              and step.step_goal.args_dict.get("item") == "iron_boots")
             return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",
                     step.root_goal.id == rebuild_goal or step.root_goal is restore,
-                    not defer_armor(step), prio[0], sleep_now, opening_score,
+                    not defer_armor(step), prio[0], sleep_now, opening_score and not post_pick_boots,
+                    diamond_priority == QUICK_OPPORTUNITY_PRIORITY or post_pick_boots,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)

@@ -58,8 +58,34 @@ class LedgerContractTests(unittest.TestCase):
         for goal in (row for row in GOALS if row.tier == "T1"):
             with self.subTest(goal=goal.id):
                 resolved = resolve_active_goals(GOALS, target_goal=goal.id)
-                self.assertEqual({row.id for row in resolved}, closure(goal.id))
-                self.assertEqual(len(resolved), len(closure(goal.id)))
+                expected = closure(goal.id)
+                if goal.id == "obtain_armor":
+                    expected |= closure("iron_tools")
+                self.assertEqual({row.id for row in resolved}, expected)
+                self.assertEqual(len(resolved), len(expected))
+
+    def test_focused_armor_only_requires_pickaxe_after_historical_loss(self):
+        armor = GOAL_MAP["obtain_armor"]
+        self.assertNotIn("iron_tools", armor.prereq_goals)
+        state = State()
+        stock(state, iron_ingot=4)
+        self.assertEqual(armor.active_prereqs(state), ())
+
+        state.completed_advancements.add("minecraft:story/iron_tools")
+        self.assertEqual(armor.active_prereqs(state), ("iron_tools",))
+        focused_ids = {row.id for row in resolve_active_goals(GOALS, target_goal=armor.id)}
+        self.assertIn("iron_tools", focused_ids)
+        self.assertEqual(
+            {row.id for row in resolve_active_goals(GOALS, target_goal=armor.id, state=state)},
+            focused_ids,
+        )
+
+        stock(state, iron_pickaxe=1, iron_ingot=4)
+        self.assertEqual(armor.active_prereqs(state), ())
+        self.assertEqual(
+            {row.id for row in resolve_active_goals(GOALS, target_goal=armor.id, state=state)},
+            {armor.id},
+        )
 
     def test_t1_scoring_and_candidate_limit(self):
         t1 = [goal for goal in GOALS if goal.tier == "T1" and goal.score > 0]
