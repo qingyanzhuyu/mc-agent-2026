@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client
+from mcagent.loop import brake_ledger
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.flee_retry import flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result
@@ -812,9 +813,9 @@ class RelogLoopTests(unittest.TestCase):
         rows = (json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines())
         return [row for row in rows if row["event"] == event]
 
-    def threat(self):
-        target = mob("creeper", 1, 6)
-        target["pos"] = [self.world.st["pos"][0] + 6, *self.world.st["pos"][1:]]
+    def threat(self, distance=6):
+        target = mob("creeper", 1, distance)
+        target["pos"] = [self.world.st["pos"][0] + distance, *self.world.st["pos"][1:]]
         self.world.set_mobs([target])
         self.state.set_status(self.world.status())
 
@@ -886,6 +887,84 @@ class RelogLoopTests(unittest.TestCase):
         self.assertEqual([name for name, _ in self.world.calls].count("disconnect"), 1)
         self.world.now = 731.0  # Ready at 131.0, not the 100.0 disconnect.
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def relog_to_spawn_then_enter_mine(self):
+        spawn = [ORIGIN[0] + 32, *ORIGIN[1:]]
+        memo_for(self.state).set_spawn(spawn)
+        self.world.moves_on_ready = spawn
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertTrue(self.loop._relog_teleports_to_spawn)
+        self.world.moves_on_ready = None
+        self.world.st["pos"] = [ORIGIN[0], 9.0, ORIGIN[2]]
+
+    def test_in_place_relog_after_spawn_restores_normal_cooldown(self):
+        self.relog_to_spawn_then_enter_mine()
+        self.threat()
+        self.world.now = 731.0  # 600s after the first reconnect became ready.
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertFalse(self.loop._relog_teleports_to_spawn)
+        self.threat()
+        self.world.now = 765.99
+        self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+        self.world.now = 766.0  # 35s from the second disconnect, not another 600s.
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertEqual([row["teleported_to_spawn"] for row in self.event_rows("relog_mob_clear")],
+                         [True, False, False])
+
+    def test_current_escape_failure_can_break_spawn_backoff_at_120_seconds(self):
+        self.relog_to_spawn_then_enter_mine()
+        self.threat(8.9)
+        self.world.now = 236.0
+        self.loop._mark_relog_escape_failure()
+        self.world.now = 250.99  # Evidence is still fresh, but retry is too early.
+        self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+        self.world.now = 251.0  # 120s after ready, but the old failure has expired.
+        self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+        self.loop._mark_relog_escape_failure()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        _, clear = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["reason"], clear["threat"], clear["remaining_hostiles"]),
+                         ("escape_failed", "creeper", 0))
+
+    def test_oscillating_escape_can_break_spawn_backoff_without_fresh_failure_marker(self):
+        self.relog_to_spawn_then_enter_mine()
+        self.threat(8.2)
+        self.world.now = 251.0
+        with patch("time.monotonic", side_effect=lambda: self.world.now):
+            scope = flee_retry_scope(self.state)
+            for _ in range(3):
+                record_flee_result(self.state, scope, self.state.pos,
+                                   "脱离未完成：敌对生物仍处于近战威胁距离")
+            self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        _, clear = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["reason"], clear["threat"]), ("escape_failed", "creeper"))
+
+    def test_spawn_backoff_yields_after_45_seconds_of_return_ban_idle_without_observer(self):
+        self.relog_to_spawn_then_enter_mine()
+        self.threat(8.9)
+        self.world.now = 240.0
+        self.loop.observer = None
+        self.loop.config.idle_sleep_s = 1.0
+        self.loop.config.max_seconds = 90.0
+        self.planner.registry["return_to_surface"] = surface_return.ReturnToSurface
+
+        def select(state, _failures):
+            if not self.world.mobs:
+                return PlanDecision(None, "idle", "", stop_episode=True)
+            return self.planner.rules._choose_surface_return(state, "继续已开始的返表任务")
+
+        with patch("time.monotonic", side_effect=lambda: self.world.now), \
+                patch.object(self.planner, "select", side_effect=select):
+            for _ in range(3):
+                ban = brake_ledger.record_failure(self.state, "return_to_surface", "replan", "path_not_found",
+                                                  "没有可用的返表路径", None, now=self.world.now)
+            self.assertEqual(ban.action, "area_ban")
+            result = self.loop.run()
+
+        self.assertEqual(result.stop_reason, "goal_stopped_out")
+        self.assertEqual([name for name, _ in self.world.calls].count("disconnect"), 2)
+        self.assertEqual(self.world.now, 240.0 + 45.0 + 31.0)
 
     def test_relog_to_tree_crown_descends_before_resuming_work(self):
         open_ground(self.world)
