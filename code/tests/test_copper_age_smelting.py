@@ -184,6 +184,42 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": expected}])
                 self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, expected)
 
+    def test_mine_furnace_rechecks_nearest_hostile_between_fuel_and_ore(self):
+        furnace = (0, -40, 2)
+        upper = {"id": 42, "name": "zombie", "dist": 7.0, "pos": [0.5, -33, 0.5]}
+        same = {"id": 43, "name": "zombie", "dist": 7.0, "pos": [7.5, -40, 0.5]}
+        for approached in (False, True):
+            with self.subTest(approached=approached):
+                class MineFurnace(CopperFurnaceWorld):
+                    mob = upper
+
+                    def get_entities(self, radius=32, types=None):
+                        return {"entities": [self.mob]}
+
+                    def window_act(self, target, ops, *, stop_on=None):
+                        result = super().window_act(target, ops, stop_on=stop_on)
+                        if approached and ops[0].get("to") == "fuel":
+                            self.mob = same
+                            self.st["nearest_hostile"] = {k: same[k] for k in ("id", "name", "dist")}
+                        return result
+
+                world = MineFurnace({"raw_copper": 3, "charcoal": 1}, pos=(0.5, -40, 0.5),
+                                    blocks={(0, -41, 0): "stone", furnace: "furnace"})
+                world.st["nearest_hostile"] = {k: upper[k] for k in ("id", "name", "dist")}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                memo.record_station("furnace", furnace)
+                if approached:
+                    with self.assertRaisesRegex(Replan, "不再空闲、安全可达"):
+                        drive(SmeltCopper(), ex, state)
+                    self.assertEqual(world.ops, [("put", "charcoal", furnace)])
+                    self.assertEqual(state.count("raw_copper"), 3)
+                else:
+                    drive(SmeltCopper(), ex, state)
+                    self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 3}])
+                    self.assertEqual(lease_book_for(state).get_lease(furnace).count, 3)
+
     def test_directed_copper_loads_waits_and_collects_in_one_drive(self):
         for stock, portable, seconds in ((0, True, 20), (1, False, 8), (0, False, 23)):
             with self.subTest(stock=stock, portable=portable, smelt_seconds=seconds):

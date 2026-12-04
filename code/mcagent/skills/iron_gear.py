@@ -23,6 +23,7 @@ from .mine_return import ensure_crafting_table_ready, is_in_known_mine
 from .mining_terrain import mining_name
 from .night_shelter import (
     hostile_clear, is_night_shelter_window, safe_for_shelter_work, shelter_at_stance, shelter_static_allowed,
+    worksite_hostile_on_other_layer,
 )
 from .observations import refresh_inventory
 from .pick_budget import iron_pick_count
@@ -344,7 +345,7 @@ class CraftIronGear(_ExactGear):
         return "" if state.count(item) >= 1 else f"背包未确认指定铁器 {item}"
 
 
-def copper_work_safe(state: State, st: Mapping[str, Any], *, local_table: bool = False) -> bool:
+def copper_work_safe(state: State, st: Mapping[str, Any], *, local_table: bool = False, client=None) -> bool:
     if (not st.get("pos") or st.get("on_ground") is not True or state.in_safe_mode
             or st.get("ready") is False or st.get("alive") is False
             or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
@@ -352,11 +353,17 @@ def copper_work_safe(state: State, st: Mapping[str, Any], *, local_table: bool =
         return False
     if (shelter := shelter_at_stance(state, st)) is not None:
         return shelter_static_allowed(state, st, shelter) and safe_for_shelter_work(state, st)
-    return hostile_clear(st, 12) or (hostile_clear(st, 8) and (
-        (local_table and not is_night_shelter_window(st))
-        or is_near_camp(state, max_dist=6)
-        or (state.world_scope()[0] == "overworld" and is_in_known_mine(state, st["pos"]))
-    ))
+    if hostile_clear(st, 12):
+        return True
+    if hostile_clear(st, 8):
+        return ((local_table and not is_night_shelter_window(st))
+                or is_near_camp(state, max_dist=6)
+                or (state.world_scope()[0] == "overworld" and is_in_known_mine(state, st["pos"])))
+    if (is_in_known_mine(state, st["pos"], require_record=True)
+            and worksite_hostile_on_other_layer(state, st, clear_dist=8, client=client)):
+        card_hit("C-588", "已知矿道铜作业放行高差至少四格的近敌")
+        return True
+    return False
 
 
 def has_outgrown_copper(state: State) -> bool:
@@ -542,7 +549,8 @@ def _confirm_empty_receipt(ex, state, item, slot, receipt, *, scope, stance, slo
             time.sleep(0.05)
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                or not copper_work_safe(state, st, local_table=True) or math.dist(st["pos"], stance) > 0.5):
+                or not copper_work_safe(state, st, local_table=True, client=ex.client)
+                or math.dist(st["pos"], stance) > 0.5):
             break
         refresh_inventory(ex, state)
         if state.world_scope() != scope or state.inventory_dirty:
@@ -572,7 +580,7 @@ def _reclaim_aborted_table(ex, state, pos, *, scope, item, epoch):
                 st = state.refresh_status(ex.client, max_age_s=0)
                 refresh_inventory(ex, state)
                 if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                        or not copper_work_safe(state, st, local_table=True)
+                        or not copper_work_safe(state, st, local_table=True, client=ex.client)
                         or state.inventory_dirty or not empty_slot_count(state)
                         or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
                         or mining_name(ex, pos, dimension=scope[0], force=True) != "crafting_table"):
@@ -612,7 +620,7 @@ class CraftCopperGear(_ExactGear):
 
         def active(now, *, local_table=False):
             return (state.world_scope() == scope and ex._preempt_epoch == epoch
-                    and copper_work_safe(state, now, local_table=local_table))
+                    and copper_work_safe(state, now, local_table=local_table, client=ex.client))
 
         def suspend_missing_table(err, now, *, local_table=False):
             if (not isinstance(err, EnvBlocked) or err.missing_predicate not in (
@@ -746,7 +754,7 @@ class CraftCopperGear(_ExactGear):
         slots = empty_slot_count(state)
         if state.count(item):
             return slots
-        if not copper_work_safe(state, now):
+        if not copper_work_safe(state, now, client=ex.client):
             card_hit("C-048", f"在已就位工作台按近场警戒完成 {item} 合成准备")
 
         def check_request():
@@ -780,7 +788,7 @@ class CraftCopperGear(_ExactGear):
         slots = empty_slot_count(state)
         ingots_before = state.count("copper_ingot")
         if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.inventory_dirty
-                or not copper_work_safe(state, st) or not _copper_recipe_ready(item, state, st)):
+                or not copper_work_safe(state, st, client=ex.client) or not _copper_recipe_ready(item, state, st)):
             if not state.count(item):
                 if reason := _copper_backoff_reason(item, state):
                     raise Replan(reason)
@@ -793,7 +801,7 @@ class CraftCopperGear(_ExactGear):
         refresh_inventory(ex, state)
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.inventory_dirty
-                or not copper_work_safe(state, st, local_table=crafting)):
+                or not copper_work_safe(state, st, local_table=crafting, client=ex.client)):
             raise Replan(f"当前位置已不适合装备 {item}")
         in_bag = _in_bag(state, item)
         if _slot_name(state, slot) != item:

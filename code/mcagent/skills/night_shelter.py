@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, SHELTER_DAWN_TICK, has_equipped_armor, is_night_shelter_window
+from ..runtime import EnvBlocked, Replan, SHELTER_DAWN_TICK, _move_position, has_equipped_armor, is_night_shelter_window
 from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
@@ -45,7 +45,7 @@ from .items import (
     AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
 )
 from .nav import PLACE_REACH, PLAYER_HEIGHT, dig_with_recovery, overlaps_player_aabb
-from .observations import refresh_inventory
+from .observations import WORKSITE_HOSTILE_Y_GAP, refresh_inventory, worksite_hostile_position
 from .pick_budget import iron_pick_status
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
@@ -69,7 +69,6 @@ _SOLID_LANDING_RADIUS = 12
 _ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
 _MINE_REFUGE_HOSTILE_RADIUS = 8
-_MINE_REFUGE_HOSTILE_Y_GAP = 4.0
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -450,7 +449,7 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
             or type(hostile.get("id")) is not int):
         return False
     dist = _hostile_dist(hostile, st.get("pos"))
-    if dist is None or dist < _MINE_REFUGE_HOSTILE_Y_GAP:
+    if dist is None or dist < WORKSITE_HOSTILE_Y_GAP:
         return False
     scope = state.world_scope()
     try:
@@ -465,7 +464,7 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
             if not isinstance(mob, Mapping) or bare(mob.get("name")) in _RELOG_THROUGH_COVER_MOBS:
                 return False
             dy = point3(mob.get("pos"))[1] - player_y
-            if abs(dy) < _MINE_REFUGE_HOSTILE_Y_GAP:
+            if abs(dy) < WORKSITE_HOSTILE_Y_GAP:
                 return False
             matched |= mob.get("id") == hostile["id"]
             below |= dy < 0
@@ -503,7 +502,7 @@ def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
         raise Replan(why)
 
 
-def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float) -> str:
+def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: float | None, min_hp: float) -> str:
     if st.get("ready") is False:
         return "not_ready"
     if st.get("alive") is False:
@@ -513,7 +512,7 @@ def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: fl
     hp = st.get("health", 20.0)
     if not _is_finite_num(hp) or hp < min_hp:
         return "health"
-    if not hostile_clear(st, clear_dist):
+    if clear_dist is not None and not hostile_clear(st, clear_dist):
         return "hostile_clearance"
     for field in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"):
         if st.get(field):
@@ -523,10 +522,81 @@ def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: fl
     return ""
 
 
+def worksite_hostile_on_other_layer(state: "State", st: Mapping[str, Any], *, clear_dist: float, client=None) -> bool:
+    """Use only at a covered site. Missing evidence leaves the ordinary distance guard in force."""
+    hostile, pos = st.get("nearest_hostile"), st.get("pos")
+    if not isinstance(hostile, Mapping) or not _move_position(pos):
+        return False
+    dist = _hostile_dist(hostile, pos)
+    if (dist is None or not WORKSITE_HOSTILE_Y_GAP <= dist < clear_dist
+            or state.get_recent_hurt(max_age_s=4.0)):
+        return False
+    direct = _move_position(hostile.get("pos"))
+    if not direct and not bare(hostile.get("name")):
+        return False
+    mob_pos = worksite_hostile_position(st, hostile, state, client, radius=clear_dist)
+    return (mob_pos is not None and abs(mob_pos[1] - pos[1]) >= WORKSITE_HOSTILE_Y_GAP
+            and (direct or abs(math.dist(pos, mob_pos) - dist) <= 0.5)
+            and not state.get_recent_hurt(max_age_s=4.0))
+
+
+def _covered_night_stance(state: "State", st: Mapping[str, Any], client) -> bool:
+    from .mine_return import _NATURAL_MINE_CEILING, is_in_known_mine
+
+    pos = st.get("pos")
+    if (st.get("on_ground") is not True or not _move_position(pos)
+            or bare(st.get("dimension") or "overworld") != "overworld"):
+        return False
+    if (shelter := shelter_at_stance(state, st)) is not None:
+        return bool(shelter.get("cap") and not shelter.get("opening")
+                    and shelter.get("kind") not in ("surface_box", "spawn_shelter"))
+    if is_in_known_mine(state, pos, require_record=True):
+        return True
+    # Low elevation alone can be an exposed ravine. Require known rock overhead.
+    if pos[1] > 55:
+        return False
+    x, y, z = block_cell(pos)
+    cells = ((x, y + 2, z), (x, y + 3, z))  # A descending stair can have three blocks of headroom.
+    cache = voxel_cache_for(state)
+    if any(bare(cache.peek_block(cell, dimension="overworld").get("name")) in _NATURAL_MINE_CEILING
+           for cell in cells):
+        return True
+    if client is None:
+        return False
+    try:
+        roofs = shelter_blocks(client, cells, dimension="overworld", reason="核实低层夜间作业站位顶板")
+    except ApiError:
+        return False
+    return any(bare(roof.get("name")) in _NATURAL_MINE_CEILING for roof in roofs.values())
+
+
+def night_work_safety(
+    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
+) -> tuple[str, bool]:
+    """Return the blocker (if any) and whether the vertical hostile exemption was used."""
+    reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp)
+    if reason:
+        return reason, False
+    hostile = st.get("nearest_hostile")
+    if not hostile:
+        return "", False
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+    if dist is not None and dist >= clear_dist:
+        return "", False
+    if (dist is not None and dist >= WORKSITE_HOSTILE_Y_GAP
+            and not state.get_recent_hurt(max_age_s=4.0) and _covered_night_stance(state, st, client)
+            and worksite_hostile_on_other_layer(state, st, clear_dist=clear_dist, client=client)):
+        return "", True
+    return "hostile_clearance", False
+
+
 def safe_for_night_work(
-    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0,
+    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
 ) -> bool:
-    return not _night_work_blocker(state, st, clear_dist=clear_dist, min_hp=min_hp)
+    reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client)
+    if waived:
+        card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
+    return not reason
 
 
 def shelter_work_blocker(state: "State", st: Mapping[str, Any]) -> str:

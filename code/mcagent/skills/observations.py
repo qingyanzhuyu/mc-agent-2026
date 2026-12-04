@@ -1,13 +1,51 @@
 """Read-only API evidence shared by the local skill domains."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import CONTACT_FIRE_BLOCKS, Replan, State
+from ..runtime import CONTACT_FIRE_BLOCKS, Replan, State, _move_coordinate, _move_position, _same_hostile
 from .items import bare
 from .voxel_cache import VoxelCache, get_block_snapshot, voxel_cache_for
+
+WORKSITE_HOSTILE_Y_GAP = 4.0
+_HOSTILE_SCAN_AGE_S = 0.75
+
+
+def worksite_hostile_position(st, hostile, state, client, *, radius):
+    """Match the §3.1 nearest hostile to direct, cached, or fresh §3.5 evidence."""
+    pos = hostile.get("pos")
+    if _move_position(pos):
+        return pos
+    distance = hostile.get("dist")
+    if state is None or type(hostile.get("id")) is not int or not _move_coordinate(distance):
+        return None
+    origin = tuple(st["pos"])
+    now = monotonic()
+    scan = max((s for s in state.recent_entity_observations(after=now - _HOSTILE_SCAN_AGE_S)
+                if s.origin == origin and s.radius >= distance and (not s.types or "hostile" in s.types)),
+               key=lambda s: s.observed_at, default=None)
+    if scan is not None:
+        for row in scan.rows:
+            if _same_hostile(hostile, row) and abs(math.dist(origin, row["pos"]) - distance) <= 0.5:
+                return row["pos"]
+    observe = getattr(client, "get_entities", None)
+    if not callable(observe):
+        return None
+    scope = state.world_scope()
+    try:
+        result = observe(radius=radius, types=["hostile"])
+    except ApiError:
+        return None
+    if result.get("ready") is False or state.world_scope() != scope:
+        return None
+    rows = result.get("entities") or []
+    state.record_entity_observation(scope, now, origin, radius, ("hostile",), rows)
+    return next((row["pos"] for row in rows
+                 if isinstance(row, dict) and _same_hostile(hostile, row) and _move_position(row.get("pos"))), None)
 
 
 @dataclass(frozen=True)

@@ -1,12 +1,8 @@
 """Stationary gear and workstations for long iron trips; never consume the return route."""
 from __future__ import annotations
 
-import math
-import time
-
 from ..cardhit import card_hit
-from ..client import ApiError
-from ..runtime import Replan, _move_coordinate, _move_position, _same_hostile
+from ..runtime import Replan, _move_coordinate, _move_position
 from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import rec
 from .camp_plan import is_protected_cell
@@ -16,6 +12,7 @@ from .mine_return import _table_route_columns, has_open_mine_ceiling
 from .mining import CARDINALS, SOLID_SUPPORT, _footing, _safe_footing, dry_footing, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
+from .observations import WORKSITE_HOSTILE_Y_GAP, worksite_hostile_position
 from .ore_ledger import is_ore_block
 from .recipes import (
     RECIPES, _ingredient_items, _recipe_variants, craft_recipe, craft_table_cooling,
@@ -41,8 +38,6 @@ _FLOORS = SOLID_SUPPORT | frozenset(_PLANKS) | {"bedrock", "obsidian"}
 _STOP_ON = ("hurt", "death")
 _FACES = ((0, -1, 0), (0, 1, 0), *((dx, 0, dz) for dx, dz in CARDINALS))
 _TRIP_HOSTILE_RADIUS = 8
-_TRIP_HOSTILE_Y_GAP = 4
-_TRIP_HOSTILE_SCAN_AGE_S = 0.75
 _UNSAFE_FOOTING = "未确认干燥井下作业站位，暂挂探铁"
 _NEARBY_HOSTILE = "井下作业站位有近敌威胁，暂挂探铁"
 
@@ -60,35 +55,7 @@ def trip_picks(state, *, item=None):
 
 
 def _trip_hostile_position(st, hostile, state, client):
-    pos = hostile.get("pos")
-    if _move_position(pos):
-        return pos
-    if state is None or type(hostile.get("id")) is not int:
-        return None
-    # §3.1 may expose only the closest hostile's ID and range; §3.5 has its coordinates.
-    origin = tuple(st["pos"])
-    now = time.monotonic()
-    scan = max((s for s in state.recent_entity_observations(after=now - _TRIP_HOSTILE_SCAN_AGE_S)
-                if s.origin == origin and s.radius >= hostile["dist"] and (not s.types or "hostile" in s.types)),
-               key=lambda s: s.observed_at, default=None)
-    if scan is not None:
-        for row in scan.rows:
-            if _same_hostile(hostile, row) and abs(math.dist(origin, row["pos"]) - hostile["dist"]) <= 0.5:
-                return row["pos"]
-    observe = getattr(client, "get_entities", None)
-    if not callable(observe):
-        return None
-    scope = state.world_scope()
-    try:
-        result = observe(radius=_TRIP_HOSTILE_RADIUS, types=["hostile"])
-    except ApiError:
-        return None  # Keep the distance guard when the vertical gap cannot be confirmed.
-    if result.get("ready") is False or state.world_scope() != scope:
-        return None
-    rows = result.get("entities") or []
-    state.record_entity_observation(scope, now, origin, _TRIP_HOSTILE_RADIUS, ("hostile",), rows)
-    return next((row["pos"] for row in rows
-                 if isinstance(row, dict) and _same_hostile(hostile, row) and _move_position(row.get("pos"))), None)
+    return worksite_hostile_position(st, hostile, state, client, radius=_TRIP_HOSTILE_RADIUS)
 
 
 def _trip_status_blocker(st, state=None, client=None):
@@ -99,9 +66,9 @@ def _trip_status_blocker(st, state=None, client=None):
     distance = hostile.get("dist") if isinstance(hostile, dict) else None
     if not _move_coordinate(distance) or distance >= _TRIP_HOSTILE_RADIUS:
         return ""
-    if distance >= _TRIP_HOSTILE_Y_GAP:
+    if distance >= WORKSITE_HOSTILE_Y_GAP:
         pos = _trip_hostile_position(st, hostile, state, client)
-        if (_move_position(pos) and abs(pos[1] - st["pos"][1]) >= _TRIP_HOSTILE_Y_GAP
+        if (_move_position(pos) and abs(pos[1] - st["pos"][1]) >= WORKSITE_HOSTILE_Y_GAP
                 and (state is None or not state.get_recent_hurt())):
             card_hit("C-556", "近敌与作业站位高差至少四格且近期未受伤，不因距离中断探铁")
             return ""

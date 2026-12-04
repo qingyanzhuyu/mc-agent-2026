@@ -4,6 +4,7 @@ from copy import deepcopy
 from math import dist, floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
@@ -769,7 +770,7 @@ class DiamondTests(unittest.TestCase):
                         with self.assertRaises(DropNotCollected):
                             drive(MineDiamond(count=1), ex, state)
                     else:
-                        with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+                        with self.assertRaisesRegex(Replan, "夜间矿道作业有同层近敌或未确认隔层"):
                             drive(MineDiamond(count=1), ex, state)
 
                 moves = [tuple(call["pos"]) for op, call in world.calls if op == "move_to"]
@@ -2453,7 +2454,7 @@ class DiamondTests(unittest.TestCase):
         self.assertFalse(skill.step(ex, state))
         world.st["nearest_hostile"] = {"name": "zombie", "dist": 5.0, "pos": [0.5, 10.0, 5.5]}
 
-        with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+        with self.assertRaisesRegex(Replan, "夜间矿道作业有同层近敌或未确认隔层"):
             drive(skill, ex, state)
 
         self.assertEqual(ex.acts, ["dig"])
@@ -2630,7 +2631,7 @@ class DiamondTests(unittest.TestCase):
                         yield skill.last
 
                 if hostile:
-                    with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+                    with self.assertRaisesRegex(Replan, "夜间矿道作业有同层近敌或未确认隔层"):
                         drive(at_dusk(), ex)
                     self.assertEqual(ex.acts, ["dig", "dig", "dig", "move_to"])
                 else:
@@ -2654,6 +2655,37 @@ class DiamondTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
             drive(skill, ex, state)
         self.assertEqual(ex.acts, ["dig"])
+
+    def test_night_mine_checks_nearest_hostile_layer_before_digging(self):
+        start, ore = (0.5, -40, 0.5), (1, -40, 0)
+        rock = {(x, y, z): "deepslate" for x in range(-3, 4)
+                for y in range(-44, -36) for z in range(-3, 4)}
+        rock.update({(0, -40, 0): "air", (0, -39, 0): "air", ore: "deepslate_diamond_ore"})
+        for dy, hurt, blocked in ((7, False, ""), (0, False, "同层近敌"),
+                                  (None, False, "未确认隔层"), (7, True, "安全条件已变化")):
+            with self.subTest(dy=dy, hurt=hurt):
+                world = ProspectWorld(start=start, blocks=rock, exposures={})
+                world.exposed.append(ore)
+                mob = {"id": 42, "name": "zombie", "dist": 7.0}
+                world.st.update(is_day=False, time_of_day=14000, nearest_hostile=mob)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                if hurt:
+                    state.last_hurt_at = monotonic()
+                    state.last_hurt_info = {"source": "mob_attack"}
+                else:
+                    rows = [] if dy is None else [{**mob, "pos": [7.5 if dy == 0 else 0.5, -40 + dy, 0.5]}]
+                    world.queue("get_entities", {"entities": rows})
+                if blocked:
+                    with self.assertRaisesRegex(Replan, blocked):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(ex.acts, [])
+                else:
+                    drive(MineDiamond(count=1), ex, state)
+                    self.assertNotIn(ore, world.blocks)
+                    self.assertEqual(state.count("diamond"), 1)
+                    self.assertTrue(diamond_night_site(state, state.st))
+                world.assert_exhausted()
 
     def test_sealed_pit_descends_without_adopting_or_creating_main_shaft(self):
         for other_shaft in (False, True):

@@ -71,7 +71,7 @@ class CoveredMining:
                 or (self.state.safety_intent or {}).get("severity") == "urgent"
                 or not st.get("pos") or st.get("on_ground") is not True or not is_night_shelter_window(st)
                 or not safe_for_night_work(self.state, st, clear_dist=12.0,
-                                           min_hp=14.0 if self.from_shelter else 10.0)):
+                                           min_hp=14.0 if self.from_shelter else 10.0, client=self.ex.client)):
             raise Replan("夜间覆盖矿道站位不安全，停止作业")
         if not dry_footing(self.ex, block_cell(st["pos"]), _FOOTING):
             raise Replan("夜间覆盖矿道未确认脚下干燥承重与净空")

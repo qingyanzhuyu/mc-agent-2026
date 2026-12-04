@@ -136,8 +136,8 @@ def _fresh_stance(ex, state, scope, epoch, *, settle=False):
     return st
 
 
-def _can_work(state, st, dim):
-    return copper_work_safe(state, st) and not _iron_pending(state, dim, st["pos"])
+def _can_work(ex, state, st, dim):
+    return copper_work_safe(state, st, client=ex.client) and not _iron_pending(state, dim, st["pos"])
 
 
 def nearby_copper_lease(state, dim, cell):
@@ -146,7 +146,7 @@ def nearby_copper_lease(state, dim, cell):
 
 
 def _can_load(ex, state, st, pos, dim, *, target_ingots=0):
-    if (_outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+    if (_outgrown_copper_blocks(state, target_ingots) or not _can_work(ex, state, st, dim)
             or not _reachable(ex, st, pos) or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
         return False
     if nearby_copper_lease(state, dim, pos):

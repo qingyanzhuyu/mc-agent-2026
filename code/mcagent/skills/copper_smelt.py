@@ -201,11 +201,11 @@ def _defer_shelter_pickup(state, scope, lease, origin, shelter):
     raise Replan("避难所内铜炉不可原地交互")
 
 
-def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False, target_ingots=0):
+def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False, target_ingots=0, client=None):
     shelter = shelter_at_stance(state, st)
     if shelter is None:
         _shelter_pickup_backoffs.pop(state, None)
-    if state.inventory_dirty or not copper_work_safe(state, st):
+    if state.inventory_dirty or not copper_work_safe(state, st, client=client):
         return None, 0
     if _outgrown_copper_blocks(state, target_ingots):
         if state.count("raw_copper") or any(
@@ -389,7 +389,7 @@ def _load_existing(ex, state, st, scope, epoch, source, *, target_ingots):
         now = state.snapshot()
         if (shelter_at_stance(state, now) is not None
                 or _remote_pickup_block(now, _copper_deficit(state, target_ingots))
-                or not _can_work(state, now, dim)):
+                or not _can_work(ex, state, now, dim)):
             return None
         if book.get_lease(pos, dimension=dim) is not None or nearby_copper_lease(state, dim, pos):
             continue
@@ -426,7 +426,7 @@ def _reclaim_load_table(ex, state, pos, scope, epoch):
         now = _fresh_stance(ex, state, scope, epoch)
     except Replan:
         return
-    if copper_work_safe(state, now) and shelter_at_stance(state, now) is None:
+    if copper_work_safe(state, now, client=ex.client) and shelter_at_stance(state, now) is None:
         if (yield from reclaim_own_station(ex, state, "crafting_table", pos)):
             card_hit("C-767", "收回合铜炉使用的临时工作台")
 
@@ -439,7 +439,7 @@ def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
         return lease
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(ex, state, st, dim)
             or not _load_deficit(state, source, target_ingots)):
         return None
     if shelter_at_stance(state, st) is not None:
@@ -475,7 +475,7 @@ def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
 
         def check_setup(now):
             _require_current_stance(ex, state, now, scope, epoch)
-            if not _can_work(state, now, dim) or shelter_at_stance(state, now) is not None:
+            if not _can_work(ex, state, now, dim) or shelter_at_stance(state, now) is not None:
                 raise Replan("站位已不适合准备铜炉工作台")
 
         def defer_missing_table():
@@ -503,7 +503,7 @@ def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
                 state.refresh_inventory(ex.client)
                 portable, craftable = _load_site_stock(state)
                 if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots)
-                        or not _can_work(state, st, dim) or shelter_at_stance(state, st) is not None
+                        or not _can_work(ex, state, st, dim) or shelter_at_stance(state, st) is not None
                         or not _load_deficit(state, source, target_ingots) or portable + craftable < 2):
                     return None
                 if not _allow_place(portable):
@@ -530,7 +530,7 @@ def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
                           or not (entry.without_table_supplies or entry.matches(origin))]
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+    if (state.inventory_dirty or _outgrown_copper_blocks(state, target_ingots) or not _can_work(ex, state, st, dim)
             or shelter_at_stance(state, st) is not None or not _load_deficit(state, source, target_ingots)):
         return None
     if not _allow_place(_portable_furnaces(state)):
@@ -556,7 +556,7 @@ def _load_at_stance(ex, state, st, scope, epoch, *, target_ingots):
             st = _fresh_stance(ex, state, scope, epoch)
             state.refresh_inventory(ex.client)
             if (st["pos"] != origin or state.hp < health or state.inventory_dirty
-                    or _outgrown_copper_blocks(state, target_ingots) or not _can_work(state, st, dim)
+                    or _outgrown_copper_blocks(state, target_ingots) or not _can_work(ex, state, st, dim)
                     or shelter_at_stance(state, st) is not None or not _load_deficit(state, source, target_ingots)):
                 raise
             # §4.3 / §5: a missed receipt is not proof that the furnace was not placed.
@@ -620,7 +620,7 @@ def _reclaim_copper_furnace(ex, state, lease, scope, epoch):
 
     def can_salvage(st):
         return (not state.inventory_dirty and state.count("furnace") < 2
-                and copper_work_safe(state, st) and shelter_at_stance(state, st) is None
+                and copper_work_safe(state, st, client=ex.client) and shelter_at_stance(state, st) is None
                 and pos not in _support_cells(st["pos"])
                 and can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, reject_waterlogged=True))
 
@@ -675,7 +675,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only, target_ing
         if reason := _remote_pickup_block(st, _copper_deficit(state, target_ingots)):
             _defer_pickup(state, scope, lease, origin)
             raise Replan(f"{reason}，不绕路回收铜炉")
-        if not _can_work(state, st, lease.dimension):
+        if not _can_work(ex, state, st, lease.dimension):
             _defer_pickup(state, scope, lease, origin)
             raise Replan("铜炉非原地可达，先处理铁料")
         stand = _find_adjacent_stand(
@@ -694,7 +694,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only, target_ing
         if reason := _remote_pickup_block(st, _copper_deficit(state, target_ingots)):
             raise Replan(f"{reason}，不去远处回收铜炉")
         if (distance > _PICKUP_RADIUS or _outgrown_copper_blocks(state, target_ingots)
-                or not _can_work(state, st, lease.dimension)):
+                or not _can_work(ex, state, st, lease.dimension)):
             raise Replan("铜炉超出回收范围或不再适合移动")
         if stand is None:
             _defer_pickup(state, scope, lease, route_failure=True)
@@ -729,7 +729,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only, target_ing
             reason = "回收前背包状态未确认"
         elif _outgrown_copper_blocks(state, target_ingots):
             reason = "回收取消：已有铁镐或铁甲"
-        elif not copper_work_safe(state, now):
+        elif not copper_work_safe(state, now, client=ex.client):
             reason = "回收站位不安全"
         elif not _reachable(ex, now, lease.pos):
             reason = "不再可从当前站位交互"
@@ -852,7 +852,7 @@ class SmeltCopper(Skill):
         scope, epoch = state.world_scope(), ex._preempt_epoch
         local_only = self.args["local_pickup_only"]
         target_ingots = self.args["target_ingots"]
-        lease, raw = _work(state, st, local_pickup_only=local_only, target_ingots=target_ingots)
+        lease, raw = _work(state, st, local_pickup_only=local_only, target_ingots=target_ingots, client=ex.client)
         if lease is not None:
             if target_ingots:
                 if local_only:

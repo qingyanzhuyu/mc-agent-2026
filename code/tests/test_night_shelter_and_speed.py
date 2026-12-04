@@ -18,9 +18,10 @@ from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.copper_mining import _safe_at_stance
 from mcagent.skills.field import scan_blocks
+from mcagent.skills.iron_gear import copper_work_safe
 from mcagent.skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
-    can_dig_night_shelter, is_night_shelter_window,
+    can_dig_night_shelter, is_night_shelter_window, safe_for_night_work,
     _probe_shelter,
 )
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -440,6 +441,60 @@ class EffectiveArmorTests(unittest.TestCase):
         self.wear({"chest": self.copper["chest"]})
         self.state.set_status({**self.state.snapshot(), "armor_points": 8})
         self.assertTrue(ominous_ready(self.state, "raid"))
+
+
+class UndergroundWorkClearanceTests(unittest.TestCase):
+    def test_only_observed_other_layer_is_clear_in_known_mine(self):
+        for dy, hurt, allowed in ((7, False, True), (-7, False, True),
+                                  (0, False, False), (None, False, False), (7, True, False)):
+            with self.subTest(dy=dy, hurt=hurt):
+                mob = {"id": 42, "name": "zombie", "dist": 7.0}
+                if dy is not None:
+                    mob["pos"] = [7.5 if dy == 0 else 0.5, -40 + dy, 0.5]
+                state = _make_state(pos=(0.5, -40, 0.5), is_day=False, nearest_hostile=mob)
+                state.set_status({**state.st, "on_ground": True})
+                memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                if hurt:
+                    state.last_hurt_at = time.monotonic() - 3.5
+                    state.last_hurt_info = {"source": "mob_attack"}
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0), allowed)
+                self.assertEqual(copper_work_safe(state, state.st), allowed)
+
+    def test_depth_without_cover_does_not_waive_hostile_clearance(self):
+        mob = {"id": 42, "name": "zombie", "dist": 7.0, "pos": [0.5, -33, 0.5]}
+        state = _make_state(pos=(0.5, -40, 0.5), is_day=False, nearest_hostile=mob)
+        state.set_status({**state.st, "on_ground": True})
+        self.assertFalse(safe_for_night_work(state, state.st, clear_dist=12.0))
+        self.assertFalse(copper_work_safe(state, state.st))
+
+    def test_unrecorded_low_stair_needs_observed_roof(self):
+        for roof in ("air", "deepslate"):
+            with self.subTest(roof=roof):
+                world = _ShelterGridWorld(blocks={(0, -41, 0): "deepslate", (0, -37, 0): roof},
+                                          pos=(0.5, -40, 0.5))
+                world.st["nearest_hostile"] = {
+                    "id": 42, "name": "zombie", "dist": 7.0, "pos": [0.5, -33, 0.5],
+                }
+                ex, state = world.session()
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0, client=ex.client),
+                                 roof == "deepslate")
+                self.assertFalse(copper_work_safe(state, state.st, client=ex.client))
+
+    def test_recent_scan_must_match_nearest_id_name_and_range(self):
+        for row, allowed in (
+            ({"id": 42, "name": "zombie", "pos": [0.5, -33, 0.5]}, True),
+            ({"id": 43, "name": "zombie", "pos": [0.5, -33, 0.5]}, False),
+            ({"id": 42, "name": "skeleton", "pos": [0.5, -33, 0.5]}, False),
+            ({"id": 42, "name": "zombie", "pos": [0.5, -34, 0.5]}, False),
+        ):
+            with self.subTest(row=row):
+                state = _make_state(pos=(0.5, -40, 0.5), is_day=False,
+                                    nearest_hostile={"id": 42, "name": "zombie", "dist": 7.0})
+                state.set_status({**state.st, "on_ground": True})
+                memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 12, ("hostile",), [row])
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0), allowed)
+                self.assertEqual(copper_work_safe(state, state.st), allowed)
 
 
 class NightShelterSkillTests(unittest.TestCase):

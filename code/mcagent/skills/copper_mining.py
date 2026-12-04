@@ -68,10 +68,10 @@ def _hand_budget(held: object, picks: list[Mapping]) -> int:
     return remaining - 1
 
 
-def _safe_at_stance(state: State, st: dict) -> bool:
+def _safe_at_stance(state: State, st: dict, *, client=None) -> bool:
     from ..loop.subgoals import effective_armor_points
 
-    return (copper_work_safe(state, st)
+    return (copper_work_safe(state, st, client=client)
             and (not state.count("iron_pickaxe") or effective_armor_points(state, st) < 6.0))
 
 
@@ -106,7 +106,7 @@ def collect_bonus_copper(
 ) -> Generator[dict, None, int]:
     """Try a local vein only with at least two safe cuts; return the number of dig attempts."""
     budget = min(budget, COPPER_DIG_BUDGET)
-    if budget < 2 or not _safe_at_stance(state, state.snapshot()):
+    if budget < 2 or not _safe_at_stance(state, state.snapshot(), client=ex.client):
         return 0
     epoch = ex._preempt_epoch
     scope = state.world_scope()
@@ -130,7 +130,7 @@ def collect_bonus_copper(
     if budget < 2:
         return 0
     st = current_status()
-    if not _safe_at_stance(state, st):
+    if not _safe_at_stance(state, st, client=ex.client):
         return 0
     memo = memo_for(state)
     try:
@@ -162,7 +162,7 @@ def collect_bonus_copper(
         return 0
 
     now = current_status()
-    if now.get("pos") != st["pos"] or not _safe_at_stance(state, now):
+    if now.get("pos") != st["pos"] or not _safe_at_stance(state, now, client=ex.client):
         return 0
     equip_hand = None
     # An explicit empty hand wins over a stale inventory or equip receipt.
@@ -193,7 +193,7 @@ def collect_bonus_copper(
         if attempts >= budget:
             break
         now = current_status()
-        if now.get("pos") != st["pos"] or not _safe_at_stance(state, now):
+        if now.get("pos") != st["pos"] or not _safe_at_stance(state, now, client=ex.client):
             break
         inv = state.refresh_inventory(ex.client)
         picks = _bag_picks(inv)

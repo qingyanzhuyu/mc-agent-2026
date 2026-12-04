@@ -55,7 +55,7 @@ from .mining import (
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import (
-    NightShelter, is_night_shelter_window, safe_for_night_work, shelter_at_stance, should_open_shelter,
+    NightShelter, is_night_shelter_window, night_work_safety, safe_for_night_work, shelter_at_stance, should_open_shelter,
 )
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
@@ -804,8 +804,12 @@ def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
 
 def diamond_night_site(state, st) -> bool:
     """State-only gate; execution still verifies footing, enclosure and seals."""
+    return _diamond_night_enclosure(state, st) and safe_for_night_work(state, st, clear_dist=12.0)
+
+
+def _diamond_night_enclosure(state, st) -> bool:
     if (_world_block(st) or bare(st.get("dimension")) != "overworld" or not st.get("pos")
-            or st.get("on_ground") is not True or not safe_for_night_work(state, st, clear_dist=12.0)):
+            or st.get("on_ground") is not True):
         return False
     if (shelter := shelter_at_stance(state, st)) is not None:
         return (_excavatable_shelter(shelter) and state.is_in_sealed_shelter()
@@ -823,6 +827,17 @@ def diamond_night_site(state, st) -> bool:
         here[1] < _cell(trail[0])[1] and any(_cell(wp) == here for wp in trail[1:])
         for trail in recorded_mine_waypoints(state)
     )
+
+
+def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0) -> str:
+    reason, waived = night_work_safety(state, st, clear_dist=12.0, min_hp=min_hp, client=ex.client)
+    if reason == "hostile_clearance":
+        return "夜间矿道作业有同层近敌或未确认隔层"
+    if reason:
+        return "夜间矿道作业安全条件已变化"
+    if waived:
+        card_hit("C-588", "钻石作业继续：已确认近敌与覆盖站位高差至少四格")
+    return ""
 
 
 def _excavatable_shelter(info):
@@ -1115,8 +1130,7 @@ class MineDiamond(Skill):
                         force=True, require_observed=True,
                     ))
 
-        def stop_night_work(status):
-            reason = "夜间矿道作业安全条件已变化"
+        def stop_night_work(status, reason="夜间矿道作业安全条件已变化"):
             if (not _world_block(status) and status.get("on_ground") is True
                     and not _stance_hazard(status) and status.get("pos")
                     and is_night_shelter_window(status) and (memo := _world_memo(state)) is not None):
@@ -1160,14 +1174,14 @@ class MineDiamond(Skill):
                     card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
                 return
             min_hp = 10.0 if covered_work and not self.start_from_shelter else 14.0
-            if not safe_for_night_work(state, status, clear_dist=12.0, min_hp=min_hp):
-                stop_night_work(status)
+            if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp):
+                stop_night_work(status, reason)
             if night_work:
                 return
             if can_seal_mine(state, status):
                 card_hit("C-646", "采钻遇入夜，在记录矿道停下封口而非继续下探")
                 raise _SealAtNightfall("已沿自家矿道下行至黄昏，先封口再续挖")
-            if not diamond_night_site(state, status):
+            if not _diamond_night_enclosure(state, status):
                 if (_world_block(status) or not status.get("pos") or status.get("on_ground") is not True
                         or not dry_waypoints):
                     stop_night_work(status)
@@ -1272,7 +1286,7 @@ class MineDiamond(Skill):
         check_budget()
         trail_scope = state.world_scope()
         night_work = is_night_shelter_window(status)
-        if night_work and not diamond_night_site(state, status):
+        if night_work and not _diamond_night_enclosure(state, status):
             raise Replan("夜间采钻前未确认安全矿道或封口避难坑")
         shelter = shelter_at_stance(state, status) if night_work else None
         shelter_trail, continuation = (), False
@@ -3467,7 +3481,7 @@ class CraftDiamondGear(Skill):
         in_mine = dim == "overworld" and is_in_known_mine(state, status["pos"])
         night_work = in_mine and is_night_shelter_window(status)
         if shelter is None and night_work and (
-            not safe_for_night_work(state, status, clear_dist=12.0)
+            not safe_for_night_work(state, status, clear_dist=12.0, client=ex.client)
             or _natural_mine_roof(ex, status["pos"]) is not True
         ):
             _defer_diamond_night_craft()
@@ -3486,10 +3500,11 @@ class CraftDiamondGear(Skill):
                 raise Replan("钻石装备合成期间工作站位已变化")
             if (sealed_site := shelter or enclosed) is not None:
                 _require_diamond_shelter_seal(ex, state, sealed_site, st)
-            if (night_work or enclosed is not None) and not safe_for_night_work(state, st, clear_dist=12.0):
-                if shelter is None and ex.n_actions == start_actions:
-                    _defer_diamond_night_craft()
-                raise Replan("夜间矿道作业安全条件已变化")
+            if night_work or enclosed is not None:
+                if reason := _diamond_night_work_blocker(ex, state, st):
+                    if shelter is None and ex.n_actions == start_actions:
+                        _defer_diamond_night_craft()
+                    raise Replan(reason)
 
         names = _gear_alternatives(item)
         ingredients = RECIPES[item].ingredients
