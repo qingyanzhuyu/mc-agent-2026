@@ -14,6 +14,8 @@ from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move
 from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, bare
 from .mine_return import is_in_known_mine
+from .pick_budget import iron_pick_replacement_urgent
+from .recipes import RECIPES
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
 from .survival_camp import _WOOLS, has_existing_bed, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count
 from .wool_surface import (
@@ -31,6 +33,13 @@ _SHEAR_UNAVAILABLE = frozenset({"missing_item", "unsupported_api"})
 _SWING_CLEAR = AIR | PASSABLE_COVER
 _SHEEP_COOLDOWN_S = 90.0
 _SHEEP_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
+_SHEARS_INGOTS = RECIPES["shears"].ingredients[0][1]
+
+
+def bed_shears_funded(state):
+    return (not state.inventory_dirty and not state.count("shears")
+            and state.count("iron_ingot") >= _SHEARS_INGOTS
+            and not iron_pick_replacement_urgent(state) and needs_wool_for_bed(state))
 
 
 def sheep_cooldowns(state):
@@ -299,6 +308,10 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
 
 def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, attempted=None,
                     max_failures=4, max_kills=None):
+    if bed_shears_funded(state):
+        if dedicated:
+            raise Replan("已有余铁，先制作备床剪刀再取羊毛")
+        return
     top_up = nearby_wool_top_up(state, st) if dedicated else None
     radius = _TOP_UP_RADIUS if top_up is not None else WOOL_RADIUS
     opportunity = top_up or wool_opportunity(state, st, dedicated=dedicated, allow_landmark=dedicated)
@@ -360,27 +373,17 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
     shear = state.count("shears") > 0
     if shear and not dedicated:
         card_hit("C-1251", "补粮后顺手取羊毛改用剪刀，不击杀亲本")
-    shear_attempted = set(attempted) if shear else None
     shear_tries = 0
-    rejected = unavailable = False
+    unavailable = False
     failed = harvested = gained = 0
     followed_flock = None
     tried_flocks: set[tuple[int, int, int]] = set()
     rescan_range = None
 
-    def fall_back():
-        nonlocal shear, failed
-        if not (shear and weapon and (rejected or unavailable or not state.count("shears"))):
-            return False
-        shear, failed = False, 0
-        card_hit("C-639", "剪刀不可用或交互被拒，改用武器收毛")
-        return True
-
     while (monotonic() < deadline and (max_kills is None or harvested < max_kills)
            and needs_wool_for_bed(state)):
         if failed >= max_failures or (shear and (unavailable or not state.count("shears") or shear_tries >= 4)):
-            if not fall_back():
-                break
+            break
         st = refresh()
         if wool_hunt_blocker(state, st, dedicated=dedicated):
             break
@@ -400,8 +403,9 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                 cool_wool_landmark(state, followed_flock, reason="接近后复扫未发现可取毛的羊",
                                    scan_origin=scan_origin)
             rescan_range = None
+        cooldowns = sheep_cooldowns(state)
         choices = [(*sheep_priority(state, e), distance, e["id"]) for distance, e in sheep
-                   if e["id"] not in (shear_attempted if shear else attempted)
+                   if e["id"] not in attempted and (not shear or e["id"] not in cooldowns)
                    and (anchor is None or dist(anchor, e["pos"]) <= radius)
                    and (shear or not protects_parent(state, e, rows))
                    and not hostile_near_segment(rows, here, e["pos"])]
@@ -427,22 +431,17 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                         break
                 if rescan_range is not None:
                     continue
-            if fall_back():
-                continue
             break
-        cooldowns = sheep_cooldowns(state)
-        # Fresh targets win; if all are cooling, try the oldest failure first.
+        # Preserve the oldest-failure fallback for weapon hunts, not for shearing.
         choice = min(choices, key=lambda c: (cooldowns.get(c[-1], 0.0), c))
         if cooldowns and choice != min(choices):
             card_hit("C-438", f"捕羊绕过仍冷却的首选，改试羊 {choice[-1]}")
         eid = choice[-1]
         if top_up is not None and choice[-2] > WOOL_RADIUS:
             card_hit("C-510", "在 24–32 格内现场复核同色羊，提前补齐床料")
+        attempted.add(eid)
         if shear:
-            shear_attempted.add(eid)
             shear_tries += 1
-        else:
-            attempted.add(eid)
         if failed:
             card_hit("C-023", "前一只羊失败，改试另一只观测到的羊")
         inv = state.refresh_inventory(ex.client)
@@ -460,14 +459,16 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         )
         if harvested_at is None:
             if shear:
-                rejected |= code == "cannot_interact"
+                card_hit("C-1272", "剪毛目标失败，冷却该羊，不改用武器")
                 unavailable |= code in _SHEAR_UNAVAILABLE
             cool_sheep(cooldowns, eid)
             failed += 1
             continue
         if shear:
-            attempted.add(eid)  # Never attack a successfully sheared sheep on fallback.
-        cooldowns.pop(eid, None)
+            # §3.5 may omit sheared state; don't re-shear this target on immediate replans.
+            cool_sheep(cooldowns, eid)
+        else:
+            cooldowns.pop(eid, None)
         harvested += 1
         # Only inventory deltas count as progress, for both shearing and standing attacks (§4.4/§4.6).
         state.invalidate_inventory()

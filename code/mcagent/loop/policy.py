@@ -139,7 +139,7 @@ from ..skills.survival_food import (
 )
 from ..skills.t4_quick_exploits import DecoratedPotSherds
 from ..skills.village_run import VillageDeparturePaused, village_departure_hold
-from ..skills.wool_hunt import nearby_wool_top_up
+from ..skills.wool_hunt import bed_shears_funded, nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
@@ -688,7 +688,8 @@ def _uses_pick_reserve(skill: Skill) -> bool:
 def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
     if goal.id == "sleep_in_bed":
         st = state.snapshot()
-        if not state.inventory_dirty and nearby_wool_top_up(state, st) is not None:
+        if (not state.inventory_dirty and not bed_shears_funded(state)
+                and nearby_wool_top_up(state, st) is not None):
             yield "same_color_wool", "gather_food", {"for_wool": True, "cook": False}
             return
         # Daylight can fund a bed, but a supply fallback must never click one.
@@ -2962,6 +2963,8 @@ class RulePlanner:
             card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
             if state.count("firework_rocket"):
                 card_hit("C-1227", "射箭缺真箭，背包虽有烟花仍派发补箭")
+        if goal.id == "sleep_in_bed" and name == CraftIronGear.name and args.get("item") == "shears":
+            card_hit("C-1272", "备床目标缺羊毛，以余铁先派发剪刀")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(

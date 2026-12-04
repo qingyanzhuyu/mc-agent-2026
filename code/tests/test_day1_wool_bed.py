@@ -10,6 +10,7 @@ from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.survival_camp import (
     SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, known_bed_for_sleep, needs_wool_for_bed,
@@ -132,6 +133,17 @@ class ShearDropWorld(WoolWorld):
                               "item": "white_woolx2", "pos": list(animal["pos"])})
         # §4.4 gained describes inventory, not wool still on the ground.
         return {"entity": {"id": entity_id, "name": "sheep"}, "gained": {}}
+
+
+class BedShearsWorld(ShearDropWorld):
+    def craft(self, item, count=1, **kwargs):
+        if item != "shears":
+            return super().craft(item, count, **kwargs)
+        assert self.items.get("iron_ingot", 0) >= 2 * count
+        self.calls.append(("craft", {"item": item, "count": count}))
+        self.items["iron_ingot"] -= 2 * count
+        self.items["shears"] = count
+        return {"crafted": item, "gained": count, "used_table": False}
 
 
 class TimeoutWorld(WoolWorld):
@@ -337,6 +349,63 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
         self.assertEqual(nearest_wool_landmark(state, state.pos), available)
 
+    def test_bed_crafts_shears_before_travelling_even_without_weapon_or_table(self):
+        for focused in (False, True):
+            with self.subTest(focused=focused):
+                world = BedShearsWorld(
+                    items={"stone_sword": 0, "iron_pickaxe": 1, "iron_ingot": 3, "cooked_beef": 8},
+                    entities=[sheep(i, x) for i, x in enumerate((35.5, 36.5, 37.5), 1)],
+                    blocks={(x, 63, 0): "grass_block" for x in range(34, 40)},
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("sheep_flock", (35, 64, 0))
+                rules = RulePlanner(target_goal="sleep_in_bed" if focused else None, gate_first_iron=True)
+                choose = rules.choose_for_objective if focused else rules.choose
+                first = choose(state).skill
+                self.assertEqual((first.name, first.args["item"]), ("craft_iron_gear", "shears"))
+                drive(first, ex, state)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(state.count("iron_ingot"), 1)
+                wool = choose(state).skill
+                self.assertTrue(dispatch_wool(wool), wool)
+                drive(wool, ex, state)
+                self.assertEqual([r["entity_id"] for op, r in world.calls if op == "interact"], [1, 2])
+                self.assertGreaterEqual(state.count("white_wool"), 3)
+                self.assertFalse(world.attacked)
+
+    def test_first_pick_keeps_its_ingots_and_funded_shears_precede_armor(self):
+        for pick, ingots, expected in ((0, 3, "iron_pickaxe"), (1, 5, "shears")):
+            with self.subTest(pick=pick):
+                world = WoolWorld(
+                    items={"iron_pickaxe": pick, "iron_ingot": ingots, "stick": 2, "crafting_table": 1,
+                           "oak_planks": 8, "cooked_beef": 8},
+                    entities=[sheep(1, 2.5)],
+                )
+                _, state = world.session()
+                sight(world, state)
+                rules = RulePlanner(gate_first_iron=True)
+                rules.completed_advancements.add("minecraft:story/smelt_iron")
+                decision = rules.choose(state)
+                self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
+                                 ("craft_iron_gear", expected), decision.reason)
+
+    def test_due_iron_furnace_is_collected_before_crafting_bed_shears(self):
+        pos = (2, 64, 0)
+        world = BedShearsWorld(items={"iron_pickaxe": 1, "cooked_beef": 8},
+                               entities=[sheep(1, 4.5)], blocks={pos: "furnace"})
+        world.furnace["output"] = [{"name": "iron_ingot", "count": 2, "slot": 2}]
+        ex, state = world.session()
+        sight(world, state)
+        lease_book_for(state).register_lease(pos, input_item="raw_iron", count=2, ready_at=time.monotonic() - 1)
+        rules = RulePlanner(gate_first_iron=True)
+        decision = rules.choose(state)
+        self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
+        self.assertTrue(decision.skill.args["collect_only"])
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.count("iron_ingot"), 2)
+        decision = rules.choose(state)
+        self.assertEqual((decision.skill.name, decision.skill.args["item"]), ("craft_iron_gear", "shears"))
+
     def test_morning_shears_dispatch_to_flock_and_collect_wool_without_killing(self):
         class ShearWorld(WoolWorld):
             def interact(self, pos=None, entity_id=None, item=None, **kwargs):
@@ -482,18 +551,55 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
                          [(4.5, 64, 0.5)])
 
-    def test_rejected_shears_fall_back_to_weapon(self):
-        class RejectedShearsWorld(WoolWorld):
+    def test_failed_shears_switch_to_another_sheep_without_attacking(self):
+        class RejectedShearsWorld(ShearDropWorld):
             def interact(self, pos=None, entity_id=None, item=None, **kwargs):
-                if item == "shears":
-                    raise ApiError("cannot_interact", "shears rejected")
+                if item == "shears" and entity_id in (1, 2):
+                    self.calls.append(("interact", {"entity_id": entity_id, "item": item}))
+                    code = "cannot_interact" if entity_id == 1 else "out_of_reach"
+                    raise ApiError(code, "shears rejected")
                 return super().interact(pos, entity_id, item, **kwargs)
 
-        world = RejectedShearsWorld(items={"white_wool": 2, "shears": 1}, entities=[sheep(1, 4.5)])
+        world = RejectedShearsWorld(items={"white_wool": 2, "shears": 1},
+                                    entities=[sheep(i, x) for i, x in enumerate((2.0, 2.5, 3.0, 3.5), 1)])
         ex, state = world.session()
         sight(world, state)
         drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
-        self.assertEqual(world.attacked, [1])
+        self.assertEqual([r["entity_id"] for op, r in world.calls if op == "interact"], [1, 2, 3])
+        self.assertFalse(world.attacked)
+        self.assertFalse(needs_wool_for_bed(state))
+
+    def test_all_shears_rejected_never_falls_back_to_weapon(self):
+        class RejectedShearsWorld(WoolWorld):
+            def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+                assert item == "shears"
+                raise ApiError("cannot_interact", "shears rejected")
+
+        world = RejectedShearsWorld(items={"white_wool": 2, "shears": 1}, entities=[sheep(1, 2.5)])
+        ex, state = world.session()
+        sight(world, state)
+        with self.assertRaises(EnvBlocked):
+            drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
+        self.assertFalse(world.attacked)
+        self.assertEqual(state.count("white_wool"), 2)
+
+    def test_recently_sheared_target_is_skipped_even_if_scan_omits_sheared_state(self):
+        class OneWoolWorld(WoolWorld):
+            def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+                assert item == "shears"
+                self.calls.append(("interact", {"entity_id": entity_id}))
+                self.items["white_wool"] = self.items.get("white_wool", 0) + 1
+                return {"used": True}
+
+        world = OneWoolWorld(items={"shears": 1, "white_wool": 1}, entities=[sheep(1, 2.0)])
+        ex, state = world.session()
+        sight(world, state)
+        drive(make("gather_food", {"for_wool": True}), ex, state)
+        self.assertEqual(state.count("white_wool"), 2)
+        world.entities.append(sheep(2, 2.5))
+        sight(world, state)
+        drive(make("gather_food", {"for_wool": True}), ex, state)
+        self.assertEqual([r["entity_id"] for op, r in world.calls if op == "interact"], [1, 2])
         self.assertEqual(state.count("white_wool"), 3)
 
     def test_last_two_adults_can_be_sheared_but_not_killed_for_wool(self):

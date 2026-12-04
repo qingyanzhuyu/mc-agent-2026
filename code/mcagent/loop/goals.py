@@ -59,6 +59,7 @@ from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, f
 from ..skills.t3_biomes import SpyglassObserve
 from ..skills.target import bullseye_kit_ready
 from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
+from ..skills.wool_hunt import bed_shears_funded
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -444,10 +445,11 @@ def _diamond_pick_fallbacks(count: int, *, include_sticks: bool = True):
 
 
 def _day_bed_wool_opportunity(state: State, status: Mapping[str, Any]):
-    if not wool_weapon(state):
+    funded_shears = bed_shears_funded(state)
+    if not (funded_shears or wool_weapon(state)):
         return None
-    radius = WOOL_RADIUS if wool_landmark_window(state, status) else 16
-    return wool_opportunity(state, status, radius=radius, allow_landmark=True)
+    radius = WOOL_RADIUS if funded_shears or wool_landmark_window(state, status) else 16
+    return wool_opportunity(state, status, radius=radius, allow_landmark=True, allow_early_landmark=funded_shears)
 
 
 def day_bed_prep_ready(state: State, status: Mapping[str, Any], completed_advs: Collection[str]) -> bool:
@@ -686,6 +688,7 @@ GOALS: tuple[GoalSpec, ...] = (
         prereq_items=("@bed_wool_source", "@bed_wood>=3"),
         done_advancements=("minecraft:adventure/sleep_in_bed",),
         gather_fallbacks=(
+            ("@bed_shears_if_funded", "craft_iron_gear", (("item", "shears"),)),
             ("@bed_wool_source", "gather_food", (("for_wool", True), ("cook", False))),
             ("@bed_wood>=3", "gather_wood", (("count", 2),)),
         ),
@@ -2537,6 +2540,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         # Only C-978's supplied short escort must run before the village visit.
         cur = int(not village_escort_ready(state, state.st))
         return cur >= need, cur, need, f"村庄交易近场 ({cur}/{need})"
+    if lhs == "@bed_shears_if_funded":
+        cur = int(not bed_shears_funded(state))
+        return cur >= need, cur, need, f"有余铁且缺床料时先做剪刀 ({cur}/{need})"
     if lhs == "@bed_wool_source":
         cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
         return cur >= need, cur, need, f"床或羊毛来源 ({cur}/{need})"

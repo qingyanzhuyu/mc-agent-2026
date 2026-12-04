@@ -49,7 +49,7 @@ from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
 from .survival_camp import _WOOLS, needs_wool_for_bed
 from .voxel_cache import voxel_cache_for
 from .windows import _put, put_window_item, take_container_item, window_amount, window_section, window_view
-from .wool_hunt import gather_bed_wool, nearby_wool_top_up, sheep_priority, wool_pickup, wool_total
+from .wool_hunt import bed_shears_funded, gather_bed_wool, nearby_wool_top_up, sheep_priority, wool_pickup, wool_total
 from .wool_surface import WOOL_RADIUS, wool_opportunity, wool_sheep
 from .workstations import TEMP_STATION_PASSABLE, TempStationUnavailable, temp_station
 from .world_memo import memo_for
@@ -944,6 +944,7 @@ class GatherFood(Skill):
         if self.args["for_wool"]:
             return bool(self.args["hunt"] and not self.args["shelter_only"] and not state.inventory_dirty
                         and wool_weapon(state)
+                        and not bed_shears_funded(state)
                         and (nearby_wool_top_up(state, st) or (
                             needs_wool_for_bed(state)
                             and wool_opportunity(state, st, allow_landmark=True)
@@ -1001,7 +1002,8 @@ class GatherFood(Skill):
 
     @staticmethod
     def _can_top_up_wool(state, st):
-        return bool(not state.inventory_dirty and wool_weapon(state) and needs_wool_for_bed(state)
+        return bool(not state.inventory_dirty and wool_weapon(state) and not bed_shears_funded(state)
+                    and needs_wool_for_bed(state)
                     and wool_opportunity(state, st, dedicated=False))
 
     @classmethod

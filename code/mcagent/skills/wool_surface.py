@@ -139,7 +139,8 @@ def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | 
     card_hit("C-430", f"暂缓羊群地标：{reason}")
 
 
-def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_landmark=False, matches=wool_sheep):
+def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_landmark=False,
+                     allow_early_landmark=False, matches=wool_sheep):
     if wool_hunt_blocker(state, st, dedicated=dedicated):
         return None
     here = feet_pos(st)
@@ -148,7 +149,7 @@ def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_lan
     if not is_in_known_mine(state, here):
         if any(dist(here, pos) <= radius for pos in sheep):
             return WoolOpportunity()
-        if (dedicated and allow_landmark and wool_landmark_window(state, st)
+        if (dedicated and allow_landmark and (allow_early_landmark or wool_landmark_window(state, st))
                 and (flock := nearest_wool_landmark(state, here)) is not None):
             return WoolOpportunity(flock=flock)
         return None
