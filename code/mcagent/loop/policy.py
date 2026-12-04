@@ -150,7 +150,7 @@ from .goals import (
     CORE_MAINLINE_GOALS, FIRST_IRON_GOALS, FIRST_IRON_TERMINAL_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
-    PICKAXE_PREP_GOAL, PORTAL_CHAIN_GOALS, PORTAL_OBSIDIAN_COUNT,
+    PICKAXE_PREP_GOAL, PORTAL_ARMOR_RETRY_S, PORTAL_CHAIN_GOALS, PORTAL_OBSIDIAN_COUNT,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     end_entry_priority, end_goal_bypasses_iron,
@@ -2545,7 +2545,7 @@ class RulePlanner:
         )
 
     def _diagnose_goal_skill(
-        self, goal: GoalSpec, args: dict, state: State,
+        self, goal: GoalSpec, args: dict, state: State, *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
         if overworld_return_needed(goal, state):
             return self._diagnose_skill(ReturnToOverworld.name, {}, state)
@@ -2564,13 +2564,14 @@ class RulePlanner:
                 return table, "craft_iron_gear 缺可达工作台，先合成工作台", None
             return None, f"craft_iron_gear 缺可达工作台；补台受阻：{reason}", remaining
         if goal.skill == "build_and_enter_portal":
-            supply, reason, args = self._apply_nether_preflight(state, goal.skill, args)
+            supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:
                 return supply, reason, None
         if (goal.id == "form_obsidian" and args.get("count", 1) == 1
                 and self._portal_stock_pending(state) and obsidian_pick_ready(state)):
             args = {**args, "count": PORTAL_OBSIDIAN_COUNT}
-            card_hit("C-1077", f"黑曜石首趟直取 {PORTAL_OBSIDIAN_COUNT} 块门框用料")
+            if not probe:
+                card_hit("C-1077", f"黑曜石首趟直取 {PORTAL_OBSIDIAN_COUNT} 块门框用料")
         return self._diagnose_skill(goal.skill, args, state)
 
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
@@ -2751,6 +2752,7 @@ class RulePlanner:
         state: State,
         skill_name: str,
         args: Optional[Mapping[str, Any]],
+        *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
         """Enforce overworld pre-flight readiness before entering a Nether portal."""
         eff_args = dict(args or {})
@@ -2774,8 +2776,9 @@ class RulePlanner:
             if self._nether_backup_attempt != attempt and cls is not None and not cls.blocked(state):
                 cand, _, _ = self._diagnose_skill("manage_camp_chest", {"mode": NETHER_BACKUP_MODE}, state)
                 if cand is not None:
-                    self._nether_backup_attempt = attempt
-                    card_hit("C-592", "下界行前已有可原地开的营地箱，仅一次存富余")
+                    if not probe:
+                        self._nether_backup_attempt = attempt
+                        card_hit("C-592", "下界行前已有可原地开的营地箱，仅一次存富余")
                     return cand, "下界行前：就近存一次富余物资，不建箱", eff_args
             return None, "", eff_args
 
@@ -2811,7 +2814,8 @@ class RulePlanner:
             if is_daytime(state) is not False:
                 cand, _, _ = self._diagnose_skill("gather_food", {"target_cooked": NETHER_FOOD_MIN}, state)
                 if cand is not None:
-                    card_hit("C-592", "按熟食份数派发下界补粮")
+                    if not probe:
+                        card_hit("C-592", "按熟食份数派发下界补粮")
                     return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份熟食", eff_args
 
         if NETHER_BLOCK_REQUIREMENT in missing:
@@ -2819,7 +2823,8 @@ class RulePlanner:
                 shortfall = nether_blast_block_shortfall(state)
                 cand, _, _ = self._diagnose_skill("mine_stone", {"count": shortfall}, state)
                 if cand is not None:
-                    card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
+                    if not probe:
+                        card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
                     return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
 
         return None, "", eff_args
@@ -2908,13 +2913,13 @@ class RulePlanner:
                     reasons.append(f"{g.id}: 缺少前置物资 {unmet} 且无补料技能")
 
         if cooling is not None:
+            self._last_expand_cooldown = cooling
+            self._last_expand_mine_retry = mine_retry
             cooling_step_id, _ = cooling
             if (ns_why := _night_shelter_reason(state)) is not None:
                 ns = self._try_make("night_shelter", {}, state)
                 if ns is not None:
                     return ns, f"夜间目标 {cooling_step_id} 冷却，禁止地表外迁改为挖洞避险 ({ns_why})"
-            self._last_expand_cooldown = cooling
-            self._last_expand_mine_retry = mine_retry
 
         return None, "；".join(reasons[:3]) or f"目标 {ranked[0].step_goal.id} 无可启动技能"
 
@@ -3272,16 +3277,36 @@ class RulePlanner:
             and not memo_for(state).has_active_portal(dimension="overworld")
         )
 
+    def _portal_step_cooling(self, goal: GoalSpec, state: State) -> bool:
+        ready = all(check_item_expr(state, expr) for expr in goal.prereq_items)
+        retry = False
+        if ready:
+            skill, _, remaining = self._diagnose_goal_skill(goal, goal.args_dict, state, probe=True)
+            if skill is not None:
+                return False
+            retry = remaining is not None and 0 < remaining <= PORTAL_ARMOR_RETRY_S
+        if not ready or goal.gather_when_blocked:
+            for req, name, args in self._goal_supplies(goal, state):
+                skill, _, remaining, _ = self._diagnose_supply(goal, req, name, args, state)
+                if skill is not None:
+                    return False
+                retry |= remaining is not None and 0 < remaining <= PORTAL_ARMOR_RETRY_S
+        return retry
+
     def _defer_local_full_diamond_armor(self, state: State) -> bool:
         if (self._strategic_landmark_work and not self.target_goal
                 and diamond_milestone_reached(state, self.completed_advancements)):
             card_hit("C-1082", "封口及就地直推不抢派全套钻甲，交给战略排序")
             return True
-        if (self.target_goal or state.world_scope()[0] != "overworld" or not obsidian_pick_ready(state)
-                or not any(goal.id in PORTAL_CHAIN_GOALS and goal.id not in self._hub_suspensions
-                           and goal.id not in self._abandoned_goals
-                           and not is_goal_achieved(goal, state, self.completed_advancements)
-                           for goal in self.active_goals)):
+        if self.target_goal or state.world_scope()[0] != "overworld" or not obsidian_pick_ready(state):
+            return False
+        pending = tuple(goal for goal in self.active_goals if goal.id in PORTAL_CHAIN_GOALS
+                        and goal.id not in self._hub_suspensions and goal.id not in self._abandoned_goals
+                        and goal.id not in self._side_trip_holds
+                        and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                        and not is_goal_achieved(goal, state, self.completed_advancements)
+                        and not self.blocked_targets(state, goal.id, refresh=False))
+        if not pending:
             return False
         if not is_night_shelter_window(state.st):
             return True
@@ -3290,7 +3315,8 @@ class RulePlanner:
         return (state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
                 or memo.has_active_portal(dimension="overworld")
                 or any(e.pos[1] < SURFACE_LAVA_MIN_Y and e.block == "lava" for e in memo.query("lava_source"))
-                or bool(memo.query("obsidian")))
+                or bool(memo.query("obsidian"))
+                or any(self._portal_step_cooling(goal.for_state(state), state) for goal in pending))
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
         st = state.st
@@ -3960,6 +3986,13 @@ class RulePlanner:
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
             return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
         gid, remaining = self._last_expand_cooldown or (None, None)
+        portal_wait = (
+            self._autonomous_target and self.target_goal in PORTAL_CHAIN_GOALS and gid in PORTAL_CHAIN_GOALS
+            and remaining is not None and 0 < remaining <= PORTAL_ARMOR_RETRY_S
+            and state.world_scope()[0] == "overworld" and obsidian_pick_ready(state)
+        )
+        if portal_wait:
+            card_hit("C-1077", "下界链短冷却，保留正在推进的战略目标和预算")
         return PlanDecision(
             None,
             "idle",
@@ -3967,6 +4000,7 @@ class RulePlanner:
             cooldown_blocked=remaining is not None,
             blocked_goal_id=gid,
             cooldown_remaining_s=remaining,
+            objective_deferred=portal_wait,
         )
 
     def for_objective(self, goal_id: str) -> RulePlanner:
@@ -4078,6 +4112,7 @@ class RulePlanner:
             allow_diamond_prereqs=self._allow_diamond_prereqs,
             chain_available=chain_available,
             first_iron_only=not probe_first_iron and self.first_iron_rush(state),
+            portal_step_cooling=(lambda goal: self._portal_step_cooling(goal, state)) if skill_base._COOLDOWN else None,
         )
 
     def current_goal_hint(self, state: State) -> str:
