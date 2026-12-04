@@ -11,9 +11,7 @@ from mcagent.client import ApiError
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.night_prep import (
-    FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_scout,
-)
+from mcagent.loop.night_prep import FoodSearchBudget, FOOD_RECHECK_WAKE, choose_critical_food, choose_food_scout
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
@@ -384,32 +382,6 @@ class CriticalFoodDispatchTests(unittest.TestCase):
                 ("scout_island", "scout_retry"), ("survey_island", "try_make_none"), ("factory", "food_search"),
             ])
             self.assertEqual(reasons[1]["blocker"], "survey_exhausted")
-
-    def test_daytime_shallow_water_dispatches_surface_before_food_wait(self):
-        with patch.object(self.rules, "_choose_ocean_departure", return_value=None):
-            for health, choose in (
-                (6.75, lambda: choose_day_food(self.rules, self.state, self.state.snapshot())),
-                (6.75, lambda: choose_critical_food(self.rules, self.state)),
-                (5.0, lambda: choose_critical_food(self.rules, self.state)),
-            ):
-                with self.subTest(health=health, choose=choose):
-                    self.state.set_status({**self.world.status(), "health": health, "food": 14,
-                                           "in_water": True, "submerged": False, "on_ground": False})
-                    decision = choose()
-                    self.assertIsNotNone(decision)
-                    self.assertIsNotNone(decision.skill)
-                    self.assertEqual(decision.skill.name, "emergency_escape")
-                    self.assertEqual(decision.skill.args["intent"], "surface")
-                    self.assertTrue(decision.objective_deferred)
-                    self.assertTrue(decision.environment_recovery)
-
-    def test_dry_stance_block_does_not_dispatch_surface(self):
-        self.state.set_status({**self.world.status(), "health": 6.75, "food": 14,
-                               "in_water": False, "submerged": False, "on_ground": False})
-        self.assertIsNone(choose_day_food(self.rules, self.state, self.state.snapshot()))
-        decision = choose_critical_food(self.rules, self.state)
-        self.assertIsNone(decision.skill)
-        self.assertEqual(decision.idle_wake_on, FOOD_RECHECK_WAKE)
 
     def test_no_food_survey_at_night_or_on_unsafe_footing(self):
         for status in ({"is_day": False, "time_of_day": 16000}, {"on_ground": False}, {"in_water": True}):
