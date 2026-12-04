@@ -51,7 +51,7 @@ class PickBudgetTests(unittest.TestCase):
                 self.assertEqual(iron_pick_status(state), expected)
                 self.assertEqual(reserved_item_counts(state, ReservationBook()), {})
 
-    def test_restock_when_every_remaining_pick_is_worn(self):
+    def test_restock_when_every_pick_is_worn_and_bucket_kit_and_shield_are_ready(self):
         class WornPickWorld(PickWorld):
             def inventory(self, *args, **kwargs):
                 inv = super().inventory(*args, **kwargs)
@@ -63,7 +63,8 @@ class PickBudgetTests(unittest.TestCase):
                     inv["items"].append({**row, "slot": slot + 1, "durability": [250, 250]})
                 return inv
 
-        world = WornPickWorld(items={"iron_pickaxe": 2, "iron_ingot": 3, "stick": 2, "cooked_beef": 4},
+        world = WornPickWorld(items={"iron_pickaxe": 2, "iron_ingot": 3, "stick": 2, "cooked_beef": 4,
+                                     "bucket": 2, "shield": 1},
                               blocks={(1, 64, 0): "crafting_table"})
         world.st.update(dimension="overworld", is_day=True)
         ex, state = world.session()
@@ -127,25 +128,23 @@ class PickBudgetTests(unittest.TestCase):
         self.assertFalse(deep_descent_pick_deficit(state, -54))
         self.assertTrue(deep_descent_pick_deficit(state, 43))
 
-    def test_deep_descent_prefers_second_pick_only_when_preparable(self):
+    def test_deep_descent_does_not_spend_iron_on_a_spare_for_a_healthy_pick(self):
         for materials in ({"iron_ingot": 3, "stick": 2}, {"iron_ingot": 3, "oak_planks": 2},
                           {"iron_ingot": 2, "stick": 2}, {"iron_ingot": 3}):
             with self.subTest(materials=materials):
-                world = self.world(iron_pickaxe=1, crafting_table=1, shield=1, bucket=1, **materials)
+                world = self.world(iron_pickaxe=1, crafting_table=1, shield=1, bucket=2, **materials)
                 world.st["pos"] = [0.5, 43.0, 0.5]
                 _, state = world.session()
                 inv = world.inventory()
                 next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
                 inv["armor"] = {"head": {"name": "iron_helmet"}, "feet": {"name": "iron_boots"}}
                 state.set_inventory(inv)
-                prep = materials["iron_ingot"] >= 3 and bool(materials.keys() & {"stick", "oak_planks"})
-                self.assertIs(diamond_push_ready(state, True), not prep)
-                if prep:
-                    planner = CampaignPlanner(strategy="legacy")
-                    planner.record_skill_outcome("craft_iron_gear", ok=True,
-                                                 completed_advs={"minecraft:story/iron_tools"})
-                    skill = planner.select(state, []).skill
-                    self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "iron_pickaxe"))
+                self.assertTrue(diamond_push_ready(state, True))
+                planner = CampaignPlanner(strategy="legacy")
+                planner.record_skill_outcome("craft_iron_gear", ok=True,
+                                             completed_advs={"minecraft:story/iron_tools"})
+                decision = planner.select(state, [])
+                self.assertEqual(decision.skill.name, "mine_diamond", decision.reason)
 
     def test_low_pick_only_blocks_stone_top_up_at_stock_floor(self):
         world = self.world(iron_pickaxe=1, cobblestone=32)

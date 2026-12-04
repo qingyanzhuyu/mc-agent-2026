@@ -791,7 +791,7 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
 
     def test_post_iron_shield_crafting_fast_path(self) -> None:
         st = _make_state(
-            items={"iron_pickaxe": 2, "iron_ingot": 1, "oak_planks": 6, "cooked_beef": 4},
+            items={"iron_pickaxe": 2, "iron_ingot": 1, "oak_planks": 6, "cooked_beef": 4, "bucket": 2},
             is_day=True,
         )
         dec = self.planner.choose_survival_or_safe_mode(st)

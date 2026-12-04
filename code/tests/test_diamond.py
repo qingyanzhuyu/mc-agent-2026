@@ -4094,7 +4094,7 @@ class DiamondTests(unittest.TestCase):
         blocks.update({(0, -54, 0): "air", source: "lava", ore: "deepslate_diamond_ore"})
         world = ProspectWorld(start=(0.5, -55, 0.5), blocks=blocks, exposures={})
         world.exposed.extend((ore, source))
-        world.items.update(bucket=1, cobblestone=8)
+        world.items.update(bucket=1, water_bucket=1, cobblestone=8)
         world.st.update(time_of_day=6000)
 
         def scoop(w, *, pos, item, **_):
@@ -4111,6 +4111,7 @@ class DiamondTests(unittest.TestCase):
 
         self.assertLess(ex.acts.index("interact"), ex.acts.index("dig"))
         self.assertEqual((state.count("lava_bucket"), state.count("diamond")), (1, 1))
+        self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(tuple(map(floor, state.pos)), stance)
         world.assert_exhausted()
 

@@ -15,35 +15,49 @@ from test_ore_ledger_long_mine import TripWorld
 
 
 class IronOrderAndReserveTests(unittest.TestCase):
-    def test_one_iron_ingot_after_the_first_pick_funds_shield(self):
-        for uses in (99, 200):
-            with self.subTest(uses=uses):
-                state = state_with(("iron_pickaxe", uses), iron_ingot=1, oak_planks=6)
+    def test_one_iron_ingot_funds_shield_only_after_two_buckets(self):
+        for picks in (
+            (("iron_pickaxe", 63),),
+            (("iron_pickaxe", 200),),
+            (("iron_pickaxe", 62), ("stone_pickaxe", 8)),
+            (("diamond_pickaxe", 200),),
+        ):
+            with self.subTest(picks=picks):
+                planner = RulePlanner()
+                shield = make("craft_iron_gear", {"item": "shield"})
+                state = state_with(*picks, iron_ingot=1, oak_planks=6, water_bucket=1)
+                self.assertIsNone(next_core_gear_upgrade(state, set()))
+                self.assertFalse(shield.can_start(state))
+                state = state_with(*picks, iron_ingot=1, oak_planks=6, water_bucket=1, lava_bucket=1)
                 plan = next_core_gear_upgrade(state, set())
                 self.assertEqual(plan[:2], ("craft_iron_gear", {"item": "shield"}))
-                self.assertTrue(RulePlanner()._materials_ready(make(*plan[:2]), state))
+                self.assertTrue(planner._materials_ready(shield, state))
 
-    def test_initial_shield_and_bucket_do_not_spend_reinforcement_budget(self):
-        for ingots, gear, expected in (
-            (3, {}, "bucket"),
-            (4, {"bucket": 1}, None),
-            (5, {"bucket": 1}, "iron_helmet"),
-            (4, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, None),
+    def test_both_buckets_then_shield_precede_armor(self):
+        for ingots, shield, gear, expected in (
+            (3, 1, {}, "bucket"),
+            (4, 1, {"bucket": 1}, "bucket"),
+            (5, 1, {"bucket": 1}, "bucket"),
+            (4, 1, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, "bucket"),
+            (8, 0, {"bucket": 1, "water_bucket": 1}, "shield"),
+            (5, 1, {"bucket": 1, "water_bucket": 1}, "iron_helmet"),
         ):
-            with self.subTest(ingots=ingots, gear=gear):
-                state = state_with(("iron_pickaxe", 200), iron_ingot=ingots, shield=1, **gear)
+            with self.subTest(ingots=ingots, shield=shield, gear=gear):
+                state = state_with(("iron_pickaxe", 200), iron_ingot=ingots, oak_planks=6, shield=shield, **gear)
                 plan = next_core_gear_upgrade(state, set())
                 self.assertEqual(plan[1]["item"] if plan else None, expected)
                 if plan:
                     self.assertTrue(RulePlanner()._materials_ready(make(*plan[:2]), state))
 
-    def test_exact_ingredients_remain_reserved_for_first_iron_pick(self):
-        state = state_with(iron_ingot=3, stick=2, oak_planks=6)
-        planner = RulePlanner()
-        self.assertIsNone(next_core_gear_upgrade(state, set()))
-        self.assertFalse(planner._materials_ready(make("craft_iron_gear", {"item": "bucket"}), state))
-        self.assertFalse(planner._materials_ready(make("craft_iron_gear", {"item": "shield"}), state))
-        self.assertTrue(planner._materials_ready(make("craft_iron_gear", {"item": "iron_pickaxe"}), state))
+    def test_exact_ingredients_remain_reserved_for_first_or_emergency_iron_pick(self):
+        for picks in ((), (("iron_pickaxe", 62),)):
+            with self.subTest(picks=picks):
+                state = state_with(*picks, iron_ingot=3, stick=2, oak_planks=6)
+                planner = RulePlanner()
+                self.assertIsNone(next_core_gear_upgrade(state, set()))
+                self.assertFalse(planner._materials_ready(make("craft_iron_gear", {"item": "bucket"}), state))
+                self.assertFalse(planner._materials_ready(make("craft_iron_gear", {"item": "shield"}), state))
+                self.assertTrue(planner._materials_ready(make("craft_iron_gear", {"item": "iron_pickaxe"}), state))
 
     def test_y12_with_no_exposed_iron_reaches_the_second_rib_group(self):
         ore = (3, 12, 5)
@@ -108,18 +122,24 @@ class IronOrderAndReserveTests(unittest.TestCase):
                 drive(SmeltIron(count=12), ex, state)
         self.assertEqual(state.pos[1], 12)
 
-    def test_opportunistic_bucket_fills_only_level_zero_from_solid_footing(self):
-        for level, support in ((0, True), (4, True), (0, False)):
-            with self.subTest(level=level, support=support):
-                world = LavaFixture(level=level, support=False)
+    def test_opportunistic_lava_requires_a_safe_source_and_can_reserve_one_empty_for_water(self):
+        for level, support, empty, water, reserve, expected in (
+            (0, True, 1, 0, False, True),
+            (4, True, 1, 0, False, False),
+            (0, False, 1, 0, False, False),
+            (0, True, 1, 0, True, False),
+            (0, True, 2, 0, True, True),
+            (0, True, 1, 1, True, True),
+        ):
+            with self.subTest(level=level, support=support, empty=empty, water=water, reserve=reserve):
+                world = LavaFixture(level=level, support=False, items={"bucket": empty, "water_bucket": water})
                 if not support:
                     world.blocks.pop((0, 63, 0))
-                expected = level == 0 and support
 
                 def collect(fixture, *, pos, item, **_):
                     self.assertEqual(pos, list(fixture.source))
                     self.assertEqual(item, "bucket")
-                    fixture.items.update(bucket=0, lava_bucket=1)
+                    fixture.items.update(bucket=empty - 1, lava_bucket=1)
                     fixture.blocks.pop(fixture.source)
                     return {"changed": True}
 
@@ -127,6 +147,9 @@ class IronOrderAndReserveTests(unittest.TestCase):
                     world.queue("interact", collect)
                     world.queue("advancements", {"ready": True, "advancements": []})
                 ex, state = world.session()
-                drive(try_fill_mine_lava(ex, state, state.st), ex)
+                drive(try_fill_mine_lava(ex, state, state.st, reserve_for_water=reserve), ex)
                 self.assertEqual(state.count("lava_bucket"), int(expected))
+                self.assertEqual(state.count("bucket"), empty - int(expected))
+                self.assertEqual(state.count("water_bucket"), water)
+                self.assertEqual(world.source not in world.blocks, expected)
                 self.assertEqual(ex.acts, ["interact"] if expected else [])

@@ -257,6 +257,28 @@ class AxolotlHuntGateTests(unittest.TestCase):
         self.assertIn(goal.id, offered())
 
 
+class IronSpendingGoalTests(unittest.TestCase):
+    def test_focused_armor_goal_supplies_buckets_then_shield_then_armor(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True,
+                          "alive": True, "is_day": True, "health": 20, "food": 20})
+        for kit, expected in (
+            ({}, "bucket"),
+            ({"water_bucket": 1}, "bucket"),
+            ({"water_bucket": 1, "lava_bucket": 1}, "shield"),
+            ({"water_bucket": 1, "lava_bucket": 1, "shield": 1}, "iron_boots"),
+        ):
+            with self.subTest(kit=kit):
+                state.set_inventory({"items": [{"name": item, "count": qty} for item, qty in {
+                    "diamond_pickaxe": 1, "iron_ingot": 8, "oak_planks": 6, "crafting_table": 1, **kit,
+                }.items()]})
+                planner = RulePlanner(target_goal="obtain_armor")
+                planner.completed_advancements.add("minecraft:story/smelt_iron")
+                skill, why = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, why)
+                self.assertEqual((skill.name, skill.args.get("item")), ("craft_iron_gear", expected), why)
+
+
 class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
     def setUp(self):
         skill_base._COOLDOWN.clear()
@@ -501,14 +523,15 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
                 for stock, expected in (
                     ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
-                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "shield")),
-                    ({"iron_ingot": 6, "iron_pickaxe": 1, "shield": 1}, ("craft_iron_gear", "bucket")),
-                    ({"iron_ingot": 5, "iron_pickaxe": 1, "shield": 1, "bucket": 1},
+                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "bucket")),
+                    ({"iron_ingot": 4, "iron_pickaxe": 1, "bucket": 1}, ("craft_iron_gear", "bucket")),
+                    ({"iron_ingot": 1, "iron_pickaxe": 1, "bucket": 2}, ("craft_iron_gear", "shield")),
+                    ({"iron_ingot": 5, "iron_pickaxe": 1, "shield": 1, "bucket": 2},
                      ("craft_iron_gear", "iron_helmet")),
-                    ({"iron_ingot": 11, "iron_pickaxe": 1, "shield": 1, "bucket": 1,
+                    ({"iron_ingot": 11, "iron_pickaxe": 1, "shield": 1, "bucket": 2,
                       "armor": {"head": "iron_helmet"}},
                      ("craft_iron_gear", "iron_chestplate")),
-                    ({"iron_ingot": 10, "iron_pickaxe": 1, "shield": 1, "bucket": 1,
+                    ({"iron_ingot": 10, "iron_pickaxe": 1, "shield": 1, "bucket": 2,
                       "armor": {"head": "iron_helmet", "chest": "iron_chestplate"}},
                      ("craft_iron_gear", "iron_leggings")),
                     ({"diamond": 4, "iron_pickaxe": 1, "iron_boots": 1, "shield": 1},

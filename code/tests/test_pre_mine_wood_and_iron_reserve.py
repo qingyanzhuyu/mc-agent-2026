@@ -447,25 +447,29 @@ class IronReserveTests(unittest.TestCase):
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_needs_surplus_only_without_a_pick(self):
+    def test_armor_preserves_pick_reserve_or_waits_for_two_buckets_and_shield(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
                            ("iron_chestplate", 8)):
             with self.subTest(item=item):
                 planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                           focus_args={"item": item})
-                for ingots in (cost, cost + 2, cost + 3):
-                    for uses in (None, 30, 99, 100):
-                        with self.subTest(ingots=ingots, uses=uses):
-                            state = self.state(ingots, **({"iron_pickaxe": 1} if uses is not None else {}))
-                            if uses is not None:
-                                inv = state.inventory
-                                state.set_inventory({**inv, "items": [
-                                    {**row, "durability": [uses, 250]} if row["name"] == "iron_pickaxe" else row
-                                    for row in inv["items"]
-                                ]})
-                            skill = planner.select(state, []).skill
-                            self.assertEqual(skill.args["item"] if skill else None,
-                                             item if uses is not None or ingots == cost + 3 else None)
+                for uses, buckets, shield, surplus, allowed in (
+                    (None, 0, 0, 0, False), (None, 0, 0, 2, False), (None, 0, 0, 3, True),
+                    (62, 0, 0, 0, False), (62, 0, 0, 2, False), (62, 0, 0, 3, True),
+                    (63, 0, 1, 3, False), (63, 1, 1, 3, False),
+                    (63, 2, 0, 3, False), (63, 2, 1, 0, True),
+                ):
+                    with self.subTest(uses=uses, buckets=buckets, shield=shield, surplus=surplus):
+                        state = self.state(cost + surplus, bucket=buckets, shield=shield,
+                                           **({"iron_pickaxe": 1} if uses is not None else {}))
+                        if uses is not None:
+                            inv = state.inventory
+                            state.set_inventory({**inv, "items": [
+                                {**row, "durability": [uses, 250]} if row["name"] == "iron_pickaxe" else row
+                                for row in inv["items"]
+                            ]})
+                        skill = planner.select(state, []).skill
+                        self.assertEqual(skill.args["item"] if skill else None, item if allowed else None)
 
     def test_shield_spends_only_surplus_even_at_low_health(self):
         for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):

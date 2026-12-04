@@ -40,7 +40,9 @@ class ToolChangeWorld(RichGridWorld):
             self.after_equip(self)
         return {"held": {"name": item}}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, stop_on=None, tool=None):
+        if tool is not None:
+            self.held = tool
         self.dig_tools.append(self.held)
         result = super().dig(pos, collect=collect, stop_on=stop_on)
         result["tool"] = self.held or "hand"
@@ -158,6 +160,19 @@ class MiningToolsTests(unittest.TestCase):
             drive(make("mine_stone", {"count": 2}), ex, state)
         self.assertEqual(ex.acts, ["dig", "move_to"])  # Pick up the first drop, never cut again.
         self.assertEqual(state.st["held"]["name"], "wooden_pickaxe")
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_stone_pick_is_named_even_when_gateway_would_choose_iron(self):
+        class AutoPickWorld(ToolChangeWorld):
+            def dig(self, pos, collect=True, *, stop_on=None, tool=None):
+                return super().dig(pos, collect=collect, stop_on=stop_on, tool=tool or "iron_pickaxe")
+
+        world = AutoPickWorld(items={"iron_pickaxe": 1, "copper_pickaxe": 1, "stone_pickaxe": 1})
+        world.held = "copper_pickaxe"
+        world.st["held"] = {"name": world.held}
+        ex, state = world.session()
+        drive(make("mine_stone", {"count": 1}), ex, state)
+        self.assertEqual(world.dig_tools, ["stone_pickaxe"])
         self.assertEqual(state.count("cobblestone"), 1)
 
     def test_backup_pick_is_equipped_when_first_pick_disappears(self):

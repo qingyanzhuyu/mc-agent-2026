@@ -14,7 +14,7 @@ from ..runtime import Replan, State
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
-from .diamond import _already_has_gear, has_sufficient_iron_pick_wear
+from .diamond import _already_has_gear
 from .field import _slot_item, equip_item
 from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
@@ -25,7 +25,10 @@ from .night_shelter import (
     worksite_hostile_on_other_layer,
 )
 from .observations import refresh_inventory
-from .pick_budget import IRON_PICK_INGOTS, iron_pick_count
+from .pick_budget import (
+    bucket_kit_priority, iron_pick_count, iron_pick_replacement_due, iron_pick_replacement_urgent,
+    iron_pick_reserve, permits_iron_pick_replacement,
+)
 from .recipes import (
     RECIPES,
     EmptyCraftReceipt,
@@ -85,22 +88,35 @@ def _affordable(item, state):
     return True
 
 
-EARLY_IRON_GEAR = ("shield", "bucket", "iron_helmet")
+EARLY_IRON_GEAR = ("bucket", "shield", "iron_helmet")
 
 
-def next_early_iron_gear(state, *, lava_done: bool = False) -> str | None:
+def next_early_iron_gear(state) -> str | None:
     """Return the first missing upgrade, even when its recipe is not yet funded."""
+    if bucket_kit_priority(state):
+        return "bucket"
     if not state.count("shield"):
         return "shield"
-    if not (lava_done or state.count("bucket") or state.count("lava_bucket")):
-        return "bucket"
     if not (state.count("iron_helmet") or _already_has_gear("diamond_helmet", state)):
         return "iron_helmet"
     return None
 
 
 def _has_gear(item, state) -> bool:
-    return has_sufficient_iron_pick_wear(state) if item == "iron_pickaxe" else state.count(item) > 0
+    if item == "iron_pickaxe":
+        return not iron_pick_replacement_due(state)
+    return state.count(item) > 0 and not (item == "bucket" and bucket_kit_priority(state))
+
+
+def iron_gear_protection_allowed(state, item) -> bool:
+    """Do not spend the next iron on optional protection before buckets."""
+    if item not in IRON_ARMOR and item not in ("shield", "iron_sword"):
+        return True
+    if bucket_kit_priority(state):
+        if not state.count(item) and _affordable(item, state):
+            card_hit("C-1084", f"留铁做桶跳过 {item}")
+        return False
+    return item == "shield" or iron_pick_replacement_urgent(state) or bool(state.count("shield"))
 
 
 def _can_craft(item, state, shelter):
@@ -158,11 +174,12 @@ def iron_armor_slot_protected(state, item) -> bool:
 
 
 def _iron_armor_funded(state, item) -> bool:
-    return state.count("iron_ingot") >= _IRON_ARMOR_COST[item] + IRON_PICK_INGOTS
+    return (state.count("iron_ingot") >= _IRON_ARMOR_COST[item] + iron_pick_reserve(state, "iron_ingot")
+            and iron_gear_protection_allowed(state, item))
 
 
 def next_iron_armor(state) -> str | None:
-    """First affordable upgrade in chest/head/legs order; never budget the spare pick."""
+    """First affordable upgrade in chest/head/legs order under the current iron budget."""
     if state.inventory_dirty:
         return None
     for item in IRON_ARMOR_REINFORCEMENT:
@@ -238,7 +255,7 @@ class CraftIronGear(_ExactGear):
     description = "按配方核对铁料并制造指定装备、桶、盾或工具"
     params = {
         "item": Param(str, "指定成品", choices=_GEAR),
-        "reinforce": Param(bool, "补甲并预留三块铁锭给备用镐", default=False, internal=True),
+        "reinforce": Param(bool, "按当前铁料预算补甲并穿戴", default=False, internal=True),
     }
     cooldown_s = 30.0  # Preserve the ordinary failure cooldown alongside the window gate.
     verified = "live"
@@ -293,9 +310,11 @@ class CraftIronGear(_ExactGear):
 
     @classmethod
     def _item_blocker(cls, state, item, st, shelter) -> str:
+        if item == "iron_pickaxe" and not permits_iron_pick_replacement(state):
+            return cls._OWNED_REASON
         if _has_gear(item, state):
             return cls._OWNED_REASON
-        if not _can_craft(item, state, shelter):
+        if not _can_craft(item, state, shelter) or not iron_gear_protection_allowed(state, item):
             return cls._MATERIAL_REASON
         return _iron_gear_backoff(state, item, st, shelter)
 
@@ -327,21 +346,27 @@ class CraftIronGear(_ExactGear):
         if reinforce:
             state.refresh_inventory(ex.client)
             if item != next_iron_armor(state) or not _reinforcement_work_safe(state, st, shelter):
-                raise Replan("补甲条件已变化，须预留三块铁锭且确认安全站位")
+                raise Replan("补甲条件已变化，须确认铁料预算和安全站位")
             if state.count(item):
                 if indoor:
                     require_shelter_worksite(ex, state)
                 yield from equip_item(ex, state, item, armor_equip_slot_for(item))
                 card_hit("C-971", f"穿回背包中已有的 {item}")
                 return
-        if item == "iron_pickaxe":
+        if item in ("iron_pickaxe", "bucket", "shield", "iron_sword") or item in IRON_ARMOR:
             state.refresh_inventory(ex.client)
         needs_gear = not _has_gear(item, state)
+        if item == "iron_pickaxe" and not needs_gear:
+            return
+        if needs_gear and not iron_gear_protection_allowed(state, item):
+            raise Replan("铁料先用于桶和盾牌")
         if indoor and needs_gear and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
         if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
         goal_qty = 1
+        if item == "bucket" and needs_gear:
+            goal_qty += state.count("bucket")
         if item == "iron_pickaxe" and not _has_gear(item, state):
             goal_qty += state.count(item)
             if goal_qty > 1:
@@ -361,7 +386,7 @@ class CraftIronGear(_ExactGear):
         def check_reinforcement():
             check_setup(state.snapshot())
             if not _iron_armor_funded(state, item):
-                raise Replan("补甲会用掉备用铁镐预留")
+                raise Replan("补甲不再满足当前铁料预算")
 
         try:
             state.invalidate_inventory()
@@ -411,7 +436,7 @@ class CraftIronGear(_ExactGear):
             if reinforce:
                 check_setup(state.refresh_status(ex.client, max_age_s=0))
                 yield from equip_item(ex, state, item, armor_equip_slot_for(item))
-                card_hit("C-971", f"保留备用铁镐铁锭并已穿上 {item}")
+                card_hit("C-971", f"按当前铁料预算制作并已穿上 {item}")
         except Replan as exc:
             if RECIPES[item].requires_table:
                 mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)

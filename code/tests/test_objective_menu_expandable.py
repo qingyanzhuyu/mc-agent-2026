@@ -667,7 +667,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             menu, _ = collect_objective_candidates(self.state, ledger=(core, GOAL_MAP[gid]), registry=registry)
             return {row.goal_id for row in menu}
 
-        self.inventory(iron_pickaxe=1, bucket=1, shield=1)
+        self.inventory(iron_pickaxe=1, bucket=2, shield=1)
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo.record_seen("lava_source", "lava", [17, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id})

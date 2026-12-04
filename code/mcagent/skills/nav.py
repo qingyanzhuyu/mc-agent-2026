@@ -1133,6 +1133,7 @@ def dig_with_recovery(
     *,
     collect: bool = True,
     target_name: str | None = None,
+    tool: str | None = None,
     stop_on: Sequence[str] | None = None,
     allow_step: bool = True,
     before_retry: Callable[[], Iterator[dict]] | None = None,
@@ -1149,9 +1150,12 @@ def dig_with_recovery(
     )
     scope, epoch = state.world_scope(), ex._preempt_epoch
     hp, hurt_at = state.hp, state.last_hurt_at
+    dig_args = {"collect": collect, "stop_on": stop_on}
+    if tool is not None:
+        dig_args["tool"] = tool
 
     try:
-        result = ex.dig(pos, collect=collect, stop_on=stop_on)
+        result = ex.dig(pos, **dig_args)
     except Replan as pending:
         code, _ = failure(pending)
         if code != "dig_unconfirmed" or "抢占" in str(pending):
@@ -1216,7 +1220,7 @@ def dig_with_recovery(
         guard_interrupt()
         card_hit("C-503", "目标方块仍在且复核安全可达，补挖一次")
         try:
-            result = ex.dig(pos, collect=collect, stop_on=stop_on)
+            result = ex.dig(pos, **dig_args)
         except Replan as retry_err:
             retry_code, _ = failure(retry_err)
             if retry_code == "dig_unconfirmed":

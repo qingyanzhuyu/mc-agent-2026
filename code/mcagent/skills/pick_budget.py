@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Literal
 
 from ..cardhit import card_hit
-from .items import bare
+from .items import PICKAXE_ORDER, bare, stack_remaining_durability
 from .world_memo import ALL_LOG_BLOCKS
 
 if TYPE_CHECKING:
@@ -15,9 +15,12 @@ if TYPE_CHECKING:
 IRON_PICK_INGOTS = 3
 IRON_PICK_STICKS = 2
 IRON_ARMOR_ORDER = ("iron_helmet", "iron_boots", "iron_chestplate", "iron_leggings")
-IRON_REPLACEMENT_USES = 30
+_IRON_PICK_QUARTER_USES = 63  # Vanilla iron pick: 250 uses; 62 is below a quarter.
+BUCKET_KIT_ITEMS = ("bucket", "water_bucket", "lava_bucket")
+BUCKET_KIT_SIZE = 2
 DEEP_DESCENT_TARGET_Y = -54
 _IRON_PICK_TIER = frozenset({"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"})
+_BACKUP_PICKS = frozenset(PICKAXE_ORDER) - _IRON_PICK_TIER
 _MIN_TOTAL_USES = 100
 PRE_MINE_LOG_EQUIV = 10
 _PRE_MINE_PLANKS = tuple(log.removesuffix("_log") + "_planks" for log in ALL_LOG_BLOCKS)
@@ -85,6 +88,54 @@ def iron_pick_count(state: State) -> int:
     return _pick_stock(state)[0]
 
 
+def bucket_kit_count(state: State) -> int:
+    return sum(map(state.count, BUCKET_KIT_ITEMS))
+
+
+def _worn_iron_picks(state: State) -> int | None:
+    """None if at least one primary pick is still healthy."""
+    worn = 0
+    for name, qty, left in iron_pick_entries(state):
+        if name != "iron_pickaxe" or left is None or left >= _IRON_PICK_QUARTER_USES:
+            return None
+        worn += qty
+    return worn
+
+
+def _has_backup_pick(state: State) -> bool:
+    def usable(row):
+        return (isinstance(row, dict) and row.get("count", 0) > 0 and bare(row.get("name")) in _BACKUP_PICKS
+                and (stack_remaining_durability(row) or 0) > 0)
+
+    inv = state.inventory
+    return usable(inv.get("offhand")) or any(map(usable, inv.get("items") or ()))
+
+
+def iron_pick_replacement_urgent(state: State) -> bool:
+    worn = _worn_iron_picks(state)
+    return worn == 0 or (worn == 1 and not _has_backup_pick(state))
+
+
+def bucket_kit_priority(state: State) -> bool:
+    return bucket_kit_count(state) < BUCKET_KIT_SIZE and not iron_pick_replacement_urgent(state)
+
+
+def iron_pick_replacement_due(state: State) -> bool:
+    worn = _worn_iron_picks(state)
+    return worn is not None and (
+        worn == 0 or (worn == 1 and not _has_backup_pick(state))
+        or (bucket_kit_count(state) >= BUCKET_KIT_SIZE and bool(state.count("shield")))
+    )
+
+
+def permits_iron_pick_replacement(state: State) -> bool:
+    if iron_pick_replacement_due(state):
+        return True
+    if state.count("iron_ingot") >= IRON_PICK_INGOTS and bucket_kit_priority(state):
+        card_hit("C-1084", "留铁做桶跳过备用镐")
+    return False
+
+
 def iron_pick_status(state: State) -> Literal["ok", "low", "none"]:
     count, remaining = _pick_stock(state)
     if count == 0:
@@ -107,7 +158,7 @@ def _stock_covered(count: int, remaining: int | None) -> bool:
 def iron_pick_reserve(state: State, item: str) -> int:
     if item not in ("iron_ingot", "stick"):
         return 0
-    if iron_pick_count(state):
+    if not iron_pick_replacement_urgent(state):
         return 0
     if item == "iron_ingot":
         return IRON_PICK_INGOTS
@@ -116,14 +167,8 @@ def iron_pick_reserve(state: State, item: str) -> int:
 
 
 def iron_pick_restock(state: State, completed_advancements) -> bool:
-    if state.count("iron_ingot") < IRON_PICK_INGOTS:
-        return False
-    has_pick = False
-    for _, _, left in iron_pick_entries(state):
-        if left is None or left >= IRON_REPLACEMENT_USES:
-            return False
-        has_pick = True
-    return has_pick or "minecraft:story/iron_tools" in completed_advancements
+    return (state.count("iron_ingot") >= IRON_PICK_INGOTS and permits_iron_pick_replacement(state)
+            and (iron_pick_count(state) > 0 or "minecraft:story/iron_tools" in completed_advancements))
 
 
 def stone_budget_limited(state: State, cobble: int) -> bool:

@@ -19,7 +19,7 @@ from .night_shelter import (
     _can_dig_cell, _is_solid_stable, _known_box_solid, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
 )
-from .pick_budget import iron_pick_count, stone_budget_limited
+from .pick_budget import bucket_kit_priority, iron_pick_replacement_urgent, permits_iron_pick_replacement, stone_budget_limited
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
 from .sightline import (
@@ -35,7 +35,7 @@ _IRON_STATIONS = ("blast_furnace", "furnace")
 _SHELTER_FURNACE_LOAD_KEY = "shelter_furnace_load"
 _SHELTER_FURNACE_LOAD_RETRY_S = 120.0
 _IRON_PICKS = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
-_IRON_GEAR = ("iron_pickaxe", "shield", "iron_sword", "iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
+_IRON_GEAR = ("iron_sword", "iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _STONE = frozenset({"stone", "cobblestone", "deepslate", "cobbled_deepslate"})
 _COAL_ORES = frozenset({"coal_ore", "deepslate_coal_ore"})
 _IRON_ORES = frozenset({"iron_ore", "deepslate_iron_ore"})
@@ -194,26 +194,25 @@ def shelter_furnace_craft_ready(state, st, info, *, looking_for_table=False):
 
 def _gear_candidates(state, *, has_table, first_iron=False, armor_earned=False):
     from ..loop.starter_skills import can_afford_gear
-    from .iron_gear import IRON_ARMOR_REINFORCEMENT, _can_craft
+    from .iron_gear import IRON_ARMOR_REINFORCEMENT, _can_craft, iron_gear_protection_allowed
 
-    pick = best_pickaxe(state)
     if state.count("iron_ingot"):
-        for item in _IRON_GEAR:
+        first = ("iron_pickaxe", "shield") if iron_pick_replacement_urgent(state) else ("shield", "iron_pickaxe")
+        buckets = ("bucket",) if bucket_kit_priority(state) else ()
+        for item in (*buckets, *first, *_IRON_GEAR):
             if armor_earned and item in IRON_ARMOR_REINFORCEMENT:
-                continue  # These pieces use the ordered reinforcement step and its spare-pick budget.
-            if item == "iron_pickaxe":
-                count = iron_pick_count(state)
-                if count == 1 and can_afford_gear(state, item, assume_no_table=not has_table):
-                    yield "craft_gear", {"item": item}
-                if count:
-                    continue
-            elif state.count(item):
+                continue  # These pieces use ordered reinforcement.
+            if item == "iron_pickaxe" and not permits_iron_pick_replacement(state):
+                continue
+            if item not in ("bucket", "iron_pickaxe") and state.count(item):
                 continue
             if item == "iron_sword" and (state.count("diamond_sword") or state.count("netherite_sword")):
                 continue
             if _can_craft(item, state, None if has_table else {}):
                 if first_iron and item != "iron_pickaxe" and not (item == "shield" and state.hp < 12):
                     card_hit("C-372", "封口内优先留铁锭合成首镐")
+                    continue
+                if not iron_gear_protection_allowed(state, item):
                     continue
                 yield "craft_iron_gear", {"item": item}
     # The station observer deliberately tests a hypothetical table before searching the room.

@@ -262,7 +262,7 @@ class IronTableRouteTests(unittest.TestCase):
                 self.assertFalse(skill.step(ex, state))  # Place.
                 if change == "reserve_lost":
                     world.items["iron_ingot"] = 10
-                    with self.assertRaisesRegex(Replan, "备用铁镐"):
+                    with self.assertRaisesRegex(Replan, "铁料预算"):
                         drive(skill, ex, state)
                     self.assertEqual(ex.acts, ["place", "dig"])
                     self.assertEqual(state.count("iron_ingot"), 10)

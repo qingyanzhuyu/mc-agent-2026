@@ -57,7 +57,7 @@ from ..skills.ore_ledger import (
     mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
 from ..skills.pick_budget import (
-    IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_status, iron_pick_stock_covered, stone_budget_limited,
+    IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_status, permits_iron_pick_replacement, stone_budget_limited,
 )
 from ..skills.reach import settle_dry_landing
 from ..skills.reach_check import DIRECT_SEGMENT_RETRY_RANGE, known_stair_route, log_base_stance, move_or_fallback, reach_hint
@@ -1039,8 +1039,8 @@ def _craft_with_space(
         before = state.count(item)
         bag_before = craft_bag_counts(state, inv)
         if item == "iron_pickaxe":
-            if iron_pick_stock_covered(state):
-                raise Replan("已持有足够耐久的备用铁级镐")
+            if not permits_iron_pick_replacement(state):
+                raise Replan("主镐仍可用或铁料需先补齐桶与盾牌")
             if not has_craft_materials(item, bag_before):
                 raise Replan("合成铁镐前未确认背包有三块铁锭和两根木棍")
         st = None
@@ -4589,7 +4589,7 @@ class CraftGear(Skill):
     @classmethod
     def _item_blocker(cls, state: "State", target: str) -> str:
         if target == "iron_pickaxe":
-            if iron_pick_stock_covered(state):
+            if not permits_iron_pick_replacement(state):
                 return cls._OWNED_REASON
             if state.count("iron_ingot") < IRON_PICK_INGOTS:
                 return f"铁锭不足（需 {IRON_PICK_INGOTS} 块）"
@@ -5513,7 +5513,7 @@ class MineStone(Skill):
     _DRY_DIGDOWN_GROUND = ("grass_block", "dirt", "mud", "coarse_dirt", "sandstone", "terracotta", "clay", "stone")
     _FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel"})
     _ORDINARY_ROCK = frozenset((*STONE_Targets, "andesite", "diorite", "granite", "tuff"))
-    _CHEAP_PICKS = ("copper_pickaxe", "stone_pickaxe")
+    _CHEAP_PICKS = ("stone_pickaxe", "copper_pickaxe")
 
     def _collected(self, state: "State", start: int) -> int:
         return total_cobble(state) - start + self._upgrade_spent
@@ -5582,13 +5582,20 @@ class MineStone(Skill):
                 if not (isinstance(dur, (list, tuple)) and dur and type(dur[0]) is int and dur[0] > reserve):
                     continue
                 cheap = name
-                if name == held_name or name == self._CHEAP_PICKS[0]:
+                if name == self._CHEAP_PICKS[0]:
                     break
             if cheap is not None:
                 pick = cheap
         yield from self._equip_mining_pick(ex, state, inv, pick)
         if pick != best:
             card_hit("C-204", "普通岩石选用有余量的石镐或铜镐而非默认镐")
+
+    def _rock_tool(self, state: "State") -> str | None:
+        held = bare((state.inventory.get("held", state.st.get("held")) or {}).get("name"))
+        if held in self._CHEAP_PICKS and best_pickaxe(state) not in self._CHEAP_PICKS:
+            card_hit("C-1084", "采石显式指定廉价镐，避免网关切回主镐")
+            return held
+        return None
 
     def _equip_mining_pick(self, ex: "Executor", state: "State", inv: dict, pick: str) -> Iterator[dict]:
         held = inv.get("held", state.st.get("held")) or {}
@@ -5813,6 +5820,7 @@ class MineStone(Skill):
             yield from prepare()
             with closing(nav.dig_with_recovery(
                 ex, state, pos, collect=name not in PEEL_SURFACE, target_name=name, before_retry=prepare,
+                tool=self._rock_tool(state) if name in self._ORDINARY_ROCK else None,
             )) as digging:
                 while True:
                     try:
@@ -6087,6 +6095,7 @@ class MineStone(Skill):
                 check_dig_stance(state.refresh_status(ex.client, max_age_s=0))
             result = yield from nav.dig_with_recovery(
                 ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
+                tool=self._rock_tool(state),
                 before_retry=lambda: self._prepare_pickaxe(ex, state, ordinary=True),
                 check_stance=check_dig_stance,
             )
@@ -6587,6 +6596,7 @@ class MineStone(Skill):
                 for step in batch_dig_and_collect(
                     ex, state, positions, check_stance=check_surface_stance,
                     expected_pick=bare(held.get("name")) if len(positions) > 1 else None,
+                    tool=self._rock_tool(state),
                 ):
                     if step["op"] == "dig":
                         dig_pos = step["pos"]

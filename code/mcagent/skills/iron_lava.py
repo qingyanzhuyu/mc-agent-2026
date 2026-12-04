@@ -736,9 +736,12 @@ def _plug_incoming_lava(ex, state, status, source, valid):
     return True
 
 
-def try_fill_mine_lava(ex, state, status, *, sources=None):
+def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=False):
     """Fill in place from a visible source; do not require an escape lane."""
     if not state.count("bucket") or state.count("lava_bucket"):
+        return
+    if reserve_for_water and state.count("bucket") == 1 and not state.count("water_bucket"):
+        card_hit("C-1084", "顺路遇岩浆时留最后一只空桶装水")
         return
     start = block_cell(status["pos"])
     scope, epoch, health = state.world_scope(), ex._preempt_epoch, status.get("health", 20)

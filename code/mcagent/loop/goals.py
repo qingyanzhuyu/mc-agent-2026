@@ -33,7 +33,10 @@ from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
-from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
+from ..skills.pick_budget import (
+    BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count,
+    iron_pick_replacement_urgent,
+)
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
 from ..skills.sightline import block_cell, block_center, feet_pos
@@ -91,6 +94,16 @@ PORTAL_OBSIDIAN_COUNT = 10
 _PORTAL_OBSIDIAN_STOCK = f"obsidian>={PORTAL_OBSIDIAN_COUNT}"
 _OBSIDIAN_BUCKET_SUPPLY = ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),))
 _OBSIDIAN_WATER_SUPPLY = ("water_bucket>=1", "mine_obsidian", (("fill_bucket", True),))
+_BUCKET_KIT_INPUT = f"{'|'.join(BUCKET_KIT_ITEMS)}>={BUCKET_KIT_SIZE}"
+_BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
+_BUCKET_SMELT = (f"iron_ingot>={_BUCKET_INGOTS}", "smelt_iron", (("count", _BUCKET_INGOTS),))
+_BUCKET_KIT_CRAFT = (_BUCKET_KIT_INPUT, "craft_iron_gear", (("item", "bucket"),))
+_SHIELD_INPUT = "shield>=1"
+_SHIELD_SUPPLY = (
+    ("shield|iron_ingot>=1", "smelt_iron", (("count", 1),)),
+    ("@wood_equiv>=6", "gather_wood", (("count", 2),)),
+    (_SHIELD_INPUT, "craft_iron_gear", (("item", "shield"),)),
+)
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -205,18 +218,32 @@ class GoalSpec:
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
-        if self.id == "form_obsidian" and not self.prereq_items and obsidian_water_prep_needed(state):
-            return replace(self, prereq_items=("water_bucket>=1",), gather_fallbacks=(
-                *self.gather_fallbacks,
-                _OBSIDIAN_WATER_SUPPLY,
-            ))
+        spends_kit_iron = (self.id == "lava_bucket"
+                           or (self.id == "obtain_armor" and self.skill == "craft_iron_gear")
+                           or (self.id == "deflect_arrow" and not state.count("shield")))
+        if spends_kit_iron and bucket_kit_priority(state):
+            if _BUCKET_KIT_INPUT in self.prereq_items:
+                return self
+            if self.id == "obtain_armor" and state.count("iron_ingot") >= _IRON_BOOTS_INGOTS:
+                card_hit("C-1084", "留铁做桶推迟铁甲目标")
+            return replace(self, prereq_items=(_BUCKET_KIT_INPUT, *self.prereq_items),
+                           gather_fallbacks=(_BUCKET_SMELT, _BUCKET_KIT_CRAFT, *self.gather_fallbacks))
+        if (self.id == "obtain_armor" and self.skill == "craft_iron_gear" and _SHIELD_INPUT not in self.prereq_items
+                and not state.count("shield") and not iron_pick_replacement_urgent(state)):
+            return replace(self, prereq_items=(_SHIELD_INPUT, *self.prereq_items),
+                           gather_fallbacks=(*_SHIELD_SUPPLY, *self.gather_fallbacks))
+        if self.id == "form_obsidian" and not self.prereq_items:
+            water_inputs = _obsidian_water_inputs(state)
+            if water_inputs:
+                return replace(self, prereq_items=(water_inputs[-1][0],),
+                               gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
         if (self.id == "enter_the_nether" and not self.prereq_items
                 and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
                 and bare(state.st.get("dimension") or "overworld") == "overworld"
                 and not memo_for(state).has_active_portal(dimension="overworld") and not cast_supplied(state)
                 and (obsidian_pick_ready(state) or ruined_portal_site(state) is not None)):
             *ignition_fallbacks, obsidian_fallback = self.gather_fallbacks
-            water_prep = (_OBSIDIAN_BUCKET_SUPPLY, _OBSIDIAN_WATER_SUPPLY) if obsidian_water_prep_needed(state) else ()
+            water_prep = _obsidian_water_inputs(state)
             return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
                            gather_fallbacks=(*water_prep, obsidian_fallback, *ignition_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
@@ -236,6 +263,16 @@ class GoalSpec:
             self, skill_args=args, prereq_items=(need,),
             gather_fallbacks=(*_diamond_pick_fallbacks(cost), (need, "mine_diamond", (("count", cost),))),
         )
+
+
+def _obsidian_water_inputs(state: State):
+    if obsidian_water_prep_needed(state):
+        smelt = () if state.count("bucket") else (_BUCKET_SMELT,)
+        return (*smelt, _OBSIDIAN_BUCKET_SUPPLY, _OBSIDIAN_WATER_SUPPLY)
+    if (state.count("water_bucket") and not state.count("obsidian") and bucket_kit_priority(state)
+            and state.count("iron_ingot") >= _BUCKET_INGOTS):
+        return (_BUCKET_KIT_CRAFT,)
+    return ()
 
 
 @dataclass(frozen=True)
@@ -653,12 +690,9 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="deflect_skeleton_arrow",
         prereq_goals=("smelt_iron",),
-        prereq_items=("shield>=1",),
+        prereq_items=(_SHIELD_INPUT,),
         done_advancements=("minecraft:story/deflect_arrow",),
-        gather_fallbacks=(
-            ("shield|iron_ingot>=1", "smelt_iron", (("count", 1),)),
-            ("shield>=1", "craft_iron_gear", (("item", "shield"),)),
-        ),
+        gather_fallbacks=_SHIELD_SUPPLY,
         budget_s=180.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -833,7 +867,6 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             ("@diamond_plus_pickaxe>=1", "craft_diamond_gear", (("item", "diamond_pickaxe"),)),
-            _OBSIDIAN_BUCKET_SUPPLY,
         ),
         budget_s=240.0,
         est_cost_s=85.0,

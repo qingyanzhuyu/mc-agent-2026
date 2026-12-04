@@ -15,8 +15,8 @@ from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import covered_landmark_mine, is_night_pickaxe_window, safe_for_night_work
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_reserve,
-    iron_pick_status, total_iron_pick_durability,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count,
+    iron_pick_replacement_due, iron_pick_reserve, iron_pick_status, total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
@@ -446,11 +446,6 @@ def _deep_descent_deficit_with_iron(state):
             and deep_descent_pick_deficit(state, pos[1]))
 
 
-def deep_descent_restock_needed(state, is_day, completed_advs=()):
-    return (_deep_descent_deficit_with_iron(state) and _diamond_push_context_ready(state, is_day)
-            and next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs) is None)
-
-
 def diamond_armor_is_optional(state, completed_advs) -> bool:
     return (not state.inventory_dirty and _SHINY_GEAR in completed_advs and state.count("diamond_pickaxe") > 0
             and not state.count("netherite_upgrade_smithing_template"))
@@ -466,10 +461,10 @@ def diamond_push_ready(state, is_day):
         if next_diamond_armor(state) is not None:
             card_hit("C-943", "钻石护体和钻镐已达成，解除全套钻甲的矿道直推")
         return False
-    if _deep_descent_deficit_with_iron(state) and next_early_iron_gear(state) is None:
+    if iron_pick_replacement_due(state) and _deep_descent_deficit_with_iron(state):
         from .starter_skills import CraftGear
 
-        # Defer the push for deep restock only after the early iron upgrades.
+        # Defer only for a replacement the current pick and bucket budgets permit.
         spare = CraftGear(item="iron_pickaxe")
         if spare.can_start(state) and not spare.is_cooling(state):
             card_hit("C-413", "深钻耐久不足且可补铁镐，暂不加权直推采钻")
@@ -498,7 +493,7 @@ def is_protection_upgrade(upgrade) -> bool:
 def iron_armor_upgrade(state, *, earned: bool):
     if earned and (item := next_iron_armor(state)) is not None:
         return ("craft_iron_gear", {"item": item, "reinforce": True},
-                f"预留备用铁镐，补齐并穿戴 {item}", REINFORCE_IRON_ARMOR)
+                f"按当前铁料预算补齐并穿戴 {item}", REINFORCE_IRON_ARMOR)
     return None
 
 
@@ -530,7 +525,7 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
     if surplus <= 0:
         return None
     armor_goal = None if armor_earned else "obtain_armor"
-    item = next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs)
+    item = next_early_iron_gear(state)
     if item and not (armor_earned and item == "iron_helmet"):
         if surplus < _EARLY_IRON_COST[item] or not _affordable(item, state):
             return None
@@ -539,7 +534,7 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
             armor_goal if item == "iron_helmet" else None
         )
     if armor_earned:
-        return None  # Post-advancement iron armor goes through the spare-pick budget above.
+        return None  # Subsequent armor uses the reinforcement budget above.
     for item, cost in _IRON_UPGRADES:
         if surplus >= cost and not state.count(item) and not _already_has_gear(
             "diamond_" + item.removeprefix("iron_"), state,
