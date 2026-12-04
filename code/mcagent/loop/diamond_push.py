@@ -6,6 +6,7 @@ import math
 
 from ..cardhit import card_hit
 from ..runtime import Replan
+from ..skills.axolotl_hunt import axolotl_hunt_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
@@ -68,6 +69,7 @@ _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
     "axolotl_in_a_bucket": ("axolotl",),
+    "kill_axolotl_target": ("axolotl",),
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
@@ -75,7 +77,7 @@ _ANIMAL_TARGETS = {
     "breed_an_animal": tuple(_FEEDS),
 }
 EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "heart_transplanter"))
-_SURFACE_GOALS = (frozenset(_ANIMAL_TARGETS) - {"axolotl_in_a_bucket"}) | HIVE_GOALS | {
+_SURFACE_GOALS = (frozenset(_ANIMAL_TARGETS) - {"axolotl_in_a_bucket", "kill_axolotl_target"}) | HIVE_GOALS | {
     "heart_transplanter", "plant_seed",
 }
 _SURFACE_LANDMARKS = frozenset({
@@ -199,6 +201,11 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         return hive_opportunity_reason(goal, state, status, memo)
     if gid == "fishy_business":
         return _fishing_opportunity_reason(state, status, memo)
+    if gid == "kill_axolotl_target":
+        reason = axolotl_hunt_blocked(state, status, memo)
+        if reason and memo.has_landmark("lush_caves", dimension=state.world_scope()[0]):
+            card_hit("C-906", f"战略暂缓协助美西螈：{reason}")
+        return reason
     if gid == "prep_ominous_bottle":
         from .objective_opportunities import local_opportunity_reason
 

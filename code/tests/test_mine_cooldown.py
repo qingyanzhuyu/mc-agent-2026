@@ -141,7 +141,8 @@ class MineCooldownTests(unittest.TestCase):
         _COOLDOWN[MineDiamond.goal] = self.now + 15
         self.assertEqual(planner.select(self.state, []).idle_wake_on, MINE_RETRY_WAKE)
 
-        memo_for(self.state).record_landmark("lush_caves", (58, 16, 0))
+        # Keep the cave within the hunt's 48-block gate both down here and at the exit.
+        memo_for(self.state).record_landmark("lush_caves", (26, 40, 0))
         # Hold the scoring result fixed; the scenario tests when the opportunity is considered.
         side = Objective("kill_axolotl_target", 120, "调查繁茂洞穴", "rule", self.now)
         with patch.object(planner._strategy, "rule_objective", return_value=side):

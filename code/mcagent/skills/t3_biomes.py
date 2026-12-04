@@ -371,7 +371,17 @@ class AssistAxolotlHunt(_BiomeSkill):
     params = {"radius": Param(int, "搜索美西螈与猎物半径", default=24, min=8, max=64)}
     _done_msg = "未确认协助美西螈击杀水生猎物"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and _pick_melee(state, allow_trident=True) is not None, "生命值不足 10 或缺少近战武器（剑/斧/三叉戟/重锤）")
+    def blocked(cls, state: State) -> str:
+        from .axolotl_hunt import axolotl_hunt_blocked
+        from .world_memo import memo_for
+
+        if reason := _gate(state, _pick_melee(state, allow_trident=True) is not None, "缺少近战武器（剑/斧/三叉戟/重锤）"):
+            return reason
+
+        if reason := axolotl_hunt_blocked(state, state.snapshot(), memo_for(state)):
+            card_hit("C-906", f"技能门槛暂缓协助美西螈：{reason}")
+            return reason
+        return ""
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
         axos = _scan_axolotls(ex, state, radius)

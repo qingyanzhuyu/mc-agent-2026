@@ -86,6 +86,12 @@ def is_buried_route_failure(err: Replan) -> bool:
             or (not isinstance(err, EnvBlocked) and failure(err)[0] in NAV_FAIL_CODES))
 
 
+def buried_access_retry_remaining(state: State, dim: str, kind: str, target: Cell) -> float:
+    history = getattr(state, "_buried_access_backoff", None)
+    previous = history.get((dim, kind, target)) if history else None
+    return max(0.0, previous[1] - time.monotonic()) if previous is not None else 0.0
+
+
 def is_buried(kind: str, st: dict, target: Cell) -> bool:
     return kind in FINGERPRINTS and feet_pos(st)[1] - target[1] >= _MIN_BURIED_DEPTH
 
@@ -226,12 +232,9 @@ class BuriedTravel:
         self.target = target
         self._retry_key = (self.scope[0], kind, target)
         self.hp = st.get("health", 20.0)
-        history = getattr(state, "_buried_access_backoff", None)
-        if target is not None and history is not None and (previous := history.get(self._retry_key)) is not None:
-            remaining = previous[1] - time.monotonic()
-            if remaining > 0:
-                card_hit("C-638", f"{kind} 锚点 {target} 仍在入口退避期，跳过本次尝试")
-                raise self._access_error("地下结构入口仍在冷却", remaining, route_failed=False)
+        if target is not None and (remaining := buried_access_retry_remaining(state, self.scope[0], kind, target)) > 0:
+            card_hit("C-638", f"{kind} 锚点 {target} 仍在入口退避期，跳过本次尝试")
+            raise self._access_error("地下结构入口仍在冷却", remaining, route_failed=False)
         if check_now:
             self.check(st)
 

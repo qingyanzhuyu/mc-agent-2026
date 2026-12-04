@@ -48,6 +48,7 @@ from mcagent.loop import (
     validate_ledger,
 )
 from mcagent.loop import __main__ as loop_main
+from mcagent.loop.diamond_push import side_target_confirmed_reachable
 from mcagent.loop.goals import (
     DEFAULT_CAMPAIGN_STAGES,
     OFFICIAL_CAMPAIGN_STAGES,
@@ -64,9 +65,11 @@ from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
+from mcagent.skills.buried_landmark import BuriedTravel
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import IRON_ORES, SmeltIron
+from mcagent.skills.t3_biomes import AssistAxolotlHunt
 from mcagent.skills.testing import CountingExecutor
 from mcagent.skills.world_memo import memo_for
 from tests.test_iron import IronWorld, view
@@ -145,6 +148,113 @@ class LedgerValidationTests(unittest.TestCase):
         )
         errs = validate_ledger(bad_args_ledger)
         self.assertTrue(any("主技能参数" in e and "不符合契约" in e for e in errs), errs)
+
+
+class AxolotlHuntGateTests(unittest.TestCase):
+    def setUp(self):
+        self.state = State()
+        self.state.set_status({"ready": True, "alive": True, "health": 20, "is_day": False,
+                               "on_ground": True, "dimension": "overworld", "pos": [0.5, 64, 0.5]})
+        self._stock("iron_sword")
+        self.memo = memo_for(self.state)
+
+    def _stock(self, *items):
+        self.state.set_inventory({"items": [
+            {"name": item, "count": 1, "slot": slot} for slot, item in enumerate(items)
+        ]})
+
+    def _observe_axolotl(self, pos=(6.5, 64, 0.5), *, health=14):
+        self.memo.record_objective_entities(self.state.world_scope(), [
+            {"id": 1, "name": "minecraft:axolotl", "pos": pos, "health": health},
+        ])
+
+    def _assert_gate(self, *, blocked):
+        goal = GOAL_MAP["kill_axolotl_target"]
+        self.assertEqual(bool(side_target_confirmed_reachable(
+            goal, self.state, self.state.st, self.memo,
+        )), blocked)
+        self.assertEqual(bool(AssistAxolotlHunt.blocked(self.state)), blocked)
+
+    def test_known_target_still_requires_health_and_hostile_clearance(self):
+        self._observe_axolotl()
+        for hp, nearest, blocked in (
+            (12, None, True),
+            (14, {"name": "zombie", "dist": 7.9}, True),
+            (14, {"name": "zombie", "dist": 8}, False),
+        ):
+            with self.subTest(hp=hp, nearest=nearest):
+                self.state.set_status({**self.state.st, "health": hp, "nearest_hostile": nearest})
+                self._assert_gate(blocked=blocked)
+
+    def test_only_recent_live_local_entity_counts(self):
+        now = 100
+        with patch.object(self.memo, "_clock", side_effect=lambda: now):
+            self._assert_gate(blocked=True)
+            self._observe_axolotl(health=0)
+            self._assert_gate(blocked=True)
+            self._observe_axolotl((49.5, 64, 0.5))
+            self._assert_gate(blocked=True)
+            self._observe_axolotl((6.5, 52, 0.5))  # The skill cannot approach a hit through a cave roof.
+            self._assert_gate(blocked=True)
+            self._observe_axolotl((48.5, 64, 0.5))
+            self._assert_gate(blocked=False)
+            now += 51
+            self._assert_gate(blocked=True)
+
+    def test_bucket_requires_observed_nearby_water(self):
+        self._stock("iron_sword", "axolotl_bucket")
+        self._assert_gate(blocked=True)
+        self.memo.record_seen("water", "water", (20, 63, 0))
+        self._assert_gate(blocked=True)
+        self.memo.record_seen("water", "water", (5, 63, 0))
+        self._assert_gate(blocked=False)
+
+    def test_only_local_uncooldowned_cave_anchors_count(self):
+        now = 100
+        cave = (16, 64, 0)
+        with patch.object(self.memo, "_clock", side_effect=lambda: now):
+            self.memo.record_landmark("lush_caves", (55, 64, 0))
+            self._assert_gate(blocked=True)
+            self.memo.record_landmark("lush_caves", cave)
+            self.memo.mark_unreachable(cave, category="landmark",
+                                       error_code="buried_route_blocked", cooldown_s=60)
+            self._assert_gate(blocked=True)
+            now += 61
+            self._assert_gate(blocked=False)
+
+    def test_buried_anchor_requires_access_or_excavation_tools(self):
+        self.memo.record_landmark("lush_caves", (15, 40, 0))
+        self._assert_gate(blocked=True)
+        self._stock("iron_sword", "stone_pickaxe")
+        self._assert_gate(blocked=False)
+
+    def test_buried_route_backoff_blocks_even_with_excavation_tools(self):
+        cave = (15, 40, 0)
+        self._stock("iron_sword", "stone_pickaxe")
+        self.memo.record_landmark("lush_caves", cave)
+        with patch("mcagent.skills.buried_landmark.time.monotonic", return_value=100) as clock:
+            travel = BuriedTravel(Executor(None, self.state), self.state, "lush_caves", self.state.st, target=cave)
+            retry = travel.blocked("入口暂不可用")
+            self._assert_gate(blocked=True)
+            clock.return_value += retry.retry_after_s
+            self._assert_gate(blocked=False)
+
+    def test_menu_offers_live_local_target_without_a_cave_landmark(self):
+        self._stock("iron_pickaxe", "iron_sword")
+        goal = GOAL_MAP["kill_axolotl_target"]
+        parent = GOAL_MAP["kill_a_mob"]
+        completed = (*parent.done_advancements, "minecraft:story/smelt_iron")
+        self.state.set_status({**self.state.st, "is_day": True})
+
+        def offered():
+            candidates, _ = collect_objective_candidates(
+                self.state, ledger=(parent, goal), completed_advs=completed,
+            )
+            return [candidate.goal_id for candidate in candidates]
+
+        self.assertNotIn(goal.id, offered())
+        self._observe_axolotl()
+        self.assertIn(goal.id, offered())
 
 
 class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):

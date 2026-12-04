@@ -743,6 +743,7 @@ class AssistAxolotlHuntTests(unittest.TestCase):
         )
         world.control_supported = True
         ex, state = world.session()
+        memo_for(state).record_seen("water", "water", (2, 63, 0))
         skill = AssistAxolotlHunt()
         drive(skill, ex, state)
         self.assertEqual(skill.verify_done(state), "")
@@ -750,31 +751,36 @@ class AssistAxolotlHuntTests(unittest.TestCase):
         self.assertIn("attack", ex.acts)
         self.assertNotIn("control", ex.acts)
 
-    def test_assist_hunt_in_water_uses_direct_attack(self):
+    def test_assist_hunt_enters_water_after_start_and_uses_direct_attack(self):
         world = BiomeWorld(
-            in_water=True,
             items={"trident": 1},
             entities=[
                 {"id": 32, "name": "axolotl", "type": "animal", "pos": [2.5, 64.0, 0.5]},
-                {"id": 33, "name": "squid", "type": "animal", "pos": [3.0, 64.0, 0.5]},
+                {"id": 33, "name": "squid", "type": "animal", "pos": [6.5, 64.0, 0.5]},
             ],
         )
         ex, state = world.session()
+        memo_for(state).record_objective_entities(state.world_scope(), world.entities)
+        world.on_move = lambda w, _: w.st.update(in_water=True, on_ground=False)
         skill = AssistAxolotlHunt()
         drive(skill, ex, state)
         self.assertEqual(skill.verify_done(state), "")
+        self.assertTrue(world.st["in_water"])
         self.assertIn("attack", ex.acts)
 
-    def test_missing_axolotl_or_prey_raises_env_blocked(self):
+    def test_missing_axolotl_blocks_start_but_missing_prey_raises_env_blocked(self):
         w1 = BiomeWorld(items={"iron_sword": 1}, entities=[{"id": 1, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5]}])
         ex1, st1 = w1.session()
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaisesRegex(Replan, "未见可达美西螈"):
             drive(AssistAxolotlHunt(), ex1, st1)
+        self.assertEqual(ex1.acts, [])
 
         w2 = BiomeWorld(items={"iron_sword": 1}, entities=[{"id": 2, "name": "axolotl", "type": "animal", "pos": [2.5, 64.0, 0.5]}])
         ex2, st2 = w2.session()
-        with self.assertRaises(EnvBlocked):
+        memo_for(st2).record_objective_entities(st2.world_scope(), w2.entities)
+        with self.assertRaises(EnvBlocked) as failure:
             drive(AssistAxolotlHunt(), ex2, st2)
+        self.assertEqual(failure.exception.missing_predicate, "visible_entity:aquatic_prey")
 
 
 class ManageWolfArmorTests(unittest.TestCase):
