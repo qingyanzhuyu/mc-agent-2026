@@ -9,7 +9,9 @@ from .base import failure, rec
 from .field import equip_item, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare
+from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
+from .nav import NavRouteBlocked
 from .nether_site import (
     FLUID, GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _cell, _center, _dimension,
     _flag, _ground, _grounded_status, _near, _neighbors, _pos, _stable_block, _stance_clear, _standing, _walk,
@@ -17,7 +19,7 @@ from .nether_site import (
 from .observations import observe_block
 from .sightline import block_center, can_see_block, eye_pos, ray_clear_to_point, voxel_line_cells
 from .windows import is_storage_window, take_container_item, window_amount, window_view
-from .world_memo import is_lava_bucket_source
+from .world_memo import is_lava_bucket_source, memo_for
 
 _CONTAINERS = ("chest", "trapped_chest", "barrel")
 _HAZARDS = frozenset({"fire", "soul_fire", "magma_block", "powder_snow", PORTAL})
@@ -27,6 +29,7 @@ _WINDOW_UNREACHABLE = {
 _PICKS = PICKAXE_ORDER[:2]
 _LAVA_RADIUS = 24
 _LAVA_LIMIT = 48
+_RUINED_PORTAL_RANGE = 96.0
 
 
 def _durable_pick(state):
@@ -352,13 +355,32 @@ def _can_pour(ex, status, pos, water):
             and _line_clear(ex, status, pos))
 
 
+def _cast_step_clear(ex, start, ledge, *, force=False):
+    lower = ledge if ledge[1] < start[1] else start
+    headroom = _above(_above(lower))
+    evidence = section_mining_blocks(ex, (*_stance_cells(ledge), headroom), force=force)
+    return (_standable(ex, ledge, evidence, force=force)
+            and mining_name(ex, headroom, snapshot=evidence, force=force) in AIR)
+
+
 def _cast_site(ex, status, pos):
     start = _cell(_pos(status))
     x, y, z = pos
-    if not 0 <= start[1] - y <= 2:
+    height = start[1] - y
+    if not -1 <= height <= 3:
         return None
     rim = _neighbors(pos)
     if not (waters := _cast_water_cells(ex, pos, (*rim, *map(_above, rim)))):
+        return None
+    if height in (-1, 3):
+        # At +3 the lava center is outside eye reach. At -1 water would be
+        # above our feet. Try one dry step instead of relaxing either guard.
+        step_y = start[1] + (1 if height == -1 else -1)
+        for ledge in _neighbors((start[0], step_y, start[2])):
+            view = {**status, "pos": _center(ledge)}
+            water = next((p for p in waters if _can_pour(ex, view, pos, p)), None)
+            if water is not None and _cast_step_clear(ex, start, ledge):
+                return [ledge], water
         return None
     stands = [(x + dx, start[1], z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
               if (dx or dz) and _near(_center((x + dx, start[1], z + dz)), pos, radius=3.75)]
@@ -382,6 +404,24 @@ def _cast_status(ex, state, stance, health):
             or status.get("health", 20) < health or not _work_standing(ex, status, force=True)):
         raise Replan("浇铸后已离开原干燥站位或受伤，停止岩浆作业")
     return status
+
+
+def _walk_to_cast_site(ex, state, status, route):
+    start = _cell(_pos(status))
+    if not route or route[-1][1] == start[1]:
+        yield from _walk(ex, state, route, "overworld")
+        return
+    ledge, = route
+    health = status.get("health", 20)
+    _cast_status(ex, state, start, health)
+    if not _cast_step_clear(ex, start, ledge, force=True):
+        raise Replan("浇铸换层前未确认邻格承重和净空")
+    card_hit("C-898", "从原先高差门槛外经干燥单阶进入可浇铸站位")
+    receipt = ex.move_to(pos=_center(ledge), rng=0, retries=0, stop_on=("hurt", "death"))
+    yield rec("move_to", receipt, pos=list(ledge))
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        raise Replan("浇铸换层移动被打断或切换维度")
+    _cast_status(ex, state, ledge, health)
 
 
 def _pour_and_recover(ex, state, pos, water, status):
@@ -472,12 +512,12 @@ def _cast_obsidian(ex, state, goal_qty):
                 if not supplied:
                     if not route:
                         return
-                    yield from _walk(ex, state, route, "overworld")
+                    yield from _walk_to_cast_site(ex, state, status, route)
                     route = ()
                     if not (yield from _fetch_water(ex, state, "overworld")):
                         return
                 card_hit("C-591", "用空桶补取浇铸所需的水")
-            yield from _walk(ex, state, route, "overworld")
+            yield from _walk_to_cast_site(ex, state, status, route)
             health = status.get("health", 20)
             status = _cast_status(ex, state, stance, health)
             if not _cast_water_cells(ex, pos, (water,), force=True) or not _can_pour(ex, status, pos, water):
@@ -517,7 +557,7 @@ def _cast_obsidian(ex, state, goal_qty):
             yield from _return_to_cast_level(ex, state, _cell(_pos(status))[1])
 
 
-def _harvest_obsidian(ex, state, goal_qty, dimension):
+def _mine_nearby_obsidian(ex, state, goal_qty, dimension):
     found = scan_blocks(ex, state, OBSIDIAN, radius=16, limit=16)
     if _durable_pick(state) is None:
         raise Replan("容器未补足黑曜石，采掘需要有可见剩余耐久的钻石镐或下界合金镐")
@@ -544,12 +584,51 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
         yield from _dig_obsidian(ex, state, pos, dimension)
         if state.count(OBSIDIAN) >= goal_qty:
             return
+
+
+def _goto_obsidian_landmark(ex, state, kinds, **kwargs):
+    try:
+        return (yield from goto_known_landmark_or_biome(ex, state, kinds, allow_excavate=False, **kwargs))
+    except (LandmarkRouteBlocked, NavRouteBlocked):
+        return False
+    except Replan as err:
+        if failure(err)[0] not in NAV_FAIL_CODES + ("timeout", "read_timeout"):
+            raise
+        return False
+
+
+def _harvest_obsidian(ex, state, goal_qty, dimension):
+    yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension)
+    if state.count(OBSIDIAN) >= goal_qty:
+        return
     searched = "16 格内最多 16 个露面矿点，8 格内最多 3 个容器"
+    if dimension == "overworld" and memo_for(state).has_landmark("ruined_portal", dimension=dimension):
+        searched += "，96 格内未冷却废弃传送门"
+        if (yield from _goto_obsidian_landmark(
+            ex, state, ("ruined_portal",), max_distance=_RUINED_PORTAL_RANGE,
+        )):
+            card_hit("C-898", "近场黑曜石不足，抵达废弃传送门复扫箱子和门框")
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if _dimension(status) != dimension or not _work_standing(ex, status, force=True):
+                raise Replan("废弃传送门附近未确认主世界干燥站位，停止采收")
+            yield from _take_available(ex, state, OBSIDIAN, goal_qty, dimension)
+            if state.count(OBSIDIAN) < goal_qty:
+                yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension)
+            if state.count(OBSIDIAN) >= goal_qty:
+                return
     if dimension == "overworld" and (state.count("water_bucket") or state.count("bucket")):
         yield from _cast_obsidian(ex, state, goal_qty)
         if state.count(OBSIDIAN) >= goal_qty:
             return
         searched += f"，{_LAVA_RADIUS} 格内最多 {_LAVA_LIMIT} 个露面静止岩浆源"
+        searched += "，台账未冷却岩浆锚点（lava_source/surface_lava）"
+        if (yield from _goto_obsidian_landmark(
+            ex, state, ("lava_source", "surface_lava"), try_alternate_anchors=True,
+        )):
+            card_hit("C-870", "近场黑曜石不足，抵达台账岩浆锚点后复扫浇铸")
+            yield from _cast_obsidian(ex, state, goal_qty)
+            if state.count(OBSIDIAN) >= goal_qty:
+                return
     raise EnvBlocked(f"安全来源耗尽，黑曜石实持 {state.count(OBSIDIAN)}/{goal_qty}",
                      missing_predicate="safe_obsidian_source",
                      searched_volume=searched,

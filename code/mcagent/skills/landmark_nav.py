@@ -75,6 +75,9 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
             if callable(query_fn)
             else memo.landmarks(req, dimension=dimension)
         )
+        if req == "lava_source":
+            # Confirmed sources are resource entries, not passive surface landmarks.
+            found.extend(entry.pos for entry in memo.query(req, dimension=dimension))
         for cell in found:
             if cell not in seen:
                 seen.add(cell)
