@@ -93,6 +93,7 @@ TACTICAL_FISHING_RADIUS = 20
 FISHING_TARGET_MISSING = "fish_at_water"
 _FISH_LANDMARK_RADIUS = 96
 _FISH_WATER_LANDMARKS = "water|river|ocean"
+_FISH_WATER_MIN_Y = 58
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _FISH_BUCKET_EYE_REACH = 4.5
@@ -609,6 +610,23 @@ def _fishing_anchor_region(dim, pos):
     return f"fishing_water:{dim}", (pos[0] // 16, pos[2] // 16)
 
 
+def _fishing_anchors(state, memo, dim):
+    if dim != "overworld":
+        return
+    sources = {entry.pos: entry for entry in memo.query("water", dimension=dim, include_unreachable=True)}
+    anchors = memo.entity_search_anchors(_FISH_WATER_LANDMARKS, _FISH_SPECIES, dimension=dim)
+    anchors.extend(("water", cell, False) for cell in sources
+                   if not memo.is_blocked(cell, dimension=dim, category="water"))
+    for kind, cell, stale in anchors:
+        source = sources.get(cell)
+        if (cell[1] < _FISH_WATER_MIN_Y or is_in_known_mine(state, cell, recorded_only=True)
+                or (source is not None and (source.water_access == "mine"
+                                            or source.tag in ("aquifer", "groundwater")))):
+            card_hit("C-1285", "地表捞鱼候选排除低层或已登记的地下水域")
+            continue
+        yield kind, cell, stale
+
+
 def fishing_water_anchor_seen(state, st, memo):
     dim = state.world_scope()[0]
 
@@ -619,9 +637,7 @@ def fishing_water_anchor_seen(state, st, memo):
             and not memo.is_region_blocked(*_fishing_anchor_region(dim, pos))
         )
 
-    return any(available(pos) for pos in memo.biome_or_landmark_positions(_FISH_WATER_LANDMARKS, dimension=dim)) or any(
-        available(entry.pos) for entry in memo.query("water", dimension=dim)
-    )
+    return any(available(cell) for _, cell, _ in _fishing_anchors(state, memo, dim))
 
 
 def fishing_stance_safe(state, st):
@@ -1726,8 +1742,9 @@ class CatchAquaticMob(_OverworldSkill):
 
         hits = yield from search_entities(
             ex, state, _FISH_SPECIES, radius, msg, FISHING_TARGET_MISSING,
-            landmarks=_FISH_WATER_LANDMARKS, select=select,
+            anchors=_fishing_anchors(state, memo_for(state), state.world_scope()[0]), select=select,
             wake_on="entity_seen", before_travel=lambda st: _require_fishing_stance(state, st),
+            wading_ready=lambda st: fishing_stance_safe(state, st),
             max_distance=_FISH_LANDMARK_RADIUS, empty_anchor_region=_fishing_anchor_region,
         )
         return hits[0], via_swim

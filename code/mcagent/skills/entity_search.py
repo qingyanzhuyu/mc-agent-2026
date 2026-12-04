@@ -52,8 +52,9 @@ def search_entities(
     wake_on: str = "chunk_moved", allow_excavate=False, before_travel=None,
     on_scan_miss=None, at_empty_anchor=None, max_distance: float = math.inf,
     strict_cave_entry: bool = False, on_travel_leg=None, empty_anchor_region=None,
+    anchors=None, wading_ready=None,
 ):
-    """Use live scan eligibility; an optional region key shares empty-anchor cooldown."""
+    """Search live entities, then a snapshot of default or caller-supplied (kind, cell, stale) anchors."""
     scope = state.world_scope()
     epoch = ex._preempt_epoch
     species = (bare(types),) if isinstance(types, str) else tuple(map(bare, types))
@@ -63,9 +64,10 @@ def search_entities(
     dim = _landmark_dimension(state)
     # Observations can add new memo pins. A rejected live hit must not become a
     # fallback destination for the very same search.
-    candidates = memo.entity_search_anchors(landmarks, species, dimension=dim) if landmarks else []
-    if "water" in tags:
-        candidates.extend(("water", entry.pos, False) for entry in memo.query("water", dimension=dim))
+    if anchors is not None:
+        candidates = list(anchors)
+    else:
+        candidates = memo.entity_search_anchors(landmarks, species, dimension=dim) if landmarks else []
 
     def scan(distance):
         obs = scan_entities(ex, state, species, radius=distance)
@@ -129,7 +131,7 @@ def search_entities(
                 ex, state, kind, rng=_ARRIVAL_RANGE, min_dist=0, only_anchor=cell,
                 allow_excavate=allow_excavate() if callable(allow_excavate) else allow_excavate,
                 respect_region_cooldown=False, strict_cave_entry=strict_cave_entry,
-                check_status=before_travel,
+                check_status=before_travel, wading_ready=wading_ready,
             )
             try:
                 arrived, rows = yield from _rescan_route(

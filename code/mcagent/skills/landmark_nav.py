@@ -465,6 +465,7 @@ def walk_to_landmark_anchor(
     buried: BuriedTravel | None = None, cool_on_failure: bool = True,
     cross_gap: Callable[[dict], Generator[dict, None, bool]] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
+    wading_ready: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = (approach is not None and not surface) or final_stands is not None
@@ -530,6 +531,10 @@ def walk_to_landmark_anchor(
         if buried is not None:
             yield from buried.ready(status)
             return state.st
+        if (not passive_geode and wading_ready is not None
+                and status.get("in_water") is True and not status.get("submerged") and wading_ready(status)):
+            card_hit("C-1285", "未浸没涉水站位按捞鱼安全条件通过地标出行复核")
+            return status
         _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt)
         return status
 
@@ -1097,6 +1102,7 @@ def walk_or_excavate_landmark(
     dig_kind: str | None = None, passive_geode: bool = False, resume_key: str | None = None,
     strict_cave_entry: bool = False, check_status: Callable[[dict], None] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
+    wading_ready: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
     """Try a normal route, but defer its cooldown while a downhill dig is possible."""
     dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
@@ -1105,7 +1111,7 @@ def walk_or_excavate_landmark(
         yield from walk_to_landmark_anchor(
             ex, state, st, cell, label=label, rng=rng, approach=approach, passive_geode=passive_geode,
             cool_on_failure=not may_dig, resume_key=resume_key, check_status=check_status,
-            anchor_cooldown_s=anchor_cooldown_s,
+            anchor_cooldown_s=anchor_cooldown_s, wading_ready=wading_ready,
         )
     except Replan as err:
         if not may_dig or not (isinstance(err, LandmarkRouteBlocked) or is_buried_route_failure(err)):
@@ -1140,6 +1146,7 @@ def goto_known_landmark_or_biome(
     strict_cave_entry: bool = False,
     check_status: Callable[[dict], None] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
+    wading_ready: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
@@ -1153,6 +1160,7 @@ def goto_known_landmark_or_biome(
     - 同区块重试前检查 120 秒冷却；已按锚点独立管理回退的调用方可关闭区域门槛。
     - 本轮全部候选地表通路都在冷却时按时间唤醒；调用者可为锚点指定更长的冷却期。
     - 地下锚点默认可开凿；`allow_excavate=False` 的调用者只使用已经验证的通路。
+    - 仅调用者显式提供并通过 `wading_ready` 时，地表航段允许从未浸没的水边出发。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = _landmark_label(kinds)
@@ -1206,7 +1214,7 @@ def goto_known_landmark_or_biome(
                 resume_key=resume_key,
                 check_status=check_status,
                 strict_cave_entry=strict_cave_entry,
-                anchor_cooldown_s=anchor_cooldown_s,
+                anchor_cooldown_s=anchor_cooldown_s, wading_ready=wading_ready,
             ))
     if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo):
         check_anchor_cooldown()
@@ -1240,7 +1248,7 @@ def goto_known_landmark_or_biome(
                 resume_key=resume_key,
                 strict_cave_entry=strict_cave_entry,
                 check_status=check_status,
-                anchor_cooldown_s=anchor_cooldown_s,
+                anchor_cooldown_s=anchor_cooldown_s, wading_ready=wading_ready,
             ))
         except LandmarkRouteBlocked as err:
             blocked = err
