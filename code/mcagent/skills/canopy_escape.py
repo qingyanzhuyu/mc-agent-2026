@@ -27,10 +27,6 @@ _MAX_DROP = 4
 _MAX_HOPS = 6
 
 
-def safe_max_drop(hp: float) -> int:
-    return 3 if hp <= 4.0 else _MAX_DROP
-
-
 def _canopy(name: str) -> bool:
     return name.endswith("_leaves") or name == "mangrove_roots"
 
@@ -143,44 +139,6 @@ def _escaped(origin: Point3, pos: Point3, floor: str) -> bool:
                               or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 3)
 
 
-def _canopy_perch(ex, pos: Point3, rejected: set[Cell], *, target: Cell | None = None) -> _Hop | None:
-    x, y, z = here = block_cell(pos)
-    # Both ends must be supported; start centered so the diagonal crosses their shared corner.
-    if pos[1] != y or abs(pos[0] - x - 0.5) > 0.14 or abs(pos[2] - z - 0.5) > 0.14:
-        return None
-    candidates = [target] if target is not None else [
-        (x + dx, y, z + dz) for dx, dz in (*_DIRS, (1, 1), (1, -1), (-1, 1), (-1, -1))
-        if (x + dx, y, z + dz) not in rejected
-    ]
-    columns = {here, *candidates}
-    for tx, _, tz in candidates:
-        if tx != x and tz != z:
-            columns.update(((tx, y, z), (x, y, tz)))
-    blocks = shelter_blocks(ex.client, ((cx, y + dy, cz) for cx, _, cz in columns for dy in (-1, 0, 1)),
-                            dimension="overworld", force=True, needs_state=needs_dry_state,
-                            reason="canopy_perch")
-
-    def clear(cx, cz):
-        return all(_name(blocks[cx, y + dy, cz]) in _OPEN for dy in (0, 1))
-
-    if not _solid(_name(blocks[x, y - 1, z])) or not clear(x, z):
-        return None
-    for cell in candidates:
-        tx, _, tz = cell
-        floor = _name(blocks[tx, y - 1, tz])
-        if (not (_canopy(floor) or floor.endswith(("_log", "_wood", "_planks")))
-                or not _solid(floor) or not clear(tx, tz) or is_protected_cell(cell)):
-            continue
-        if tx != x and tz != z and any(
-            not clear(cx, cz) or is_protected_cell((cx, y, cz))
-            or (not _solid(side := _name(blocks[cx, y - 1, cz])) and side not in _OPEN)
-            for cx, cz in ((tx, z), (x, tz))
-        ):
-            continue
-        return _Hop(cell, (), floor)
-    return None
-
-
 def _needs_hop_state(name: str) -> bool:
     # Water needs a source level; cuts still require point-observed diggability.
     return name == "water" or _canopy(name) or name in _HANGING or needs_dry_state(name)
@@ -188,7 +146,7 @@ def _needs_hop_state(name: str) -> bool:
 
 def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
           swimming: bool, allow_cut: bool, allow_water: bool, target: Cell | None = None,
-          max_drop: int = _MAX_DROP, prefetched: bool = False):
+          prefetched: bool = False):
     x, y, z = block_cell(pos)
     cols = [(x + dx, z + dz) for dx, dz in _DIRS]
     # Only a centered player can release a single known support without relying on side columns.
@@ -197,7 +155,7 @@ def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
     if target is not None:
         cols = [p for p in cols if p == target[::2]]
     cols = [(tx, tz) for tx, tz in cols if (tx + 0.5 - origin[0]) ** 2 + (tz + 0.5 - origin[2]) ** 2 <= 16]
-    low = y if swimming else max(math.ceil(pos[1] - max_drop), math.ceil(origin[1] - 10))
+    low = y if swimming else max(math.ceil(pos[1] - _MAX_DROP), math.ceil(origin[1] - 10))
     top = y + 1 + int(swimming)
     missing = [(tx, h, tz) for tx, tz in cols for h in range(low - 1, top + 2) if (tx, h, tz) not in cache]
     # Keep fallback local to the columns actually visited by the search or recheck.
@@ -253,16 +211,13 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
         dimension="overworld", force=True, needs_state=_needs_hop_state, reason="canopy_route_snapshot",
     )
     swimming = _wet(st)
-    max_drop = safe_max_drop(st.get("health") or 0)
-    if not swimming and max_drop < _MAX_DROP:
-        card_hit("C-950", "残血树冠短降路线使用三格上限")
     queue = deque([(pos, None, remaining)])
     seen = {block_cell(pos)}
     water = None
     while queue:
         here, first, left = queue.popleft()
         wet = swimming and first is None
-        hops = _hops(ex, here, origin, cache, swimming=wet, max_drop=max_drop,
+        hops = _hops(ex, here, origin, cache, swimming=wet,
                      allow_cut=not wet and (first is not None or st.get("on_ground") is True),
                      allow_water=allow_water and not wet and left > 1 and st.get("is_day") is True, prefetched=True)
         for hop in sorted(hops, key=lambda h: (h.cell[1], h.cell[::2] == block_cell(here)[::2], len(h.cuts))):
@@ -330,7 +285,6 @@ class DescendCanopy(Skill):
                 return floor in landing_floors and block_cell(pos) != block_cell(start)
         rejected: dict[Cell, set[Cell]] = {}
         move_failed = False
-        tried_perch = False
         for remaining in range(_MAX_HOPS, -1, -1):
             st = settle_dry_landing(ex, state)
             check_context(st)
@@ -338,39 +292,19 @@ class DescendCanopy(Skill):
             here = block_cell(pos)
             grounded = st.get("on_ground") is True
             if not _wet(st):
-                max_drop = safe_max_drop(st.get("health") or 0)
-                if not grounded and max_drop < _MAX_DROP:
-                    card_hit("C-950", "残血悬空站位按三格复核干燥落点")
-                depth, floor = _below(ex, here, 1 if grounded else max_drop + 1)
+                depth, floor = _below(ex, here, 1 if grounded else _MAX_DROP + 1)
                 if grounded and arrived(origin, pos, floor):
                     card_hit("C-359", "复核实底落地，确认脱离树冠困点")
                     return
-                if not grounded and (not _solid(floor) or depth - 1 + pos[1] - here[1] > max_drop):
+                if not grounded and (not _solid(floor) or depth - 1 + pos[1] - here[1] > _MAX_DROP):
                     break  # Already falling without a verified short dry landing: don't steer or dig.
+            if not remaining:
+                break
             tried = rejected.setdefault(here, set())
-            hop = (_next_hop(ex, st, pos, origin, tried, remaining,
-                             arrived=arrived, allow_water=landing_floors is None) if remaining else None)
-            perch = hop is None
-            if perch:
-                # Do not change the mining caller's exact landing contract or act while falling/swimming.
-                if landing_floors is not None or not grounded or _wet(st):
-                    break
-                if _canopy(floor):
-                    from .brake_remedies import leaf_descent
-
-                    if floor == "mangrove_roots":
-                        card_hit("C-950", "红树根无短降路线，改用逐层截叶根")
-                    if (yield from leaf_descent(ex, state, is_canopy=_canopy)):
-                        return
-                    fresh = state.refresh_status(ex.client, max_age_s=0)
-                    check_context(fresh)
-                    if fresh.get("on_ground") is not True or _wet(fresh):
-                        break
-                    if feet_pos(fresh) != pos:
-                        continue  # The remedy moved before failing; replan from the new stance.
-                if not remaining or tried_perch or (hop := _canopy_perch(ex, pos, tried)) is None:
-                    break
-                tried_perch = True
+            hop = _next_hop(ex, st, pos, origin, tried, remaining,
+                            arrived=arrived, allow_water=landing_floors is None)
+            if hop is None:
+                break
             tried.add(hop.cell)
 
             def confirm() -> tuple[dict, _Hop]:
@@ -378,15 +312,9 @@ class DescendCanopy(Skill):
                 check_context(fresh)
                 if feet_pos(fresh) != pos or _wet(fresh) != _wet(st):
                     raise Replan("树冠短降前站位已变化")
-                if perch:
-                    current = _canopy_perch(ex, pos, tried, target=hop.cell) if fresh.get("on_ground") is True else None
-                    if current is None:
-                        raise Replan("树冠侧移前承重或净空已变化")
-                    return fresh, current
                 cache: dict[Cell, dict] = {}
                 current = next((h for h in _hops(
                     ex, pos, origin, cache, swimming=_wet(fresh), allow_cut=fresh.get("on_ground") is True,
-                    max_drop=safe_max_drop(fresh.get("health") or 0),
                     allow_water=hop.wet and fresh.get("is_day") is True, target=hop.cell,
                 ) if h.cell == hop.cell and h.wet == hop.wet), None)
                 if current is None or (hop.wet and not _bank_exists(ex, current, origin, cache)):
@@ -417,10 +345,7 @@ class DescendCanopy(Skill):
                     continue
                 break
             try:
-                if perch:
-                    card_hit("C-950", "无短降路线，侧移到已核验的叶根或木支撑")
-                else:
-                    card_hit("C-359", "核验落脚列净空及承重后执行相邻短步")
+                card_hit("C-359", "核验落脚列净空及承重后执行相邻短步")
                 receipt = ex.move_to(pos=dest, rng=0, timeout=5.0, retries=0, stop_on=_STOP)
             except Replan as err:
                 code, extra = failure(err)
@@ -436,5 +361,11 @@ class DescendCanopy(Skill):
             else:
                 yield rec("move_to", receipt, pos=dest, reason="canopy_landing")
                 _check_receipt(receipt)
+        # Keep the mining caller's exact landing contract and do not dig while falling or swimming.
+        if landing_floors is None and grounded and not _wet(st) and floor.endswith("_leaves"):
+            from .brake_remedies import leaf_descent
+
+            if (yield from leaf_descent(ex, state)):
+                return
         error = Replan if landing_floors is None else CanopyRouteUnavailable
         raise error("没有可确认的树冠脱困短阶或安全落点")

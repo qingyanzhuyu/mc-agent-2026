@@ -21,33 +21,23 @@ class CanopyWorld(GridWorld):
     def wait_ready(self, timeout=120):
         return self.status()
 
-    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+    def dig(self, pos, collect=True, *, stop_on=None):
         if collect or set(stop_on or ()) != {"hurt", "death"}:
             raise AssertionError("Tree cuts must stop on hurt/death and not collect")
-        x, y, z = map(math.floor, self.st["pos"])
-        receipt = super().dig(pos, collect, stop_on=stop_on)
-        if tuple(pos) == (x, y - 1, z):
-            # Script the next observed stance after removing the current tread.
-            floor_y = max((by for bx, by, bz in self.blocks if (bx, bz) == (x, z) and by < y - 1),
-                          default=-64)
-            if y - (floor_y + 1) > (3 if self.st["health"] <= 4 else 4):
-                raise AssertionError("Dug out the only support above an unsafe drop")
-            self.st["pos"][1] = float(floor_y + 1)
-        return receipt
+        return super().dig(pos, collect, stop_on=stop_on)
 
     def move_to(self, *args, pos=None, **kwargs):
         x, y, z = map(math.floor, self.st["pos"])
         tx, ty, tz = map(math.floor, pos)
-        if (not 0 < max(abs(tx - x), abs(tz - z)) <= 1
-                or not 0 <= y - ty <= (3 if self.st["health"] <= 4 else 4)):
+        if abs(tx - x) + abs(tz - z) != 1 or not 0 <= y - ty <= 4:
             raise AssertionError("Not a short, adjacent descent")
         wet = self.blocks.get((tx, ty, tz)) == "water"
         if any(self.blocks.get((tx, h, tz), "air") != "air" for h in range(ty + wet, y + 2)):
             raise AssertionError("Moved before clearing the descent column")
         floor = self.blocks.get((tx, ty - 1, tz), "")
-        if floor not in ("dirt", "mangrove_roots") and not floor.endswith(("_leaves", "_log")):
+        if floor != "dirt" and not floor.endswith("_leaves"):
             raise AssertionError("No solid tread in the fixture")
-        # Update the stance reported by the deterministic move receipt.
+        # The action contract reports the new stance; this fixture does not simulate gravity.
         self.st.update(on_ground=not wet, in_water=wet)
         return super().move_to(*args, pos=pos, **kwargs)
 
@@ -256,59 +246,6 @@ class CanopyEscapeTests(unittest.TestCase):
         world.blocks[-1, 77, 0] = "birch_leaves"
         drive(make("descend_canopy", {}), ex, state)
         self.assertEqual([call["pos"][1] for op, call in world.calls if op == "move_to"], [78, 75])
-
-    def test_low_health_caps_vertical_and_side_drops_at_three(self):
-        for dx in (0, 1):
-            for health, drop, succeeds in ((4.0, 4, False), (4.0, 3, True), (4.1, 4, True)):
-                with self.subTest(dx=dx, health=health, drop=drop):
-                    world = CanopyWorld(pos=(0.5, 82, 0.5), blocks={
-                        (0, 81, 0): "birch_leaves", (dx, 81 - drop, 0): "dirt",
-                    })
-                    world.st["health"] = health
-                    ex, state = world.session()
-                    if succeeds:
-                        drive(make("descend_canopy", {}), ex, state)
-                        self.assertEqual(world.st["pos"], [dx + 0.5, 82 - drop, 0.5])
-                    else:
-                        with self.assertRaises(Replan):
-                            drive(make("descend_canopy", {}), ex, state)
-                        self.assertFalse(world.calls)
-
-    def test_long_drop_from_mangrove_roots_uses_a_pad_before_cutting(self):
-        root, pad = (0, 68, 0), (0, 67, 0)
-        world = CanopyWorld(pos=(0.5, 69, 0.5), items={"cobblestone": 1}, blocks={
-            root: "mangrove_roots", (0, 64, 0): "dirt",
-            (0, 68, 1): "mangrove_leaves", (1, 68, 1): "mangrove_leaves", (0, 67, -1): "dirt",
-            (0, 69, -1): "mangrove_log",  # The pad anchor is not a walkable exit.
-        })
-        world.st["health"] = 4.0
-        ex, state = world.session()
-        drive(make("descend_canopy", {}), ex, state)
-        edits = [(op, tuple(call["pos"])) for op, call in world.calls if op in ("dig", "place")]
-        self.assertEqual(edits, [("place", pad), ("dig", root)])
-        self.assertEqual(world.st["pos"], [0.5, 68, 0.5])
-        self.assertEqual(world.blocks[pad], "cobblestone")
-
-    def test_diagonal_perch_requires_clear_corners_before_descending(self):
-        for support in ("mangrove_leaves", "mangrove_log"):
-            for obstructed in (False, True):
-                with self.subTest(support=support, obstructed=obstructed):
-                    blocks = {(0, 81, 0): "dirt", (1, 81, 1): support,
-                              (-1, 82, 0): "birch_leaves", (0, 82, -1): "birch_leaves",
-                              (1, 78, 1): "dirt", (2, 78, 1): "dirt"}
-                    if obstructed:
-                        blocks[1, 83, 0] = "birch_log"
-                    world = CanopyWorld(pos=(0.5, 82, 0.5), blocks=blocks)
-                    world.st["health"] = 4.0
-                    ex, state = world.session()
-                    if obstructed:
-                        with self.assertRaises(Replan):
-                            drive(make("descend_canopy", {}), ex, state)
-                        self.assertFalse(world.calls)
-                    else:
-                        drive(make("descend_canopy", {}), ex, state)
-                        self.assertEqual(world.calls[0][1]["pos"], (1.5, 82, 1.5))
-                        self.assert_dry_landing(world)
 
     def test_shallow_water_requires_daylight_and_a_dry_exit(self):
         for daytime, bank in ((True, True), (True, False), (False, True)):

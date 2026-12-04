@@ -279,14 +279,10 @@ def reclaim_own_station(ex, state, kind, pos):
     return False
 
 
-def _leaf(name):
-    return name.endswith("_leaves")
-
-
-def _move(ex, state, stance, dest, *, is_canopy=_leaf):
+def _move(ex, state, stance, dest):
     st = stance.fresh()
     read = _observe(ex)
-    if not st or not _walkable_step(read, here := block_cell(st["pos"]), dest, is_canopy=is_canopy):
+    if not st or not _walkable_step(read, here := block_cell(st["pos"]), dest):
         return False
     moved = yield from _one_action(state, "move_to", dest, lambda: ex.move_to(
         pos=cell_point(dest), rng=0, timeout=4, retries=0, stop_on=_STOP), reason="remedy_footing")
@@ -315,17 +311,17 @@ def _passable_feet(block):
     return name in _AIR or name in PASSABLE_COVER or (name == "snow" and _thin_snow(block))
 
 
-def _walkable(read, cell, *, is_canopy=_leaf):
-    return (_standing(read, cell) or (is_canopy(_name(read(_above(cell, -1))))
+def _walkable(read, cell):
+    return (_standing(read, cell) or (_name(read(_above(cell, -1))).endswith("_leaves")
             and _passable_feet(read(cell)) and _name(read(_above(cell, 1))) in _AIR))
 
 
-def _walkable_step(read, origin, dest, *, is_canopy=_leaf):
+def _walkable_step(read, origin, dest):
     dy = dest[1] - origin[1]
     if dy not in (0, 1) or _above(dest, -dy) not in _neighbors(origin):
         return False
     if dy == 0:
-        return _walkable(read, dest, is_canopy=is_canopy)
+        return _walkable(read, dest)
     return (_standing(read, dest)
             and all(_name(read(cell)) in _AIR
                     for cell in (dest, _above(dest, 1), _above(origin, 1), _above(origin, 2))))
@@ -336,8 +332,8 @@ def _clearable_feet(state, cell, block):
             and not is_protected_cell(cell) and not cell_action_blocked(state, "dig", cell))
 
 
-def _clear_leaf_cover(ex, state, stance, st, cell, read, *, is_canopy):
-    if (not _clearable_feet(state, cell, read(cell)) or not _walkable(read, cell, is_canopy=is_canopy)
+def _clear_leaf_cover(ex, state, stance, st, cell, read):
+    if (not _clearable_feet(state, cell, read(cell)) or not _walkable(read, cell)
             or not can_reach_block(ex, st, cell, reject_waterlogged=True, read_block=read)):
         return None
     card_hit("C-819", "原地清除脚格薄雪或干燥地被，再复核落点或垫块视线")
@@ -347,7 +343,7 @@ def _clear_leaf_cover(ex, state, stance, st, cell, read, *, is_canopy):
     if not cleared or not st or block_cell(st["pos"]) != cell:
         return None
     read = _observe(ex)
-    if _name(read(cell)) not in _AIR or not _walkable(read, cell, is_canopy=is_canopy):
+    if _name(read(cell)) not in _AIR or not _walkable(read, cell):
         return None
     return st
 
@@ -395,8 +391,8 @@ def secure_footing(ex, state):
     return False
 
 
-def _drop_support(name, is_canopy):
-    return _is_safe_support(name) or is_canopy(name)
+def _drop_support(name):
+    return _is_safe_support(name) or name.endswith("_leaves")
 
 
 def _drop_floor(read, here):
@@ -408,13 +404,13 @@ def _drop_floor(read, here):
     return None
 
 
-def _leaf_perch_paths(state, read, here, *, allow_cell, is_canopy):
+def _leaf_perch_paths(state, read, here, *, allow_cell):
     def steps(origin):
         for dy in (0, 1):
             for neighbor in _neighbors(origin):
                 dest = _above(neighbor, dy)
                 if ((allow_cell is None or allow_cell(dest)) and not cell_action_blocked(state, "move_to", dest)
-                        and _walkable_step(read, origin, dest, is_canopy=is_canopy)):
+                        and _walkable_step(read, origin, dest)):
                     yield dest
 
     for neighbor in steps(here):
@@ -424,17 +420,17 @@ def _leaf_perch_paths(state, read, here, *, allow_cell, is_canopy):
                 yield neighbor, dest
 
 
-def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_canopy):
+def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell):
     # Prefer a shorter drop to placing a block and returning across the canopy.
     read = _observe(ex)
     pad_plan = ((), False) if _can_place(ex, st, pad, read) else None
-    for path in _leaf_perch_paths(state, read, here, allow_cell=allow_cell, is_canopy=is_canopy):
+    for path in _leaf_perch_paths(state, read, here, allow_cell=allow_cell):
         perch = path[-1]
         exit_perch = _standing(read, perch)
         if not exit_perch and not is_protected_cell(_above(perch, -1)):
             floor = _drop_floor(read, perch)
             exit_perch = (floor is not None and perch[1] - floor[1] - 1 <= _MAX_LEAF_DROP
-                          and _drop_support(_name(read(floor)), is_canopy))
+                          and _drop_support(_name(read(floor))))
         if exit_perch:
             break
         if pad_plan is None:
@@ -456,7 +452,7 @@ def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_c
             return False
 
     for dest in path:
-        if not (yield from _move(ex, state, stance, dest, is_canopy=is_canopy)):
+        if not (yield from _move(ex, state, stance, dest)):
             return False
     if exit_perch:
         card_hit("C-819", "原列落差过大，换到已确认实底或可短降的邻格")
@@ -466,20 +462,20 @@ def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_c
     if path and _standing(_observe(ex), path[-1]):
         return True
     if clear_cover:
-        fresh = yield from _clear_leaf_cover(ex, state, stance, fresh, path[-1], _observe(ex), is_canopy=is_canopy)
+        fresh = yield from _clear_leaf_cover(ex, state, stance, fresh, path[-1], _observe(ex))
         if not fresh:
             return False
     if not (yield from _take_pad(ex, state, stance, fresh, pad)):
         return False
     if path:
         for dest in (*reversed(path[:-1]), here):
-            if not (yield from _move(ex, state, stance, dest, is_canopy=is_canopy)):
+            if not (yield from _move(ex, state, stance, dest)):
                 return False
     return True
 
 
-def leaf_descent(ex, state, *, allow_cell=None, is_canopy=_leaf):
-    """Cut the current canopy support only above a confirmed short, dry landing."""
+def leaf_descent(ex, state, *, allow_cell=None):
+    """Cut the current support leaf only above a confirmed short, dry landing."""
     stance = _Stance(ex, state)
     for _ in range(16):
         if not (st := stance.fresh()) or state.is_in_sealed_shelter():
@@ -491,24 +487,23 @@ def leaf_descent(ex, state, *, allow_cell=None, is_canopy=_leaf):
         read = _observe(ex)
         if _standing(read, here):
             return True
-        if not is_canopy(_name(read(leaf))) or is_protected_cell(leaf):
+        if not _name(read(leaf)).endswith("_leaves") or is_protected_cell(leaf):
             return False
         if _name(read(_above(here, 1))) not in _AIR:
             return False
         if _name(read(here)) not in _AIR:
-            st = yield from _clear_leaf_cover(ex, state, stance, st, here, read, is_canopy=is_canopy)
+            st = yield from _clear_leaf_cover(ex, state, stance, st, here, read)
             if not st:
                 return False
             read = _observe(ex)
         floor = _drop_floor(read, here)
-        if floor is not None and not _drop_support(_name(read(floor)), is_canopy):
+        if floor is not None and not _drop_support(_name(read(floor))):
             return False
         drop = here[1] - floor[1] - 1 if floor is not None else None
         fall_damage = 0
         if drop is None or drop > _MAX_LEAF_DROP:
             pad = _above(here, -2)
-            if (yield from _pad_or_find_leaf_drop(ex, state, stance, st, here, pad,
-                                                 allow_cell=allow_cell, is_canopy=is_canopy)):
+            if (yield from _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, allow_cell=allow_cell)):
                 if not (st := stance.fresh()):
                     return False
                 if block_cell(st["pos"]) != here:
@@ -524,9 +519,9 @@ def leaf_descent(ex, state, *, allow_cell=None, is_canopy=_leaf):
         # The placement and perch actions yielded. Recheck the whole short drop before cutting.
         land = _above(floor, 1)
         read = _observe(ex)
-        if (not is_canopy(_name(read(leaf))) or is_protected_cell(leaf)
+        if (not _name(read(leaf)).endswith("_leaves") or is_protected_cell(leaf)
                 or any(_name(read(_above(here, dy))) not in _AIR for dy in (0, 1))
-                or not _drop_support(_name(read(floor)), is_canopy)
+                or not _drop_support(_name(read(floor)))
                 or any(_name(read(_above(here, -d))) not in _AIR for d in range(2, here[1] - floor[1]))
                 or cell_action_blocked(state, "dig", leaf)
                 or not can_reach_block(ex, st, leaf, reject_waterlogged=True, read_block=read)):
@@ -557,8 +552,7 @@ def leaf_descent(ex, state, *, allow_cell=None, is_canopy=_leaf):
                 stance.hurt = hurt_at
         else:
             landed = settle_dry_landing(ex, state)
-        if (not stance.allowed(landed) or block_cell(landed["pos"]) != land
-                or not _walkable(_observe(ex), land, is_canopy=is_canopy)):
+        if not stance.allowed(landed) or block_cell(landed["pos"]) != land or not _walkable(_observe(ex), land):
             return False
     return False
 
