@@ -9,6 +9,7 @@ from itertools import chain, product
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
+from .animal_husbandry import protects_parent
 from .base import failure, rec
 from .field import _KNOWN_SUPPORT
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare, is_clear_space
@@ -409,6 +410,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             return "dead"
         if not dead and pos is None:
             return "lost" if grounded else "unsafe_stance"
+        if passive and not dead and protects_parent(state, target, entities):
+            return "protected_breeding_parent"
         if last_strike is not None and not dead:
             strike_feet, strike_pos, strike_hp = last_strike
             target_hp = target.get("health")

@@ -28,6 +28,7 @@ import weakref
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, Replan
+from .animal_husbandry import ANIMAL_RADIUS, FLOCK_TAGS, baby, live_parent
 from .items import bare
 from .items import norm_dim as _norm_dim
 from .scout_breakout import ScoutBreakout
@@ -170,6 +171,7 @@ _PASSIVE_BLOCK_LANDMARKS = {
     **SCULK_LANDMARKS,
 }
 _PASSIVE_RESOURCE_CATEGORIES = {
+    "hay_block": "structure",
     **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
     "sugar_cane": "sugar_cane",
     "bookshelf": "bookshelf",
@@ -2067,6 +2069,33 @@ class WorldResourceMemo:
                 frozenset((dim, biome) for dim, biomes in self._confirmed_biomes.items() for biome in biomes),
             )
 
+    def record_breeding_flocks(self, entities: Iterable[Mapping[str, Any]], *, dimension: str) -> set[str]:
+        """Persist co-observed livestock, not lone sightings from different scans."""
+        groups: dict[str, dict[int, Point3]] = {}
+        found = set()
+        if _norm_dim(dimension) != "overworld":
+            return found
+        for row in entities:
+            if not isinstance(row, Mapping) or type(row.get("id")) is not int or not live_parent(row, FLOCK_TAGS) or baby(row):
+                continue
+            try:
+                pos = point3(row.get("pos"))
+            except Replan:
+                continue
+            name, eid = bare(row.get("name")), row["id"]
+            group = groups.setdefault(name, {})
+            peer = next((other for other_id, other in group.items() if other_id != eid
+                         and math.dist(pos, other) <= ANIMAL_RADIUS), None)
+            if peer is not None:
+                tag = FLOCK_TAGS[name]
+                if self.record_landmark(tag, peer, dimension=dimension, meta={"entity": name}):
+                    found.add(tag)
+                    if name != "sheep":
+                        card_hit("C-1251", f"登记可供繁殖搜索的 {name} 群地标")
+            group[eid] = pos
+        return found
+
+
     def record_objective_entities(self, scope: tuple[str, int, int], entities: Iterable[Mapping[str, Any]]) -> None:
         """Keep one bounded §3.5 roadside observation, never persisted in a checkpoint."""
         observed_at = self._clock()
@@ -2081,6 +2110,7 @@ class WorldResourceMemo:
             rows.append({**entity, "pos": pos})
             if len(rows) == 40:  # §3.5 response cap
                 break
+        self.record_breeding_flocks(rows, dimension=scope[0])
         with self._lock:
             self._objective_entities = scope, observed_at, tuple(rows)
 
@@ -3945,6 +3975,7 @@ def harvest_passive_landmarks(
     fingerprints = structure_fingerprints_for(dim) if blocks is not None else ()
     memo = None
     water = []
+    livestock = []
     for rows, tags, source in (
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
         (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
@@ -3952,6 +3983,9 @@ def harvest_passive_landmarks(
         is_block = source == "block"
         for row in rows or ():
             name = bare(row.get("name"))
+            if not is_block and name in FLOCK_TAGS:
+                livestock.append(row)
+                continue
             tag = tags.get(name)
             category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
             is_station = is_block and name in _PASSIVE_STATIONS
@@ -3977,8 +4011,12 @@ def harvest_passive_landmarks(
                 memo = memo_for(state)
             try:
                 if category is not None:
-                    memo.record_seen(category, name, pos, dimension=dim, status="untested")
-                    card_hit("C-1125", "复用扫描命中登记稀缺资源")
+                    memo.record_seen(category, name, pos, dimension=dim, status="untested",
+                                     tag="village" if name == "hay_block" else None)
+                    if name == "hay_block":
+                        card_hit("C-1251", "登记实见干草块的坐标，不改村庄导航锚点")
+                    else:
+                        card_hit("C-1125", "复用扫描命中登记稀缺资源")
                 if is_station:
                     memo.record_station(name, pos, dimension=dim)
                     if name in ("lodestone", "stonecutter"):
@@ -3999,6 +4037,9 @@ def harvest_passive_landmarks(
         if memo is None:
             memo = memo_for(state)
         memo.record_water_scan(water, dimension=dim)
+
+    if livestock:
+        (memo if memo is not None else memo_for(state)).record_breeding_flocks(livestock, dimension=dim)
 
     if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
         if memo is None:

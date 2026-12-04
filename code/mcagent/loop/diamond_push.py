@@ -6,6 +6,7 @@ import math
 
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
+from ..skills.animal_husbandry import FEEDS
 from ..skills.archaeology_sniffer import ARCHAEOLOGY_LANDMARKS
 from ..skills.axolotl_hunt import axolotl_capture_blocked, axolotl_hunt_blocked
 from ..skills.deep_dark import AVOID_GOAL, GOALS as DEEP_DARK_GOALS, deep_dark_target_blocked
@@ -25,7 +26,7 @@ from ..skills.pick_budget import (
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
 from ..skills.surface_return import is_underground
-from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
+from ..skills.survival_farm import breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
@@ -81,7 +82,7 @@ _ANIMAL_TARGETS = {
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
     "tame_an_animal": TAMING_ENTITY_TYPES,
-    "breed_an_animal": tuple(_FEEDS),
+    "breed_an_animal": tuple(FEEDS),
 }
 EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "axolotl_in_a_bucket", "kill_axolotl_target", "heart_transplanter"))
 _SURFACE_GOALS = frozenset(_ANIMAL_TARGETS) | HIVE_GOALS | {

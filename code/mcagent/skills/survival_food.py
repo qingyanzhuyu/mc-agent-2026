@@ -12,6 +12,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State
+from .animal_husbandry import protects_parent
 from .base import Param, Skill, failure, rec
 from .camp_plan import EDIBLE_FOODS, empty_slot_count, full_without_pickup_stack
 from .combat_control import (
@@ -990,7 +991,7 @@ class GatherFood(Skill):
 
     @staticmethod
     def _can_top_up_wool(state, st):
-        return bool(not state.inventory_dirty and wool_weapon(state, allow_shears=False) and needs_wool_for_bed(state)
+        return bool(not state.inventory_dirty and wool_weapon(state) and needs_wool_for_bed(state)
                     and wool_opportunity(state, st, dedicated=False))
 
     @classmethod
@@ -1442,7 +1443,7 @@ class GatherFood(Skill):
         raise Replan("临时熟食炉未确认取回整批，保留租约")
 
     @staticmethod
-    def _observe_prey(ex, st, eid: int) -> tuple[Optional[dict], bool]:
+    def _observe_prey(ex, st, eid: int) -> tuple[Optional[dict], bool, list[dict]]:
         """Re-observe the same animal and check threats near either end of the chase."""
         try:
             entities = ex.client.get_entities(radius=FOOD_SOURCE_SCAN_RADIUS).get("entities") or []
@@ -1452,8 +1453,8 @@ class GatherFood(Skill):
             raise
         target = next((e for e in entities if e.get("id") == eid), None)
         if target is None or entity_dead(target) or not target.get("pos"):
-            return None, False
-        return target, hostile_near(st, entities, feet_pos(st), point3(target["pos"]))
+            return None, False, entities
+        return target, hostile_near(st, entities, feet_pos(st), point3(target["pos"])), entities
 
     def _validate_hunt_stance(self, ex, state, st, previous, epoch, *, settling=False):
         check_preempted(ex, state, epoch)
@@ -1536,9 +1537,11 @@ class GatherFood(Skill):
                 st = state.refresh_status(ex.client, max_age_s=0)
                 validate(st)
                 before = feet_pos(st)
-                fresh, near_hostile = self._observe_prey(ex, st, eid)
+                fresh, near_hostile, rows = self._observe_prey(ex, st, eid)
                 if fresh is None or near_hostile:
                     return fresh is None and ever_hit, stalls
+                if protects_parent(state, fresh, rows):
+                    return False, stalls
                 if not in_herd_patch(st, fresh):
                     return False, stalls
                 if not _on_ground(st):
@@ -1547,9 +1550,11 @@ class GatherFood(Skill):
                         return False, self._hunt_stalls(stalls, before, st)
                     if monotonic() >= deadline:
                         return False, stalls
-                    fresh, near_hostile = self._observe_prey(ex, st, eid)
+                    fresh, near_hostile, rows = self._observe_prey(ex, st, eid)
                     if fresh is None or near_hostile:
                         return fresh is None and ever_hit, stalls
+                    if protects_parent(state, fresh, rows):
+                        return False, stalls
                     if not in_herd_patch(st, fresh):
                         return False, stalls
                     before = feet_pos(st)
@@ -1714,7 +1719,7 @@ class GatherFood(Skill):
             ever_hit = True
         if monotonic() >= deadline:
             return False, stalls
-        fresh, _ = self._observe_prey(ex, state.snapshot(), eid)
+        fresh, _, _ = self._observe_prey(ex, state.snapshot(), eid)
         return fresh is None, stalls
 
     def _hunt_animals(self, ex, state, attempted: set[int], hunted: int, deadline: float,
@@ -1734,7 +1739,7 @@ class GatherFood(Skill):
         self._validate_hunt_stance(ex, state, st, before_forage, epoch)
         origin = feet_pos(st)
         state.record_entity_observation(scope, observed_at, origin, radius, (), entities)
-        need_wool = self.idle_hunt_radius is None and self._can_top_up_wool(state, st)
+        need_wool = self.idle_hunt_radius is None and not state.count("shears") and self._can_top_up_wool(state, st)
         cooldowns = _hunt_prey_cooldowns(state)
         prey = []
         nearby_prey = {}
@@ -1752,6 +1757,8 @@ class GatherFood(Skill):
                     card_hit("C-724", "跳过 8 格外的兔子")
                     continue
                 seen_prey.add(ent["id"])
+                if protects_parent(state, ent, entities):
+                    continue
                 if ent["id"] in attempted:
                     continue
                 if ent["id"] in cooldowns:
@@ -2165,6 +2172,7 @@ class GatherFood(Skill):
                 (row["pos"], bare(row["name"])) for row in entities
                 if _is_food_prey(row) and bare(row["name"]) != "rabbit" and row["id"] not in cooled
                 and inner < math.dist(origin, row["pos"]) <= radius
+                and not protects_parent(state, row, entities)
             ]
             targets.extend(
                 (row["pos"], bare(row["name"])) for row in blocks

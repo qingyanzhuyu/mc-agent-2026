@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
+from ..skills.animal_husbandry import ANIMAL_RADIUS as _ANIMAL_RADIUS, FEEDS as _FEEDS, breedable_parent
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
@@ -30,7 +31,7 @@ from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import (
-    BreedAnimal, PlantSeed, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
+    BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
@@ -163,21 +164,18 @@ def nearby_hostile_observed(
 
 
 def _observed_breeding_species(rows, origin, requested, radius):
-    """Yield each species with two distinct, live adults close enough to pair."""
-    peers: dict[str, list[dict]] = {}
-    paired = set()
+    """Yield species with two distinct adult observations within the player's scan radius."""
+    peers: dict[str, set[int]] = {}
     for row in rows:
         name = bare(row.get("name"))
-        if (name in paired or (requested != "auto" and name != requested)
-                or not _live_parent(row, _FEEDS) or _baby(row) or row.get("in_love") is True
+        if ((requested != "auto" and name != requested) or not breedable_parent(row)
                 or math.dist(origin, row["pos"]) > radius):
             continue
-        group = peers.setdefault(name, [])
-        if any(other["id"] != row["id"] and math.dist(other["pos"], row["pos"]) <= 6 for other in group):
-            paired.add(name)
-            yield name
-        else:
-            group.append(row)
+        group = peers.setdefault(name, set())
+        if len(group) < 2 and row["id"] not in group:
+            group.add(row["id"])
+            if len(group) == 2:
+                yield name
 
 
 def _breeding_opportunity_ready(state, status, memo, animal):
@@ -194,7 +192,8 @@ def _breeding_opportunity_ready(state, status, memo, animal):
     if _surface_blocked(state, scope[0], origin):
         return False
     rows = memo.recent_objective_entities(scope, max_age_s=12)
-    return any(_available_feed(state, species) for species in _observed_breeding_species(rows, origin, animal, 24)) or (
+    return any(can_feed_species(state, status, species)
+               for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS)) or (
         breeding_flock_anchor(state, status, animal, memo, max_dist=32) is not None
     )
 
@@ -507,10 +506,10 @@ def local_opportunity_reason(
             has_pair = True
             if can_feed_species(state, status, name):
                 if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
-                    card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
+                    card_hit("C-698", "繁殖目标接受干草块或成熟小麦作为饲料来源")
                 return ""
         if breeding_flock_anchor(state, status, species, memo) is not None:
-            card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
+            card_hit("C-698", "繁殖目标接受可前往备料的畜群地标")
             return ""
         return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 

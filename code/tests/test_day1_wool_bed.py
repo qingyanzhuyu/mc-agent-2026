@@ -75,7 +75,10 @@ class WoolWorld(FoodWorld):
         return {"slept": True}
 
     def advancements(self, status="completed", include_recipes=False):
-        return progress(SLEEP if self.slept else None)
+        result = super().advancements(status=status, include_recipes=include_recipes)
+        if self.slept:
+            result["advancements"].extend(progress(SLEEP)["advancements"])
+        return result
 
 
 class SealedBedWorld(WoolWorld):
@@ -492,6 +495,24 @@ class Day1WoolBedTests(unittest.TestCase):
         drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
         self.assertEqual(world.attacked, [1])
         self.assertEqual(state.count("white_wool"), 3)
+
+    def test_last_two_adults_can_be_sheared_but_not_killed_for_wool(self):
+        for shears in (0, 1):
+            with self.subTest(shears=shears):
+                world = ShearDropWorld(items={"white_wool": 2, "shears": shears}, bred=False,
+                                       entities=[sheep(1, 1.5), sheep(2, 2.5)])
+                ex, state = world.session()
+                sight(world, state)
+                skill = make("gather_food", {"for_wool": True, "cook": False})
+                if shears:
+                    drive(skill, ex, state)
+                    self.assertGreaterEqual(state.count("white_wool"), 3)
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertEqual(state.count("white_wool"), 2)
+                self.assertEqual(world.attacked, [])
+                self.assertEqual(sum(e["name"] == "sheep" for e in world.entities), 2)
 
     def test_daylight_shearing_aborts_if_approach_reveals_hostile(self):
         class HostileOnApproachWorld(ShearDropWorld):

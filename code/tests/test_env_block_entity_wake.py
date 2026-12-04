@@ -9,6 +9,7 @@ from mcagent.skills import make
 from mcagent.skills.field import scan_entities
 from mcagent.skills.observations import observe_block
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 from test_combat import CombatWorld, mob
 from test_survival import FIRST, SECOND, FIELD, WATER, SurvivalWorld, blocks, chicken, entities, progress
@@ -41,9 +42,10 @@ class ObservationWakeTests(unittest.TestCase):
             observe_block(ex, (x, y, z), force=True)
 
     def test_pair_requires_two_eligible_distinct_nearby_animals_in_one_fresh_scan(self):
-        world = SurvivalWorld({"wheat_seeds": 3})
+        world = SurvivalWorld({"wheat_seeds": 3}, is_day=True, time_of_day=6000)
         ex, state = world.session()
         self.see(world, ex, state, FIRST, SECOND)
+        memo_for(state).mark_unreachable((1, 64, 0), category="landmark", cooldown_s=600)
         world.queue("advancements", progress())
         world.queue("get_entities", entities())
         key = self.run_blocked_skill("breed_animal", ex, state)
@@ -57,7 +59,7 @@ class ObservationWakeTests(unittest.TestCase):
         state.set_inventory(world.inventory())
         self.cache_column(ex, 0, 0)
         for other in (FIRST, chicken(12, (2.5, 64, 0.5), baby=True),
-                      {**SECOND, "name": "cow"}, {**SECOND, "pos": [9.5, 64, 0.5]}):
+                      {**SECOND, "name": "cow"}, {**SECOND, "pos": [33.5, 64, 0.5]}):
             with self.subTest(other=other):
                 self.see(world, ex, state, FIRST, other)
                 self.assertTrue(self.blocked(world, state, key))
@@ -66,12 +68,13 @@ class ObservationWakeTests(unittest.TestCase):
         world.st["dimension"] = "overworld"
         state.set_status(world.status())
         self.assertTrue(self.blocked(world, state, key))
-        self.see(world, ex, state, FIRST, SECOND)
+        self.see(world, ex, state, FIRST, {**SECOND, "pos": [17.5, 64, 0.5]})
         self.assertFalse(self.blocked(world, state, key))
 
     def test_second_miss_stays_blocked_without_evidence_but_positive_wakes_immediately(self):
-        world = SurvivalWorld({"wheat_seeds": 3})
+        world = SurvivalWorld({"wheat_seeds": 3}, is_day=True, time_of_day=6000)
         ex, state = world.session()
+        memo_for(state).mark_unreachable((1, 64, 0), category="landmark", cooldown_s=600)
         for miss in range(2):
             world.queue("advancements", progress())
             world.queue("get_entities", entities())

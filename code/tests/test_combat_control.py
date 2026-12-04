@@ -24,6 +24,11 @@ class PursuitWorld(ScriptedWorld):
         self.entities = {TARGET: dict(id=TARGET, name=name, type=kind, pos=[x, y, 0.5], health=8)}
         self.block_properties = {}
 
+    def session(self):
+        ex, state = super().session()
+        state.completed_advancements.add("minecraft:husbandry/breed_an_animal")
+        return ex, state
+
     def get_block(self, pos):
         block = super().get_block(pos)
         if props := self.block_properties.get(tuple(pos)):
@@ -302,6 +307,25 @@ class PursuitTests(unittest.TestCase):
                 drive(skill._hunt_single_animal(ex, state, TARGET, 0, 105.0), ex)
         self.assertLess(clock[0], 100.625)
         self.assertEqual(ex.acts, ["control"])
+
+    def test_food_control_stops_when_a_herd_shrinks_during_the_approach(self):
+        w = PursuitWorld(2.4, name="cow")
+        w.entities[72] = dict(w.entities[TARGET], id=72, pos=[3.5, 64, 0.5])
+        w.entities[73] = dict(w.entities[TARGET], id=73, pos=[4.5, 64, 0.5])
+        ex, state = w.session()
+        state.completed_advancements.clear()
+
+        def approach(world, **request):
+            self.assertTrue(request.get("forward"))
+            self.assertNotIn("hit", request)
+            del world.entities[73]
+            return world.place_player(1.4)
+
+        w.queue("control", approach)
+        skill = make("gather_food", {"cook": False})
+        result, _ = run(skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex)
+        self.assertEqual(result, (False, 0))
+        self.assertEqual(set(w.entities), {TARGET, 72})
 
     def test_food_control_moves_before_striking_prey_at_1_9(self):
         w = PursuitWorld(2.4, name="cow")
