@@ -159,7 +159,7 @@ def _horizontal_distance(a: Point3, b: Point3) -> float:
 
 def _surface_waypoint(
     ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, label: str, excluded: Cell | None = None,
-    surface_support: frozenset[str] = _LANDMARK_SUPPORT,
+    surface_support: frozenset[str] = _LANDMARK_SUPPORT, near_anchor_height: bool = False,
 ) -> Point3 | None:
     x, anchor_y, z = cell
     y = math.floor(cur[1])
@@ -167,9 +167,11 @@ def _surface_waypoint(
                      key=lambda d: abs(d[0]) + abs(d[1]))
     ys = (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6)
     candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys
-                  if (x + dx, y + dy, z + dz) != excluded]
+                  if (x + dx, y + dy, z + dz) != excluded
+                  and (not near_anchor_height or (abs(y + dy - anchor_y) <= _ANCHOR_CLUSTER_HEIGHT
+                       and math.dist(cur, nav._hop_center((x + dx, y + dy, z + dz))) <= _MAX_LEG))]
     waypoint = nav._stand_waypoint(ex, state, dim, candidates, support=surface_support)
-    if waypoint is None and abs(anchor_y - y) > 6 and not is_buried(label, {"pos": cur}, cell):
+    if waypoint is None and not near_anchor_height and abs(anchor_y - y) > 6 and not is_buried(label, {"pos": cur}, cell):
         anchor_ys = [anchor_y + dy for dy in (0, 1, -1, 2, -2, 3, -3) if abs(anchor_y + dy - y) > 6]
         candidates = [(x + dx, ny, z + dz) for dx, dz in offsets for ny in anchor_ys
                       if (x + dx, ny, z + dz) != excluded]
@@ -191,6 +193,32 @@ def _toward_landmark(cur: Point3, dest: Point3, distance: float, attempted: set[
     )
     return [cell for cell in nav._corridor_waypoints(cur, guide, _MAX_LEG)
             if cell not in attempted and _horizontal_distance(cur, nav._hop_center(cell)) >= _MIN_HOP]
+
+
+def _short_surface_waypoint(
+    ex: Executor, state: State, dim: str, cur: Point3, dest: Point3,
+    excluded: Collection[Cell | None], support: frozenset[str],
+) -> Point3 | None:
+    """Probe closer and slightly off-axis when the standard corridor has no safe stance."""
+    dx, dy, dz = (b - a for a, b in zip(cur, dest))
+    remaining = math.dist(cur, dest)
+    horizontal = math.hypot(dx, dz)
+    side_x, side_z = (0, 4) if abs(dx) >= abs(dz) else (4, 0)
+    candidates = {}
+    for limit in (12.0, 6.0):
+        fraction = min(1.0, limit / horizontal) if horizontal else 1.0
+        for side in (0, -1, 1):
+            guide = (cur[0] + dx * fraction + side * side_x,
+                     cur[1] + max(-4.0, min(4.0, dy * fraction)),
+                     cur[2] + dz * fraction + side * side_z)
+            if guide == cur:
+                continue
+            for cell in nav._corridor_waypoints(cur, guide, limit):
+                point = nav._hop_center(cell)
+                if cell not in excluded and math.dist(point, dest) <= remaining - 1:
+                    candidates[cell] = None
+    return nav._stand_waypoint(ex, state, dim, list(candidates), support=support,
+                              reason="复查地表短段和偏移干燥落点")
 
 
 def landmark_travel_ready(state: State, st: dict, *, night: bool) -> bool:
@@ -285,23 +313,26 @@ def walk_to_landmark_anchor(
     before_leg: Callable[[], None] | None = None, passive_geode: bool = False,
     check_status: Callable[[dict], None] | None = None,
     final_stands: Callable[[Point3], list[Cell]] | None = None,
+    follow_surface_grade: bool = False,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = (approach is not None and not surface) or final_stands is not None
     approach = cell if approach is None else approach
     cx, _, cz = block_center(approach)
-    dest = (cx, float(approach[1]), cz)
+    anchor_dest = (cx, float(approach[1]), cz)
+    dest = anchor_dest
     field_travel = not any(tag in label.lower() for tag in ("shelter", "bunker", "camp"))
     rng = max(0, int(rng))
     scope, epoch = state.world_scope(), ex._preempt_epoch
     attempted: set[Cell] = set()
     stalled_hops = 0
     failed_final: Cell | None = None
+    max_legs = 16 if follow_surface_grade else _MAX_LEGS
 
     def cool(status):
         return _cool_landmark_route(state, status, cell, scope[0], label, underground_lava=final_stands is not None)
 
-    for leg in range(_MAX_LEGS):
+    for leg in range(max_legs):
         _check_landmark_interruption(ex, state, scope, epoch)
         if field_travel and st.get("on_ground") is False:
             landed = _sample_landmark_landing(ex, state, st, scope, epoch)
@@ -313,6 +344,7 @@ def walk_to_landmark_anchor(
         if surface:
             dest = (cx, cur[1], cz)
         distance = _horizontal_distance(cur, dest)
+        progress_start = math.dist(cur, anchor_dest) if follow_surface_grade else distance
         final = distance <= _MAX_LEG
         direct = leg == 0 and final and not surface
         arrival_rng = 0 if surface or final_stands is not None else (2 if failed_final is not None else rng)
@@ -329,10 +361,18 @@ def walk_to_landmark_anchor(
                 target = nav._stand_waypoint(ex, state, scope[0], final_stands(cur), support=surface_support)
             else:
                 target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
-                                            surface_support=surface_support) if surface else dest)
+                                            surface_support=surface_support,
+                                            near_anchor_height=follow_surface_grade) if surface else dest)
         else:
-            candidates = _toward_landmark(cur, dest, distance, attempted)
-            target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
+            candidates = _toward_landmark(cur, anchor_dest if follow_surface_grade else dest, distance, attempted)
+            support = surface_support if follow_surface_grade else _LANDMARK_SUPPORT
+            target = nav._stand_waypoint(ex, state, scope[0], candidates, support=support)
+        if follow_surface_grade and (target is None or (not final and stalled_hops)):
+            short = _short_surface_waypoint(ex, state, scope[0], cur, anchor_dest,
+                                            attempted | {failed_final}, surface_support)
+            if short is not None:
+                card_hit("C-989", "废弃门常规航段受阻，改走已核实的近程干地")
+                target, final = short, False
         _check_landmark_interruption(ex, state, scope, epoch)
         if target is None:
             after = state.refresh_status(ex.client, max_age_s=0)
@@ -342,6 +382,8 @@ def walk_to_landmark_anchor(
             if check_status is not None:
                 check_status(after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
+            if follow_surface_grade:
+                raise cool(after) from nav.NoObservedWaypoint("常规走廊与短距偏移均无干燥航点")
             raise cool(after)
         if final and exact and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
             return
@@ -373,11 +415,11 @@ def walk_to_landmark_anchor(
             if not final:
                 attempted.add(block_cell(target))
                 stalled_hops += 1
-                if stalled_hops < 2 and leg + 1 < _MAX_LEGS:
+                if stalled_hops < 2 and leg + 1 < max_legs:
                     card_hit("C-695", f"地标 {label} 中段受阻，排除航点后改走偏移航点")
                     st = after
                     continue
-            elif (failed_final is None and arrival_rng < 2 and leg + 1 < _MAX_LEGS
+            elif (failed_final is None and arrival_rng < 2 and leg + 1 < max_legs
                   and not (pinned_approach and exact)):
                 # A caller-pinned exact entry cannot be replaced by a nearby stance.
                 failed_final = block_cell(target)
@@ -419,7 +461,8 @@ def walk_to_landmark_anchor(
             if final_stands is not None:
                 raise cool(st)
             raise nav.NavRouteBlocked("地标末段未到达接近范围")
-        if distance - _horizontal_distance(cur, dest) < 1.0:
+        progress_end = math.dist(cur, anchor_dest) if follow_surface_grade else _horizontal_distance(cur, dest)
+        if progress_start - progress_end < 1.0:
             attempted.add(block_cell(target))
             if len(attempted) >= 2:
                 raise nav.NavRouteBlocked("地标分段导航连续两段无进展")

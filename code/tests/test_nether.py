@@ -19,6 +19,7 @@ from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_cast import _cool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
+from mcagent.skills.ruined_portal import visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -473,6 +474,56 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(ex.acts[action_count:], [])
         world.assert_exhausted()
 
+    def test_ruined_portal_takes_short_hops_then_loots_below_the_starting_grade(self):
+        anchor, box = (72, 46, 0), (70, 46, 1)
+        # The direct 20–28 block corridor has no dry stance from spawn.
+        # A snowy side ridge descends to the chest; nearby powder snow is not a floor.
+        road = {(x, 63 - x // 4, z): "snow_block"
+                for x in range(9, 74) for z in (range(3, 6) if x < 32 else range(-2, 6))}
+        road.update({(x, 63, 0): "powder_snow" for x in range(9, 32)})
+        world = NetherWorld(extra={**road, anchor: "crying_obsidian", box: "chest"}, observed=(box,))
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ruined_portal", anchor)
+        world.queue("window_view", {"window": "chest", "sections": {
+            "container": [{"name": "obsidian", "count": 1}],
+        }})
+
+        def take(w, *, target, **kwargs):
+            self.assertEqual(target, {"pos": list(box)})
+            self.assertLess(dist(w.st["pos"], box), 5)
+            w.items["obsidian"] = 1
+            return {"done": [{"op": "take", "from": "container", "took": {"obsidian": 1}}]}
+
+        world.queue("window_act", take)
+        steps = drive(MineObsidian(), ex, state)
+        moves = [step["pos"] for step in steps if step["op"] == "move_to"]
+        self.assertLess(dist(moves[0], [0.5, 64, 0.5]), 13)
+        self.assertTrue(all(dist(a, b) <= 28 for a, b in zip([[0.5, 64, 0.5], *moves], moves)))
+        self.assertTrue(all(world.get_block((floor(x), floor(y) - 1, floor(z)))["name"] in {"stone", "snow_block"}
+                            for x, y, z in moves))
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(memo.landmarks("ruined_portal_looted"), [anchor])
+        world.assert_exhausted()
+
+    def test_ruined_portal_logs_unobserved_route_and_cools_without_marking_looted(self):
+        anchor = (72, 64, 0)
+        water = {(x, 63, z): "water" for x in range(9, 74) for z in range(-6, 7)}
+        world = NetherWorld(extra={**water, anchor: "crying_obsidian"})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ruined_portal", anchor)
+        steps = drive(visit_ruined_portal(ex, state), ex)
+        blocked = [step for step in steps if step["op"] == "ruined_portal_route_blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["cell"], list(anchor))
+        self.assertIn("NoObservedWaypoint", blocked[0]["cause"])
+        self.assertNotIn("window_view", ex.acts)
+        self.assertEqual(memo.landmarks("ruined_portal_looted"), [])
+        self.assertEqual(drive(visit_ruined_portal(ex, state), ex), [])
+
     def test_nearby_ruined_portal_mines_four_frame_obsidian_without_moving(self):
         anchor, box = (2, 65, 2), (1, 64, -1)
         frame = [(-1, 64, 2), (0, 64, 2), (1, 64, 2), (2, 64, 2)]
@@ -550,16 +601,18 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(world.get_block(anchor)["name"], "crying_obsidian")
         world.assert_exhausted()
 
-    def test_ruined_portal_trip_skips_out_of_range_cooled_and_nether_anchors(self):
-        for x, dim, cooled in ((161, "overworld", False), (20, "overworld", True), (20, "the_nether", False)):
-            with self.subTest(x=x, dimension=dim, cooled=cooled):
+    def test_ruined_portal_trip_skips_out_of_range_cooled_buried_and_nether_anchors(self):
+        cases = ((161, 64, "overworld", False), (20, 64, "overworld", True),
+                 (20, -7, "overworld", False), (20, 64, "the_nether", False))
+        for x, y, dim, cooled in cases:
+            with self.subTest(x=x, y=y, dimension=dim, cooled=cooled):
                 ground = {(j, 63, 0): "stone" for j in range(9, x + 1)}
                 world = NetherWorld(items={_PICK: 1}, extra=ground)
                 world.st["is_day"] = True
                 world.st["dimension"] = dim
                 ex, state = world.session()
                 memo = memo_for(state)
-                pos = (x, 64, 0)
+                pos = (x, y, 0)
                 memo.record_landmark("ruined_portal", pos, dimension=dim)
                 if cooled:
                     memo.mark_unreachable(pos, dimension=dim, category="landmark", error_code="route_blocked",

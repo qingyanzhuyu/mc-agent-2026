@@ -18,9 +18,10 @@ from .world_memo import memo_for
 
 _KIND = "ruined_portal"
 _RANGE = 160
+_MAX_SURFACE_DROP = 32
 _CHEST_PRIORITY = ("obsidian", "flint_and_steel", "fire_charge", "flint", "gold_ingot", "gold_block", "golden_apple")
 _HOT = {"lava", "flowing_lava", "magma_block"}
-_SUPPORT = nav._HOP_SUPPORT - {"netherrack", "magma_block"}
+_SUPPORT = (nav._HOP_SUPPORT | {"snow_block"}) - {"netherrack", "magma_block"}
 _CAP_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "dirt", "andesite", "granite", "diorite", "tuff")
 
 
@@ -32,6 +33,9 @@ def ruined_portal_site(state, st=None):
     looted = [_Site(_KIND, cell) for cell in memo.landmarks(RUINED_PORTAL_LOOTED)]
     nearest, distance = None, _RANGE
     for cell in memo.landmarks(_KIND):
+        # Radar can register a deep cave portal from above the surface.
+        if st["pos"][1] - cell[1] > _MAX_SURFACE_DROP:
+            continue
         if any(_Site(_KIND, cell).same_area(prior) for prior in looted) or memo.is_blocked(cell, category="landmark"):
             continue
         reach = sightline.eye_to_block_dist(st, cell)
@@ -97,18 +101,22 @@ def visit_ruined_portal(ex, state):
         return None
     site = _Site(_KIND, cell)
     trip = _LootTrip(ex, state, site, st, support=_SUPPORT)
-    trip.deadline = monotonic() + 105  # Up to eight bounded navigation legs.
+    trip.deadline = monotonic() + 105
     memo = memo_for(state)
     card_hit("C-989", "去已知废弃门开箱取料")
     try:
         if sightline.eye_to_block_dist(st, cell) > 4 or not _dry_floor(ex, st):
             yield from walk_to_landmark_anchor(ex, state, st, cell, label=_KIND, surface=True,
                                               surface_support=_SUPPORT,
+                                              follow_surface_grade=True,
                                               check_status=partial(trip.check_status, grounded=False))
     except (LandmarkRouteBlocked, nav.NavRouteBlocked) as exc:
-        trip.status()  # Do not cool a route or fall through when hurt/preempted.
+        after = trip.status()  # Do not cool a route or fall through when hurt/preempted.
         if not isinstance(exc, LandmarkRouteBlocked):
             memo.mark_unreachable(cell, category="landmark", error_code="ruined_portal_route", cooldown_s=120)
+        yield rec("ruined_portal_route_blocked", cell=list(cell), from_pos=list(st["pos"]),
+                  dist=round(sightline.eye_to_block_dist(after, cell), 1), error=repr(exc),
+                  cause=repr(exc.__cause__) if exc.__cause__ is not None else None)
         return None
     trip.deadline = monotonic() + 120  # Allow time for diamond-tier frame mining as well as the chest.
     if not _dry_floor(ex, trip.status()):
