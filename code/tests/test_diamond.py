@@ -2444,6 +2444,77 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(digs[-1], (ore, IRON))
         self.assertFalse(any(op == "craft" for op, _ in world.calls))
 
+    def test_worn_iron_pick_recovers_deferred_diamond_with_stone_pick(self):
+        origin, ore = (0, -20, 0), (0, -19, -9)
+        for wear in (3, 5):
+            with self.subTest(wear=wear):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
+                          for y in range(-26, -16) for z in range(-15, 3)}
+                blocks.update({origin: "air", (0, -19, 0): "air", ore: "deepslate_diamond_ore",
+                               (1, -19, -9): "air"})
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.items[STONE] = 1
+                world.picks.update({IRON: wear, STONE: 63})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("diamond_ore_known", "deepslate_diamond_ore", ore, tag="pick_uses:20")
+                skill = MineDiamond(count=1)
+
+                self.assertTrue(diamond.diamond_mining_supplied(state, 1, "overworld"))
+                self.assertTrue(check_item_expr(state, "@diamond_pick_ready:1>=1"))
+                self.assertTrue(skill.can_start(state))
+                steps = drive(skill, ex, state)
+
+                self.assertEqual(state.count("diamond"), 1)
+                digs = [(tuple(row["pos"]), row["result"]["tool"]) for row in steps if row["op"] == "dig"]
+                self.assertEqual(digs[-1], (ore, IRON))
+                self.assertTrue(digs[:-1])
+                self.assertEqual({tool for _, tool in digs[:-1]}, {STONE})
+                self.assertEqual(world.picks[IRON], wear - 1)
+                self.assertFalse(any(op == "craft" for op, _ in world.calls))
+
+    def test_worn_iron_pick_recovery_gate_requires_eligible_ore_and_budget(self):
+        skill = MineDiamond(count=1)
+        ore = (0, -19, -9)
+        for case, wear, stone, category, target, dimension, tag, expected in (
+            ("no ore", 5, 63, None, ore, "overworld", None, False),
+            ("too little iron", 2, 63, "diamond_ore_known", ore, "overworld", "pick_uses:20", False),
+            ("too little total", 5, 14, "diamond_ore_known", ore, "overworld", "pick_uses:20", False),
+            ("exact total", 5, 15, "diamond_ore_known", ore, "overworld", "pick_uses:20", True),
+            ("saved budget", 5, 63, "diamond_ore_known", ore, "overworld", "pick_uses:69", False),
+            ("other dimension", 5, 63, "diamond_ore_known", ore, "the_nether", "pick_uses:20", False),
+            ("out of range", 5, 63, "diamond_ore_known", (0, -19, -25), "overworld", None, False),
+            ("blocked", 5, 63, "diamond_ore_known", ore, "overworld", None, False),
+            ("untagged", 5, 63, "diamond_ore_known", ore, "overworld", None, True),
+            ("observed ore", 5, 63, "diamond_ore", ore, "overworld", None, True),
+        ):
+            with self.subTest(case=case):
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks={}, exposures={})
+                world.items[STONE] = 1
+                world.picks.update({IRON: wear, STONE: stone})
+                _, state = world.session()
+                memo = memo_for(state)
+                if category is not None:
+                    memo.record_seen(category, "deepslate_diamond_ore", target, dimension=dimension, tag=tag)
+                if case == "blocked":
+                    memo.mark_unreachable(ore, category="diamond_ore", error_code="path_not_found")
+                self.assertEqual(skill.can_start(state), expected)
+
+    def test_worn_iron_pick_does_not_prospect_after_a_deferred_diamond_disappears(self):
+        ore = (0, -19, -9)
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks={(0, -21, 0): "deepslate"}, exposures={})
+        world.items[STONE] = 1
+        world.picks.update({IRON: 5, STONE: 63})
+        ex, state = world.session()
+        memo_for(state).record_seen("diamond_ore_known", "deepslate_diamond_ore", ore, tag="pick_uses:20")
+        skill = MineDiamond(count=1)
+
+        self.assertTrue(skill.can_start(state))
+        with self.assertRaisesRegex(Replan, "矿.*消失"):
+            drive(skill, ex, state)
+        self.assertFalse(any(op in ("dig", "move_to") for op in ex.acts))
+        self.assertFalse(MineDiamond(count=1).can_start(state))
+
     def test_guided_cut_rechecks_reserve_after_first_dig(self):
         for ore in ((0, -19, -6), (0, -25, -2)):
             with self.subTest(ore=ore):

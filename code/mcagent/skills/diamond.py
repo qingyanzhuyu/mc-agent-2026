@@ -120,6 +120,8 @@ _MAX_BRANCH_GROUPS = 3
 _MAX_HOLLOW_DETOURS = 4
 _HOLLOW_STRAIGHT_LIMIT = 4
 _DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
+_RECOVERY_PICKS = frozenset(CONSERVATION_PICKS)
+_RECOVERY_ROCK = _DETOUR_ROCK & CONSERVATION_BLOCKS
 _PROSPECT_BUDGET_S = 420.0  # Initial and deep-branch inactivity budget.
 _DEEP_EXTENSION_S = 150.0
 DIAMOND_MAX_ATTEMPT_S = _PROSPECT_BUDGET_S + _DEEP_EXTENSION_S
@@ -241,10 +243,12 @@ def _ore_wear_needed(origin: Cell, ore: Cell) -> int:
     return 2 * (abs(x - ox) + abs(z - oz) + max(0, y - oy)) + 2
 
 
-def _known_diamond_approach(state, memo, status, shaft_route):
+def _known_diamond_approach(state, memo, status, shaft_route, *, target=None):
     """Return a nearby ore or an old shaft to approach it without digging."""
-    targets = [entry.pos for entry in memo.query(_KNOWN_DIAMOND, dimension="overworld", origin=status["pos"])
-               if not memo.is_blocked(entry.pos, dimension="overworld", category="diamond_ore")]
+    targets = (target,) if target is not None else [
+        entry.pos for entry in memo.query(_KNOWN_DIAMOND, dimension="overworld", origin=status["pos"])
+        if not memo.is_blocked(entry.pos, dimension="overworld", category="diamond_ore")
+    ]
     if not targets:
         return None, None
     for target in targets:
@@ -880,6 +884,39 @@ def _can_work_local_diamonds(state, st, dimension: str, wear: int) -> bool:
     )
 
 
+def _saved_diamond_wear(entry) -> int:
+    uses = (entry.tag or "").removeprefix(_DIAMOND_WEAR_TAG)
+    return int(uses) if uses.isascii() and uses.isdecimal() else 0
+
+
+def _low_wear_diamond_target(state, st, dimension, wear, *, exit_reserve=0) -> Cell | None:
+    """Pick one affordable observed ore, not permission to start a new prospect."""
+    if (not _ORE_PICK_RESERVE <= wear < _PROSPECT_PICK_USES or dimension != "overworld"
+            or not st.get("pos") or (memo := _world_memo(state)) is None):
+        return None
+    total = _exit_pick_stock(state)
+    origin = _cell(st["pos"])
+    vc = _voxel_cache(state)
+    reach = _NIGHT_ORE_REACH if is_night_shelter_window(st) else _ORE_GUIDANCE_REACH
+    considered = set()
+    for category in (_KNOWN_DIAMOND, "diamond_ore"):
+        for entry in memo.query(category, dimension=dimension, origin=st["pos"]):
+            ore = entry.pos
+            if (ore in considered or entry.block not in DIAMOND_ORES or eye_to_block_dist(st, ore) > reach
+                    or memo.is_blocked(ore, dimension=dimension, category="diamond_ore")
+                    or memo.is_blocked(ore, dimension=dimension, category=_KNOWN_DIAMOND)
+                    or (vc is not None and vc.is_unreachable(
+                        "mine_diamond", ore, dimension=dimension, stance_cell=origin,
+                    ))):
+                continue
+            considered.add(ore)
+            estimated = max(_ORE_PICK_RESERVE, _ore_wear_needed(origin, ore)) + exit_reserve
+            required = max(_saved_diamond_wear(entry), estimated)
+            if total >= required:
+                return ore
+    return None
+
+
 def _known_diamond_wear_required(state, dimension: str) -> int:
     """Combined approach and exit budget recorded for nearby deferred ore."""
     st = state.st
@@ -887,8 +924,7 @@ def _known_diamond_wear_required(state, dimension: str) -> int:
         return 0
     required = 0
     for entry in memo.query(_KNOWN_DIAMOND, dimension=dimension):
-        uses = (entry.tag or "").removeprefix(_DIAMOND_WEAR_TAG)
-        if (uses.isascii() and uses.isdecimal() and (budget := int(uses)) > required
+        if ((budget := _saved_diamond_wear(entry)) > required
                 and eye_to_block_dist(st, entry.pos) <= _ORE_GUIDANCE_REACH
                 and not memo.is_blocked(entry.pos, dimension=dimension, category="diamond_ore")):
             required = budget
@@ -896,6 +932,9 @@ def _known_diamond_wear_required(state, dimension: str) -> int:
 
 
 def _mining_wear_ready(state, dimension: str, wear: int) -> bool:
+    if _low_wear_diamond_target(state, state.st, dimension, wear) is not None:
+        card_hit("C-1212", "残镐采钻派发使用石级以上总耐久，不先补铁镐")
+        return True
     required = _known_diamond_wear_required(state, dimension)
     if wear < required and (wear < _ORE_PICK_RESERVE or _exit_pick_stock(state) < required):
         card_hit("C-787", "已保留近场钻矿的预算仍未满足，转入补镐前置")
@@ -1579,11 +1618,14 @@ class MineDiamond(Skill):
             if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
                 raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
             _, wear = _terrain_pick_stock(state)
-            local_only = wear < _PROSPECT_PICK_USES and _can_work_local_diamonds(state, start, "overworld", wear)
-            if not local_only:
+            guided_ore = _low_wear_diamond_target(state, start, "overworld", wear, exit_reserve=exit_reserve)
+            local_only = (guided_ore is None and wear < _PROSPECT_PICK_USES
+                          and _can_work_local_diamonds(state, start, "overworld", wear))
+            if guided_ore is None and not local_only:
                 yield from within_budget(prepare_mine_water(ex, state, start), preserve_prospect=True)
             yield from within_budget(_ensure_ore_space(
-                ex, state, "diamond", relocate_on_pickup=not (night_work or shelter is not None or local_only),
+                ex, state, "diamond",
+                relocate_on_pickup=not (night_work or shelter is not None or local_only or guided_ore is not None),
             ), preserve_prospect=True)
             if _cell(state.pos) != _cell(start["pos"]):
                 start = _safe_status(ex, state, "overworld")
@@ -1666,8 +1708,11 @@ class MineDiamond(Skill):
                 and not shaft_entry_cooling(state, camp_entry, dimension="overworld")
             )
 
+            if guided_ore is not None:
+                approach_shaft = alternate_camp = False
+                card_hit("C-1287", f"铁级镐余 {wear} 次，按石级以上耐久直取保留钻矿 {guided_ore}")
             if not (night_work or local_only) and memo is not None:
-                nearby_ore, retry_route = _known_diamond_approach(state, memo, start, shaft_route)
+                nearby_ore, retry_route = _known_diamond_approach(state, memo, start, shaft_route, target=guided_ore)
                 if ((approach_shaft or alternate_camp) and nearby_ore is not None
                         and _dry_name(mining_block(ex, nearby_ore, force=True)) in DIAMOND_ORES):
                     approach_shaft = alternate_camp = False
@@ -2294,8 +2339,10 @@ class MineDiamond(Skill):
 
         def step_toward_ore(origin, ore):
             # One checked tread or corridor cut, then rescan and reconsider descent.
+            step_limit = _ORE_STEP_LIMIT if guided_ore is None else _ORE_GUIDANCE_REACH
+            rock = _DETOUR_ROCK if guided_ore is None else _RECOVERY_ROCK
             steps = ore_steps.get(ore, 0)
-            if steps >= _ORE_STEP_LIMIT:
+            if steps >= step_limit:
                 return None
             enclosed = night_work
             if enclosed and (not enclosed_ore_stance(origin) or ore_preserved(ore, origin)):
@@ -2339,7 +2386,7 @@ class MineDiamond(Skill):
                                 or _dry_name(mining_block(ex, _above(target, 2), force=True)) not in AIR):
                             continue
                     elif (not safe_horizontal_cell(
-                        ex, target, solid=_DETOUR_ROCK, avoid_caves=enclosed, known_air=air,
+                        ex, target, solid=rock, avoid_caves=enclosed, known_air=air,
                         player_cell=origin, force=True, require_observed=True,
                     ) or (enclosed and _dry_name(mining_block(ex, _above(target, 2), force=True)) not in _DETOUR_ROCK)):
                         continue
@@ -2361,7 +2408,7 @@ class MineDiamond(Skill):
                             if not revisit or not approach_missed(exc):
                                 raise
                             check_ore_action(_safe_status(ex, state, "overworld", force=True), origin)
-                            if steps >= _ORE_STEP_LIMIT or len(revisits) >= _ORE_REVISIT_LIMIT:
+                            if steps >= step_limit or len(revisits) >= _ORE_REVISIT_LIMIT:
                                 return None
                             continue
                         if _cell(after["pos"]) != target:
@@ -2374,13 +2421,14 @@ class MineDiamond(Skill):
                             card_hit("C-808", "同层受阻时沿已观察干燥台阶向暴露钻矿下一格")
                         return after["pos"]
                     cuts = (target, _above(target, 1))
-                    picks = yield from prepare_branch_picks(cuts)
+                    # The recovery path must not spend the remaining iron on ordinary rock.
+                    picks = (yield from prepare_branch_picks(cuts)) if guided_ore is None else _RECOVERY_PICKS
                     if picks is None:
                         continue
                     try:
                         avoid_caves = enclosed or origin[1] <= _DIAMOND_MAX_GEN_Y
                         advanced = yield from horizontal_step(
-                            ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
+                            ex, state, target, allowed_picks=picks, solid=rock,
                             avoid_caves=avoid_caves, plug_caves=False, known_air=air,
                             before_dig=guard_enclosed_cut if enclosed else None, before_action=check_action,
                         )
@@ -2810,37 +2858,49 @@ class MineDiamond(Skill):
                 origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
-                radar.scan(ex, state, status)
-                if (yield from wall_prospect(status, origin)):
-                    if state.count("diamond") >= goal_qty:
-                        return
-                    continue
-                yield from try_deep_dark()
-                status = state.st
-                yield from fill_prospect_lava(status)
-                if shelter is None and not night_work:
-                    yield from within_budget(gravel.collect(ex, state, status), optional=True)
-                if origin[1] <= _DIAMOND_MAX_GEN_Y + _SCAN_RADIUS:
-                    ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
+                if guided_ore is not None:
+                    ore_name = _dry_name(mining_block(ex, guided_ore, force=True))
+                    if ore_name and ore_name not in DIAMOND_ORES:
+                        mark_diamond_depleted(guided_ore)
+                        raise Replan("已记钻矿现场复核已消失")
+                    if not ore_name:
+                        raise EnvBlocked(
+                            "已记钻矿所在方块未加载，无法复核", missing_predicate="reachable_diamond",
+                            searched_volume=f"钻矿 {guided_ore}", wake_on="cell_or_inventory_changed",
+                        )
+                    ores = [guided_ore]
                 else:
-                    ores = []
-                    if not skipped_high_scan:
-                        card_hit("C-513", "Y>48 跳过够不到钻石生成层的 32 格扫描")
-                        skipped_high_scan = True
-                ores.extend(cell for raw in branch_hits if (cell := tuple(raw)) not in ores)
-                branch_hits = []
-                if vc is not None and ores:
-                    vc.ingest_find_blocks(
-                        {"blocks": [{"pos": list(o), "name": "diamond_ore"} for o in ores]},
-                        dimension="overworld",
-                    )
-                if memo is not None and ores:
-                    record_ore_observations(
-                        state,
-                        [{"pos": list(o), "name": "diamond_ore"} for o in ores],
-                        dimension="overworld",
-                        origin=status,
-                    )
+                    radar.scan(ex, state, status)
+                    if (yield from wall_prospect(status, origin)):
+                        if state.count("diamond") >= goal_qty:
+                            return
+                        continue
+                    yield from try_deep_dark()
+                    status = state.st
+                    yield from fill_prospect_lava(status)
+                    if shelter is None and not night_work:
+                        yield from within_budget(gravel.collect(ex, state, status), optional=True)
+                    if origin[1] <= _DIAMOND_MAX_GEN_Y + _SCAN_RADIUS:
+                        ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
+                    else:
+                        ores = []
+                        if not skipped_high_scan:
+                            card_hit("C-513", "Y>48 跳过够不到钻石生成层的 32 格扫描")
+                            skipped_high_scan = True
+                    ores.extend(cell for raw in branch_hits if (cell := tuple(raw)) not in ores)
+                    branch_hits = []
+                    if vc is not None and ores:
+                        vc.ingest_find_blocks(
+                            {"blocks": [{"pos": list(o), "name": "diamond_ore"} for o in ores]},
+                            dimension="overworld",
+                        )
+                    if memo is not None and ores:
+                        record_ore_observations(
+                            state,
+                            [{"pos": list(o), "name": "diamond_ore"} for o in ores],
+                            dimension="overworld",
+                            origin=status,
+                        )
                 memo_ore_cells: set[tuple[int, int, int]] = set()
                 on_upper_descent = (
                     not shelter and len(path) >= 2 and origin == path[-1] and origin[1] > _DEEP_BRANCH_Y
@@ -2866,7 +2926,7 @@ class MineDiamond(Skill):
                         memo_ore_cells.add(cell)
                         ores.append(cell)
                 retry_ore = None
-                if memo is not None:
+                if memo is not None and guided_ore is None:
                     for entry in memo.query(_KNOWN_DIAMOND, dimension="overworld", origin=status["pos"]):
                         cell = entry.pos
                         reach = DIG_EYE_REACH if local_only else _ORE_GUIDANCE_REACH
@@ -2979,14 +3039,15 @@ class MineDiamond(Skill):
                             approached.add((ore, origin))
                             stand, status = yield from approach_ore(status, origin, ore)
                             origin = _cell(status["pos"])
-                    if stand is None:
+                    if stand is None and guided_ore is None:
                         stand = yield from clear_reachable_ore(status, origin, ore)
                         if stand is not None and night_work:
                             card_hit("C-654", "夜间封闭干燥矿道内清出钻矿视线")
                         if stand is None:
                             if vc is not None and ore in memo_ore_cells:
                                 vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
-                            continue
+                    if stand is None:
+                        continue
                     if memo_detour is not None:
                         if math.dist(origin, path[-1]) > 4.0:
                             path = [origin]
@@ -3051,6 +3112,11 @@ class MineDiamond(Skill):
                         path.append(landed)
                         waypoints.append(after_mine["pos"])
                         visited_columns.add((landed[0], landed[2]))
+                    if guided_ore is not None:
+                        yield from sweep_vein(ore, after_mine)
+                        if state.count("diamond") >= goal_qty:
+                            return
+                        raise MiningToolUnavailable("已回采保留钻矿，继续探钻前请复核矿点与镐耐久")
                     if state.count("diamond") >= goal_qty:
                         if marked_group and goal_qty >= 4:
                             card_hit("C-589", f"鱼骨续挖后确认钻石达标 {state.count('diamond')}/{goal_qty}")
@@ -3143,9 +3209,10 @@ class MineDiamond(Skill):
                     if retry_ore is not None:
                         ore_hint = retry_ore
                         distance = eye_to_block_dist(status, retry_ore)
+                    level_reach = _LEVEL_ORE_REACH if guided_ore is None else _ORE_GUIDANCE_REACH
                     if (ore_hint is not None and origin == path[-1]
                             and abs(ore_hint[1] - origin[1]) <= _LEVEL_ORE_MAX_DY
-                            and distance <= (_NIGHT_ORE_REACH if night_work else _LEVEL_ORE_REACH)):
+                            and distance <= (_NIGHT_ORE_REACH if night_work else level_reach)):
                         advance = yield from within_budget(step_toward_ore(origin, ore_hint), preserve_prospect=True)
                         if advance is not None:
                             landed = _safe_status(ex, state, "overworld", force=True)
@@ -3158,7 +3225,7 @@ class MineDiamond(Skill):
                                 card_hit("C-654", "沿已探明钻矿方向确认安全水平近接落脚")
                             if abs(ore_hint[1] - origin[1]) == _LEVEL_ORE_MAX_DY:
                                 card_hit("C-808", "四格高差内的露钻方向已确认近接落脚")
-                            if (eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
+                            if (guided_ore is None and eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
                                     and not _in_reach(ex, landed, ore_hint, reach=DIG_EYE_REACH)
                                     and (yield from clear_reachable_ore(landed, landing, ore_hint)) is not None):
                                 card_hit("C-808", "沿露钻方向落脚后原地清开眼距内的阻挡")
@@ -3187,6 +3254,13 @@ class MineDiamond(Skill):
                                         record_advance(landed["pos"])
                                     descent_stopped = False
                                     continue
+                    if guided_ore is not None:
+                        if vc is not None:
+                            vc.mark_unreachable("mine_diamond", guided_ore, dimension="overworld", stance_cell=origin)
+                        raise EnvBlocked(
+                            "未找到通往已记钻矿的安全近接路线", missing_predicate="reachable_diamond",
+                            searched_volume=f"钻矿 {guided_ore}", wake_on="cell_or_inventory_changed",
+                        )
                     if ((descent_stopped or bypass_shaft) and not (shaft_retry or shelter or night_work)
                             and memo is not None):
                         primary = memo.get_mine_shaft(dimension="overworld")
