@@ -18,10 +18,11 @@ from .landmark_nav import (
     LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready,
     select_landmark_anchor, walk_to_landmark_anchor,
 )
+from .mine_return import open_crafting_table_spot
 from .night_shelter import _hostile_dist, is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import craft_item_verified, craft_recipe, crafting_table_unavailable
+from .recipes import WOODEN_SLAB_PLANKS, _table_position, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -42,6 +43,7 @@ from .t_common import (
     require_scan_ready as _ready_scan,
 )
 from .voxel_cache import voxel_cache_for
+from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
 _place_cell = partial(place_station_cell, dimension_of=_dim, record_station=False)
@@ -570,6 +572,55 @@ class ScrapeLitCopperBulb(_TrialSkill):
             raise Replan(f"刮除氧化层未确认点亮降级（{before_name} -> {after_name}, lit={_is_lit(after)}）")
         self._done = True
 
+
+def _bookshelf_craft_plan(state: State) -> tuple[list[tuple[str, int]], str]:
+    steps = []
+    if not state.count("comparator"):
+        if state.count("stone") < 3 or not state.count("quartz"):
+            return [], "合成比较器需要 3 块石头和 1 颗下界石英"
+        short = 3 - state.count("redstone_torch")
+        if short > 0:
+            if state.count("redstone") < short or state.count("stick") < short:
+                return [], f"合成比较器还需 {short} 支红石火把（每支需 1 红石和 1 木棍）"
+            steps.append(("redstone_torch", 3))
+        steps.append(("comparator", 1))
+    if not state.count("chiseled_bookshelf"):
+        planks = 0
+        slab = None
+        for product, material in WOODEN_SLAB_PLANKS.items():
+            count = state.count(material)
+            planks += count
+            if slab is None and count >= 3:
+                slab = product
+        if planks < 6:
+            return [], "合成雕纹书架需要 6 块木板"
+        if sum(state.count(item) for item in WOODEN_SLAB_PLANKS) < 3:
+            if slab is None or planks < 9:
+                return [], "缺少 3 块木台阶；须另有 3 块同种木板制作"
+            steps.append((slab, 1))
+        steps.append(("chiseled_bookshelf", 1))
+    return steps, ""
+
+
+def _craft_bookshelf_parts(ex: Executor, state: State, st: dict, steps: list[tuple[str, int]]):
+    portable = False
+    try:
+        table = yield from _table_position(ex, state, local_only=True)
+    except EnvBlocked:
+        if not state.count("crafting_table") or (
+            table := open_crafting_table_spot(ex, state, st, excluded=(), preserve_exit=True)
+        ) is None:
+            raise crafting_table_unavailable(supplies_can_wake=True) from None
+        yield from _place_cell(ex, state, "crafting_table", block_cell(table))
+        portable = True
+    card_hit("C-965", "工作台已就位，按库存缺额自合比较器或雕纹书架")
+    for item, qty in steps:
+        yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table)
+    if portable:
+        state.refresh_status(ex.client, max_age_s=0)
+        yield from reclaim_field_station(ex, state, "crafting_table", table, newly_placed=True, portable_table=True)
+
+
 @register
 class ReadChiseledBookshelf(_TrialSkill):
     name, goal, description = "read_chiseled_bookshelf", "t2:read_chiseled_bookshelf", "摆放比较器与雕纹书架并放入书籍触发信号"
@@ -578,7 +629,11 @@ class ReadChiseledBookshelf(_TrialSkill):
     _done_msg, _delta_keys = "未确认比较器读取雕纹书架", _BOOKS
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, state.count("comparator") >= 1 and state.count("chiseled_bookshelf") >= 1, "背包缺少红石比较器或雕纹书架") or ("" if any(state.count(b) >= 1 for b in _BOOKS) else "背包缺少可放入书架的书籍")
+        if not state.ready:
+            return "世界尚未就绪（ready=false）"
+        if not any(state.count(book) for book in _BOOKS):
+            return "背包缺少可放入书架的书籍"
+        return _bookshelf_craft_plan(state)[1]
     def _find_pair(self, ex: Executor, st: dict, radius: int) -> tuple[tuple[int, int, int], str | None] | None:
         ox, oy, oz = block_cell(st["pos"])
         lim, fallback = min(radius, 4), None
@@ -602,6 +657,12 @@ class ReadChiseledBookshelf(_TrialSkill):
         return fallback
     def _run(self, ex: Executor, state: State):
         st = self._begin(ex, state)
+        steps, reason = _bookshelf_craft_plan(state)
+        if reason:
+            raise Replan(reason)
+        if steps:
+            yield from _craft_bookshelf_parts(ex, state, st, steps)
+            st = state.refresh_status(ex.client, max_age_s=0)
         if (pair := self._find_pair(ex, st, self.args["radius"])) is None:
             raise _env_blocked("附近缺少相邻两格平整空位摆放比较器与雕纹书架", "clear_pair:comparator_bookshelf", f"半径 {self.args['radius']} 格")
         comp_pos, want_facing = pair

@@ -36,6 +36,7 @@ _LOG_WOODS = (
 )
 _STEM_WOODS = ("crimson", "warped")
 _WOODS = (*_LOG_WOODS, *_STEM_WOODS, "bamboo")
+WOODEN_SLAB_PLANKS = {f"{wood}_slab": f"{wood}_planks" for wood in _WOODS}
 _BED_COLORS = (
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
     "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
@@ -52,6 +53,7 @@ _WOOD_INPUTS = {
 }
 _INGREDIENT_TAGS = {
     "#planks": tuple(f"{wood}_planks" for wood in _WOODS),
+    "#wooden_slabs": tuple(WOODEN_SLAB_PLANKS),
     "#stone_crafting_materials": ("cobblestone", "blackstone", "cobbled_deepslate"),
     **_WOOD_INPUTS,
     "#logs": tuple(item for items in _WOOD_INPUTS.values() for item in items),
@@ -68,6 +70,7 @@ RECIPES: dict[str, Recipe] = {
     **{f"{wood}_planks": Recipe(((f"#{wood}_logs", 1),), output=4, requires_table=False) for wood in _LOG_WOODS},
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
+    **{slab: Recipe(((planks, 3),), output=6) for slab, planks in WOODEN_SLAB_PLANKS.items()},
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
     **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
@@ -124,12 +127,14 @@ RECIPES: dict[str, Recipe] = {
     "paper": Recipe((("sugar_cane", 3),), output=3),
     "enchanting_table": Recipe((("book", 1), ("diamond", 2), ("obsidian", 4))),
     "chest": Recipe((("#planks", 8),)),
+    "chiseled_bookshelf": Recipe((("#planks", 6), ("#wooden_slabs", 3))),
     "stonecutter": Recipe((("iron_ingot", 1), ("stone", 3))),
     "dropper": Recipe((("cobblestone", 7), ("redstone", 1))),
     "hopper": Recipe((("iron_ingot", 5), ("chest", 1))),
     "crafter": Recipe((("iron_ingot", 5), ("crafting_table", 1), ("redstone", 2), ("dropper", 1))),
     "lever": Recipe((("cobblestone", 1), ("stick", 1)), requires_table=False),
     "redstone_torch": Recipe((("redstone", 1), ("stick", 1)), requires_table=False),
+    "comparator": Recipe((("stone", 3), ("redstone_torch", 3), ("quartz", 1))),
     "stone_button": Recipe((("stone", 1),), requires_table=False),
     "stone_bricks": Recipe((("stone", 4),), output=4, requires_table=False),
     "stone_brick_slab": Recipe((("stone_bricks", 3),), output=6),
@@ -210,6 +215,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "gold_ingot", "campfire", "glass_bottle", "copper_block",
     "smithing_table", "brewing_stand", "blaze_powder", "ender_eye",
     "resin_block", "creaking_heart",
+    "comparator", "chiseled_bookshelf", *WOODEN_SLAB_PLANKS,
 })
 
 

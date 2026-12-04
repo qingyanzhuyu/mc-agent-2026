@@ -10,11 +10,12 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, check_item_expr, rank_actionable_goals
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills.buried_landmark import nearby_shaft_route
 from mcagent.skills.landmark_nav import approach_buried_structure
 from mcagent.skills.mine_return import record_mine_trail
-from mcagent.skills.recipes import RECIPES
+from mcagent.skills.recipes import RECIPES, has_craft_materials
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
@@ -247,6 +248,8 @@ class UndergroundTrialAccessTests(unittest.TestCase):
 class TrialsWorld(ScriptedWorld):
     """支持方块属性、朝向模拟、红石通电、铜灯刮氧化、试炼怪与风弹弹跳的离线夹具。"""
 
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, pos=(0.5, 64.0, 0.5), *, blocks=None, items=None, item_meta=None, entities=None, block_props=None, hp=20.0):
         floor = _flat_floor()
         if blocks:
@@ -360,7 +363,7 @@ class TrialsWorld(ScriptedWorld):
         cell = tuple(int(v) for v in pos)
         self.block_props.pop(cell, None)
         dug = self.blocks.pop(cell, "air")
-        if dug != "air" and collect:
+        if dug != "air" and (collect or dug in self.passive_dig_drops):
             if dug == "creaking_heart":
                 if not self.silk_required_for_heart or self._held_has_silk():
                     self.items["creaking_heart"] = self.items.get("creaking_heart", 0) + 1
@@ -383,11 +386,15 @@ class TrialsWorld(ScriptedWorld):
             "lever": ((("stick", 1), ("cobblestone", 1)), 1),
             "stone_button": ((("stone", 1),), 1),
             "oak_button": ((("oak_planks", 1),), 1),
+            "redstone_torch": ((("redstone", 1), ("stick", 1)), 1),
+            "oak_slab": ((("oak_planks", 3),), 6),
+            "comparator": ((("stone", 3), ("redstone_torch", 3), ("quartz", 1)), 1),
+            "chiseled_bookshelf": ((("oak_planks", 6), ("oak_slab", 3)), 1),
         }
         if item not in recipes:
             raise ApiError("missing_recipe", f"未知测试配方 {item}")
         ings, out_qty = recipes[item]
-        if item in ("resin_block", "creaking_heart") and not any(
+        if item in ("resin_block", "creaking_heart", "oak_slab", "comparator", "chiseled_bookshelf") and not any(
             hit["dist"] <= 4 for hit in self.find_blocks(["crafting_table"])["blocks"]
         ):
             raise ApiError("need_crafting_table", "没有就近工作台")
@@ -962,6 +969,75 @@ class BuriedTrialSkillTests(unittest.TestCase):
 class ReadChiseledBookshelfTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
+
+    def test_java_1_21_11_bookshelf_recipes(self):
+        woods = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "pale_oak",
+                 "mangrove", "cherry", "crimson", "warped", "bamboo")
+        for wood in woods:
+            slab = f"{wood}_slab"
+            with self.subTest(wood=wood):
+                recipe = RECIPES[slab]
+                self.assertEqual(recipe.ingredients, ((f"{wood}_planks", 3),))
+                self.assertEqual(recipe.output, 6)
+                self.assertTrue(recipe.requires_table)
+                self.assertTrue(has_craft_materials("chiseled_bookshelf", {"oak_planks": 6, slab: 3}))
+        for item, ingredients in (
+            ("chiseled_bookshelf", {"#planks": 6, "#wooden_slabs": 3}),
+            ("comparator", {"stone": 3, "redstone_torch": 3, "quartz": 1}),
+        ):
+            with self.subTest(item=item):
+                recipe = RECIPES[item]
+                self.assertEqual(dict(recipe.ingredients), ingredients)
+                self.assertEqual(recipe.output, 1)
+                self.assertTrue(recipe.requires_table)
+        for slab in ("stone_slab", "bamboo_mosaic_slab"):
+            self.assertFalse(has_craft_materials("chiseled_bookshelf", {"oak_planks": 6, slab: 3}))
+
+    def test_goal_crafts_pair_and_recovers_carried_table_before_inserting_book(self):
+        world = TrialsWorld(items={
+            "quartz": 1, "redstone": 3, "stone": 3, "oak_planks": 12, "stick": 3, "book": 1, "crafting_table": 1,
+        })
+        ex, state = world.session()
+        self.assertEqual(ReadChiseledBookshelf.blocked(state), "")
+        nether = GOAL_MAP["enter_the_nether"]
+        bookshelf = GOAL_MAP["read_power_of_chiseled_bookshelf"]
+        planner = RulePlanner(ledger=(nether, bookshelf))
+        planner.completed_advancements.update(nether.done_advancements)
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, ReadChiseledBookshelf, why)
+        drive(skill, ex, state)
+        self.assertEqual(world.items["quartz"], 0)
+        self.assertEqual(world.items["oak_planks"], 3)
+        self.assertEqual(world.items["oak_slab"], 3)
+        self.assertEqual(world.items["crafting_table"], 1)
+        self.assertNotIn("crafting_table", world.blocks.values())
+        self.assertEqual(world.items["book"], 0)
+        comp = next(pos for pos, name in world.blocks.items() if name == "comparator")
+        self.assertEqual(world.block_props[comp]["powered"], "true")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_reuses_local_table_and_crafts_only_missing_torch_and_comparator(self):
+        table = (1, 64, 0)
+        world = TrialsWorld(blocks={table: "crafting_table"}, items={
+            "quartz": 1, "redstone": 1, "stone": 3, "stick": 1, "redstone_torch": 2,
+            "book": 1, "chiseled_bookshelf": 1,
+        })
+        ex, state = world.session()
+        drive(ReadChiseledBookshelf(), ex, state)
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertEqual(world.items["redstone_torch"], 0)
+        self.assertEqual(world.items["book"], 0)
+
+    def test_slab_batch_must_leave_six_planks_for_the_bookshelf(self):
+        for stock, blocked in (
+            ({"oak_planks": 8}, True),
+            ({"oak_planks": 9}, False),
+            ({"oak_planks": 6, "warped_slab": 2, "birch_slab": 1}, False),
+            ({"oak_planks": 6, "stone_slab": 3}, True),
+        ):
+            with self.subTest(stock=stock):
+                _, state = TrialsWorld(items={"comparator": 1, "book": 1, "crafting_table": 1, **stock}).session()
+                self.assertEqual(bool(ReadChiseledBookshelf.blocked(state)), blocked)
 
     def test_places_comparator_reads_facing_places_bookshelf_and_inserts_book(self):
         world = TrialsWorld(items={"comparator": 1, "chiseled_bookshelf": 1, "book": 1})
