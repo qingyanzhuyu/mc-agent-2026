@@ -22,7 +22,7 @@ from ..skills import REGISTRY, bind_args
 from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
-from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
+from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
@@ -783,7 +783,7 @@ GOALS: tuple[GoalSpec, ...] = (
         must_hold_for_children=False,
         gather_when_blocked=True,
         gather_fallbacks=_diamond_pick_fallbacks(4),
-        budget_s=420.0,
+        budget_s=DIAMOND_MAX_ATTEMPT_S,
         est_cost_s=260.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",

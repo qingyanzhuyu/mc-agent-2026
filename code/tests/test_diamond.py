@@ -1413,6 +1413,70 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def test_deep_budget_renews_once_with_enough_wear_and_stops_at_570_seconds(self):
+        ores = ((2, -54, 0), (1, -53, 2), (1, -53, -2))
+        for elapsed, wear, expected_dug, budget in (
+            (420.0, 12, 3, 570),
+            (421.0, 20, 3, 570),  # A late check does not shift the cap or permit another renewal.
+            (420.0, 11, 1, 420),
+        ):
+            with self.subTest(elapsed=elapsed, wear=wear):
+                world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                                     blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
+                                             **dict.fromkeys(ores, "deepslate_diamond_ore")})
+                now = 0.0
+                times = (elapsed, 569.0, 570.0)
+
+                def move(world, *, pos, **kwargs):
+                    self.assertEqual(tuple(map(floor, pos)), STAIR)
+                    world.st["pos"] = pos
+                    world.exposed.extend(ores)
+                    return {"pos": pos}
+
+                def mine(world, *, pos, **kwargs):
+                    nonlocal now
+                    self.assertEqual(floor(world.st["pos"][1]), -54)
+                    dug = world.items.get("diamond", 0)
+                    now = times[dug]
+                    world.picks[IRON] = wear - dug
+                    return _dig("diamond")(world, pos=pos)
+
+                world.queue("move_to", move)
+                world.queue("dig", *(_dig() for _ in CUTS), *(mine for _ in range(expected_dug)))
+                ex, state = world.session()
+                with patch("mcagent.skills.diamond.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, rf"采钻已用完本轮 {budget} 秒预算"):
+                        drive(MineDiamond(count=4), ex, state)
+                self.assertEqual(state.count("diamond"), expected_dug)
+                world.assert_exhausted()
+
+    def test_budget_at_y40_requires_40_confirmed_stairs(self):
+        for stairs in (0, 39, 40):
+            with self.subTest(stairs=stairs):
+                route = [(x, 40 + stairs - x, 0) for x in range(stairs + 2)]
+                blocks = {}
+                for x, y, z in route:
+                    blocks[x, y - 1, z] = "stone"
+                    blocks.update({(x, y + dy, z): "air" for dy in (0, 1, 2)})
+                world = ProspectWorld(start=(0.5, route[0][1], 0.5), blocks=blocks, exposures={})
+                ex, state = world.session()
+                now = 0.0
+                find = world.find_blocks
+
+                def scan(*, radius, **kwargs):
+                    nonlocal now
+                    if radius == 32 and world.st["pos"][1] in (40, 39):
+                        now = 420.0 if world.st["pos"][1] == 40 else 570.0
+                    return find(radius=radius, **kwargs)
+
+                budget = 570 if stairs == 40 else 420
+                with patch.object(world, "find_blocks", side_effect=scan), \
+                        patch("mcagent.skills.diamond.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, rf"采钻已用完本轮 {budget} 秒预算"):
+                        drive(MineDiamond(count=4), ex, state)
+                landings = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
+                self.assertEqual(landings, route[1:] if stairs == 40 else route[1:-1])
+
     def _blocked_stair_world(self, *, y=60, fill=0, hazard="cave_air"):
         blocks = {(x, by, z): "stone" for x in range(-3, 4)
                   for by in range(y - 3, y + 4) for z in range(-3, 4)}
@@ -4210,7 +4274,7 @@ class DiamondTests(unittest.TestCase):
                     return dig(pos, **kwargs)
 
                 def now():
-                    return 421.0 if limit == "deadline" and world.st["pos"][2] >= 2.5 else 0.0
+                    return 570.0 if limit == "deadline" and world.st["pos"][2] >= 2.5 else 0.0
 
                 with (patch.object(world, "dig", side_effect=unconfirmed) as dig_calls,
                       patch("mcagent.skills.mining.time.sleep"),
@@ -4305,7 +4369,7 @@ class DiamondTests(unittest.TestCase):
 
                 def expire_after_cut(world, *, pos, **kwargs):
                     nonlocal now
-                    now = 421.0
+                    now = 570.0
                     return _dig()(world, pos=pos)
 
                 world.queue("dig", expire_after_cut)

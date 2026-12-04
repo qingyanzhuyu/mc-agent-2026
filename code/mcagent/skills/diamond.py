@@ -111,6 +111,8 @@ _MAX_HOLLOW_DETOURS = 4
 _HOLLOW_STRAIGHT_LIMIT = 4
 _DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
 _PROSPECT_BUDGET_S = 420.0  # Initial and deep-branch inactivity budget.
+_DEEP_EXTENSION_S = 150.0
+DIAMOND_MAX_ATTEMPT_S = _PROSPECT_BUDGET_S + _DEEP_EXTENSION_S
 _SCAN_RADIUS = 32
 _ORE_GUIDANCE_REACH = 24
 _LEVEL_ORE_REACH = 16
@@ -1213,7 +1215,11 @@ class MineDiamond(Skill):
             super().mark_failed(cooldown_s=cooldown_s)
 
     def _mine(self, ex, state):
-        deadline = monotonic() + _PROSPECT_BUDGET_S
+        budget_s = _PROSPECT_BUDGET_S
+        initial_deadline = deadline = monotonic() + budget_s
+        lowest_y = math.inf
+        stairs = 0
+        prospect_epoch = None
         vc = _voxel_cache(state)
         shelter = None
         night_work = False
@@ -1265,13 +1271,30 @@ class MineDiamond(Skill):
                                      missing_predicate="daylight", searched_volume=f"钻矿 {ore}", wake_on="day")
             raise Replan(reason)
 
+        def same_prospect():
+            return (prospect_epoch is not None
+                    and _same_descent_context(ex, state, trail_scope, prospect_epoch))
+
         def check_budget(*, optional=False):
-            if monotonic() < deadline:
+            nonlocal budget_s, deadline
+            now = monotonic()
+            if now < deadline:
                 return True
             if optional:
                 return False
+            # C-968's rolling deep-branch inactivity deadline is not the initial attempt budget.
+            if (budget_s == _PROSPECT_BUDGET_S and deadline == initial_deadline
+                    and now < (extended_deadline := initial_deadline + _DEEP_EXTENSION_S)
+                    and (lowest_y <= _PARTIAL_BRANCH_Y or stairs >= 40) and same_prospect()):
+                _fresh_inventory(ex, state)
+                if (_terrain_pick_stock(state)[1] >= 12 and same_prospect()
+                        and monotonic() < extended_deadline):
+                    budget_s = DIAMOND_MAX_ATTEMPT_S
+                    deadline = extended_deadline
+                    card_hit("C-966", f"探钻最低 Y={lowest_y}、已下 {stairs} 级，续期 {_DEEP_EXTENSION_S:g} 秒")
+                    return True
             card_hit("C-324", "到达本轮预算上限，停止继续采钻")
-            raise Replan(f"采钻已用完本轮 {_PROSPECT_BUDGET_S:g} 秒预算")
+            raise Replan(f"采钻已用完本轮 {budget_s:g} 秒预算")
 
         def check_worksite(status=None, *, move_target=None):
             nonlocal night_work
@@ -1384,6 +1407,8 @@ class MineDiamond(Skill):
             trail_scope = state.world_scope()
             night_work = True
             cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter)
+            prospect_epoch = cover.epoch
+            lowest_y = cover.origin[1]
             shelter = cover.info
 
             def remember_covered_trail(*, checkpoint=False):
@@ -1397,10 +1422,16 @@ class MineDiamond(Skill):
                     ex, state, _world_memo(state), shelter, route, scope=trail_scope, epoch=cover.epoch,
                 )
 
+            def record_covered_landing():
+                nonlocal lowest_y, stairs
+                lowest_y = min(lowest_y, _cell(state.pos)[1])
+                stairs += 1
+                remember_covered_trail(checkpoint=True)
+
             try:
                 yield from within_budget(cover.prospect(
                     ores=DIAMOND_ORES, drop="diamond", target=goal_qty, allowed_picks=frozenset(_IRON_PICKS),
-                    steps=140, min_y=_MIN_Y, on_landing=lambda: remember_covered_trail(checkpoint=True),
+                    steps=140, min_y=_MIN_Y, on_landing=record_covered_landing,
                 ))
             finally:
                 remember_covered_trail()
@@ -1447,9 +1478,6 @@ class MineDiamond(Skill):
             return
         prospect_epoch = ex._preempt_epoch
         approached_shaft_tip = False
-
-        def same_prospect():
-            return _same_descent_context(ex, state, trail_scope, prospect_epoch)
 
         try:
             # _safe_status settles dry airborne samples before accepting the stance.
@@ -1678,7 +1706,6 @@ class MineDiamond(Skill):
         )
         redirect = self.shaft_redirect if redirect_route else 0
         entered_redirected = bool(redirect)
-        stairs = 0
         reach_mod = _reach_mod()
 
         def remember_trail(*, checkpoint=False):
