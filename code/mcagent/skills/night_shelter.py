@@ -1614,7 +1614,7 @@ def _probe_shelter(
     exits = {}
     if allow_vertical or soil_stock:
         exits = {(dx, dz): _collect_exit_cells_for_dir(fx, fy, fz, dx, dz) for dx, dz in _CARDINAL_DIRS}
-    box_cells = _box_probe_cells(origin) if allow_vertical and (not soft_landing or has_pick) else ()
+    box_cells = _box_probe_cells(origin) if not soft_landing or (allow_vertical and has_pick) else ()
     groups = (landing if fresh_landing or soft_landing else (), core, pit_core,
               *alcoves.values(), *exits.values(), box_cells)
     read = _terrain_reader(
@@ -1799,7 +1799,8 @@ def _probe_shelter(
                 return plan, snap, False
     # Apply the expanded box plan to the current grounded stance, not as a
     # reason to jump down onto a canopy relocation candidate.
-    if excavation is None and box_cells and landing_snapshot is None and (prefer_soil or not fresh_landing):
+    if (excavation is None and box_cells and landing_snapshot is None and (prefer_soil or not fresh_landing)
+            and (allow_vertical or _water_under_platform(snap, origin))):
         # A hard block needs a pick to harvest, not to break at dawn (collect=False).
         items, count = _pickless_box_stock(state, allow_rock=True)
         if count >= _BOX_FALLBACK_MIN_STOCK:
@@ -1809,12 +1810,15 @@ def _probe_shelter(
             if shore:
                 box_cells = _box_probe_cells(origin, shore=True)
             if _fetch_missing(box_cells):
-                plan = _plan_pickless_box(snap, origin, state, items, count, spawn=spawn, reject=reject)
-                if plan is not None:
+                if allow_vertical and (plan := _plan_pickless_box(
+                    snap, origin, state, items, count, spawn=spawn, reject=reject,
+                )) is not None:
                     plan["expanded_surface_box"] = True
                     plan["shore_box"] = shore
                     return plan, snap, False
                 if (plan := _plan_water_platform_box(snap, origin, items, count, spawn=spawn)) is not None:
+                    if not allow_vertical:
+                        card_hit("C-1151", "出生圈禁止竖挖，水上实底仍通过就地围盒预检")
                     return plan, snap, False
             else:
                 declined("box", "budget")

@@ -968,13 +968,18 @@ class NightShelterSkillTests(unittest.TestCase):
         blocks = {(x, y, z): "water" for x in range(-2, 3) for z in range(-2, 3) for y in range(59, 63)}
         blocks[0, 62, 0] = "cobblestone"
         shell = {roof, *((dx, 63 + dy, dz) for dx, dz in dirs for dy in (0, 1))}
-        for stock, lose_roof in ((16, False), (12, False), (11, False), (16, True)):
-            with self.subTest(stock=stock, lose_roof=lose_roof):
+        for stock, lose_roof, spawn in (
+            (16, False, None), (12, False, None), (11, False, None), (16, True, None),
+            (16, False, (2, 64, 2)), (12, False, (2, 64, 2)), (16, False, (1, 64, 0)),
+        ):
+            with self.subTest(stock=stock, lose_roof=lose_roof, spawn=spawn):
                 world = WaterPlatform(blocks=blocks.copy(), pos=(0.5, 63.0, 0.5),
                                       items={"cobblestone": stock}, tod_seq=[18000])
                 ex, state = world.session()
+                if spawn is not None:
+                    memo_for(state).set_spawn(spawn)
                 shelter = NightShelter(max_wait_s=0, poll_interval_s=0)
-                if stock < 12:
+                if stock < 12 or spawn == (1, 64, 0):
                     with self.assertRaises(NightShelterSiteBlocked):
                         drive(shelter, ex, state)
                     self.assertNotIn("place", ex.acts)
