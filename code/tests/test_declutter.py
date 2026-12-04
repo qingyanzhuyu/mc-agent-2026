@@ -19,7 +19,6 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.ore_ledger import ensure_ore_pickup_space
 from mcagent.skills.survival_food import GatherFood
-from mcagent.skills.t4_quick_exploits import CrafterChain
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from mcagent.skills.windows import _output_take_scope
@@ -87,64 +86,8 @@ class DeclutterTests(unittest.TestCase):
                                 "dandelion": 2, "poppy": 3})
         self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
             "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
-            "raw_copper": 32, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
+            "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
             "dandelion": 6, "poppy": 7,
-        })
-
-    def test_full_bag_emergency_cleanup_frees_real_slots_for_crafter_chain(self):
-        world = BagWorld([
-            ("cobblestone", 52), ("cobbled_deepslate", 12), ("redstone", 64), ("redstone", 22),
-            ("smooth_basalt", 4), ("iron_ingot", 15), ("oak_planks", 32), *(("diamond", 64),) * 29,
-        ])
-        ex, state = world.session()
-        self.assertEqual(state.inventory["empty_slots"], 0)
-        self.assertEqual(select_junk(state), [])
-        self.assertEqual(dict(select_junk(state, aggressive=True)), {
-            "smooth_basalt": 4, "cobbled_deepslate": 12, "redstone": 22,
-        })
-
-        drive(CrafterChain()._ensure_bag_space(ex, state), ex)
-
-        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
-        self.assertEqual(state.count("cobblestone"), 52)
-        self.assertEqual(state.count("cobbled_deepslate"), 0)
-        self.assertEqual(state.count("redstone"), 64)
-
-    def test_emergency_drops_only_replaced_plain_tools_and_keeps_a_working_stone_pick(self):
-        _, state = BagWorld([
-            ("diamond_pickaxe", 1, {"durability_used": 237}),
-            ("wooden_pickaxe", 1, {"durability_used": 26}),
-            ("stone_pickaxe", 1, {"durability": [115, 131]}),
-            ("stone_pickaxe", 1), ("iron_sword", 1, {"durability_used": 91}),
-            ("stone_sword", 1, {"durability_used": 16}),
-            ("stone_axe", 1), ("wooden_axe", 1, {"enchantments": [{"name": "mending", "level": 1}]}),
-            ("wooden_axe", 1), ("golden_axe", 1, {"custom_name": "Souvenir"}),
-        ]).session()
-        self.assertEqual(dict(select_junk(state, aggressive=True)), {
-            "wooden_pickaxe": 1, "stone_pickaxe": 1, "stone_sword": 1,
-        })
-
-    def test_emergency_drops_a_plain_spare_axe_but_not_the_held_one(self):
-        world = BagWorld([("stone_axe", 1, {"durability_used": 74}), ("iron_axe", 1)])
-        _, state = world.session()
-        self.assertEqual(select_junk(state, aggressive=True), [("stone_axe", 1)])
-
-        held = world.inventory()
-        held["held"] = held["items"][0]
-        state.set_inventory(held)
-        self.assertEqual(select_junk(state, aggressive=True), [])
-
-    def test_emergency_keeps_reserved_ore_and_an_entire_reserved_small_stone_group(self):
-        _, state = BagWorld([
-            ("raw_gold", 14), ("raw_copper", 16), ("lapis_lazuli", 64), ("lapis_lazuli", 36),
-            ("cobbled_deepslate", 52), ("cobblestone", 12), ("stone_bricks", 3), ("stone_brick_slab", 2),
-        ]).session()
-        book = ReservationBook()
-        self.assertTrue(book.reserve(state, "smelt", "raw_copper", 5))
-        self.assertTrue(book.reserve(state, "bridge", "cobblestone", 1))
-        self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
-            "raw_gold": 14, "raw_copper": 11, "lapis_lazuli": 36,
-            "stone_bricks": 3, "stone_brick_slab": 2,
         })
 
     def test_full_bag_drops_post_iron_copper_to_sixteen(self):

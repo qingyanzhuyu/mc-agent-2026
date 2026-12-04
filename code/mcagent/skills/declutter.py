@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from itertools import chain
 from math import cos, dist, inf, isfinite, pi, remainder, sin, tau
 from time import monotonic, sleep
 from typing import NamedTuple, TYPE_CHECKING
@@ -13,8 +12,8 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import Skill, rec
 from .block_table import BLOCK_TABLE
-from .camp_plan import SWORD_ORDER, empty_slot_count
-from .items import AIR, AXE_ORDER, PICKAXE_ORDER, SOLID_SUPPORT, bare, stack_remaining_durability
+from .camp_plan import empty_slot_count
+from .items import AIR, SOLID_SUPPORT, bare
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import Cell, Point3, block_cell, feet_pos
@@ -44,22 +43,14 @@ _KEEP_FOUR = frozenset({
 _MINING_BYPRODUCT_KEEP = {"raw_copper": 64, "gravel": 32, "flint": 16}
 _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
          "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
-_EMERGENCY_MINING_KEEP = {
-    "raw_copper": 0, "raw_gold": 0, "smooth_basalt": 0, "stone_bricks": 0, "stone_brick_slab": 0,
-    "lapis_lazuli": 64, "redstone": 64,
-}
-_AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0), **_EMERGENCY_MINING_KEEP,
-                    "dirt": 16, "rotten_flesh": 0, "sand": 16, "gravel": 8, "flint": 4}
+_AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
+                    "dirt": 16, "raw_copper": 16, "rotten_flesh": 0,
+                    "sand": 16, "gravel": 8, "flint": 4}
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
-_BRIDGE_OFFCUT = 16
-_EMERGENCY_TOOL_ORDERS = (PICKAXE_ORDER, AXE_ORDER, SWORD_ORDER)
-_LOW_TIER_TOOLS = frozenset(name for order in _EMERGENCY_TOOL_ORDERS for name in order
-                            if name.startswith(("wooden_", "golden_", "stone_")))
 # Ordinary masonry is replaceable, but not part of the working scaffold stock.
 SURPLUS_MASONRY = ("stone_bricks", "deepslate_bricks")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
-_PLAIN_TOOL_FIELDS = _PLAIN_FIELDS | {"durability", "durability_used"}
 PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
 _PICKUP_BACKOFF_S = 25.0
@@ -137,38 +128,6 @@ def pickup_backoff_remaining(state: State) -> float:
     return 0.0
 
 
-def _emergency_tool_quotas(inv: Mapping) -> dict[str, int]:
-    usable = {
-        bare(row.get("name")) for row in chain(inv.get("items") or (), (inv.get("offhand"), inv.get("held")))
-        if (isinstance(row, Mapping) and type(row.get("count")) is int and row["count"] > 0
-            and (stack_remaining_durability(row) or 0) > 0)
-    }
-    quotas = {}
-    for order in _EMERGENCY_TOOL_ORDERS:
-        best = next((i for i, name in enumerate(order) if name in usable), len(order))
-        for name in order[best + 1:]:
-            if name in _LOW_TIER_TOOLS:
-                quotas[name] = int(name == "stone_pickaxe")
-    return quotas
-
-
-def _split_bridge_offcut(totals: Mapping[str, int], keep: int) -> str | None:
-    a, b = _BRIDGE_STONE
-    qa, qb = totals.get(a, 0), totals.get(b, 0)
-    if qa > 0 and qb > 0 and qa + qb <= keep and min(qa, qb) <= _BRIDGE_OFFCUT:
-        return a if qa <= qb else b
-    return None
-
-
-def note_emergency_drop(state: State, item: str, count: int) -> None:
-    if item in _EMERGENCY_MINING_KEEP or item in _LOW_TIER_TOOLS:
-        card_hit("C-1103", f"紧急腾格丢弃新增候选 {item} ×{count}")
-    elif item in _BRIDGE_STONE:
-        totals = {name: state.count(name) for name in _BRIDGE_STONE}
-        if item == _split_bridge_offcut(totals, 64) and count == totals[item]:
-            card_hit("C-1103", f"保留主石料，整组丢弃零头 {item} ×{count}")
-
-
 def select_junk(
     state: State, reservations: ReservationBook | None = None, *, aggressive: bool = False,
 ) -> list[tuple[str, int]]:
@@ -176,9 +135,8 @@ def select_junk(
     from ..loop.reserve import reserved_item_counts
 
     reserved = reserved_item_counts(state, reservations)
-    inv = state.inventory
-    tool_quotas = _emergency_tool_quotas(inv) if aggressive else {}
     quotas = _AGGRESSIVE_KEEP if aggressive else _KEEP
+    inv = state.inventory
     masonry = SURPLUS_MASONRY if aggressive and inv.get("empty_slots") == 0 else ()
     totals: dict[str, int] = {}
     protected = set()
@@ -186,27 +144,23 @@ def select_junk(
         if not isinstance(stack, Mapping):
             continue
         item = bare(stack.get("name"))
-        if item not in quotas and item not in tool_quotas and item not in _BRIDGE_STONE and item not in masonry:
+        if item not in quotas and item not in _BRIDGE_STONE and item not in masonry:
             continue
         count = stack.get("count")
-        fields = _PLAIN_TOOL_FIELDS if item in tool_quotas else _PLAIN_FIELDS
-        if (stack.keys() <= fields and type(count) is int and count > 0
-                and (item not in tool_quotas or (stack_remaining_durability(stack) or 0) > 0)):
+        if stack.keys() <= _PLAIN_FIELDS and type(count) is int and count > 0:
             totals[item] = totals.get(item, 0) + count
         else:
             # §4.13 cannot choose which same-name stack to drop.
             protected.add(item)
     for slot in ("held", "offhand"):
         stack = inv.get(slot)
-        if isinstance(stack, Mapping):
-            item = bare(stack.get("name"))
-            if slot == "offhand" or item in tool_quotas or not stack.keys() <= _PLAIN_FIELDS:
-                protected.add(item)
+        if isinstance(stack, Mapping) and (slot == "offhand" or not stack.keys() <= _PLAIN_FIELDS):
+            protected.add(bare(stack.get("name")))
 
     free = {item: total - reserved.get(item, 0) for item, total in totals.items() if item not in protected}
     plan = []
     for item, qty in free.items():
-        carry = tool_quotas.get(item, quotas.get(item))
+        carry = quotas.get(item)
         if carry is None:
             continue
         if not aggressive and item == "raw_copper" and qty > _POST_IRON_RAW_COPPER_KEEP:
@@ -217,21 +171,15 @@ def select_junk(
         if qty > carry:
             plan.append((item, qty - carry))
     keep = 64 if aggressive else 4 * 64
-    offcut = _split_bridge_offcut(totals, keep) if aggressive else None
     for item in _BRIDGE_STONE:
         qty = max(0, free.get(item, 0))
-        if item == offcut and qty == totals[item] and any(
-            other != item and free.get(other, 0) > 0 for other in _BRIDGE_STONE
-        ):
-            plan.append((item, qty))
-            continue
         retained = min(qty, keep)
         keep -= retained
         if qty > retained:
             plan.append((item, qty - retained))
     if keep == 0:  # Keep the entire emergency scaffold quota in unreserved working blocks.
         for item in masonry:
-            if item not in quotas and (qty := free.get(item, 0)) > 0:
+            if (qty := free.get(item, 0)) > 0:
                 plan.append((item, qty))
     # Prefer clearing whole item names over partial drops which may not free a slot.
     plan.sort(key=lambda row: (row[1] != totals[row[0]], row[1]))
@@ -476,8 +424,6 @@ def drop_junk_in_place(
         item, count = plan[0]
         attempted.add(item)
         before = state.count(item)
-        if aggressive:
-            note_emergency_drop(state, item, count)
         receipt = drop_with_pickup_tracking(ex, state, item, count, stop_on=stop_on)
         yield rec("drop", receipt, item=item, count=count)
         if (receipt.get("interrupted_by") or receipt.get("dimension_changed")

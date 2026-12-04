@@ -4,53 +4,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.diamond import MineDiamond
-from mcagent.skills.recipes import clear_craft_slot_before_request, craft_recipe, ensure_craft_slot
+from mcagent.runtime import Replan
+from mcagent.skills.recipes import craft_recipe, ensure_craft_slot
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
 from test_t1_recipes import FullCraftWorld
-
-
-class FullBagCraftTests(TestCase):
-    def test_crafts_table_in_mine_after_clearing_two_whole_stacks(self):
-        world = FullCraftWorld({
-            "oak_planks": 5, "cobblestone": 52, "cobbled_deepslate": 12,
-            "redstone": 86, "smooth_basalt": 4,
-        })
-        world.st["pos"] = [2.5, 62, 0.5]
-        ex, state = world.session()
-        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0))
-        self.assertEqual(state.inventory["empty_slots"], 0)
-
-        drive(craft_recipe(ex, state, "crafting_table"), ex)
-
-        self.assertEqual(ex.acts, ["drop", "drop", "craft"])
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(state.count("cobblestone"), 52)
-        self.assertEqual(state.count("redstone"), 86)
-        self.assertEqual(state.inventory["empty_slots"], 1)
-
-    def test_full_bag_with_only_essential_stock_blocks_mining_until_inventory_changes(self):
-        world = FullCraftWorld({"oak_planks": 5, "diamond": 35 * 64})
-        ex, state = world.session()
-        planner = RulePlanner(min_verified="offline")
-        skill = MineDiamond()
-        self.assertEqual(state.inventory["empty_slots"], 0)
-        with self.assertRaises(EnvBlocked) as ctx:
-            drive(clear_craft_slot_before_request(ex, state, "crafting_table", state.inventory, can_clear=True), ex)
-        self.assertEqual((ctx.exception.missing_predicate, ctx.exception.wake_on),
-                         ("inventory:space", "inventory_changed"))
-        self.assertEqual(ex.acts, [])
-
-        planner.record_environment_block(skill, ctx.exception, state)
-        planner.refresh_environment_blocks(state)
-        self.assertIs(planner.environment_block(skill.attempted_scope), ctx.exception)
-        world.items["diamond"] -= 64
-        state.set_inventory(world.inventory())
-        planner.refresh_environment_blocks(state)
-        self.assertIsNone(planner.environment_block(skill.attempted_scope))
 
 
 class ShaftCraftWorld(FullCraftWorld):
