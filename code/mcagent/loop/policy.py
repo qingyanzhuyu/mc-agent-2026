@@ -5826,6 +5826,18 @@ class RulePlanner:
                         return PlanDecision(scout, "rule", reason, environment_recovery=True)
                 if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                     return recovery
+                st = state.snapshot()
+                if is_night_shelter_window(st):
+                    reason = "聚焦目标挂起，夜间无法外迁"
+                    if safe_for_night_work(state, st, clear_dist=12.0) and (
+                        shelter := self._night_surface_guard(state, st, reason)
+                    ) is not None and (shelter.skill is not None or shelter.safety_escape):
+                        card_hit("C-1178", "聚焦目标夜间无法外迁，改派既有避险流程")
+                        return replace(shelter, objective_deferred=True)
+                    # The engine verifies the refuge before treating dawn as a scheduled wait.
+                    card_hit("C-1178", "聚焦目标夜间无可派避险，交执行层确认能否等天亮")
+                    return PlanDecision(None, "idle", f"{reason}，等候天亮或安全作业",
+                                        objective_deferred=True, idle_wake_on="day")
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
             exhausted = self.targets_exhausted(state)
             return PlanDecision(
