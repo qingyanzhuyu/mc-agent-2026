@@ -190,7 +190,7 @@ class CoveredMining:
         self.air.add(cell)
         state.refresh_inventory(ex.client)
 
-    def prospect(self, *, ores, drop, target, allowed_picks, steps, min_y):
+    def prospect(self, *, ores, drop, target, allowed_picks, steps, min_y, on_landing=None):
         ex, state = self.ex, self.state
         ore_types = sorted(ores)
         for step in range(steps + 1):
@@ -207,6 +207,8 @@ class CoveredMining:
                         return
             if (step == steps or origin[1] <= min_y or not (yield from self._step(st, allowed_picks=allowed_picks))):
                 break
+            if on_landing is not None:
+                on_landing()
         if state.count(drop) == 0:
             raise EnvBlocked("当前矿道没有可安全开凿的覆盖阶梯或矿面", missing_predicate=COVERED_MINING_STAIR,
                              searched_volume="当前覆盖矿道及四向下阶网格", wake_on="cell_or_inventory_changed")

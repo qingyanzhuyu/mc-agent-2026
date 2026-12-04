@@ -326,12 +326,18 @@ def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) ->
 
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
+    alternate_entry: Cell | None = None,
 ) -> Generator[dict, None, dict[str, Any]]:
     """Reach the entrance, then follow recorded staircase cells, not a direct line to the bottom."""
     st, cur = _cur_cell(ex, state)
     if str(st.get("dimension") or "overworld") != dimension:
         raise Replan("矿井不在当前维度")
-    shaft = resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
+    # An alternate camp mouth is an approach target, not a replacement for the primary record.
+    shaft = (resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
+             if alternate_entry is None else {
+                 "entry": list(alternate_entry), "lowest_pos": list(alternate_entry), "lowest_y": alternate_entry[1],
+                 "heading": CARDINALS[0], "branch_index": {},
+             })
     entry = block_cell(shaft["entry"])
     low = block_cell(shaft["lowest_pos"])
     saved = saved_shaft_route(shaft)
