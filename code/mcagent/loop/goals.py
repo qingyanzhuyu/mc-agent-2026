@@ -2649,7 +2649,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         label = "背包或附近可用熔炉"
     elif lhs == _WAX_ON_READY:
         cur = int(HarvestHoneyAndWax.wax_on_supplied(state))
-        label = "蜜脾、剪刀或 2 铁锭"
+        label = "蜜脾、剪刀或预留外 2 铁锭"
     elif lhs == "@fishing_bucket_ready":
         cur = int(fishing_bucket_ready(state, state.st, memo_for(state)))
         label = "水桶、空桶或富余铁锭与近场工作台"

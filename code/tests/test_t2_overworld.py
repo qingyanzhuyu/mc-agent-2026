@@ -5,9 +5,11 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.diamond_push import tactical_fishing_opportunity_reason
 from mcagent.loop.policy import RulePlanner
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import t2_overworld
 from mcagent.skills.field import DropPickupUnconfirmed
+from mcagent.skills.landmark_nav import LandmarkTravelPaused, goto_known_landmark_or_biome
 from mcagent.skills.t2_overworld import (
     CatchAquaticMob, HarvestHoneyAndWax, _ensure_campfire_under_nest, _smelt_copper_ingots,
 )
@@ -61,6 +63,72 @@ class HoneycombPickupTests(unittest.TestCase):
                         self.assertEqual(world.blocks[copper], "waxed_copper_block")
                     if pickup == "during_wait":
                         collect_drops.assert_not_called()
+
+
+class WaxOnSupplyTests(unittest.TestCase):
+    def test_wax_on_requires_two_iron_ingots_beyond_the_pick_reserve(self):
+        for stock, completed, reserve_book, ready in (
+            ({"iron_ingot": 2}, False, False, False),
+            ({"iron_ingot": 2}, False, True, False),
+            ({"iron_ingot": 4}, False, True, False),
+            ({"iron_ingot": 5}, False, True, True),
+            ({"iron_ingot": 2, "diamond_pickaxe": 1}, False, True, True),
+            ({"iron_ingot": 2}, True, False, True),
+            ({"iron_ingot": 2}, True, True, False),
+            ({"shears": 1, "iron_ingot": 2}, False, True, True),
+            ({"honeycomb": 1}, False, True, True),
+        ):
+            with self.subTest(stock=stock, completed=completed, reserve_book=reserve_book):
+                _, state = OverworldTestWorld(items=stock).session()
+                if completed:
+                    state.completed_advancements.add("minecraft:story/iron_tools")
+                if reserve_book:
+                    bind_reservation_book(state, ReservationBook())
+                self.assertEqual(HarvestHoneyAndWax.wax_on_supplied(state), ready)
+
+    def test_wax_on_resumes_trial_chambers_route_only_without_local_copper(self):
+        nearby, distant = (2, 64, 0), (92, 64, 0)
+        for stock, local_block, crafted in (
+            ({"copper_block": 1}, None, False),
+            ({"copper_ingot": 9}, None, True),
+            ({}, nearby, False),
+            ({"copper_ingot": 8}, None, False),
+        ):
+            with self.subTest(stock=stock, local_block=local_block):
+                blocks = _flat_floor(x1=96) | {(-2, 64, 0): "crafting_table", distant: "copper_block"}
+                if local_block:
+                    blocks[local_block] = "copper_block"
+                world = OverworldTestWorld(blocks=blocks, items={"honeycomb": 1, "iron_axe": 1, **stock})
+                ex, state = world.session()
+                skill = HarvestHoneyAndWax(mode="wax_on")
+                landmarks = ("trial_chambers", "bee_nest")
+                memo_for(state).record_landmark("trial_chambers", distant)
+                route = goto_known_landmark_or_biome(ex, state, landmarks, resume_key=skill.goal)
+                next(route)
+                world.st["health"] -= 5
+                with self.assertRaises(LandmarkTravelPaused):
+                    next(route)
+                world.st.update(pos=[0.5, 64.0, 0.5], health=20)
+                world.calls.clear()
+
+                local_copper = bool(local_block or stock.get("copper_block") or crafted)
+                with patch.object(t2_overworld, "goto_known_landmark_or_biome",
+                                  wraps=goto_known_landmark_or_biome) as travel:
+                    drive(skill, ex, state)
+                if local_copper:
+                    travel.assert_not_called()
+
+                crafts = [args["item"] for op, args in world.calls if op == "craft"]
+                self.assertEqual(crafts, ["copper_block"] if crafted else [])
+                targets = [tuple(args["pos"]) for op, args in world.calls if op == "place"]
+                if local_block or not local_copper:
+                    self.assertEqual(targets, [])
+                    target = local_block or distant
+                else:
+                    target, = targets
+                self.assertEqual([(args["item"], tuple(args["pos"])) for op, args in world.calls
+                                  if op == "interact"], [("honeycomb", target), ("iron_axe", target)])
+                self.assertEqual(world.blocks[target], "copper_block")
 
 
 class TacticalFishingLandmarkTests(unittest.TestCase):

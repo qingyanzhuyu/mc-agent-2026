@@ -284,7 +284,7 @@ class HoneySkillTests(unittest.TestCase):
         for has_axe in (False, True):
             with self.subTest(has_axe=has_axe):
                 blocks = _flat_floor() | {nest: "bee_nest", (-2, 64, 0): "crafting_table"}
-                items = {"iron_ingot": 2, "copper_ingot": 9, "oak_log": 3, "stick": 3, "coal": 1}
+                items = {"iron_ingot": 5, "copper_ingot": 9, "oak_log": 3, "stick": 3, "coal": 1}
                 if has_axe:
                     items["iron_axe"] = 1
                 world = OverworldTestWorld(blocks=blocks, items=items, honey_levels={nest: 5},
@@ -307,6 +307,7 @@ class HoneySkillTests(unittest.TestCase):
                     expected.append(("interact", "iron_axe", copper))
                 self.assertEqual(ops, expected)
                 self.assertEqual(world.blocks[tuple(copper)], "copper_block" if has_axe else "waxed_copper_block")
+                self.assertEqual(state.count("iron_ingot"), 3)
                 self.assertEqual(state.count("honeycomb"), 2)
 
     def test_honey_crafts_three_bottles_and_places_campfire_before_harvest(self):
