@@ -1240,6 +1240,7 @@ def mine_reachable_ores_and_record(
     ``pickup_origin`` anchors digs to a confirmed dry landing but permits a short
     pickup and immediate return. If a dig drifts to a freshly verified landing
     on a recorded Overworld mine route, stop there and keep the confirmed breaks.
+    Skip an anchored side ore if its drop cannot fit after safe local decluttering.
     ``pick_order`` ranks and restricts the tools passed to /dig by ore name,
     independently of the current hand.
 
@@ -1558,12 +1559,15 @@ def mine_reachable_ores_and_record(
                                    or block.get("harvest_tool_ok") is False):
             continue
         product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
+        full_side_bag = anchored and collect_in_place and empty_slot_count(state) == 0
         if collect_in_place:
             try:
                 ready_stance = yield from ensure_ore_pickup_space(
                     ex, state, collect_on_dig or product or name, st, epoch=epoch, scope=scope,
                 )
             except OrePickupFull as err:
+                if anchored:
+                    continue  # The next ore may have a mergeable stack.
                 pickup_blocked = err
                 break  # Retrace the already-verified detour before handing inventory pressure to the caller.
             if ready_stance is not st:
@@ -1594,6 +1598,8 @@ def mine_reachable_ores_and_record(
         try:
             with track_local_mutation(ex, state, cell, dimension=dim):
                 options = {"tool": pick} if pick_order is not None else {}
+                if full_side_bag:
+                    card_hit("C-1070", f"满包时确认可拾取 {product or name}，放行落脚点顺采")
                 dug = ex.dig(pos, collect=collect, stop_on=_STOP_ON, retries=0, **options)
         except (Replan, ApiError) as exc:
             code, extra = failure(exc)

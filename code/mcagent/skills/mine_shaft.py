@@ -17,7 +17,6 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, _move_coordinate, safety_proximity_hostile
 from .base import failure, rec
 from .block_table import NAV_STATE_BLOCKS
-from .camp_plan import empty_slot_count
 from .field import settle_local_status
 from .iron_trip import _trip_hostile_position
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
@@ -1309,8 +1308,6 @@ def sweep_descent_side_ores(
 ) -> Generator[dict, None, int]:
     """Dig exposed ore from the landing; use the ledger's dry paths only for pickup."""
     def side_picks(name: str) -> tuple[str, ...]:
-        if empty_slot_count(state) == 0:
-            return ()
         kind = ore_category(name)
         if kind == "coal_ore":
             return _CHEAP_SIDE_PICKS if state.count("coal") + state.count("charcoal") < 2 else ()

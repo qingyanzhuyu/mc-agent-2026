@@ -24,6 +24,7 @@ from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     cool_shaft_entry, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked,
+    sweep_descent_side_ores,
 )
 from mcagent.skills.mining import MiningToolUnavailable, try_craft_spare_stone_pick
 from mcagent.skills.nav import NavRouteBlocked
@@ -2532,6 +2533,43 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual([world.blocks[cell] for cell in protected], ["iron_ore"] * 3)
         self.assertEqual(tuple(state.count(item) for item in ("raw_iron", "coal", "diamond")), (1, 1, 1))
         self.assertEqual(world.picks, {IRON: 249, STONE: 95})
+
+    def test_descent_side_sweep_checks_pickup_space_for_each_ore(self):
+        origin = tuple(map(floor, START))
+        gem, iron = (1, -52, 0), (0, -52, 1)
+        for case, stock, expected_cell, loot, ops in (
+            ("merge", {"diamond": 4, "tuff": 3}, gem, "diamond", ["dig"]),
+            ("no_space_for_diamond", {"diamond": 64, "raw_iron": 1}, iron, "raw_iron", ["dig"]),
+            ("clear_slot", {"tuff": 3}, gem, "diamond", ["drop", "dig"]),
+        ):
+            with self.subTest(case=case):
+                ores = {gem: "diamond_ore"}
+                if expected_cell == iron:
+                    ores[iron] = "iron_ore"
+                world = PackedDiamondWorld(
+                    free_slots=0, items={IRON: 1, **stock}, picks={IRON: 40}, held=IRON, blocks=ores,
+                )
+                ex, state = world.session()
+
+                def dig(pos, *, collect, tool, stop_on):
+                    # A nearby drop enters pickup range without a gateway chase.
+                    cell = tuple(pos)
+                    item = "diamond" if cell == gem else "raw_iron"
+                    return {**_dig(item)(world, pos=pos), "tool": tool}
+
+                with patch.object(world, "dig", new=dig):
+                    steps = drive(sweep_descent_side_ores(
+                        ex, state, origin=origin, protected=(), target_ores=(),
+                        eligible_ores=tuple(ores.values()), allowed_picks=(IRON,), min_high_uses=15,
+                        blocks=[{"name": name, "pos": cell} for cell, name in ores.items()],
+                    ), ex)
+
+                self.assertEqual(ex.acts, ops)
+                self.assertEqual(tuple(steps[-1]["pos"]), expected_cell)
+                self.assertEqual(steps[-1]["result"]["tool"], IRON)
+                self.assertEqual(state.count(loot), stock.get(loot, 0) + 1)
+                if expected_cell == iron:
+                    self.assertEqual(world.blocks[gem], "diamond_ore")
 
     def test_descent_continues_after_side_dig_slips_to_previous_tread(self):
         first, tip, lower = STAIR, (2, -55, 0), (3, -56, 0)
