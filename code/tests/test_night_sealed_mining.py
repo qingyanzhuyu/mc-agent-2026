@@ -25,11 +25,11 @@ from mcagent.skills.mine_shaft import (
     navigate_to_shaft,
     plug_cave_breach,
 )
-from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, open_mine_shelter, seal_mine
+from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, mine_work_candidates, open_mine_shelter, seal_mine
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.shelter_work import shelter_work_candidates
+from mcagent.skills.shelter_work import SmeltShelterIron, shelter_work_candidates
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.surface_return import ReturnToSurface, confirmed_surface
 from mcagent.skills.testing import GridWorld, drive
@@ -1268,6 +1268,49 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                     kind=kind, health=health, nearest_hostile=hostile,
                 )
                 self.assertEqual(RulePlanner().choose(state).skill.name, "night_shelter")
+
+    def test_shelter_iron_window_backoff_suppresses_wake_and_dispatch_until_expiry(self):
+        for mine in (False, True):
+            with self.subTest(mine=mine):
+                items = {"raw_iron": 2, "coal": 1}
+                if mine:
+                    world = MineWorld(y=-25)
+                    world.items.update(items)
+                    world.st["time_of_day"] = 15000
+                    ex, state = world.underground_session()
+                    drive(seal_mine(ex, state, state.st), ex)
+                    furnace, spare = (0, world.y, -1), (0, world.y, 1)
+                    world.blocks.update({furnace: "furnace", spare: "blast_furnace"})
+                    state.set_sealed_shelter({
+                        **state.get_sealed_shelter(), "work_stations": {"furnace": furnace, "blast_furnace": spare},
+                    })
+                else:
+                    furnace = (0, 64, -1)
+                    _, _, state = self._sealed_room(items=items, stations={
+                        "furnace": furnace, "blast_furnace": (0, 64, 1),
+                    })
+                info = state.get_sealed_shelter()
+                book = lease_book_for(state)
+                lease = book.register_lease(
+                    furnace, input_item="raw_iron", count=1, consumer=SmeltShelterIron.name, ready_at=0,
+                )
+                planner = RulePlanner()
+                now = time.monotonic()
+                with (patch.object(book, "_clock", lambda: now),
+                      patch("mcagent.skills.shelter_work.monotonic", lambda: now)):
+                    self.assertTrue(SmeltShelterIron.ready_to_collect(state, info))
+                    self.assertEqual(book.record_iron_window_timeout(lease), 60.0)
+                    now += 59.0
+                    self.assertFalse(SmeltShelterIron.ready_to_collect(state, info))
+                    self.assertTrue(SmeltShelterIron.blocked(state))
+                    self.assertNotIn((SmeltShelterIron.name, {}), list(shelter_work_candidates(state, info, now=now)))
+                    if mine:
+                        self.assertNotIn((SmeltShelterIron.name, {}), list(mine_work_candidates(state, state.st, info)))
+                    self.assertNotEqual(planner._shelter_work_ready(state, info, now), SmeltShelterIron.name)
+
+                    now += 1.0
+                    self.assertTrue(SmeltShelterIron.ready_to_collect(state, info))
+                    self.assertEqual(planner._shelter_work_ready(state, info, now), SmeltShelterIron.name)
 
     def test_healthy_sealed_cave_mines_up_to_pickaxe_stock_cap(self) -> None:
         for pick, cap in (("wooden_pickaxe", 16), ("stone_pickaxe", 32), ("iron_pickaxe", 64)):
