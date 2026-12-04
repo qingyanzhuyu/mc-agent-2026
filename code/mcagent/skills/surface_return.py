@@ -487,6 +487,26 @@ def _cut_pillar_exit(ex, state, cell, limit, stock, known):
     return None
 
 
+def _adjacent_pillar_route(guard, search, cell, known, tried_pillars, tried_cut_pillars):
+    ex, state, st = guard.ex, guard.state, guard.state.st
+    stock = steps.pick_stock(state)
+
+    def viable(neighbor):
+        column = neighbor[::2]
+        try:
+            obstruction = _sky_obstruction(ex, neighbor)
+        except _MissingVoxels:
+            return False
+        if column not in tried_pillars and _pillar_exit(ex, state, st, neighbor, obstruction, known):
+            return True
+        if obstruction is None or column in tried_cut_pillars or state.inventory_dirty:
+            return False
+        limit = steps.cut_pillar_limit(state, neighbor, stock)
+        return limit >= steps.MIN_PILLAR_RISE and _cut_pillar_exit(ex, state, neighbor, limit, stock, known) is not None
+
+    return search.adjacent_pillar_route(cell, viable)
+
+
 def _edge_footing(ex, st, cell, blocks):
     """Verify an already grounded stance whose center column has no floor."""
     support, feet, head = steps.stance_cells(cell)
@@ -1131,6 +1151,8 @@ class ReturnToSurface(Skill):
                     st, cell = yield from steps.execute_pillar(guard, cell, dest, cut_top=cut_top)
                     # Rebuild StepSearch even on a same-cell failure: the roof may have changed.
                     continue
+            if not route and steps.pillar_threat_clear(st):
+                route = _adjacent_pillar_route(guard, search, cell, mine.known, tried_pillars, tried_cut_pillars)
             station = None
             hard = ()
             need_pick = False

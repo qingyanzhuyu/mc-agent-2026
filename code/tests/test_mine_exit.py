@@ -7,6 +7,7 @@ from mcagent.skills import mine_exit_steps, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import CountingExecutor, drive
 from tests.test_terrain_view import _Clock, _Gateway
+from tests.test_underground_surface_return_gate import CutPillarWorld, PillarExitWorld
 
 
 START = (0.5, 59, 0.5)
@@ -128,6 +129,84 @@ class StarvingMineExitTest(unittest.TestCase):
                     with self.assertRaises(Replan):
                         drive(attempt(), ex)
                 world.assert_exhausted()
+
+
+class PillarSupportTest(unittest.TestCase):
+    def test_interactive_support_rejects_open_and_cut_pillar_plans(self):
+        for world_type, planner in (
+            (PillarExitWorld, lambda ex, cell: mine_exit_steps.pillar_landings(ex, cell, 24, sky_open=True)),
+            (CutPillarWorld, lambda ex, cell: mine_exit_steps.cut_pillar_landings(
+                ex, cell, 24, [("stone_pickaxe", 30)])),
+        ):
+            for material in ("minecraft:furnace", "crafting_table", "blast_furnace", "smoker",
+                             "chest", "trapped_chest", "barrel", "ender_chest", "anvil"):
+                with self.subTest(world=world_type.__name__, material=material):
+                    world = world_type()
+                    origin = mine_exit_steps.block_cell(world.st["pos"])
+                    ex, _ = world.session()
+                    self.assertTrue(list(planner(ex, origin)))  # The stone column is otherwise viable.
+                    support = mine_exit_steps.above(origin, -1)
+                    world.blocks[support] = material
+                    world.invalidate_block_cache(support)
+                    self.assertEqual(list(planner(ex, origin)), [])
+
+    def test_return_to_surface_steps_off_workstation_and_pillars_from_stone(self):
+        for material in ("furnace", "crafting_table"):
+            with self.subTest(material=material):
+                world = CutPillarWorld()
+                start = (-0.5, 40, 0.5)
+                world.st["pos"] = list(start)
+                world.blocks[-1, 39, 0] = material
+                del world.blocks[-1, 40, 0]
+                del world.blocks[-1, 41, 0]
+                world.edges.add((start, world.bottom))
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                drive(surface_return.ReturnToSurface(), ex, state)
+
+                self.assertEqual(world.moves, [world.bottom, world.rim])
+                self.assertEqual(world.placed, [("cobblestone", (0, y, 0)) for y in range(40, 64)])
+                self.assertEqual(world.blocks[-1, 39, 0], material)
+
+    def test_execute_pillar_rejects_workstation_replacing_planned_support(self):
+        world = PillarExitWorld()
+        ex, state = world.session()
+        origin = mine_exit_steps.block_cell(world.st["pos"])
+        dest = next(mine_exit_steps.pillar_landings(ex, origin, 24, sky_open=True))
+        world.blocks[mine_exit_steps.above(origin, -1)] = "furnace"
+
+        drive(mine_exit_steps.execute_pillar(surface_return._Guard(ex, state), origin, dest), ex, state)
+
+        self.assertEqual(world.placed, [])
+        self.assertEqual(tuple(world.st["pos"]), mine_exit_steps.center(origin))
+
+    def test_first_gateway_place_error_blocks_pad_and_releases_jump(self):
+        class FailingPlace(CutPillarWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                self.attempts.append(tuple(pos))
+                if len(self.attempts) == 1:
+                    raise ApiError(self.code, "placement rejected")
+                return super().place(item, pos, stop_on=stop_on)
+
+        for code in ("use_window_api", "ERR_ASSERTION"):
+            with self.subTest(code=code):
+                world = FailingPlace()
+                world.code, world.attempts = code, []
+                ex, state = world.session()
+                origin = mine_exit_steps.block_cell(world.bottom)
+                dest, cut_top = next(mine_exit_steps.cut_pillar_landings(ex, origin, 24, [("stone_pickaxe", 30)]))
+
+                def run():
+                    return drive(mine_exit_steps.execute_pillar(
+                        surface_return._Guard(ex, state), origin, dest, cut_top=cut_top), ex, state)
+
+                self.assertEqual(run()[-1]["error_code"], code)
+                self.assertFalse(world.st["jumping"])
+                self.assertEqual(list(mine_exit_steps.cut_pillar_landings(
+                    ex, origin, 24, [("stone_pickaxe", 30)], state=state)), [])
+                run()
+                self.assertEqual(world.attempts, [origin])
 
 
 class _RiverGateway(_Gateway):

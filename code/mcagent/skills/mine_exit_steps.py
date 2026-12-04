@@ -47,6 +47,11 @@ _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand",
                                       "suspicious_gravel", "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
+# A workstation can support walking, but is not a reference for jump placement (§4.3).
+_PILLAR_INTERACTIVE_SUPPORT = MINE_WORKSTATION_FLOORS | {
+    "chest", "trapped_chest", "barrel", "ender_chest", "anvil", "chipped_anvil", "damaged_anvil",
+}
+_PILLAR_PLACE_BLOCK_ON = frozenset({"use_window_api", "ERR_ASSERTION"})
 PICK_RESERVE = 6
 PILLAR_RESERVE = 2
 MIN_PILLAR_RISE = 3
@@ -392,6 +397,15 @@ def _pillar_air(block):
     return name(block) in AIR and dry(block)
 
 
+def _pillar_floor(block):
+    if not floor(block):
+        return False
+    if name(block) in _PILLAR_INTERACTIVE_SUPPORT:
+        card_hit("C-1047", "交互工位可落脚但不可作为返表搭柱支撑")
+        return False
+    return True
+
+
 def pillar_landings(ex, origin, limit, *, sky_open, state=None):
     """Yield actual side landings, not arbitrary heights in an already open sky column."""
     x, y, z = origin
@@ -407,7 +421,7 @@ def pillar_landings(ex, origin, limit, *, sky_open, state=None):
             return
     column = tuple(above(origin, h) for h in range(-1, limit + 3))
     blocks = read(ex, column)
-    if not floor(blocks[column[0]]):
+    if not _pillar_floor(blocks[column[0]]):
         return
     first_blocked = next((p[1] for p in column[1:] if not _pillar_air(blocks[p])), y + limit + 3)
     # At the apex, the player's head briefly enters the third block above takeoff.
@@ -469,7 +483,7 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None, sky_open=None):
     columns = (origin, *sides)
     support = above(origin, -1)
     blocks = mining_blocks(ex, (support,))
-    if not floor(blocks[support]):
+    if not _pillar_floor(blocks[support]):
         return
     allowed = STONE_OR_BETTER_PICKS
     cuts = 0
@@ -604,7 +618,7 @@ def _pillar_space(ex, cell, *, cut_column, sky_open=None):
         x, y, z = cell
         shell = (above(cell, 4), *((x + dx, y + dy, z + dz) for dy in range(4) for dx, dz in CARDINALS))
     blocks = read(ex, (support, *body, *shell))
-    if (is_protected_cell(cell) or not floor(blocks[support])
+    if (is_protected_cell(cell) or not _pillar_floor(blocks[support])
             or not all(_pillar_dry(blocks[p]) or (_dry_gravity(blocks[p])
                            and _surface_gravity_cap(lambda cells: read(ex, cells), p, sky_open) is not None)
                        for p in shell)):
@@ -683,7 +697,7 @@ def _build_pillar(guard, origin, dest, *, cut_top):
                 card_hit("C-519", "已核验腾空与干燥承重，开始在脚下垫柱返表")
             if not (yield from action(
                     "place", lambda: ex.place(item, pos=list(cell), stop_on=exit_stop_on(state), retries=0),
-                    cell, state=state, reason="mine_pillar_up")):
+                    cell, state=state, reason="mine_pillar_up", block_on=_PILLAR_PLACE_BLOCK_ON)):
                 break
             # Past the last rock, hold jump and finish with C-519's open-column placement.
             if y < last_cut_takeoff:
@@ -838,6 +852,18 @@ class StepSearch:
             if worksite is not None and (job := worksite(cell)) is not None:
                 return path, job, False
         return (), None, False
+
+    def adjacent_pillar_route(self, start, viable):
+        """Find a verified one-step approach off an excluded pillar takeoff."""
+        support = above(start, -1)
+        if (not _blocked(self.state, "place", start)
+                and name(self.read((support,))[support]) not in _PILLAR_INTERACTIVE_SUPPORT):
+            return ()
+        for cell, path in self._open_paths(start, max_hops=1, min_y=start[1] - 1, new_descents=True):
+            if viable(cell):
+                card_hit("C-1047", "原柱起跳位不可用，沿核验短步切到相邻可搭柱列")
+                return path
+        return ()
 
     def relocate_for_stairs(self, start, stock, tried, *, max_hops=6, min_y):
         """Return a dry approach and its first buildable tread as one route."""
@@ -1059,13 +1085,16 @@ class StepSearch:
                 yield step
 
 
-def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
+def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None,
+           block_on=()):
     try:
-        result = call() if state is None else attempt_cell_action(state, op, pos, call)
+        result = call() if state is None else attempt_cell_action(state, op, pos, call, block_on=block_on)
     except (ApiError, Replan) as err:
         code, _ = failure(err)
-        if code not in _STEP_ERRORS or mine_return._is_preemption(err):
+        if mine_return._is_preemption(err) or (code not in _STEP_ERRORS and code not in block_on):
             raise
+        if code in block_on:
+            card_hit("C-1047", f"搭柱放置遇到 {code}，立即退避该格并交回返表规划")
         yield rec(op, pos=list(pos), error_code=code, reason=reason)
         if code == "dig_unconfirmed" and recover_unconfirmed is not None:
             return (yield from recover_unconfirmed())
