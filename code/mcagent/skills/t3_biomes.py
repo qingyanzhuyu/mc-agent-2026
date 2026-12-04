@@ -19,6 +19,7 @@ from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
 from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
 from .encounter import _ARROWS, combat_melee, shoot_projectile
+from .entity_search import search_entities
 from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
                     move_local, place_block, scan_blocks, scan_entities)
 from .interaction import _clear_posture, use_item_on
@@ -64,6 +65,8 @@ def _approach_ent(
     x, y, z = feet_pos(st)
     if abs(pos[1] - y) <= 4 and math.hypot(pos[0] - x, pos[2] - z) <= 8:
         return (yield from approach_entity(ex, state, ent, reach=reach, stand_radius=2))
+    if eye_to_point_dist(st, pos) > 32:
+        return (yield from approach_entity(ex, state, ent, reach=reach, stand_radius=2, wide=True))
     stand = _standable_near(ex, pos, (x, y, z), 2)
     dest = _pt(stand) if stand is not None else pos
     card_hit("C-940", "远距或高差实体接近改用有界导航，不开凿或垫高")
@@ -113,10 +116,7 @@ def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: st
     if not blks: raise _env_blocked(msg, pred, f"半径 {radius} 格")
     return blks
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
-    try: return _req_ents(ex, state, types, radius, msg, pred)
-    except EnvBlocked:
-        if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
-        return _req_ents(ex, state, types, radius, msg, pred)
+    return (yield from search_entities(ex, state, types, radius, msg, pred, landmarks=landmark))
 def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str,
                           landmark: str, skill: str = "", *, allow_excavate: bool = False) -> Generator[dict, None, list[dict]]:
     buried_kind = landmark if allow_excavate else None
@@ -466,25 +466,40 @@ class AssistAxolotlHunt(_BiomeSkill):
             return reason
         return ""
     def _run(self, ex: Executor, state: State):
-        st, radius = self._begin(ex, state), self.args["radius"]
-        axos = _scan_axolotls(ex, state, radius)
-        if not axos and state.count("axolotl_bucket") >= 1:
-            if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
-                wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+        self._begin(ex, state)
+        radius = self.args["radius"]
+
+        def local_axolotls(rows, _radius):
+            return filter_buried_hits(state.st, "lush_caves", rows)
+
+        def release_bucket():
+            if state.count("axolotl_bucket") and (
+                waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6,
+                                             skill_name=self.name))["blocks"]
+            ):
+                wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(state.st, b["pos"]))["pos"])
                 yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                 yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                axos = _scan_axolotls(ex, state, radius)
-        if not axos and (yield from goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True)):
-            st = state.refresh_status(ex.client, max_age_s=0)
-            axos = _scan_axolotls(ex, state, radius)
-            if not axos and state.count("axolotl_bucket") >= 1:
-                if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
-                    wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-                    yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
-                    yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                    axos = _scan_axolotls(ex, state, radius)
-        if not axos: raise _env_blocked(f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl", f"半径 {radius} 格实体")
+                return _scan_axolotls(ex, state, radius)
+            return []
+
+        def at_empty_anchor(_kind, _cell):
+            return (yield from release_bucket())
+
+        try:
+            axos = yield from search_entities(
+                ex, state, "axolotl", radius, f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl",
+                landmarks="lush_caves|axolotl", allow_excavate=True, select=local_axolotls,
+                at_empty_anchor=at_empty_anchor,
+            )
+        except EnvBlocked as exc:
+            if exc.missing_predicate != "visible_entity:axolotl" or not (axos := (yield from release_bucket())):
+                raise
+        st = state.refresh_status(ex.client, max_age_s=0)
         axo = min(axos, key=lambda e: eye_to_point_dist(st, e["pos"]))
+        if eye_to_point_dist(st, axo["pos"]) > radius:
+            card_hit("C-1081", "从扩大搜索的远距美西螈接近后再扫近身猎物")
+            yield from _approach_ent(ex, state, axo, reach=6.0)
         observed = _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"]
         feet_y = feet_pos(state.st)[1]
         preys = []
@@ -529,7 +544,7 @@ class ManageWolfArmor(_BiomeSkill):
         return state.count("wolf_armor") > before.get("wolf_armor", 0) if self.args["mode"] == "remove" else state.count("armadillo_scute") < before.get("armadillo_scute", 0)
     def _run(self, ex: Executor, state: State):
         st, mode, radius = self._begin(ex, state), self.args["mode"], self.args["radius"]
-        wolves = yield from _req_ents_or_landmark(ex, state, "wolf", radius, f"半径 {radius} 格内未发现狼", "visible_entity:wolf", "savanna|badlands")
+        wolves = yield from _req_ents_or_landmark(ex, state, "wolf", radius, f"半径 {radius} 格内未发现狼", "visible_entity:wolf", "wolf|taiga")
         st = state.refresh_status(ex.client, max_age_s=0)
         wolf = min(wolves, key=lambda e: (0 if e.get("tamed") else 1, 0 if _wolf_has_armor(e) else 1, eye_to_point_dist(st, e["pos"])))
         if mode == "remove":
@@ -795,7 +810,7 @@ class SpyglassObserve(_BiomeSkill):
             self._done = True
             return
         if target == "parrot":
-            ents = yield from _req_ents_or_landmark(ex, state, target, radius, f"半径 {radius} 格内未发现 {target}", f"visible_entity:{target}", "jungle")
+            ents = yield from _req_ents_or_landmark(ex, state, target, radius, f"半径 {radius} 格内未发现 {target}", f"visible_entity:{target}", "jungle|parrot")
             st = state.refresh_status(ex.client, max_age_s=0)
         else:
             ents = _req_ents(ex, state, target, radius, f"半径 {radius} 格内未发现 {target}", f"visible_entity:{target}")

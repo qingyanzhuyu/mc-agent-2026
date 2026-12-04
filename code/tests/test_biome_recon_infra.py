@@ -356,7 +356,7 @@ class BiomeReconInfraTests(unittest.TestCase):
             memo.advance_spiral_cursor(dimension="overworld", sectors_per_ring=8)
         self.assertIsNone(rp.choose_proactive_survival(state))
 
-    def test_t2_and_t3_skills_navigate_to_known_biome_anchor_before_failing(self) -> None:
+    def test_t2_and_t3_skills_use_biome_anchors_only_when_wide_scan_misses(self) -> None:
         # 1) T2 BiomeQuickAction(brush_armadillo): 玩家在 (0, 64, 0)，犰狳在远处 savanna 锚点 (100, 64, 0)
         blocks = {(x, 63, z): "grass_block" for x in range(-4, 108) for z in range(-4, 5)}
         w1 = _RemoteAnchorGridWorld(
@@ -393,8 +393,10 @@ class BiomeReconInfraTests(unittest.TestCase):
         )
         ex3, st3 = w3.session()
         memo_for(st3).record_biome("bamboo_jungle", pos=[85, 64, 0], dimension="overworld")
-        drive(SpyglassObserve(target="parrot", radius=24), ex3, st3)
-        self.assertTrue(any(p[0] >= 75.0 for p in w3.move_calls))
+        steps = drive(SpyglassObserve(target="parrot", radius=24), ex3, st3)
+        self.assertEqual(w3.move_calls, [])
+        self.assertEqual([step["target"] for step in steps if step and step["op"] == "use_item"],
+                         [{"entity_id": 33}])
 
 
 if __name__ == "__main__":

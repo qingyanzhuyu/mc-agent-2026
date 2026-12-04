@@ -10,6 +10,7 @@ from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
 from .buried_landmark import access_route, filter_buried_hits, is_buried
 from .encounter import combat_melee
+from .entity_search import search_entities
 from .field import DropPickupUnconfirmed, collect_drops, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, stack_remaining_durability, standing_cells
@@ -32,6 +33,7 @@ from .sightline import (
     eye_to_point_dist,
 )
 from .t_common import (
+    approach_entity,
     cell_overlaps as _overlaps_player,
     cell_point as _pt,
     chunk_env_blocked as _env_blocked,
@@ -147,20 +149,16 @@ def _req_blks_or_landmark(
     raise _env_blocked(msg, pred, f"半径 {radius} 格")
 
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
-    def nearby():
-        hits = _ready_scan(scan_entities(ex, state, types, radius=radius))["entities"]
+    def nearby(hits, _radius):
         local_hits = filter_buried_hits(state.st, landmark, hits)
         if len(local_hits) < len(hits):
             card_hit("C-871", "隔层旋风人不再作为直接行走目标")
         return local_hits
 
-    if ents := nearby():
-        return ents
-    if (yield from goto_known_landmark_or_biome(
-        ex, state, landmark, allow_excavate=_allow_trial_excavation(state, landmark),
-    )) and (ents := nearby()):
-        return ents
-    raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
+    return (yield from search_entities(
+        ex, state, types, radius, msg, pred, landmarks=landmark, select=nearby,
+        allow_excavate=lambda: _allow_trial_excavation(state, landmark),
+    ))
 
 def _pick_switch_craft(state: State) -> str | None:
     if state.count("stick") >= 1 and state.count("cobblestone") >= 1: return "lever"
@@ -470,7 +468,10 @@ class WindChargeBounce(_TrialSkill):
             st = state.refresh_status(ex.client, max_age_s=0)
             breeze = min(breezes, key=lambda e: eye_to_point_dist(st, e["pos"]))
             yield from equip_item(ex, state, weapon, "hand")
-            if eye_to_point_dist(st, breeze["pos"]) > ENTITY_EYE_REACH:
+            distance = eye_to_point_dist(st, breeze["pos"])
+            if distance > 32:
+                st = yield from approach_entity(ex, state, breeze, stand_radius=2, wide=True)
+            elif distance > ENTITY_EYE_REACH:
                 dest = [float(breeze["pos"][0]), float(breeze["pos"][1]), float(breeze["pos"][2])]
                 yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
                 st = state.refresh_status(ex.client, max_age_s=0)

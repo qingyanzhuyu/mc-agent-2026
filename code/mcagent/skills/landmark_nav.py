@@ -124,8 +124,8 @@ def _collect_anchor_cells(
             if callable(query_fn)
             else memo.landmarks(req, dimension=dimension)
         )
-        if req == "lava_source":
-            # Confirmed sources are resource entries, not passive surface landmarks.
+        if req in ("lava_source", "water"):
+            # Known liquid sources can be resource entries rather than landmarks.
             found.extend(entry.pos for entry in memo.query(req, dimension=dimension))
         if not underground_lava and dimension == "overworld" and req in ("lava_source", "surface_lava"):
             # Older memo files can contain low cells tagged as surface lava as well.
@@ -827,6 +827,7 @@ def goto_known_landmark_or_biome(
     allow_excavate: bool = False,
     only_anchor: Cell | None = None,
     resume_key: str | None = None,
+    respect_region_cooldown: bool = True,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
@@ -837,7 +838,7 @@ def goto_known_landmark_or_biome(
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
     - 分段无干燥航点或确认受阻时冷却锚点和同簇近邻；允许备选时每簇只试一个锚点，最多尝试三簇。
-    - 同区块重试受阻地标前检查 120 秒冷却；本次导航仍可尝试备选锚点。
+    - 同区块重试前检查 120 秒冷却；已按锚点独立管理回退的调用方可关闭区域门槛。
     - 仅在 `allow_excavate=True` 时允许为已识别的地下地标开凿未登记通路。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -847,7 +848,7 @@ def goto_known_landmark_or_biome(
             yield from walk_to_landmark_anchor(ex, state, st, saved.anchor, label=label_check, rng=rng,
                                                resume_key=resume_key)
             return True
-    if st.get("pos"):
+    if respect_region_cooldown and st.get("pos"):
         key, chunk = _landmark_region(state, st, label_check)
         if memo_for(state).is_region_blocked(key, chunk):
             card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")

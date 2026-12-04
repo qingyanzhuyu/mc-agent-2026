@@ -1218,6 +1218,9 @@ class WorldResourceMemo:
         if not k:
             raise ValueError(f"非法地标类型: {kind!r}")
         dim, cell = _norm_dim(dimension), block_cell(pos)
+        if meta and meta.get("entity"):
+            # Persist age across runs; monotonic timestamps cannot be compared after a reboot.
+            meta = {**meta, "entity_seen_at": time.time()}
         with self._lock:
             return self._record_landmark_locked(k, cell, dim, meta)
 
@@ -1475,6 +1478,26 @@ class WorldResourceMemo:
                             seen.add(cell)
                             out.append(tuple(cell))
             return out
+
+    def entity_search_anchors(
+        self, req: str, species: Collection[str], *, dimension: str,
+    ) -> list[tuple[str, Cell, bool]]:
+        """Return matching anchors with a flag for stale or undated entity-only sightings."""
+        dim = _norm_dim(dimension)
+        tags = tuple(req.split("|"))
+        cutoff = time.time() - 1200
+        with self._lock:
+            anchors = []
+            for (d, tag), items in self._landmarks.items():
+                if d != dim or not any(_biome_tag_matches(alt, tag) for alt in tags):
+                    continue
+                for cell, meta in items:
+                    entity_only = (tag in species or meta.get("entity")) and not (
+                        meta.get("biome") or meta.get("block") or meta.get("visited")
+                    )
+                    seen = _finite_float(meta.get("entity_seen_at"))
+                    anchors.append((tag, cell, bool(entity_only and (seen is None or seen < cutoff))))
+        return anchors
 
     def entity_landmark_positions(self, species: tuple[str, ...], *, dimension: str) -> list[Cell]:
         """Exact entity anchors, not biome visits or block fingerprints."""

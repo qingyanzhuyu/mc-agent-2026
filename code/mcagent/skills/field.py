@@ -171,7 +171,7 @@ def scan_blocks(
 
 def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     """§3.1、§3.5：ready=true 后区块和实体已到齐；重生/切维度期间 ready=false 返回未就绪空快照。"""
-    _bounded(radius, 1, 64, "实体搜索半径")
+    _bounded(radius, 1, 128, "实体搜索半径")
     _bounded(limit, 1, 40, "实体搜索条数")
     names = [bare(types)] if isinstance(types, str) else [bare(name) for name in types or ()]
     snapshot = state.refresh_status(ex.client, max_age_s=0)

@@ -449,12 +449,24 @@ def _approach_block(
 
 def approach_entity(
     ex: Executor, state: State, ent: Mapping[str, Any], *, reach: float = ENTITY_EYE_REACH,
-    stand_radius: int | None = None,
+    stand_radius: int | None = None, wide: bool = False,
 ) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach:
+    distance = eye_to_point_dist(st, ent["pos"])
+    if distance <= reach:
         return st
     stand = standable_near(ex, ent["pos"], st["pos"], stand_radius) if stand_radius is not None else None
+    if wide and distance > 32:
+        if stand is None:
+            raise Replan("远距实体附近未确认安全站位")
+        card_hit("C-1081", "扩大搜索后沿已观察航点接近远距实体")
+        moved = yield from move_or_fallback(
+            ex, state, cell_point(stand), purpose="wide_entity_approach", rng=1, allow_edits=False,
+            max_direct_dy=4, reached=lambda s: eye_to_point_dist(s, ent["pos"]) <= reach,
+        )
+        if not moved["ok"]:
+            raise moved["error"]
+        return state.st
     dest = list(cell_point(stand)) if stand is not None else [float(v) for v in ent["pos"]]
     card_hit("C-750", "共用实体接近发出一次移动")
     yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)

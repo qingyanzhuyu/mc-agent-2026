@@ -13,6 +13,7 @@ from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
 from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
+from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
     LocalMoveMiss, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _support_cells,
     approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
@@ -262,11 +263,29 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
 
 def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32,
               is_block: bool = False, passable=_PASSABLE):
-    need, dest = _reach_dest(ex, state.refresh_status(ex.client, max_age_s=0), target_pos, reach, is_block=is_block, passable=passable)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    need, dest = _reach_dest(ex, st, target_pos, reach, is_block=is_block, passable=passable)
     if need:
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
         # The scan bounds the target, not its safe stance or drift since the scan.
+        if not is_block:
+            origin = feet_pos(st)
+            max_distance = max(max_distance, min(WIDE_ENTITY_RADIUS, math.ceil(math.dist(origin, target_pos))))
+            distance = math.dist(origin, dest)
+            if distance > 64:  # move_local has a hard 64-block bound.
+                if distance > approach_move_limit(max_distance, reach=reach, cap=math.inf):
+                    raise LocalMoveMiss("目标超出已观察实体的接近范围")
+                card_hit("C-1081", "宽扫实体超过近场移动上限，改走有界分段路线")
+                moved = yield from move_or_fallback(
+                    ex, state, dest, purpose="overworld_entity_approach", rng=0.5, allow_edits=False,
+                    reached=lambda status: eye_to_point_dist(status, target_pos) <= reach,
+                )
+                if not moved["ok"]:
+                    raise moved["error"]
+                if not _grounded(ex, state.st, force=True) or eye_to_point_dist(state.st, target_pos) > reach:
+                    raise LocalMoveMiss("分段移动后未确认可触达实体的安全站位")
+                return
         move_limit = int(approach_move_limit(max_distance, reach=reach))
         check_start = None
         if move_limit > max_distance and os.getenv("MCAGENT_CARD_HITS"):
@@ -275,6 +294,31 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
                     card_hit("C-918", "局部距离闸放行原上限外的安全站位")
                     card_hit("C-939", "主世界接近使用共用裕度放行原半径外站位")
         yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
+
+
+def _select_entity(ex, st, hits, radius, *, reach, filt, entity_passable=None):
+    targets = sorted(
+        (e for e in hits if not entity_dead(e) and (filt is None or filt(e))),
+        key=lambda e: eye_to_point_dist(st, e["pos"]),
+    )
+    if not targets:
+        return None
+
+    def usable(stance, ent):
+        return entity_passable is None or (
+            math.dist(st["pos"], ent["pos"]) <= radius
+            and math.dist(st["pos"], feet_pos(stance)) <= radius
+            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
+        )
+
+    if eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
+        return targets[0]
+    terrain = _entity_stances(ex, st, targets, reach)
+    for ent in targets:
+        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
+        if (stance := dest if need else st) is not None and usable(stance, ent):
+            return ent
+    return None
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
@@ -291,32 +335,33 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
         if not hits:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
-    targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
-
-    def usable(stance, ent):
-        return entity_passable is None or (
-            math.dist(st["pos"], ent["pos"]) <= radius
-            and math.dist(st["pos"], feet_pos(stance)) <= radius
-            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
-        )
-
-    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
-        return targets[0]
-    terrain = _entity_stances(ex, st, targets, reach)
-    for ent in targets:
-        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
-        if (stance := dest if need else st) is not None and usable(stance, ent):
-            return ent
+    ent = _select_entity(ex, st, hits, radius, reach=reach, filt=filt, entity_passable=entity_passable)
+    if ent is not None:
+        return ent
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
 
 def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
                           landmark: str | Sequence[str] | None = None, entity: bool = False,
                           reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None,
-                          allow_excavate: bool = False, resume_key: str | None = None):
+                          allow_excavate: bool = False, wake_on="chunk_moved", resume_key: str | None = None):
+    if entity:
+        def select(rows, scan_radius):
+            st = state.st
+            if buried_kind is not None:
+                rows = filter_buried_hits(st, buried_kind, rows)
+            ent = _select_entity(ex, st, rows, scan_radius, reach=reach, filt=filt)
+            return [ent] if ent is not None else []
+
+        landmarks = landmark if isinstance(landmark, str) else "|".join(landmark or ())
+        hits = yield from search_entities(
+            ex, state, types, radius, msg, pred, landmarks=landmarks, select=select,
+            wake_on=wake_on, allow_excavate=allow_excavate,
+        )
+        return hits[0]
+
     def nearby():
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
+        return _scan_req(ex, state, types, radius, msg, pred, buried_kind=buried_kind, wake_on=wake_on)
 
     if landmark and pending_landmark_route(state, resume_key, landmark):
         yield from goto_known_landmark_or_biome(ex, state, landmark, resume_key=resume_key)
@@ -1284,31 +1329,42 @@ class CatchAquaticMob(_OverworldSkill):
     def run(self, ex, state):
         self._begin(ex, state)
         target, radius = self.args["target"], self.args["radius"]
-        species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if target == "fish" else (("axolotl",), ("axolotl_bucket",))
-        if target == "fish":
-            craft_bucket = not (state.count("bucket") or state.count("water_bucket"))
-            if craft_bucket:
-                radius = min(radius, TACTICAL_FISHING_RADIUS)
-            ent = _scan_req(
-                ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish", entity=True,
-                wake_on="entity_seen", filt=live_fish, entity_passable=_WATER_PASSABLE if craft_bucket else None,
+        fish = target == "fish"
+        species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if fish else (("axolotl",), ("axolotl_bucket",))
+        msg, pred = f"未找到可达的 {target}", f"visible_entity:{target}"
+        entity_wake = "entity_seen" if fish else "chunk_moved"
+        water_wake = "site_seen" if fish else "chunk_moved"
+        fill_radius = radius
+
+        def find_target():
+            return (yield from _scan_req_or_landmark(
+                ex, state, species, radius, msg, pred, entity=True,
+                landmark="water|river|ocean" if fish else "axolotl|lush_caves",
+                wake_on=entity_wake, filt=live_fish if fish else None,
+                buried_kind=None if fish else "lush_caves", allow_excavate=not fish,
+            ))
+
+        if fish and not (state.count("bucket") or state.count("water_bucket")):
+            # On-demand crafting requires fresh, strictly local fish and a clear line of sight.
+            fill_radius = min(radius, TACTICAL_FISHING_RADIUS)
+            _scan_req(
+                ex, state, species, fill_radius, msg, pred, entity=True,
+                wake_on=entity_wake, filt=live_fish, entity_passable=_WATER_PASSABLE,
             )
-            if craft_bucket:
-                yield from self._craft_fishing_bucket(ex, state)
-        else:
-            ent = yield from _scan_req_or_landmark(
-                ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
-                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves", allow_excavate=True,
-            )
+            yield from self._craft_fishing_bucket(ex, state)
+
+        ent = yield from find_target()
         if state.count("water_bucket") < 1:
-            yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
-            if target == "fish":
-                ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
-                                entity=True, wake_on="entity_seen", filt=live_fish)
-            else:
-                refreshed = scan_entities(ex, state, species, radius=radius)
-                if refreshed.get("ready") is not False:
-                    ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
+            try:
+                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+            except EnvBlocked as err:
+                # A wide entity hit can be beside water outside the local block scan.
+                if (err.missing_predicate != "visible_block:water"
+                        or math.dist(feet_pos(state.st), ent["pos"]) <= min(fill_radius, 32)):
+                    raise
+                yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+            ent = yield from find_target()
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         before_b = sum(state.count(b) for b in buckets)
         yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
@@ -1330,9 +1386,19 @@ class TameAnimal(_OverworldSkill):
 
     def run(self, ex, state):
         self._begin(ex, state)
-        species = (["wolf"] if state.count("bone") >= 1 else []) + (["cat"] if state.count("cod") >= 1 or state.count("salmon") >= 1 else [])
-        ent = _scan_req(ex, state, tuple(species), self.args["radius"], "附近未找到可驯服的狼或猫", "visible_entity:tameable", entity=True, filt=lambda e: not e.get("tamed"))
-        yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=self.args["radius"])
+        species, landmarks = [], []
+        if state.count("bone") >= 1:
+            species.append("wolf")
+            landmarks.extend(("wolf", "taiga"))
+        if state.count("cod") >= 1 or state.count("salmon") >= 1:
+            species.append("cat")
+            landmarks.extend(("village", "cat"))
+        radius = self.args["radius"]
+        ent = yield from _scan_req_or_landmark(
+            ex, state, species, radius, "附近未找到可驯服的狼或猫", "visible_entity:tameable",
+            landmark=landmarks, entity=True, filt=lambda e: not e.get("tamed"),
+        )
+        yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         food = "bone" if bare(ent["name"]) == "wolf" else ("cod" if state.count("cod") >= 1 else "salmon")
         start_food, tamed = state.count(food), False
         for _ in range(4):
@@ -1704,7 +1770,7 @@ class BiomeQuickAction(_OverworldSkill):
         try:
             ent = yield from _scan_req_or_landmark(
                 ex, state, "armadillo", radius, "未找到可达犰狳", "visible_entity:armadillo",
-                landmark="savanna|badlands", entity=True,
+                landmark="armadillo|savanna|badlands", entity=True,
             )
         except EnvBlocked:
             if needs_brush:
@@ -1717,7 +1783,7 @@ class BiomeQuickAction(_OverworldSkill):
             if result["gained"] > 0:
                 card_hit("C-321", "共享配方流程确认刷子已入包")
             # Crafting can move the bot to a table while the original target moves away.
-            ent = _scan_req(
+            ent = yield from _scan_req_or_landmark(
                 ex, state, "armadillo", radius, "合成刷子后未找到可达犰狳",
                 "visible_entity:armadillo", entity=True,
             )
