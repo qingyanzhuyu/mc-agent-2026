@@ -45,7 +45,7 @@ from .diamond_push import (
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
     diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
-from .side_goal_prep import dynamic_supplies
+from .side_goal_prep import dynamic_supplies, lodestone_redstone_available
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -323,6 +323,8 @@ def lodestone_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldR
             and _ready_score_site(state, status)):
         return ""  # A safe iron/redstone budget is an opportunity, not a ready-to-bind recipe.
     if lodestone_chest_supply(state, status, memo):
+        return ""
+    if lodestone_redstone_available(state, status, memo):
         return ""
     return "磁石缺铁锭、红石或石材，且没有可用的已成磁石与指南针"
 

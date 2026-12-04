@@ -3,6 +3,7 @@ import unittest
 from math import dist
 from time import monotonic
 
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills import make
 from mcagent.skills.ore_ledger import record_ore_observations
@@ -103,7 +104,7 @@ class SideMaterialsTests(unittest.TestCase):
     def test_redstone_requires_known_nearby_ore_and_iron_pick(self):
         ore = (1, 65, 0)
         for pick, known in (("stone_pickaxe", {ore: "redstone_ore"}),
-                            ("iron_pickaxe", {(9, 65, 0): "redstone_ore"}),
+                            ("iron_pickaxe", {(21, 65, 0): "redstone_ore"}),
                             ("iron_pickaxe", {})):
             with self.subTest(pick=pick, known=known):
                 world = _dry_world({pick: 1}, {ore: "redstone_ore"})
@@ -113,6 +114,54 @@ class SideMaterialsTests(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, "已知红石矿"):
                     drive(GatherRedstone(count=1), ex, state)
                 self.assertEqual(ex.acts, [])
+
+    def test_sealed_mine_follows_recorded_treads_to_redstone_fifteen_blocks_away(self):
+        ore = (15, 25, 1)
+        treads = {(x, 24, 0): None for x in range(16)}
+        blocks = {(x, y, 0): "stone" for x in range(16) for y in (23, 26)}
+        blocks.update({(15, y, z): "stone" for y, z in ((24, 1), (25, 2), (26, 1))})
+        blocks.update({(x, 25, 1): "stone" for x in (14, 16)})
+        plug = (-1, 25, 0)
+        blocks.update({ore: "redstone_ore", plug: "cobblestone"})
+        world = _dry_world({"iron_pickaxe": 1}, blocks)
+        world.st.update(pos=[0.5, 24, 0.5], is_day=False, time_of_day=16000)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "mine", "scope": state.world_scope(), "dim": "overworld",
+            "pos": (0, 24, 0), "cap": plug, "mine_cells": treads,
+            "work_air": tuple((x, y, 0) for x, _, _ in treads for y in (24, 25)),
+            "exit_plan": {"seal_cells": (plug,)}, "breach_plugs": (), "exit_pick_uses": 1,
+        })
+        _remember_ores(state, {ore: "redstone_ore"})
+        self.assertEqual(GatherRedstone.blocked(state), "")
+        self.assertTrue(GatherCoal.blocked(state))
+        rules = RulePlanner(target_goal="crafters_crafting_crafters")
+        decision = rules._choose_mine_supply(state, state.get_sealed_shelter())
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.skill.name, "gather_redstone")
+        self.assertEqual(decision.goal_work_for, "crafters_crafting_crafters")
+
+        def dig(w, *, pos, collect, **kwargs):
+            self.assertEqual(tuple(pos), ore)
+            self.assertTrue(collect)
+            w.items["redstone"] = 4
+            return {"dug": w.blocks.pop(ore), "gained": {"redstone": 4}}
+
+        # Opening this ore into unknown air would break the recorded enclosure.
+        outer = (15, 25, 2)
+        del world.blocks[outer]
+        with self.assertRaisesRegex(Replan, "安全补齐"):
+            drive(GatherRedstone(count=1), ex, state)
+        self.assertIn(ore, world.blocks)
+        self.assertEqual(state.pos, [0.5, 24, 0.5])
+        world.blocks[outer] = "stone"
+        world.invalidate_block_cache(outer)
+        world.queue("dig", dig)
+        drive(GatherRedstone(count=1), ex, state)
+        self.assertEqual(state.count("redstone"), 4)
+        self.assertEqual(state.pos, [0.5, 24, 0.5])
+        self.assertEqual(world.blocks[plug], "cobblestone")
+        world.assert_exhausted()
 
     def test_redstone_repeats_safe_cuts_only_until_stock_target(self):
         blocks = {(-1, 65, 0): "deepslate_redstone_ore", (0, 65, 1): "redstone_ore", (1, 65, 0): "redstone_ore"}

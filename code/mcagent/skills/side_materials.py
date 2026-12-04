@@ -11,26 +11,35 @@ from .enchant import (
     _COW_OBSERVATION_TYPES, _COW_RADIUS, _COW_SCAN_RADIUS, _COW_SIGHTING_S, _harvest_cow_leather, _seen_cows,
 )
 from .field import scan_entities
-from .night_shelter import safe_for_night_work, shelter_at_stance
-from .ore_ledger import mine_reachable_ores_and_record, query_harvestable_memo_ores
+from .mine_shelter import _boundary_open, _picks, check_mine_seals
+from .night_shelter import mine_side_trip_seals, safe_for_night_work, shelter_at_stance
+from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record, query_harvestable_memo_ores
 from .registry import register
-from .sightline import block_cell
+from .sightline import block_cell, block_center
 from .world_memo import CATEGORY_BLOCKS, memo_for
 
 _COW_ANCHOR_KINDS = ("cow", "cow_flock")
 _ORE_RADIUS = 6.0  # Same bounded, dry ore sweep as gather_enchant_lapis.
+_REDSTONE_RADIUS = 20.0
 _NO_COWS = "近场无可复核的成年牛或已知牛群"
 
 
 def _safe_local_stance(state, st):
     return (state.world_scope()[0] == "overworld" and st.get("pos") and st.get("on_ground") is True
-            and shelter_at_stance(state, st) is None and safe_for_night_work(state, st, clear_dist=8.0))
+            and safe_for_night_work(state, st, clear_dist=8.0))
+
+
+def _safe_sealed_ore_stance(state, st, shelter):
+    return (shelter.get("kind") == "mine" and shelter.get("cap") and state.is_in_sealed_shelter()
+            and st.get("on_ground") is True and dry_combat_stance(st)
+            and safe_for_night_work(state, st, clear_dist=8.0))
 
 
 def _leather_blocker(state, st):
     if state.inventory_dirty:
         return "需要已确认的背包"
-    if not _safe_local_stance(state, st) or not dry_combat_stance(st) or hostile_near(st):
+    if (shelter_at_stance(state, st) is not None or not _safe_local_stance(state, st)
+            or not dry_combat_stance(st) or hostile_near(st)):
         return "需要主世界安全干燥的落地站位"
     if full_without_pickup_stack(state, ("leather",)):
         return "背包没有皮革的拾取空间"
@@ -104,12 +113,20 @@ class _GatherLocalOre(Skill):
     category: str
     excluded_block = None
     unavailable: str
+    radius = _ORE_RADIUS
+    allow_sealed_mine = False
 
     @classmethod
     def _ores(cls, state, st):
-        if state.inventory_dirty or not _safe_local_stance(state, st):
-            return ()  # Sealed work stays with the breach guards in night_mine_branch.
-        ores = query_harvestable_memo_ores(state, (cls.category,), origin=st, max_dist=_ORE_RADIUS)
+        if state.inventory_dirty:
+            return ()
+        shelter = shelter_at_stance(state, st)
+        if shelter is None:
+            if not _safe_local_stance(state, st):
+                return ()
+        elif not (cls.allow_sealed_mine and _safe_sealed_ore_stance(state, st, shelter)):
+            return ()
+        ores = query_harvestable_memo_ores(state, (cls.category,), origin=st, max_dist=cls.radius)
         return ores if cls.excluded_block is None else [ore for ore in ores if ore[0] != cls.excluded_block]
 
     @classmethod
@@ -132,14 +149,36 @@ class _GatherLocalOre(Skill):
         if not candidates:
             raise Replan(self.unavailable)
         origin = block_cell(st["pos"])
+        shelter = shelter_at_stance(state, st) if self.allow_sealed_mine else None
+        seals = mine_side_trip_seals(state, st) if shelter is not None else ()
+        if shelter is not None and not check_mine_seals(ex, state, shelter):
+            raise Replan("红石顺采前未能确认矿道封口")
+
+        def preserves_enclosure(cell, _name):
+            return (_safe_sealed_ore_stance(state, state.st, shelter)
+                    and not _boundary_open(ex, cell, shelter["work_air"])[1])
+
         while candidates:
             check_preempted(ex, state, epoch)
             if state.world_scope() != scope:
                 raise Replan("近场采矿期间世界已变化")
-            yield from mine_reachable_ores_and_record(
+            picks = None
+            if shelter is not None:
+                picks = _picks(state, shelter["exit_pick_uses"] + 1, IRON_OR_BETTER_PICK_ORDER)
+                if not picks:
+                    raise Replan("红石顺采须保留打开矿道封口的镐耐久")
+            for step in mine_reachable_ores_and_record(
                 ex, state, candidates=candidates, eligible_ores=CATEGORY_BLOCKS[self.category],
-                allow_step=True, step_radius=_ORE_RADIUS, max_mine=1, collect_on_dig=self.item, dig_reason=self.name,
-            )
+                allow_step=True, step_radius=self.radius, max_mine=1, collect_on_dig=self.item, dig_reason=self.name,
+                excluded=seals, allowed_treads=None if shelter is None else shelter["mine_cells"],
+                allowed_picks=picks, dig_guard=None if shelter is None else preserves_enclosure,
+            ):
+                if self.allow_sealed_mine and step["op"] == "dig" and (step["result"] or {}).get("dug"):
+                    if shelter is not None:
+                        card_hit("C-1345", "保留封口，沿已核验矿道顺采台账红石")
+                    elif dist(st["pos"], block_center(step["pos"])) > _ORE_RADIUS:
+                        card_hit("C-1345", "从旧六格范围外的已知矿面顺采红石")
+                yield step
             current = state.count(self.item)
             if current <= stock:
                 break
@@ -161,6 +200,8 @@ class GatherRedstone(_GatherLocalOre):
     params = {"count": Param(int, "背包红石目标总数", default=12, min=1, max=12)}
     item = "redstone"
     category = "redstone_ore"
+    radius = _REDSTONE_RADIUS
+    allow_sealed_mine = True
     unavailable = "近场无可安全顺采的已知红石矿"
 
 

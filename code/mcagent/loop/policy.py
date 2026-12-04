@@ -3039,6 +3039,8 @@ class RulePlanner:
                     return None, reason, remaining, prep.id
                 card_hit("C-191", f"{goal.id} 无可交互铁炉或就地合炉方案，推迟补铁")
                 return None, "补铁前未确认可用熔炉，且无法就地合炉", None, goal.id
+        if goal.id == "ol_betsy" and name == CraftGear.name and args.get("item") == "arrow":
+            card_hit("C-1345", "弩射未能连同配方执行，先派发随身材料合箭")
         if goal.id == "shoot_arrow" and name == "hunt_mob" and args.get("drop") == "arrow":
             card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
             if state.count("firework_rocket"):
@@ -4876,12 +4878,12 @@ class RulePlanner:
                 elif getattr(skill, "covered_mining", False):
                     self._last_selected_goal_id = goal_id
                     card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
-                if skill.name in ("night_mine_branch", "night_mine_materials"):
+                if skill.name in ("night_mine_branch", "night_mine_materials", "gather_redstone"):
                     if goal_id is not None:
                         card_hit("C-986", "封口矿道内按计分缺口派夜活")
                     else:
                         card_hit("C-986", "封口矿道内无计分缺口，开有界同层支道")
-                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args['item']}",
+                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args.get('item', skill.args)}",
                                         objective_deferred=True, goal_work_for=goal_id)
                 if mine:
                     return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}")

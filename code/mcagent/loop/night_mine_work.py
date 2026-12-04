@@ -3,9 +3,12 @@ from ..skills.enchant import known_enchanting_table
 from ..skills.mine_shelter import KIND as MINE_SHELTER
 from ..skills.night_mine_branch import NightMineBranch
 from ..skills.pick_budget import BUCKET_KIT_SIZE, bucket_kit_count, iron_pick_replacement_urgent
+from ..skills.side_materials import GatherRedstone
 from ..skills.t4_quick_exploits import _crafter_plan
+from ..skills.world_memo import memo_for
 from .goals import _BUCKET_INGOTS, is_goal_achieved, is_goal_stopped_out
 from .objective_opportunities import enchant_preparation_ready
+from .side_goal_prep import lodestone_redstone_available
 
 _MATERIAL = 'night_mine_materials'
 _BRANCH = NightMineBranch.name
@@ -46,9 +49,12 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
             yield 'enchant_item', _BRANCH, {'item': 'lapis_lazuli'}
         if sealed and enchant_needs_obsidian:
             yield 'enchant_item', _MATERIAL, {'item': 'obsidian', 'count': 4}
-    if (not score_chain_only and _pending(rules, state, 'crafters_crafting_crafters')
-            and any(item == 'redstone' for item, _ in _crafter_plan(state).missing)):
-        yield 'crafters_crafting_crafters', _BRANCH, {'item': 'redstone'}
+    if not score_chain_only and _pending(rules, state, 'crafters_crafting_crafters'):
+        missing = next((qty for item, qty in _crafter_plan(state).missing if item == 'redstone'), 0)
+        if missing:
+            if sealed:
+                yield 'crafters_crafting_crafters', GatherRedstone.name, {'count': state.count('redstone') + missing}
+            yield 'crafters_crafting_crafters', _BRANCH, {'item': 'redstone'}
 
     raw = state.count('raw_iron') + 9 * state.count('raw_iron_block')
     ingots = state.count('iron_ingot')
@@ -63,6 +69,8 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
         return
 
     if _pending(rules, state, 'use_lodestone'):
+        if sealed and lodestone_redstone_available(state, state.st, memo_for(state)):
+            yield 'use_lodestone', GatherRedstone.name, {'count': 1}
         needed = 4 * (not state.count('compass')) + (not state.count('lodestone'))
         if ingots + raw < needed:
             yield 'use_lodestone', _BRANCH, {'item': 'raw_iron'}

@@ -219,10 +219,11 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                         self.assertIn(tactical_reason, reason)
                         self.assertIn(missing, reasons[gid])
 
-    def test_lodestone_nearby_ore_without_actual_stock_does_not_open_goal(self):
+    def test_lodestone_nearby_ore_only_replaces_the_missing_compass_dust(self):
         chain = (GOAL_MAP["use_lodestone"],)
         memo = memo_for(self.state)
-        self.inventory(iron_pickaxe=1, iron_ingot=5, crafting_table=1, chiseled_stone_bricks=8)
+        kit = dict(iron_pickaxe=1, iron_ingot=5, crafting_table=1, chiseled_stone_bricks=8)
+        self.inventory(**kit)
 
         def assert_blocked():
             blocked = chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo)
@@ -230,10 +231,13 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             self.assertEqual(blocked[0], "use_lodestone")
             self.assertIn("磁石缺铁锭、红石或石材", blocked[1])
 
+        assert_blocked()
         ore = [4, 63, 0]
         memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore)
+        self.assertIsNone(chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo))
+        self.inventory(**{**kit, "chiseled_stone_bricks": 0})
         assert_blocked()
-        self.inventory(iron_pickaxe=1, iron_ingot=5, crafting_table=1, chiseled_stone_bricks=8, redstone=1)
+        self.inventory(**kit, redstone=1)
         self.assertIsNone(chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo))
 
     def test_empty_objective_menu_does_not_dispatch_blocked_local_skills(self):

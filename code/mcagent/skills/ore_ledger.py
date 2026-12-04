@@ -794,6 +794,7 @@ def _plan_route(
     ex: "Executor", st: dict, goal: Callable[[dict, dict[Cell, dict]], bool], *, origin: Point3,
     radius: float, steps: int, aim: Cell, reach: float = 0.0, forbidden_floor: Cell | None = None,
     evidence: dict[Cell, dict] | None = None, blocked_step: Cell | None = None,
+    allowed_treads: Collection[Cell] | None = None,
 ) -> list[Point3] | None:
     """Find a shortest supported level route within the cardinal step budget."""
     start = feet_pos(st)
@@ -831,6 +832,8 @@ def _plan_route(
         for dx, dz in CARDINALS:
             dest = x + dx, y, z + dz
             if here == src and dest == blocked_step:
+                continue
+            if allowed_treads is not None and dest not in allowed_treads:
                 continue
             guess = estimate(dest)
             if depth + 1 + guess > steps or depth + 1 >= depths.get(dest, steps + 1):
@@ -1225,6 +1228,7 @@ def _pickup_site(ex: "Executor", cell: Cell, y: int, evidence: dict[Cell, dict])
 def _pickup_route(
     ex: "Executor", st: dict, cell: Cell, *, origin: Point3, radius: float, steps: int,
     evidence: dict[Cell, dict], blocked_step: Cell | None = None,
+    allowed_treads: Collection[Cell] | None = None,
 ) -> list[Point3] | None:
     y = block_cell(st["pos"])[1]
     site = _pickup_site(ex, cell, y, evidence)
@@ -1232,7 +1236,8 @@ def _pickup_route(
         return None
     center = foot_center(site)
     high = site[1] > y
-    exact = not high and _dry_edge(ex, center, center, evidence) is not None
+    exact = (not high and (allowed_treads is None or site in allowed_treads)
+             and _dry_edge(ex, center, center, evidence) is not None)
 
     def pickup(stance: dict, _: dict[Cell, dict]) -> bool:
         here = block_cell(stance["pos"])
@@ -1242,7 +1247,8 @@ def _pickup_route(
                 and math.hypot(stance["pos"][0] - center[0], stance["pos"][2] - center[2]) <= 1.5)
 
     path = _plan_route(ex, st, pickup, origin=origin, radius=radius, steps=steps,
-                       aim=site, reach=0.0 if exact else 1.0, evidence=evidence, blocked_step=blocked_step)
+                       aim=site, reach=0.0 if exact else 1.0, evidence=evidence, blocked_step=blocked_step,
+                       allowed_treads=allowed_treads)
     if high and path is not None:
         card_hit("C-753", "壁面高矿从已确认连通的同层干燥邻格拾取")
     return path
@@ -1276,6 +1282,7 @@ def mine_reachable_ores_and_record(
     previous_tread: Cell | None = None,
     skip_ore: Callable[[Cell], bool] | None = None,
     in_place_hostile_safe: Callable[[Mapping[str, Any]], bool] | None = None,
+    allowed_treads: Collection[Cell] | None = None,
 ) -> Generator[dict, None, int]:
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
@@ -1302,6 +1309,7 @@ def mine_reachable_ores_and_record(
     Each pickup cut checks space for the selected ore, including during a vein sweep.
     ``in_place_hostile_safe`` supplies the enclosure-specific proximity guard;
     approaches, detours and anchored pickup keep the ordinary eight-block guard.
+    ``allowed_treads`` limits planned approach and pickup steps to the recorded enclosure.
     """
     anchored = pickup_origin is not None
     allow_step = allow_step and not anchored
@@ -1387,7 +1395,7 @@ def mine_reachable_ores_and_record(
 
         # §4.2: stay comfortably inside the API's auto-approach threshold.
         reach = FAST_DIG_REACH
-    radius = max(0.0, min(step_radius, 16.0)) if allow_step else reach
+    radius = max(0.0, min(step_radius, 20.0)) if allow_step else reach
     pickup_radius = min(radius, 3.0) if anchored else radius
     remaining = int(radius) if allow_step else 0
     skip = {bare(n).strip().lower() for n in target_ores} if skip_target_ores else set()
@@ -1511,7 +1519,7 @@ def mine_reachable_ores_and_record(
                     or math.dist(block_center(cell), entity["pos"]) > 4):
                 continue
             path = _pickup_route(ex, st, landed, origin=origin, radius=pickup_radius, steps=remaining,
-                                 evidence={}, blocked_step=blocked_step)
+                                 evidence={}, blocked_step=blocked_step, allowed_treads=allowed_treads)
             if not path:
                 continue
 
@@ -1603,7 +1611,7 @@ def mine_reachable_ores_and_record(
 
             path = _plan_route(
                 ex, st, dig_stance, origin=origin, radius=radius, steps=remaining, aim=cell,
-                reach=1.0 if collect_on_dig is not None else reach, forbidden_floor=cell,
+                reach=1.0 if collect_on_dig is not None else reach, forbidden_floor=cell, allowed_treads=allowed_treads,
             )
             if not path:
                 continue
@@ -1773,7 +1781,7 @@ def mine_reachable_ores_and_record(
             if anchored:
                 remaining = int(pickup_radius)
             path = _pickup_route(ex, st, cell, origin=origin, radius=pickup_radius, steps=remaining,
-                                 evidence=post_edit)
+                                 evidence=post_edit, allowed_treads=allowed_treads)
             blocked_step = None
             if path:
                 budget = remaining
