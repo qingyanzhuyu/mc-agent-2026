@@ -16,7 +16,7 @@ from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_
 from .field import (
     LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
     _state_dim, _support_cells,
-    collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
+    approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
@@ -288,12 +288,13 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
         # The scan bounds the target, not its safe stance or drift since the scan.
-        move_limit = min(64, max(max_distance, math.ceil(max_distance + reach + 4)))
+        move_limit = int(approach_move_limit(max_distance, reach=reach))
         check_start = None
         if move_limit > max_distance and os.getenv("MCAGENT_CARD_HITS"):
             def check_start(st):
                 if max_distance < math.dist(feet_pos(st), dest) <= move_limit:
                     card_hit("C-918", "局部距离闸放行原上限外的安全站位")
+                    card_hit("C-939", "主世界接近使用共用裕度放行原半径外站位")
         yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
 
 
@@ -725,7 +726,13 @@ def _prepare_smoked_nest(ex, state, npos, radius):
             and not can_reach_block(ex, st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)
             and _standable_cell(ex, harvest_pos)
             and can_reach_block(ex, harvest_pos, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)):
-        yield from move_local(ex, state, harvest_pos, rng=0, max_distance=radius)
+        move_limit = int(approach_move_limit(radius, reach=STATION_EYE_REACH))
+        check_start = None
+        if move_limit > radius and os.getenv("MCAGENT_CARD_HITS"):
+            def check_start(start):
+                if radius < math.dist(feet_pos(start), harvest_pos) <= move_limit:
+                    card_hit("C-939", "共用裕度放行原半径外的蜂巢采集站位")
+        yield from move_local(ex, state, harvest_pos, rng=0, max_distance=move_limit, check_start=check_start)
         card_hit("C-785", f"营火就绪后返回蜂巢 {npos} 的可采集站位")
     yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections import deque
 from time import monotonic
 
@@ -10,7 +11,9 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
-from .field import LocalMoveMiss, _grounded, _standable_cell, _support_cells, move_local, scan_blocks
+from .field import (
+    LocalMoveMiss, _grounded, _standable_cell, _support_cells, approach_move_limit, move_local, scan_blocks,
+)
 from .items import AIR, PASSABLE_COVER, bare
 from .nav import _UNSAFE_ROOF_BLOCKS, overlaps_player_aabb
 from .night_shelter import safe_for_night_work
@@ -120,9 +123,16 @@ class VillageSupplies:
         if stand is None or math.dist(self.origin, stand) > VILLAGE_RADIUS + DIG_EYE_REACH:
             return False
         if stand != tuple(status["pos"]):
+            move_limit = int(approach_move_limit(VILLAGE_RADIUS, reach=DIG_EYE_REACH))
+
+            def check_start(start):
+                self._check(start)
+                if os.getenv("MCAGENT_CARD_HITS") and VILLAGE_RADIUS < math.dist(feet_pos(start), stand) <= move_limit:
+                    card_hit("C-939", "共用裕度放行原半径外的村庄补给站位")
+
             try:
-                yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=VILLAGE_RADIUS,
-                                      check_start=self._check, stop_on=("hurt", "death"))
+                yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+                                      check_start=check_start, stop_on=("hurt", "death"))
             except LocalMoveMiss as exc:
                 _, info = failure(exc)
                 if info.get("interrupted_by") or info.get("dimension_changed") or info.get("cause") in ("hurt", "death", "stop"):
