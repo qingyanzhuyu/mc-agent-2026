@@ -52,7 +52,7 @@ class IronPickupSpaceTests(unittest.TestCase):
         self.addCleanup(zones.stop)
 
     def test_long_trip_clears_bag_that_filled_after_departure(self):
-        world = FullTripWorld(items={"stone_pickaxe": 1, "cobblestone": 640, "dirt": 64, "raw_copper": 23 * 64}, y=16)
+        world = FullTripWorld(items={"stone_pickaxe": 1, "cobblestone": 640, "dirt": 64, "copper_ingot": 23 * 64}, y=16)
         ore = (1, 16, 0)
         world.blocks[ore] = "iron_ore"
         ex, state = world.session()
@@ -66,7 +66,7 @@ class IronPickupSpaceTests(unittest.TestCase):
 
     def test_short_tunnel_clears_before_breaking_iron(self):
         world = FullTunnelWorld()
-        world.items.update(cobblestone=640, dirt=104, raw_copper=23 * 64)
+        world.items.update(cobblestone=640, dirt=104, copper_ingot=23 * 64)
         ex, state = world.session()
         self.assertEqual(state.inventory["empty_slots"], 0)
         steps = drive(approach_short_ore(ex, state, world.ore, "iron_ore", excluded=()), ex)

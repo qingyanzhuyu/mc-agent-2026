@@ -251,7 +251,7 @@ def _ore_stack_room(inventory, item):
 
 
 def _ensure_ore_space(ex, state, item, *, optional=False):
-    """Call with a fresh bag snapshot; keep two slots or a mergeable ore stack."""
+    """Aim for two free slots; after both cleanup attempts one suffices for the drop."""
     slots = empty_slot_count(state)
     if slots is None or slots >= 2 or _ore_stack_room(state.inventory, item):
         return True
@@ -260,8 +260,12 @@ def _ensure_ore_space(ex, state, item, *, optional=False):
     if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
         return True
     yield from drop_junk_in_place(ex, state, target_slots=2, aggressive=True)
-    if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
+    slots = empty_slot_count(state)
+    if (slots or 0) >= 2 or _ore_stack_room(state.inventory, item):
         card_hit("C-837", f"常规清包不足，紧急减负后允许采集 {item}")
+        return True
+    if slots == 1:
+        card_hit("C-832", f"清包后仅余一格，继续采集 {item}")
         return True
     if optional:
         return False

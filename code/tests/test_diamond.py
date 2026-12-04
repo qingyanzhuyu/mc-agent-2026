@@ -692,6 +692,25 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(tuple(world.st["pos"]), START)
                 world.assert_exhausted()
 
+    def test_mine_collects_diamond_when_clearing_junk_leaves_only_one_slot(self):
+        world = PackedDiamondWorld(
+            free_slots=0, items={IRON: 1, "granite": 64}, held=IRON, picks={IRON: 20},
+            blocks={ORE: "diamond_ore"}, exposed=(ORE,),
+        )
+
+        def dig_into_last_slot(world, *, pos, **kwargs):
+            self.assertEqual(world.inventory()["empty_slots"], 1)
+            return _dig("diamond")(world, pos=pos)
+
+        world.queue("dig", dig_into_last_slot)
+        ex, state = world.session()
+
+        drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        world.assert_exhausted()
+
     def test_spare_stone_pick_clears_full_bag_before_each_new_product(self):
         class SplitCobbleWorld(PackedDiamondWorld):
             def inventory(self, timeout=10):

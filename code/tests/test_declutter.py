@@ -10,7 +10,7 @@ from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
-from mcagent.skills.declutter import DropJunk, select_junk
+from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
@@ -76,6 +76,35 @@ class DeclutterTests(unittest.TestCase):
             "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
             "dandelion": 6, "poppy": 7,
         })
+
+    def test_full_bag_drops_post_iron_copper_to_sixteen(self):
+        world = BagWorld([
+            ("iron_pickaxe", 1), *(("raw_copper", 64),) * 5,
+            *(("cobblestone", 64),) * 4, ("dirt", 64), *(("stone", 64),) * 25,
+        ], pos=(0.5, -1, 0.5))
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+        self.assertEqual(state.count("raw_copper"), 16)
+        self.assertEqual(state.inventory["empty_slots"], 4)
+        self.assertEqual(state.count("cobblestone"), 256)
+        self.assertEqual(state.count("dirt"), 64)
+
+    def test_raw_copper_carry_quotas_keep_reservations_in_addition(self):
+        for gear, carry in (("stone_pickaxe", 64), ("iron_boots", 16)):
+            with self.subTest(gear=gear):
+                ex, state = BagWorld([
+                    (gear, 1), ("raw_copper", 64), ("raw_copper", 64), *(("stone", 64),) * 33,
+                ]).session()
+                book = ReservationBook()
+                self.assertTrue(book.reserve(state, "copper_batch", "raw_copper", 20))
+                bind_reservation_book(state, book)
+
+                drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+                self.assertEqual(state.count("raw_copper"), carry + 20)
 
     def test_drop_stops_when_four_slots_are_confirmed(self):
         world = BagWorld([("oak_leaves", 1), ("andesite", 1), ("diorite", 1),

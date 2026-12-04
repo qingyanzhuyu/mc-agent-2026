@@ -41,6 +41,7 @@ _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
          "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
 _AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
                     "dirt": 16, "raw_copper": 16, "rotten_flesh": 0}
+_POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
 PRESSURE_SLOTS = 2
@@ -156,8 +157,18 @@ def select_junk(
             protected.add(bare(stack.get("name")))
 
     free = {item: total - reserved.get(item, 0) for item, total in totals.items() if item not in protected}
-    plan = [(item, excess) for item, qty in free.items()
-            if item in quotas and (excess := qty - quotas[item]) > 0]
+    plan = []
+    for item, qty in free.items():
+        carry = quotas.get(item)
+        if carry is None:
+            continue
+        if not aggressive and item == "raw_copper" and qty > _POST_IRON_RAW_COPPER_KEEP:
+            from .iron_gear import has_outgrown_copper  # iron_gear also uses select_junk.
+
+            if has_outgrown_copper(state):
+                carry = _POST_IRON_RAW_COPPER_KEEP
+        if qty > carry:
+            plan.append((item, qty - carry))
     keep = 64 if aggressive else 4 * 64
     for item in _BRIDGE_STONE:
         qty = max(0, free.get(item, 0))
@@ -207,8 +218,14 @@ def drop_junk_in_place(
         if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
         state.refresh_inventory(ex.client)
-        if before - state.count(item) < count:
+        remaining = state.count(item)
+        if before - remaining < count:
             raise DropUnconfirmed(f"丢弃 {item} 后背包未确认减少 {count} 个")
+        if not aggressive and item == "raw_copper":
+            from .iron_gear import has_outgrown_copper
+
+            if has_outgrown_copper(state):
+                card_hit("C-832", f"铁后清包确认丢弃富余粗铜 {count} 个，剩余 {remaining} 个")
         if aggressive:
             card_hit("C-837", f"按紧急配额清包，已丢弃 {item}")
         elif item in _MINING_BYPRODUCT_KEEP:
