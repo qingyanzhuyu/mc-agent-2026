@@ -875,11 +875,13 @@ def horizontal_step(
     before_action: Callable[[dict, Cell | None], None] | None = None,
     spare_pick_reserved: Collection[tuple[int, int]] | None = None,
     dig_resync_stances: set[Cell] | None = None,
+    collect_ores: bool = True,
 ) -> Generator[dict, None, list[float]]:
     """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
 
     before_action(status, cell) runs just before a cut; cell is None before moving.
-    Route cuts require observed faces and do not collect drops.
+    Guarded route cuts require observed faces. Other cuts may disable ore pickup to keep
+    the gateway from moving the bot before the verified step into the cleared tread.
     Unguarded cuts can replenish a cheap pick while preserving the supplied travel columns.
     """
     if len(target_cell) != 3:
@@ -1025,6 +1027,9 @@ def horizontal_step(
         if before_action is not None:
             before_action(cur_st, cell)
         collect = actual.endswith("_ore") and before_action is None
+        if collect and not collect_ores:
+            collect = False
+            card_hit("C-1150", "绕洞开凿矿石时禁用自动追捡，留待核验后迈步")
         guarded_picks = picks if before_dig is not None else None
         code = yield from _dig_and_record(
             ex, state, tpos, collect=collect, dim=dim, tool=tool, guarded_picks=guarded_picks,

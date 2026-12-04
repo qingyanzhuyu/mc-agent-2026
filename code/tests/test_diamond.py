@@ -3752,7 +3752,7 @@ class DiamondTests(unittest.TestCase):
         record_mine_trail(state, (route[1], fork), scope=scope, extend=True)
         self.assertEqual(list(recorded_mine_waypoints(state)), [list(route), [*route, branch], [*route[:2], fork]])
 
-    def test_midlevel_hollow_detour_rejoins_descent_and_records_return_trail(self):
+    def test_midlevel_hollow_detour_through_copper_rejoins_descent_and_records_return_trail(self):
         start = (1, 12, 0)
         upper = [(1, 11, -1), (0, 10, -1), (0, 9, 0)]
         detour = [(-1, 9, 0), (-2, 9, 0)]
@@ -3770,8 +3770,22 @@ class DiamondTests(unittest.TestCase):
                  *((x, y - 2, z) for x, y, _ in lower for z in (-1, 1)))
         blocks.update(dict.fromkeys(holes, "air"))
         blocks[hint] = blocks[ore] = "deepslate_diamond_ore"
-        world = ProspectWorld(start=(1.5, 12, 0.5), blocks=blocks,
-                              exposures={upper[-1]: (hint,), lower[-1]: (ore,)})
+        copper = detour[0]
+        copper_head = (copper[0], copper[1] + 1, copper[2])
+        blocks[copper_head] = blocks[copper] = "copper_ore"
+
+        class CollectMovesWorld(ProspectWorld):
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                result = super().dig(pos, collect, tool=tool, stop_on=stop_on)
+                if collect and tuple(pos) == copper:
+                    # As in the recorded gateway response, pickup enters the cut tread.
+                    x, y, z = copper
+                    self.st["pos"] = [x + 0.5, y, z + 0.5]
+                return result
+
+        world = CollectMovesWorld(start=(1.5, 12, 0.5), blocks=blocks,
+                                  exposures={upper[-1]: (hint,), lower[-1]: (ore,)},
+                                  side_drops={copper: "raw_copper"})
         ex, state = world.session()
 
         detour_cuts = [((x, y + 1, z), (x, y, z)) for x, y, z in detour]
@@ -3792,6 +3806,7 @@ class DiamondTests(unittest.TestCase):
 
         route = upper + detour + lower
         self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"], route)
+        self.assertEqual(world.items.get("raw_copper"), 1)  # Picked up on the checked move.
         self.assertEqual(state.count("diamond"), 1)
         self.assertEqual([tuple(map(floor, pos)) for pos in next(recorded_mine_waypoints(state))],
                          [start, *route])

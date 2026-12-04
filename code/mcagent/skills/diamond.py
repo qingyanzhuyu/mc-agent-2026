@@ -3321,7 +3321,7 @@ class MineDiamond(Skill):
                 try:
                     with closing(horizontal_step(
                         ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
-                        avoid_caves=True, plug_caves=False, known_air=known_air,
+                        avoid_caves=True, plug_caves=False, known_air=known_air, collect_ores=False,
                         before_dig=before_dig, before_action=before_action,
                         spare_pick_reserved=visited_columns if before_dig is None else None,
                     )) as flow:
