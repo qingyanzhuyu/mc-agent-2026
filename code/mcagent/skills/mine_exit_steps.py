@@ -1276,9 +1276,9 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
         margins = tuple(stance_cells((dest[0] + dx, dest[1], dest[2] + dz))
                         for dx, dz in CARDINALS if (dx, dz) != (-direction[0], -direction[1]))
 
-    def transition_open(blocks):
+    def transition_open(blocks, *, start=origin):
         gravity = intact_gravity_footing(lambda cells: read(ex, cells, force=True), dest, blocks)
-        return (_open_transition(origin, dest, blocks, gravity_floor=gravity)
+        return (_open_transition(start, dest, blocks, gravity_floor=gravity)
                 and (dest[::2] not in guard.breach_rims or not _falling_in_column(ex, dest)))
 
     blocks = read(ex, (*checks, *(p for margin in margins for p in margin)))
@@ -1288,6 +1288,25 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                        for base, feet, head in margins):
         card_hit("C-452", "平步或下行临近落差或仍有横向速度，改用精确落格")
         can_pulse = False
+
+    def move_exact(target, *, reason="mine_surface_tread"):
+        yield from guard.flow(action("move_to", lambda: ex.move_to(
+            pos=list(target), rng=0, timeout=4, retries=0, stop_on=exit_stop_on(state)), target,
+            state=state, reason=reason))
+        return guard.landing()
+
+    def finish_displaced_step(st, actual):
+        if actual[1] != dest[1] or abs(actual[0] - dest[0]) + abs(actual[2] - dest[2]) != 1:
+            return actual
+        # landing() already confirmed support, possibly from the edge of the
+        # target tread. Only finish if the walk stays within these two columns.
+        pos = feet_pos(st)
+        if not nav_control._sweep(pos, *nav_control._unit(pos, point)) <= {actual[::2], dest[::2]}:
+            return actual
+        if not transition_open(read(ex, _transition(actual, dest), force=True), start=actual):
+            return actual
+        card_hit("C-1190", "短控落在目标同高邻格，复核净空承重后精确踏入")
+        return (yield from move_exact(point))[1]
 
     def pulse():
         def stop_on():
@@ -1305,7 +1324,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
         yield from pulse()
         st, actual = guard.landing()
         if actual != origin:
-            return actual
+            return (yield from finish_displaced_step(st, actual))
         if ascent:
             pos = feet_pos(st)
             takeoff = nav_control.stair_recenter_target(ex, pos, dest)
@@ -1313,10 +1332,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                 card_hit("C-105", "从悬空侧边向当前承重格回中")
             if takeoff is not None and not _blocked(state, "move_to", takeoff):
                 card_hit("C-105", "短控未登阶，从同格回中后复试")
-                yield from guard.flow(action("move_to", lambda: ex.move_to(
-                    pos=list(takeoff), rng=0, timeout=4, retries=0, stop_on=exit_stop_on(state)), takeoff,
-                    state=state, reason="mine_tread_recenter"))
-                st, actual = guard.landing()
+                st, actual = yield from move_exact(takeoff, reason="mine_tread_recenter")
                 if actual != origin:
                     return actual
                 if math.dist(feet_pos(st), takeoff) > 0.15:
@@ -1325,22 +1341,35 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                     yield from pulse()
                     st, actual = guard.landing()
                     if actual != origin:
-                        return actual
+                        return (yield from finish_displaced_step(st, actual))
             if clear_roof and (yield from _clear_takeoff_roof(guard, st, origin, reserve)):
-                if transition_open(read(ex, checks)):
+                retry = transition_open(read(ex, checks))
+                if retry:
                     yield from pulse()
                 st, actual = guard.landing()
                 if actual != origin:
+                    return (yield from finish_displaced_step(st, actual)) if retry else actual
+            pos, takeoff = feet_pos(st), center(origin)
+            if math.dist(pos, takeoff) > 0.15 and nav_control._rise_direction(ex, pos, dest) is None:
+                # A rejected pulse envelope doesn't rule out walking inward
+                # on solid footing, then pathfinding just the verified tread.
+                footing_cells = stance_cells(origin)
+                blocks = read(ex, (*footing_cells, *checks), force=True)
+                if (_blocked(state, "move_to", takeoff) or not footing(origin, blocks)
+                        or not transition_open(blocks)):
+                    return origin
+                card_hit("C-1190", "偏心短控被拒，从干燥实底回中后改走精确登阶")
+                st, actual = yield from move_exact(takeoff, reason="mine_tread_recenter")
+                if actual != origin:
                     return actual
-            # Don't let precision pathfinding jump from an off-center, rejected takeoff.
-            if math.dist(feet_pos(st), center(origin)) > 0.15 and nav_control._rise_direction(ex, feet_pos(st), dest) is None:
-                return origin
+                if (math.dist(feet_pos(st), takeoff) > 0.15
+                        or not transition_open(read(ex, checks, force=True))):
+                    return origin
+                return (yield from move_exact(point))[1]
         if not transition_open(read(ex, checks)):
             return origin
         card_hit("C-105", "短控后仍在起步格，改用精确短程寻路")
-    yield from guard.flow(action("move_to", lambda: ex.move_to(
-        pos=list(point), rng=0, timeout=4, retries=0, stop_on=exit_stop_on(state)), point, state=state))
-    return guard.landing()[1]
+    return (yield from move_exact(point))[1]
 
 
 def execute_run(guard, origin, run):
