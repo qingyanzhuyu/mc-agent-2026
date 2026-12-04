@@ -70,6 +70,7 @@ _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
 _NORMAL_BUILD_STOCK = 48
 _SHELL_SIZE, _PRIORITY_GAPS = 55, 8
+_ROOF_STANCE_MISSES = 4
 _RETURN_RADIUS, _RETURN_MAX_RISE, _RETURN_HURT_S = 16.0, 3, 15.0
 _WORK_PAUSE_S, _ROUTE_RECHECK_S = 60.0, 10.0
 _MIN_SHELTER_Y = 55
@@ -839,7 +840,7 @@ def _repair_enter(moves, st, passage, door, *, witness=False):
     if not witness and block_cell(st["pos"]) == inner:
         return st
     while len(moves.failed) < MAX_FAILED_STANDS:
-        routes = moves.routes(st)
+        routes = moves.routes(block_cell(st["pos"]))
         if not witness and inner in routes:
             if (after := (yield from moves.walk(st, routes[inner]))) is not None:
                 return after
@@ -865,13 +866,89 @@ def _repair_enter(moves, st, passage, door, *, witness=False):
     raise ShelterWorkBlocked("entry_unreachable")
 
 
+def _roof_stance(moves, st, passage, door, cell):
+    center = moves.bp["center"]
+    here = block_cell(st["pos"])
+    outside = approach_radius(center, here) > 2
+    rim = approach_radius(center, cell) == 2
+    current = repair_target(moves.ex, st, cell)
+    if outside == rim and current is not None:
+        return st, current
+
+    routes = moves.routes(here)
+    for side in (rim, not rim):
+        if side == outside and current is not None:
+            return st, current
+        path = moves.repair_path(routes, cell, outside=side)
+        if path is not None:
+            st = yield from moves.walk(st, path)
+        elif side != outside and door:
+            # A real open door still has collision. Plan on each side separately,
+            # then cross only via the checked straight passage.
+            start, threshold, end = passage[::-1] if outside else passage
+            if start not in routes or not _safe_passage(moves.read, passage, door):
+                continue
+            path = (() if repair_target(moves.ex, stand_position(end), cell) is not None else
+                    moves.repair_path(moves.routes(end), cell, outside=side))
+            if path is None:
+                continue
+            if (yield from moves.walk(st, routes[start])) is None:
+                return None
+            yield from _switch_shelter_door(moves.ex, moves.state, threshold, start, door, opened=True,
+                                            check=moves.check)
+            yield from _cross_open_door(moves.ex, moves.state, (start, threshold, end), door, check=moves.check)
+            st = yield from moves.ground()
+            st = yield from moves.walk(st, path)
+        else:
+            continue
+        if st is not None and (target := repair_target(moves.ex, st, cell)) is not None:
+            return st, target
+        return None
+    return None
+
+
+def _place_shelter_roof(moves, passage, door, work, cells, place):
+    last_pos = None
+    misses = 0
+    for cell in cells:
+        if cell in work.confirmed:
+            continue
+        st = yield from moves.ground()
+        item = _pick_blast_block(moves.ex, moves.state)
+        if item is None:
+            break
+        failures = len(moves.failed)
+        stance = yield from _roof_stance(moves, st, passage, door, cell)
+        while stance is None and failures < len(moves.failed) < MAX_FAILED_STANDS:
+            # A failed edge is no longer in the dry route graph. Try its
+            # alternate from the actual landing before skipping this target.
+            failures = len(moves.failed)
+            after = yield from moves.ground()
+            stance = yield from _roof_stance(moves, after, passage, door, cell)
+        if stance is not None:
+            misses = 0
+            st, target = stance
+            if (approach_radius(work.center, cell) == 2
+                    and approach_radius(work.center, block_cell(st["pos"])) > 2):
+                card_hit("C-1270", "从已核验干燥外侧站位施工屋顶外圈")
+            yield from place(st, cell, target, item)
+            continue
+        pos = feet_pos((yield from moves.ground()))
+        misses = misses + 1 if pos == last_pos == feet_pos(st) else 1
+        last_pos = pos
+        yield rec("shelter_approach_blocked", pos=list(cell), error_code="no_safe_stance")
+        if misses >= _ROOF_STANCE_MISSES:
+            card_hit("C-1270", "同位连续四格屋顶无安全站位，保留施工进度并挂起")
+            raise ShelterWorkBlocked("roof_no_safe_stance")
+
+
 def _terrain_repair_stance(moves, passage, door, cell):
     """Try the current side first; use the witnessed doorway if the wall hides the repair."""
     for side in range(2):
         st = yield from moves.ground()
         if repair_target(moves.ex, st, cell) is not None:
             return True
-        path = moves.repair_path(moves.routes(st), cell, ())
+        path = moves.repair_path(moves.routes(block_cell(st["pos"])), cell)
         if path is not None and (st := (yield from moves.walk(st, path))) is not None:
             if repair_target(moves.ex, st, cell) is not None:
                 return True
@@ -1421,14 +1498,24 @@ class BuildSpawnShelter(Skill):
 
         remember = self._shell_recorder(state, memo, dim, scope, work, check)
         placement_moves.window_place_failed = False
-        for cell in shell_order(bp):
+        ordered = shell_order(bp)
+        walls = len(bp["wall_cells"])
+        for cell in ordered[:walls]:
             if cell not in work.confirmed and (blk := _pick_blast_block(ex, state)) is not None:
                 yield from place(ex, state, cell, blk, memo=memo, dim=dim, confirm=remember)
+
+        def place_roof(_st, cell, _target, item):
+            return (yield from place(ex, state, cell, item, memo=memo, dim=dim, confirm=remember))
+
+        yield from _place_shelter_roof(moves, passage, installed_door, work, ordered[walls:], place_roof)
         if len(work.confirmed) != _SHELL_SIZE:
             if placement_moves.window_place_failed:
                 card_hit("C-1056", "墙顶其余格已尝试，保留进度并暂挂未完成原址")
                 raise ShelterWorkBlocked("shell_placement_opened_window")
             raise Replan(f"避难所未完成：仅确认 {len(work.confirmed)}/{_SHELL_SIZE} 个墙体与屋顶格")
+        st = yield from moves.ground()
+        if approach_radius(work.center, block_cell(st["pos"])) > 2:
+            yield from _repair_enter(moves, st, passage, installed_door)
         return (yield from self._finish_tier1_site(
             ex, state, memo, dim, scope, work, moves, passage, installed_door, clear, place, resumed=False,
         ))
@@ -1507,8 +1594,10 @@ class BuildSpawnShelter(Skill):
         yield rec("shelter_resume", pos=list(work.center), confirmed=len(confirmed), missing=len(gaps))
 
         remember = self._shell_recorder(state, memo, dim, scope, work, check)
-        tried: dict[Cell, set[Cell]] = {cell: set() for cell in gaps}
-        for cell in gaps:
+        roof = set(bp["roof_cells"])
+        walls = tuple(cell for cell in gaps if cell not in roof)
+        tried: dict[Cell, set[Cell]] = {cell: set() for cell in walls}
+        for cell in walls:
             if len(moves.failed) >= MAX_FAILED_STANDS:
                 break
             st = yield from moves.ground()
@@ -1521,13 +1610,13 @@ class BuildSpawnShelter(Skill):
             else:
                 moves.failed.add(here)
 
-        for cell in gaps:
+        for cell in walls:
             while cell not in work.confirmed and len(tried[cell]) < 2 and len(moves.failed) < MAX_FAILED_STANDS:
                 st = yield from moves.ground()
                 here = block_cell(st["pos"])
                 target = repair_target(ex, st, cell) if here not in tried[cell] else None
                 if target is None:
-                    paths = moves.routes(st)
+                    paths = moves.routes(here)
                     path = moves.repair_path(paths, cell, tried[cell])
                     if path is None:
                         if not door or entered or passage[0] in paths:
@@ -1548,6 +1637,11 @@ class BuildSpawnShelter(Skill):
                 tried[cell].add(here)
                 if not (yield from _repair_shell_cell(moves, st, cell, target, remember)):
                     moves.failed.add(here)
+
+        def repair_roof(st, cell, target, _item):
+            return (yield from _repair_shell_cell(moves, st, cell, target, remember))
+
+        yield from _place_shelter_roof(moves, passage, door, work, (c for c in gaps if c in roof), repair_roof)
         if len(work.confirmed) != _SHELL_SIZE:
             raise ShelterWorkBlocked("repair_unreachable")
         return (yield from self._finish_tier1_site(
