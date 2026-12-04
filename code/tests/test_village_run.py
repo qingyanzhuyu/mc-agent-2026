@@ -107,6 +107,27 @@ class RelayWorld(ChecklistWorld):
 
 
 class VillageRunTests(unittest.TestCase):
+    def test_wheat_quote_uses_near_hay_then_walks_out_to_finish_and_returns_to_merchant(self):
+        for far_x, known_village in ((22, True), (29, False)):
+            with self.subTest(distance=far_x, known_village=known_village):
+                near = (3, 64, 3)
+                far = {(far_x, 64, z) for z in (0, 2)}
+                ground = {(x, 63, z): "stone" for x in range(17, far_x + 3) for z in range(-2, 5)}
+                world = VillageWorld(
+                    blocks={**ground, **dict.fromkeys({near, *far}, "hay_block")},
+                    offers=[offer(0, "wheat", 20)],
+                )
+                ex, state = world.session()
+                if known_village:
+                    memo_for(state).record_landmark("village", (2, 64, 0))
+                records = drive(TradeVillager(), ex, state)
+                self.assertEqual([r["result"]["gave"] for r in records if r["op"] == "trade_evidence"], [{"wheat": 20}])
+                digs = [tuple(c["pos"]) for op, c in world.calls if op == "dig"]
+                self.assertEqual(digs[0], near)
+                self.assertEqual(set(digs[1:]), far)
+                self.assertEqual((state.count("emerald"), state.count("wheat")), (1, 7))
+                self.assertLess(abs(world.st["pos"][0] - world.villagers[0]["pos"][0]), 3.5)
+
     def test_checklist_relays_from_camp_chests_to_memo_chest_48_blocks_away(self):
         world = RelayWorld()
         ex, state, memo, run = world.start_checklist()
