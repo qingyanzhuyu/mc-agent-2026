@@ -108,10 +108,12 @@ class IronOrderAndReserveTests(unittest.TestCase):
                 drive(SmeltIron(count=12), ex, state)
         self.assertEqual(state.pos[1], 12)
 
-    def test_opportunistic_bucket_fills_only_level_zero_from_verified_retreat(self):
+    def test_opportunistic_bucket_fills_only_level_zero_from_solid_footing(self):
         for level, support in ((0, True), (4, True), (0, False)):
             with self.subTest(level=level, support=support):
-                world = LavaFixture(level=level, support=support)
+                world = LavaFixture(level=level, support=False)
+                if not support:
+                    world.blocks.pop((0, 63, 0))
                 expected = level == 0 and support
 
                 def collect(fixture, *, pos, item, **_):

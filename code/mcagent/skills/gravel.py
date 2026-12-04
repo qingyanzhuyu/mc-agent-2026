@@ -211,19 +211,27 @@ def _pick_up_on_route(ex, state, status, before):
 class GravelSweep:
     """Per mining trip: inspect each landing once, never pursue gravel away from the route."""
 
-    def __init__(self):
+    def __init__(self, *, for_obsidian=False):
         self._scanned = set()
         self._remaining = _RESERVE
+        self._for_obsidian = for_obsidian
+        self._last_scan = None
 
     def collect(self, ex, state, status, *, excluded=()):
-        if (not self._remaining or has_ignition_material(state) or state.count("gravel") >= _RESERVE
-                or empty_slot_count(state) == 0 or _dimension(status) != "overworld"
-                or not _grounded_status(status) or not status.get("pos") or state.in_safe_mode):
+        if _dimension(status) != "overworld" or not _grounded_status(status) or not status.get("pos") or state.in_safe_mode:
+            return
+        if self._for_obsidian and state.count("flint") and not state.count("flint_and_steel") and _standing(ex, status):
+            yield from self._craft_on_route(ex, state)
+        if (not self._remaining or has_ignition_material(state) or state.count("fire_charge")
+                or state.count("gravel") >= _RESERVE or empty_slot_count(state) == 0):
             return
         origin = _cell(_pos(status))
+        if self._for_obsidian and self._last_scan is not None and dist(self._last_scan, origin) < 3:
+            return  # Neighboring treads share most of the scan volume.
         if origin in self._scanned:
             return
         self._scanned.add(origin)
+        self._last_scan = origin
         hits = [hit for hit in scan_blocks(ex, ("gravel",), radius=3, limit=_RESERVE) if hit["name"] == "gravel"]
         if not hits:
             return
@@ -246,14 +254,23 @@ class GravelSweep:
                 continue
             self._remaining -= 1
             before = state.count("gravel"), state.count("flint")
-            if (yield from dig_gravel(ex, state, status, pos, purpose="mining_gravel", collect=False)):
+            purpose = "obsidian_gravel" if self._for_obsidian else "mining_gravel"
+            if (yield from dig_gravel(ex, state, status, pos, purpose=purpose, collect=False)):
                 if (state.count("gravel"), state.count("flint")) == before:
                     yield from _pick_up_on_route(ex, state, status, before)
                 if (state.count("gravel"), state.count("flint")) != before:
                     card_hit("C-983", "下矿途中顺手留砾石")
+                    if self._for_obsidian:
+                        card_hit("C-1077", "浇铸黑曜石途中顺手挖沙砾并拾取")
             status = state.st
             if state.count("flint") > before[1]:
-                yield from craft_igniter(ex, state)
+                yield from self._craft_on_route(ex, state)
+
+    def _craft_on_route(self, ex, state):
+        before = state.count("flint_and_steel")
+        yield from craft_igniter(ex, state)
+        if self._for_obsidian and state.count("flint_and_steel") > before:
+            card_hit("C-1077", "黑曜石途中用燧石与铁锭合成打火石")
 
 
 def craft_igniter(ex, state):

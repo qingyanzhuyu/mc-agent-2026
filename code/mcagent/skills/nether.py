@@ -6,6 +6,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
+from .iron_lava import stationary_lava_footing
 from .mine_return import ensure_crafting_table_ready
 from .nether_cast import _blocked, cast_supplied
 from .nether_cast_access import approach_lava_pool
@@ -43,7 +44,7 @@ class MineObsidian(Skill):
     description = "优先采收现成黑曜石，主世界不足时可从静止岩浆源浇铸"
     params = {
         "count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16),
-        "fill_bucket": Param(bool, "只从近场干燥岸边装水，不采挖或追踪岩浆", default=False, internal=True),
+        "fill_bucket": Param(bool, "只从近场或已记忆水源装水，不采挖或追踪岩浆", default=False, internal=True),
     }
     goal = "acq:obsidian"
     verified = "live"
@@ -78,16 +79,21 @@ class MineObsidian(Skill):
             return (("bucket", 1, "borrow"),)
         if state.count(OBSIDIAN) >= args.get("count", 1) or not (pick := _durable_pick(state)):
             return ()
-        water = next((item for item in ("water_bucket", "bucket") if state.count(item)), None)
-        if water and _dimension(state.st) == "overworld":
-            return ((pick, 1, "borrow"), (water, 1, "borrow"))
-        return ((pick, 1, "borrow"),)
+        materials = [(pick, 1, "borrow")]
+        if _dimension(state.st) == "overworld":
+            water = min(2, state.count("water_bucket"))
+            empty = min(2 - water, state.count("bucket"))
+            if water:
+                materials.append(("water_bucket", water, "borrow"))
+            if empty:
+                materials.append(("bucket", empty, "borrow"))
+        return tuple(materials)
 
     def run(self, ex, state):
         _inventory(ex, state)
         if self.args["fill_bucket"]:
             if not state.count("water_bucket"):
-                card_hit("C-1068", "黑曜石目标先从近场干岸补水，不追岩浆")
+                card_hit("C-1068", "黑曜石目标先补水，不追岩浆")
                 yield from _require_cast_water(ex, state)
             return
         count = self.args["count"]
@@ -103,7 +109,9 @@ class MineObsidian(Skill):
             status = state.refresh_status(ex.client, max_age_s=0)
             dimension = _dimension(status)
         if dimension not in {"overworld", "nether"} or (
-            not _work_standing(ex, status) and not (yield from _recover_work_standing(ex, state, status, dimension))
+            not _work_standing(ex, status)
+            and not (dimension == "overworld" and stationary_lava_footing(ex, status))
+            and not (yield from _recover_work_standing(ex, state, status, dimension))
         ):
             card_hit("C-857", "未确认黑曜石开工站位，挂起至区块变化")
             raise EnvBlocked("未确认安全的黑曜石作业站位",
@@ -246,6 +254,7 @@ class BuildAndEnterPortal(Skill):
     def _prepare_portal(self, ex, state, start):
         cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
         igniter = portal_igniter(state)
+        build_from_stock = state.count(OBSIDIAN) >= 10 and igniter == "flint_and_steel"
         if cast and igniter is None:
             yield rec("craft", ex.craft("flint_and_steel", stop_on=("hurt", "death")), item="flint_and_steel")
             _inventory(ex, state)
@@ -295,6 +304,8 @@ class BuildAndEnterPortal(Skill):
         yield from use_item_on(ex, state, list(sill), igniter)
         if _name(ex, foot) != PORTAL:
             raise Replan("点火回执未产生可观察的 nether_portal，停止进门")
+        if build_from_stock:
+            card_hit("C-1077", "用黑曜石门框库存搭门并成功用打火石点燃")
         if igniter == "fire_charge":
             card_hit("C-989", "火焰弹点燃下界门")
         if cast:

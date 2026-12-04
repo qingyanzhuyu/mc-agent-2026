@@ -176,29 +176,30 @@ class UndergroundLavaTests(unittest.TestCase):
             drive(FillLavaBucket(), ex, state)
         self.assertEqual(ex.acts, ["dig"])
 
-    def test_underground_casting_requires_water_before_searching_for_a_cast(self):
-        world = Cave({(0, -31, 0): "stone"}, diamond_pickaxe=1, bucket=1)
+    def test_underground_casting_does_not_approach_the_source_without_water(self):
+        world = Cave(_stair_terrain(), (14, -36, 0), diamond_pickaxe=1, bucket=2)
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "地下浇铸需要水桶，先装水"):
+        with self.assertRaises(EnvBlocked) as caught:
             drive(MineObsidian(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "water_bucket")
         self.assertEqual(ex.acts, [])
 
     def test_underground_casting_uses_the_same_stair_approach(self):
         source, water = (14, -36, 0), (14, -36, -1)
-        world = Cave(_stair_terrain(), source, diamond_pickaxe=1, water_bucket=1)
+        world = Cave(_stair_terrain(), source, diamond_pickaxe=1, bucket=1, water_bucket=1)
         world.blocks[14, -37, -1] = "stone"
         world.passive_dig_drops = frozenset({"obsidian"})
 
         def pour(world, *, pos, item, **_):
             self.assertEqual((tuple(pos), item), (water, "water_bucket"))
-            world.items.update(bucket=1, water_bucket=0)
+            world.items.update(bucket=2, water_bucket=0)
             world.blocks[water] = "water"
             world.blocks[source] = "obsidian"
             return {"changed": True, "target": list(water)}
 
         def recover(world, *, pos, item, **_):
             self.assertEqual((tuple(pos), item), (water, "bucket"))
-            world.items.update(bucket=0, water_bucket=1)
+            world.items.update(bucket=1, water_bucket=1)
             del world.blocks[water]
             return {"changed": True}
 

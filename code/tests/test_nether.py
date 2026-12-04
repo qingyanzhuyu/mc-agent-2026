@@ -584,7 +584,8 @@ class ObsidianTests(unittest.TestCase):
             self.assertIn(source[1] - lava[1], (0, 1))
             w.blocks[source] = "water"
             w.properties[source] = {"level": 0}
-            w.items.update(water_bucket=0, bucket=1)
+            w.items["water_bucket"] -= 1
+            w.items["bucket"] = w.items.get("bucket", 0) + 1
             if converts:
                 w.blocks[lava] = "obsidian"
                 del w.properties[lava]
@@ -608,14 +609,15 @@ class ObsidianTests(unittest.TestCase):
             del w.blocks[source], w.properties[source]
             if side_flow is not None and converts:
                 del w.blocks[side_flow], w.properties[side_flow]
-            w.items.update(water_bucket=1, bucket=0)
+            w.items["water_bucket"] += 1
+            w.items["bucket"] -= 1
             return {"target": pos, "changed": True}
 
         world.queue("interact", pour, *((scoop,) if not floods else ()))
 
     def mine_cast_world(self, lava, *, scanned=True):
         # A two-high, stone-backed underground bank with a one-cell lava opening.
-        world = NetherWorld(items={_PICK: 1, "water_bucket": 1, "cobblestone": 8},
+        world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1, "cobblestone": 8},
                             observed=(lava,) if scanned else ())
         world.blocks = {
             (x, y, z): "stone"
@@ -646,7 +648,7 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(tuple(next(step["pos"] for step in steps if step["op"] == "dig")), lava)
         self.assertEqual(world.status()["pos"], start)
         self.assertEqual(state.count("water_bucket"), 1)
-        self.assertEqual(state.count("bucket"), 0)
+        self.assertEqual(state.count("bucket"), 1)
         self.assertEqual(state.count("obsidian"), 1)
         self.assertEqual(world.get_block(lava)["name"], "air")
         self.assertEqual(world.get_block(side_flow)["name"], "air")
@@ -666,11 +668,11 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(state.count("obsidian"), 0)
 
-    def test_mine_cast_skips_a_thin_bridge_over_lava(self):
-        lava, bridge, underfoot = (3, -56, 0), (0, -56, 0), (0, -57, 0)
+    def test_mine_cast_skips_flow_that_can_enter_the_stance(self):
+        lava, flow = (3, -56, 0), (1, -55, 0)
         world = self.mine_cast_world(lava)
-        world.blocks.update({bridge: "cobblestone", underfoot: "lava", (0, -58, 0): "stone"})
-        world.properties[underfoot] = {"level": 0}
+        world.blocks[flow] = "lava"
+        world.properties[flow] = {"level": 2}
         ex, state = world.session()
 
         self.assertEqual(drive(try_cast_mine_obsidian(ex, state, state.st, 1), ex), [])
@@ -682,7 +684,7 @@ class ObsidianTests(unittest.TestCase):
 
     def test_form_obsidian_fetches_water_on_land_then_casts_underground(self):
         source, flow = (7, 63, 0), (1, 63, -1)
-        world = NetherWorld(items={_PICK: 1, "bucket": 1}, extra={source: "water", flow: "water"},
+        world = NetherWorld(items={_PICK: 1, "bucket": 2}, extra={source: "water", flow: "water"},
                             observed=(flow,))
         world.properties.update({source: {"level": 0}, flow: {"level": 1}})
         world.st.update(is_day=True, time_of_day=6000)
@@ -695,7 +697,7 @@ class ObsidianTests(unittest.TestCase):
             self.assertEqual(w.st["pos"][1], 64)
             self.assertNotEqual(floor(w.st["pos"][0]), source[0])
             w.blocks.pop(source)
-            w.items.update(bucket=0, water_bucket=1)
+            w.items.update(bucket=1, water_bucket=1)
             return {"target": pos, "changed": True}
 
         world.queue("interact", scoop)
@@ -724,7 +726,7 @@ class ObsidianTests(unittest.TestCase):
         world.assert_exhausted()
 
     def test_empty_bucket_does_not_start_a_distant_lava_trip(self):
-        world = NetherWorld(items={_PICK: 1, "bucket": 1})
+        world = NetherWorld(items={_PICK: 1, "bucket": 2})
         ex, state = world.session()
         memo_for(state).record_landmark("lava_source", (30, 63, 0))
 
@@ -738,7 +740,7 @@ class ObsidianTests(unittest.TestCase):
         for wake in ("water_bucket", "move"):
             with self.subTest(wake=wake):
                 world = self.mine_cast_world((10, -56, 0))
-                world.items["water_bucket"] = 0
+                world.items.update(water_bucket=0, bucket=2)
                 ex, state = world.session()
                 planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],))
                 tactical = planner.for_objective("form_obsidian")
@@ -749,7 +751,7 @@ class ObsidianTests(unittest.TestCase):
                     drive(skill, ex, state)
                 error = caught.exception
                 self.assertEqual((error.missing_predicate, error.wake_on, error.searched_volume),
-                                 ("water_bucket", "cell_or_inventory_changed", "背包与近场 8 格水源"))
+                                 ("water_bucket", "cell_or_inventory_changed", "近场 12 格与水源台账"))
                 self.assertEqual(ex.acts, [])
                 tactical.record_environment_block(skill, error, state)
 
@@ -758,10 +760,10 @@ class ObsidianTests(unittest.TestCase):
                 planner.refresh_environment_blocks(state)
                 skill, reason = planner.for_objective("form_obsidian").expand_objective_skill(state)
                 self.assertIsNone(skill, reason)
-                self.assertIn("地下浇铸需要水桶", reason)
+                self.assertIn("浇铸需要水桶", reason)
 
                 if wake == "water_bucket":
-                    world.items.update(bucket=0, water_bucket=1)
+                    world.items.update(bucket=1, water_bucket=1)
                     state.set_inventory(world.inventory())
                 else:
                     world.st["pos"] = [8.5, -55, 0.5]
@@ -775,7 +777,7 @@ class ObsidianTests(unittest.TestCase):
         for block, level in (("water", 0), ("water_cauldron", 3)):
             with self.subTest(block=block):
                 world = self.mine_cast_world(lava)
-                world.items.update(bucket=1, water_bucket=0)
+                world.items.update(bucket=2, water_bucket=0)
                 world.blocks[supply] = block
                 world.properties[supply] = {"level": level}
                 world.observed += (supply,)
@@ -784,7 +786,7 @@ class ObsidianTests(unittest.TestCase):
                     self.assertEqual((pos, item), (list(supply), "bucket"))
                     w.blocks[supply] = "cauldron" if block == "water_cauldron" else "air"
                     del w.properties[supply]
-                    w.items.update(bucket=0, water_bucket=1)
+                    w.items.update(bucket=1, water_bucket=1)
                     return {"target": pos, "changed": True}
 
                 world.queue("interact", scoop)
@@ -802,7 +804,7 @@ class ObsidianTests(unittest.TestCase):
     def test_underground_cast_waits_if_scoop_leaves_bucket_empty(self):
         lava, supply = (3, -56, 0), (1, -55, -1)
         world = self.mine_cast_world(lava)
-        world.items.update(bucket=1, water_bucket=0)
+        world.items.update(bucket=2, water_bucket=0)
         world.blocks[supply] = "water"
         world.properties[supply] = {"level": 0}
         world.observed += (supply,)
@@ -858,7 +860,8 @@ class ObsidianTests(unittest.TestCase):
         for bucket in ("water_bucket", "bucket"):
             with self.subTest(bucket=bucket):
                 world = NetherWorld(
-                    items={_PICK: 1, bucket: 1},
+                    items={_PICK: 1, "bucket": 2 if bucket == "bucket" else 1,
+                           "water_bucket": int(bucket == "water_bucket")},
                     extra={lava: "lava", (3, 62, 0): "stone", supply: "water"},
                     observed=(lava, supply),
                 )
@@ -867,7 +870,7 @@ class ObsidianTests(unittest.TestCase):
                 def fetch(w, *, pos, item, **kwargs):
                     self.assertEqual((tuple(pos), item), (supply, "bucket"))
                     del w.blocks[supply], w.properties[supply]
-                    w.items.update(water_bucket=1, bucket=0)
+                    w.items.update(water_bucket=1, bucket=1)
                     return {"changed": True}
 
                 if bucket == "bucket":
@@ -893,7 +896,7 @@ class ObsidianTests(unittest.TestCase):
             with self.subTest(lava=lava):
                 x, y, z = lava
                 footing = (ledge[0], ledge[1] - 1, ledge[2])
-                world = NetherWorld(items={_PICK: 1, "water_bucket": 1}, observed=(lava,))
+                world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1}, observed=(lava,))
                 world.blocks = {
                     (0, 63, 0): "stone", footing: "stone", lava: "lava",
                     (x, y - 1, z): "stone", (water[0], water[1] - 1, water[2]): "stone",
@@ -917,7 +920,7 @@ class ObsidianTests(unittest.TestCase):
         ground.update({(15, 63, 0): "stone", (17, 63, 0): "stone", portal: "crying_obsidian"})
         for hurt in (False, True):
             with self.subTest(hurt=hurt):
-                world = NetherWorld(items={_PICK: 1, "water_bucket": 1}, observed=(lava,),
+                world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1}, observed=(lava,),
                                     extra={**ground, lava: "lava", (28, 62, 0): "stone"})
                 world.st["is_day"] = True
                 world.properties[lava] = {"level": 0}
@@ -951,7 +954,7 @@ class ObsidianTests(unittest.TestCase):
         lavas = [(x, 63, z) for x in (5, 8, 11, 14, 17) for z in (-2, 2)][:9]
         ground = {(x, 63, z): "stone" for x in range(9, 20) for z in range(-4, 5)}
         world = NetherWorld(
-            items={_PICK: 1, "water_bucket": 1},
+            items={_PICK: 1, "bucket": 1, "water_bucket": 1},
             extra={**ground, natural: "obsidian", **{p: "lava" for p in lavas},
                    **{(x, y - 1, z): "stone" for x, y, z in lavas}},
             observed=(natural, *lavas),
@@ -981,7 +984,7 @@ class ObsidianTests(unittest.TestCase):
 
     def test_later_cast_makes_previously_unsafe_obsidian_harvestable(self):
         first, second = (3, 63, 0), (4, 63, 0)
-        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+        world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1},
                             extra={first: "lava", second: "lava", (3, 62, 0): "stone",
                                    (4, 62, 0): "stone"}, observed=(first, second))
         world.properties.update({p: {"level": 0} for p in (first, second)})
@@ -1012,7 +1015,7 @@ class ObsidianTests(unittest.TestCase):
 
     def test_unconfirmed_conversion_recovers_water_without_digging(self):
         lava = (3, 63, 0)
-        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+        world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1},
                             extra={lava: "lava", (3, 62, 0): "stone"}, observed=(lava,))
         world.properties[lava] = {"level": 0}
         self.script_cast(world, lava, converts=False)
@@ -1026,7 +1029,7 @@ class ObsidianTests(unittest.TestCase):
 
     def test_cast_does_not_scoop_or_dig_from_flooded_stance(self):
         lava = (3, 63, 0)
-        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+        world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1},
                             extra={lava: "lava", (3, 62, 0): "stone"}, observed=(lava,))
         world.properties[lava] = {"level": 0}
         self.script_cast(world, lava, floods=True)
@@ -1071,7 +1074,7 @@ class ObsidianTests(unittest.TestCase):
             self.run_skill(world)
         self.assertEqual(caught.exception.missing_predicate, "safe_obsidian_source")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertIn("16 格", caught.exception.searched_volume)
+        self.assertIn("24 格", caught.exception.searched_volume)
 
     def test_lava_below_or_unloaded_neighbor_prevents_dig(self):
         ore = (2, 64, 0)

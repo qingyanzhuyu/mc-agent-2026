@@ -4025,8 +4025,8 @@ class DiamondTests(unittest.TestCase):
                 self.assertFalse(set(memo.landmarks("surface_lava")) & {source, blocked, flowing})
 
     def test_mine_diamond_fills_reachable_lava_then_keeps_mining(self):
-        stance, source, ore = (0, -55, 0), (0, -55, 4), (-2, -54, 0)
-        blocks = {(0, y, z): "deepslate" for z in range(-1, 5) for y in (-57, -56, -53)}
+        stance, source, ore = (0, -55, 0), (0, -55, 3), (-2, -54, 0)
+        blocks = {(0, y, z): "deepslate" for z in range(-1, 4) for y in (-57, -56, -53)}
         blocks.update({(0, -54, 0): "air", source: "lava", ore: "deepslate_diamond_ore"})
         world = ProspectWorld(start=(0.5, -55, 0.5), blocks=blocks, exposures={})
         world.exposed.extend((ore, source))

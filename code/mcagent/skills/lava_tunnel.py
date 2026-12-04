@@ -226,7 +226,7 @@ class LavaTunnel:
                    for dx, dz in CARDINALS if (x - source[0]) * dx + (z - source[2]) * dz > 0
                    for ny in (y, y + 1, y - 1))
 
-    def approach(self, source, at_site):
+    def approach(self, source, at_site, *, require_retreat=True):
         """Try verified adjacent cells in goal order; backtrack on dry known steps only."""
         start = block_cell(self.state.st["pos"])
         if not lava_tunnel_range(start, source):
@@ -243,7 +243,7 @@ class LavaTunnel:
             here = trail[-1]
             status = self._standing(here)
             if 1 <= _horizontal_sq(here, source) <= 4 and level <= here[1] <= level + 1:
-                if self._retreat(here, source, trail[-2] if len(trail) > 1 else None):
+                if not require_retreat or self._retreat(here, source, trail[-2] if len(trail) > 1 else None):
                     if (evidence := at_site(status, source)) is not None:
                         self._remaining()
                         return status, evidence

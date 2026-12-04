@@ -46,7 +46,7 @@ from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
 from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR, CraftIronGear
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
-from ..skills.landmark_nav import landmark_travel_ready
+from ..skills.landmark_nav import SURFACE_LAVA_MIN_Y, landmark_travel_ready
 from ..skills.mine_return import (
     is_in_known_mine, mine_exit_pick_backoff_remaining, mine_exit_pick_recovery_cooling,
     mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
@@ -58,6 +58,8 @@ from ..skills.mine_shelter import (
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
+from ..skills.nether import MineObsidian
+from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     nether_blast_block_shortfall, nether_preflight_missing,
@@ -144,13 +146,13 @@ from .goals import (
     CORE_MAINLINE_GOALS, FIRST_IRON_GOALS, FIRST_IRON_TERMINAL_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
-    PICKAXE_PREP_GOAL,
+    PICKAXE_PREP_GOAL, PORTAL_CHAIN_GOALS, PORTAL_OBSIDIAN_COUNT,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     first_iron_can_sleep, first_iron_needs_food,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
-    resolve_active_goals,
+    obsidian_pick_ready, portal_frame_supplied, resolve_active_goals,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_mine_work import mine_supply_candidates
@@ -206,6 +208,8 @@ _IRON_LEASE_WAKE = "iron_lease_ready"
 _IRON_RESERVE_COSTS = {
     item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*IRON_ARMOR, "shield")
 }
+_OBSIDIAN_CAST_BUCKETS = "obsidian_cast_buckets"
+_BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 DEFAULT_HUB_COOLDOWN_S: float = 180.0
 DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
 DEFAULT_HUB_MAX_RESTARTS: int = 8
@@ -264,6 +268,7 @@ _ENV_WAKE_ITEMS = {
     "mine_exit_route": (*PICKAXE_ORDER, *PLACEABLE_BLOCKS),
     "safe_night_shelter_site": (*PICKAXE_ORDER, *_CAP_BLOCK_ORDER, *_camp_plan.PLANK_ITEMS),
     "station_ready:crafting_table": ("chest", "crafting_table", *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS),
+    _OBSIDIAN_CAST_BUCKETS: ("bucket", "water_bucket", "lava_bucket", "iron_ingot", "obsidian"),
 }
 _NIGHT_PICK_WORKSITE_ITEMS = (
     "crafting_table", "stick", "bamboo", "cobblestone", "cobbled_deepslate", "blackstone",
@@ -660,8 +665,10 @@ def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
 
 
 def _goal_uses_skill(goal: GoalSpec, skill_name: str) -> bool:
-    return goal.skill == skill_name or any(
-        fallback == skill_name for _, fallback, _ in goal.gather_fallbacks
+    return (
+        goal.skill == skill_name
+        or (goal.id == "form_obsidian" and skill_name == SmeltIron.name)  # Cast-kit iron supply.
+        or any(fallback == skill_name for _, fallback, _ in goal.gather_fallbacks)
     )
 
 
@@ -2357,6 +2364,8 @@ class RulePlanner:
                 if (pickaxe_prep or local_prep) and name == goal.skill and issubclass(cls, CraftGear)
                 else cls(**bound))
         block = self.environment_block(inst.cooldown_key(state))
+        if name == MineObsidian.name and not args.get("fill_bucket") and self._obsidian_cast_iron_need(state):
+            return None  # The observed bucket shortage can dispatch a supply step.
         # A failed 3×3 worksite does not rule out making the table in the 2×2 grid.
         if name == goal.skill and _can_prep_iron_table(goal, state, block):
             return None
@@ -2536,6 +2545,14 @@ class RulePlanner:
             if table is not None:
                 return table, "craft_iron_gear 缺可达工作台，先合成工作台", None
             return None, f"craft_iron_gear 缺可达工作台；补台受阻：{reason}", remaining
+        if goal.skill == "build_and_enter_portal":
+            supply, reason, args = self._apply_nether_preflight(state, goal.skill, args)
+            if supply is not None:
+                return supply, reason, None
+        if (goal.id == "form_obsidian" and args.get("count", 1) == 1
+                and self._portal_stock_pending(state) and obsidian_pick_ready(state)):
+            args = {**args, "count": PORTAL_OBSIDIAN_COUNT}
+            card_hit("C-1077", f"黑曜石首趟直取 {PORTAL_OBSIDIAN_COUNT} 块门框用料")
         return self._diagnose_skill(goal.skill, args, state)
 
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
@@ -2593,6 +2610,20 @@ class RulePlanner:
                 return None, f"技能 {name}（{inst.goal}）处于失败冷却期", remaining
         self.configure_dispatch(inst, state)
         return inst, "", None
+
+    def _obsidian_cast_iron_need(self, state: State) -> int:
+        if state.inventory_dirty or state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT:
+            return 0
+        block = self.environment_block(MineObsidian.goal)
+        if block is None or block.missing_predicate != _OBSIDIAN_CAST_BUCKETS:
+            return 0
+        return max(0, obsidian_cast_missing_buckets(state) * _BUCKET_INGOTS - state.count("iron_ingot"))
+
+    def _goal_supplies(self, goal: GoalSpec, state: State):
+        if goal.id in PORTAL_CHAIN_GOALS and (count := self._obsidian_cast_iron_need(state)) > 0:
+            card_hit("C-1077", f"观测到浇铸缺桶，为补桶冶炼 {count} 块缺少的铁锭")
+            yield f"iron_ingot>={state.count('iron_ingot') + count}", SmeltIron.name, {"count": count}
+        yield from _supplies(goal, state, completed_advs=self.completed_advancements)
 
     def _diagnose_supply(
         self, goal: GoalSpec, requirement: str, name: str, args: dict, state: State,
@@ -2687,7 +2718,7 @@ class RulePlanner:
                 if rec_inst is not None:
                     return rec_inst, rec_why
             if not ready or parent.gather_when_blocked:
-                for req_expr, fb_skill, fb_args in _supplies(parent, state, completed_advs=self.completed_advancements):
+                for req_expr, fb_skill, fb_args in self._goal_supplies(parent, state):
                     cand, why, _, owner = self._diagnose_supply(parent, req_expr, fb_skill, fb_args, state)
                     if cand is not None:
                         self._last_selected_goal_id = owner
@@ -2820,13 +2851,9 @@ class RulePlanner:
             ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
             needs_return = overworld_return_needed(g, state)
             if ready or needs_return:
-                rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
-                if rem_inst is not None:
-                    self._last_selected_goal_id = g.id
-                    return rem_inst, rem_why
                 if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
                     return ocean.skill, ocean.reason
-                inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
+                inst, why_not, remaining = self._diagnose_goal_skill(g, g.args_dict, state)
                 if inst is not None:
                     self._last_selected_goal_id = g.id
                     if inst.name == ReturnToOverworld.name:
@@ -2842,7 +2869,7 @@ class RulePlanner:
                 mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
             if not needs_return and (not ready or g.gather_when_blocked):
                 matched_fb = False
-                for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
+                for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                     matched_fb = True
                     inst, why_not, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                     if inst is not None:
@@ -3187,7 +3214,7 @@ class RulePlanner:
                 return True
             if (not ready or goal.gather_when_blocked) and any(
                 self._diagnose_supply(goal, expr, name, args, state)[0] is not None
-                for expr, name, args in _supplies(goal, state, completed_advs=self.completed_advancements)
+                for expr, name, args in self._goal_supplies(goal, state)
             ):
                 return True
         return False
@@ -3198,10 +3225,40 @@ class RulePlanner:
         deferred = self.ledger_map.keys() - FIRST_IRON_GOALS
         if first_iron_can_sleep(state):
             deferred.discard("sleep_in_bed")
+        if portal_frame_supplied(state):
+            deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
         return deferred
 
     def _has_first_iron(self, state: State) -> bool:
         return is_goal_achieved(GOAL_MAP["smelt_iron"], state, self.completed_advancements)
+
+    def _portal_stock_pending(self, state: State) -> bool:
+        portal = self.ledger_map.get("enter_the_nether")
+        return (
+            portal is not None and state.world_scope()[0] == "overworld"
+            and portal.id not in self._abandoned_goals and portal.id not in self._hub_suspensions
+            and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+            and ((not self.target_goal or self._autonomous_target) and portal.stage in self.include_stages
+                 or portal.id in normalize_goal_ids(self.target_goal))
+            and not is_goal_achieved(portal, state, self.completed_advancements)
+            and not memo_for(state).has_active_portal(dimension="overworld")
+        )
+
+    def _defer_local_full_diamond_armor(self, state: State) -> bool:
+        if (self.target_goal or state.world_scope()[0] != "overworld" or not obsidian_pick_ready(state)
+                or not any(goal.id in PORTAL_CHAIN_GOALS and goal.id not in self._hub_suspensions
+                           and goal.id not in self._abandoned_goals
+                           and not is_goal_achieved(goal, state, self.completed_advancements)
+                           for goal in self.active_goals)):
+            return False
+        if not is_night_shelter_window(state.st):
+            return True
+        # Don't displace productive covered mining at night for a blind source search.
+        memo = memo_for(state)
+        return (state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
+                or memo.has_active_portal(dimension="overworld")
+                or any(e.pos[1] < SURFACE_LAVA_MIN_Y and e.block == "lava" for e in memo.query("lava_source"))
+                or bool(memo.query("obsidian")))
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
         st = state.st
@@ -3212,6 +3269,9 @@ class RulePlanner:
             goal = self.ledger_map.get(gid)
             if goal not in self.active_goals or is_goal_achieved(goal, state, self.completed_advancements):
                 continue
+            if gid == FULL_DIAMOND_ARMOR and self._defer_local_full_diamond_armor(state):
+                card_hit("C-1077", "黑曜石或下界尚待推进，全套钻甲交还目标排序")
+                break
             tactical = self.for_objective(gid)
             skill, _ = tactical.expand_objective_skill(state)
             if skill is not None and skill.name in ("mine_diamond", "craft_diamond_gear") and not skill.is_cooling(state):
@@ -3239,6 +3299,9 @@ class RulePlanner:
                 card_hit("C-688", f"生存检查后优先派发补镐步骤 {skill.name}")
                 return self._goal_decision(skill, reason, for_goal_id=tactical._last_expand_supply_goal_id)
         upgrade = next_core_gear_upgrade(state, self.completed_advancements)
+        if upgrade is not None and upgrade[3] == FULL_DIAMOND_ARMOR and self._defer_local_full_diamond_armor(state):
+            card_hit("C-1077", "暂停就地合成零分全套钻甲，先走黑曜石与下界门")
+            upgrade = None
         armor_upgrade = is_protection_upgrade(upgrade)
         has_worktable = local_table or night_mining
         if (armor_only and not armor_upgrade) or (not has_worktable and not armor_upgrade):
@@ -5113,13 +5176,9 @@ class RulePlanner:
                 if funded_pick and not ready and (sticks := state.count("stick")) < 2:
                     iron_pick_rejection = f"craft_iron_gear 木棍不足（{sticks}/2）"
                 if ready or needs_return:
-                    rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
-                    if rem_inst is not None:
-                        self._last_selected_goal_id = g.id
-                        return self._goal_decision(rem_inst, rem_why)
                     if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
                         return ocean
-                    inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
+                    inst, why_not, remaining = self._diagnose_goal_skill(g, g.args_dict, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
                         if inst.name == ReturnToOverworld.name:
@@ -5135,7 +5194,7 @@ class RulePlanner:
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                         mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
                 if not needs_return and (not ready or g.gather_when_blocked):
-                    for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
+                    for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:
                             self._last_selected_goal_id = owner

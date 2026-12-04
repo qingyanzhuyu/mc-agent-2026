@@ -3975,27 +3975,29 @@ class LavaFixture(ScriptedWorld):
 
 
 class FillLavaBucketTests(unittest.TestCase):
-    def test_deep_lava_bucket_from_four_blocks_without_moving(self):
+    def test_deep_lava_bucket_checks_current_footing_not_the_approach_lane(self):
         from mcagent.skills.iron_lava import try_fill_mine_lava
 
-        source = (4, -55, 0)
-        for unsafe in ("", "bridge", "downhill", "low_hp", "unsealed_night", "no_blocks"):
-            with self.subTest(unsafe=unsafe):
-                world = LavaFixture(source=source, items={"bucket": 1, "cobblestone": int(unsafe != "no_blocks")})
-                world.st.update(pos=[0.5, -55, 0.5], time_of_day=15000 if unsafe == "unsealed_night" else 6000,
-                                health=11 if unsafe == "low_hp" else 20)
+        source = (3, -55, 0)
+        for condition in ("", "bridge", "gap", "low_hp", "head_lava", "no_blocks"):
+            with self.subTest(condition=condition):
+                world = LavaFixture(source=source, items={"bucket": 1, "cobblestone": int(condition != "no_blocks")})
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=6000, health=11 if condition == "low_hp" else 20)
                 world.blocks.update({(x, y, 0): "stone" for x in range(-1, 5) for y in (-57, -56, -53)})
-                if unsafe == "bridge":
+                if condition == "bridge":
                     world.blocks[(0, -57, 0)] = "lava"
-                if unsafe == "downhill":
+                if condition == "gap":
                     world.blocks.pop((2, -56, 0))
-                if not unsafe:
+                if condition == "head_lava":
+                    world.blocks[(0, -54, 0)] = "lava"
+                safe = condition not in ("low_hp", "head_lava")
+                if safe:
                     self._expect_fill(world)
                 ex, state = world.session()
                 drive(try_fill_mine_lava(ex, state, state.st), ex)
-                self.assertEqual(ex.acts, [] if unsafe else ["interact"])
-                self.assertEqual(state.count("lava_bucket"), int(not unsafe))
-                if not unsafe:
+                self.assertEqual(ex.acts, ["interact"] if safe else [])
+                self.assertEqual(state.count("lava_bucket"), int(safe))
+                if safe:
                     self.assertEqual([e.pos for e in memo_for(state).query("lava_source")], [source])
 
     def test_surface_fill_does_not_follow_a_deep_source_from_memo(self):
@@ -4094,12 +4096,14 @@ class FillLavaBucketTests(unittest.TestCase):
                         drive(FillLavaBucket(), ex, state)
                 self.assertEqual(ex.acts, [])
 
-    def test_no_source_flow_unknown_and_no_retreat_are_environment_blocks(self):
+    def test_no_source_flow_unknown_and_unguarded_flow_are_environment_blocks(self):
+        incoming = LavaFixture(support=False)
+        incoming.blocks[(-1, 64, 0)] = "lava"
         for fixture, predicate in (
             (LavaFixture(source=None), "lava_source"),
             (LavaFixture(level=4), "lava_source"),
             (LavaFixture(level=None), "lava_source"),
-            (LavaFixture(support=False), "safe_lava_access"),
+            (incoming, "safe_lava_access"),
         ):
             with self.subTest(level=fixture.level, predicate=predicate):
                 ex, state = fixture.session()
