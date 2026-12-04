@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import threading
 from typing import Any, Literal, Optional
 import weakref
@@ -255,24 +255,6 @@ class ReservationBook:
             if (entry.consumer == consumer and (item is None or entry.item == bare(item))
                     and (mode is None or entry.mode == mode)):
                 del self._entries[key]
-
-    def trim_background_shelter_stock(self) -> None:
-        """Keep at most one stack of blast blocks for deferred shelter work."""
-        remaining = 64
-        for key, entry in tuple(self._entries.items()):
-            if (entry.mode == "in_transit" or entry.item not in ("cobblestone", "cobbled_deepslate")
-                    or not (entry.consumer == "build_spawn_shelter"
-                            or entry.consumer.startswith("camp:shelter:")
-                            or ":camp:shelter:" in entry.consumer)):
-                continue
-            keep = min(entry.count, remaining)
-            remaining -= keep
-            if keep < entry.count:
-                if keep:
-                    self._entries[key] = replace(entry, count=keep)
-                else:
-                    del self._entries[key]
-                card_hit("C-1059", f"背包紧张，暂缓避难所预留 {entry.item} ×{entry.count - keep}")
 
 
 _BOOK_LOCK = threading.RLock()
