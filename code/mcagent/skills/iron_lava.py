@@ -737,11 +737,12 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
     memo = memo_for(state)
     entries = (memo.query("lava_source", dimension="overworld", origin=state.st)
                if not covered_only and can_depart_for_memo_lava(ex, state, state.st) else ())
+    join_cache = {}
     for entry in entries:
         source = entry.pos
         if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y or expedition_cooling(memo, source):
             continue
-        if not (yield from walk_recorded_lava_route(ex, state, source)):
+        if not (yield from walk_recorded_lava_route(ex, state, source, join_cache=join_cache)):
             continue
         if not _observed_mine_source(ex, source):
             continue
