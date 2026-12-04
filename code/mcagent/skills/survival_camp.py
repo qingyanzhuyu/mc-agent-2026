@@ -29,7 +29,7 @@ from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
 )
 from .survival import (
-    _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _block, _can_reach, _cell,
+    _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach, _cell,
     _fresh_inventory, _has_progress, _neighbors, _on_ground, _plank_plan,
     _site_missing, _stand_for, _standable,
 )
@@ -50,6 +50,7 @@ _DYE_SOURCES: dict[str, tuple[tuple[str, int], ...]] = {
     "light_gray_dye": (("azure_bluet", 1), ("oxeye_daisy", 1), ("white_tulip", 1)),
 }
 _BED_RADIUS, _CAMP_BED_RADIUS = 12, 48
+_BED_SITE_RETRY_S = 30.0
 BED_DUSK_TICK, BED_NIGHT_START, _NIGHT_END = 11500, 12542, 23459
 _BED_CRAFT_HURT_BACKOFF_S = 30.0
 _BED_CRAFT_HURT_UNTIL: WeakKeyDictionary[State, float] = WeakKeyDictionary()
@@ -239,15 +240,36 @@ def _partial_wool(state): wool = max(_WOOLS, key=state.count); return wool if st
 def _sheared_bed(state, wool): return _wool_bed(state) if wool is None else (wool.removesuffix("_wool") + "_bed" if state.count(wool) >= 3 else None)
 
 
+def _remembered_bed_cells(memo):
+    cells = memo.stations("bed", dimension="overworld")
+    if (camp_bed := (memo.get_camp(dimension="overworld") or {}).get("bed")) is not None:
+        cell = tuple(camp_bed)
+        if cell not in cells:
+            cells.append(cell)
+    return cells
+
+
 def known_bed_for_sleep(state, *, memo=None) -> bool:
+    status = state.snapshot()
+    if bare(status.get("dimension")) != "overworld":
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
     memo = memo_for(state) if memo is None else memo
-    if _nearby_village_beds(state.snapshot(), memo):
+    if _nearby_village_beds(status, memo):
         return True
     borrowed = _village_bed_rows(memo, include_unreachable=True)
-    if any(not any(math.dist(pos, row.pos) <= 1.5 for row in borrowed) for pos in memo.stations("bed")):
+    for pos in _remembered_bed_cells(memo):
+        if any(math.dist(pos, row.pos) <= 1.5 for row in borrowed):
+            continue
+        if (math.dist(origin, block_center(pos)) > _CAMP_BED_RADIUS
+                or memo.is_blocked(pos, dimension="overworld", category="station")):
+            card_hit("C-995", "睡眠派发忽略超距或已阻塞的台账床位")
+            continue
         return True
-    camp = memo.get_camp(dimension="overworld")
-    return isinstance(camp, dict) and camp.get("bed") is not None
+    return False
 
 
 def _nearby_known_bed(state, status):
@@ -392,14 +414,10 @@ def _recorded_bed_target(status, memo):
         pos = bound["pos"]
         dist = math.dist(origin, block_center(pos))
         return (pos, dist) if dist <= _CAMP_BED_RADIUS else None
-    camp_bed = (memo.get_camp(dimension=dim) or {}).get("bed")
     borrowed = _village_bed_rows(memo, include_unreachable=True)
     nearest = None
     distance = _CAMP_BED_RADIUS
-    positions = memo.stations("bed", dimension=dim)
-    if camp_bed is not None:
-        positions = (*positions, camp_bed)
-    for pos in positions:
+    for pos in _remembered_bed_cells(memo):
         dist = math.dist(origin, block_center(pos))
         if (dist <= distance and not memo.is_blocked(pos, dimension=dim, category="station")
                 and not any(math.dist(pos, row.pos) <= 1.5 for row in borrowed)):
@@ -603,6 +621,14 @@ def _clear_destroyed_bound_bed(ex, state, memo, bound):
     memo.remove_station("bed", foot, exact=True)
     card_hit("C-860", "复读两格确认已绑定床被毁，清除重生点和床站记录")
     return True
+
+
+def _forget_missing_bed(memo, pos, name):
+    if name and name not in _BEDS and name not in ("unknown", "occluded"):
+        memo.remove_station("bed", pos, dimension="overworld", exact=True)
+        card_hit("C-995", "鲜读确认台账床格已无床，清理床站和营地记录")
+        return True
+    return False
 
 
 def _existing_bed(ex, state, *, local_only=False):
@@ -991,10 +1017,11 @@ class SleepInBed(Skill):
         if already_achieved and not self.args["repeat"]:
             return
         existing = _existing_bed(ex, state, local_only=sheltered)
-        if not sheltered and existing is None:
+        target = None
+        if existing is None:
             status = _fresh_sleep_status(ex, state)
             target = _recorded_bed_target(status, memo)
-            if target is not None and target[1] > 6:
+            if not sheltered and target is not None and target[1] > 6:
                 try:
                     yield from self._travel_to_bed(ex, state, target[0], status)
                 except LocalMoveMiss:
@@ -1014,6 +1041,12 @@ class SleepInBed(Skill):
             if bound is not None:
                 head = bound["foot"]  # _bed_observed takes the opposite half as its last argument.
         else:
+            if (target is not None and target[1] <= (_BED_RADIUS if sheltered else 6)
+                    and state.world_scope() == scope):
+                pos = target[0]
+                name = bare(observe_block(ex, pos, force=True).get("name"))
+                if state.world_scope() == scope:
+                    _forget_missing_bed(memo, pos, name)
             _fresh_inventory(ex, state)
             bed = _held_bed(state)
             if bed is None:
@@ -1092,10 +1125,18 @@ class SleepInBed(Skill):
 
     @staticmethod
     def _travel_to_bed(ex, state, pos, status, *, early=False):
-        bed = _block(ex, pos)
+        scope = state.world_scope()
+        bed = bare(observe_block(ex, pos, force=True).get("name"))
+        if state.world_scope() != scope:
+            raise Replan("复核床位期间世界已变化")
+        if bed not in _BEDS:
+            memo = memo_for(state)
+            if not memo.is_respawn_bed_cell(pos):
+                _forget_missing_bed(memo, pos, bed)
+            raise LocalMoveMiss("已登记床位未确认仍有床")
         max_distance = _CAMP_BED_RADIUS + 2
         stand = (_stand_for(ex, status, block_pos=pos, max_distance=max_distance)
-                 if bed in _BEDS and _bed_observed(ex, pos, bed) else None)
+                 if _bed_observed(ex, pos, bed) else None)
         if stand is None:
             raise LocalMoveMiss("已登记床位缺少安全落脚点或已不存在")
 

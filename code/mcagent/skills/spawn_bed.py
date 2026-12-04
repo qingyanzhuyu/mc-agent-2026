@@ -6,7 +6,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import CONTACT_FIRE_BLOCKS, Replan
+from ..runtime import CONTACT_FIRE_BLOCKS, EnvBlocked, Replan
 from .base import Skill, rec
 from .camp_plan import empty_slot_count, is_protected_cell
 from .field import move_local
@@ -21,10 +21,9 @@ from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_b
 from .surface_return import is_underground
 from .survival import _SUPPORT, _above, _center, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
 from .survival_camp import (
-    _BEDS, _BED_FACING, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
-    _craft_planks_from_log, _held_bed, _is_village_bed, _place_bed, _record_bed_memo, _village_bed_pair,
-    _village_bed_rows, _wool_bed,
-    bed_planks_available,
+    _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
+    _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
+    _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available,
 )
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
@@ -63,11 +62,19 @@ def _resume_move(state):
 
 
 def _known_sites(memo, work):
-    camp_bed = (memo.get_camp() or {}).get("bed")
-    sites = memo.stations("bed")
-    if camp_bed is not None:
-        sites = (*sites, block_cell(camp_bed))
-    return tuple(pos for pos in dict.fromkeys(sites) if math.dist(work, pos) <= _SITE_RADIUS)
+    villages = _village_bed_rows(memo, include_unreachable=True)
+    sites = []
+    for pos in _remembered_bed_cells(memo):
+        if math.dist(work, pos) > _SITE_RADIUS:
+            continue
+        if memo.is_blocked(pos, dimension="overworld", category="station"):
+            card_hit("C-995", "绑床派发忽略已阻塞的台账床位")
+            continue
+        if any(math.dist(pos, row.pos) <= 1 for row in villages):
+            card_hit("C-995", "绑床派发忽略仅供借睡的村庄床位")
+            continue
+        sites.append(pos)
+    return sites
 
 
 def _spawn_site(ex, memo, work, foot, head, *, fresh=False):
@@ -89,16 +96,21 @@ def _spawn_site(ex, memo, work, foot, head, *, fresh=False):
     return all(terrain.is_air(_above(cell, dy)) for cell in halves for dy in (0, 1, 2))
 
 
-def _read_pair(ex, memo, work):
-    villages = _village_bed_rows(memo, include_unreachable=True)
+def _read_pair(ex, state, memo, work):
+    scope = state.world_scope()
     for pos in _known_sites(memo, work):
         block = observe_block(ex, pos, force=True)
         bed = bare(block.get("name"))
-        if bed not in _BEDS or _is_village_bed(villages, pos, bed):
-            continue
-        if (other := _village_bed_pair(ex, pos, bed, block)) is not None:
+        other = _village_bed_pair(ex, pos, bed, block) if bed in _BEDS else None
+        if state.world_scope() != scope:
+            raise Replan("复核台账床位期间世界已变化")
+        if other is not None:
             foot, head = (other, pos) if (block.get("properties") or {}).get("part") == "head" else (pos, other)
             return bed, foot, head
+        if not _forget_missing_bed(memo, pos, bed):
+            memo.mark_unreachable(pos, dimension="overworld", category="station",
+                                  error_code="spawn_bed_unavailable", cooldown_s=_BED_SITE_RETRY_S)
+            card_hit("C-995", "床体或可用性未确认，保留台账并短暂避让")
     return None
 
 
@@ -198,7 +210,7 @@ class BindSpawnBed(Skill):
         def placement(st):
             return _bed_placement(ex, st, accepts=lambda f, h: _spawn_site(ex, memo, work, f, h))
 
-        pair = None if old is not None else _read_pair(ex, memo, work)
+        pair = None if old is not None else _read_pair(ex, state, memo, work)
         if old is not None:
             # Verify the destination and return stance before destroying a working spawn point.
             placement(st)
@@ -239,7 +251,7 @@ class BindSpawnBed(Skill):
                 raise Replan("旧重生床两格未加载，保留原记录")
             st = yield from walk(st, landing)
             if not moved:
-                pair = _read_pair(ex, memo, work)
+                pair = _read_pair(ex, state, memo, work)
 
         if pair is None:
             crafted = False
@@ -247,8 +259,12 @@ class BindSpawnBed(Skill):
             if not bed:
                 bed = _held_bed(state)
             if bed is None:
-                if (bed := _wool_bed(state)) is None:
-                    raise Replan("重生床缺少 3 块同色羊毛")
+                if (bed := _wool_bed(state)) is None or bed_planks_available(state) < 3:
+                    card_hit("C-995", "复核无可用床且床料不足，绑床短暂挂起而不尝试自制")
+                    raise EnvBlocked("未找到可用重生床且床料不足，暂缓绑床",
+                                     missing_predicate="spawn_bed_or_materials",
+                                     searched_volume="工作点附近的台账床位与背包",
+                                     wake_on="cooldown", retry_after_s=_BED_SITE_RETRY_S)
                 placement(st)
                 table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True,
                                                               check_local_setup=check)

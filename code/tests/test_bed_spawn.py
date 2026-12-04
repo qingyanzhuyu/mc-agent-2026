@@ -13,7 +13,8 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor
 from mcagent.skills import make
-from mcagent.skills.survival_camp import _bed_head
+from mcagent.skills.spawn_bed import BindSpawnBed
+from mcagent.skills.survival_camp import _bed_head, known_bed_for_sleep
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_sprint1_survival_food import FoodWorld
@@ -168,6 +169,92 @@ class SleepSafetyTests(unittest.TestCase):
 class SpawnBedTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict("mcagent.skills.base._COOLDOWN", clear=True))
+
+    def test_blocked_station_or_camp_bed_does_not_admit_sleep_or_bind_without_materials(self):
+        for camp_bed in (False, True):
+            with self.subTest(camp_bed=camp_bed):
+                world = SpawnBedWorld(is_day=False, time_of_day=15000, armor_points=6)
+                _, state = world.session()
+                memo = memo_for(state)
+                foot = (2, 64, 0)
+                if camp_bed:
+                    memo.set_camp(WORKPOINT, bed=foot)
+                else:
+                    memo.record_station(BED, foot)
+                rules = RulePlanner()
+                self.assertIsNotNone(choose_sleep_priority(rules, state, state.snapshot()))
+                self.assertEqual(BindSpawnBed.blocked(state), "")
+
+                memo.mark_unreachable(foot, category="station", error_code="cannot_sleep")
+
+                self.assertFalse(known_bed_for_sleep(state))
+                self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                self.assertTrue(BindSpawnBed.blocked(state))
+
+    def test_sleep_ignores_distant_or_other_dimension_beds(self):
+        for pos, dimension in (((49, 64, 0), "overworld"), ((2, 64, 0), "the_nether")):
+            with self.subTest(pos=pos, dimension=dimension):
+                _, state = SpawnBedWorld(dimension=dimension).session()
+                memo_for(state).set_camp(WORKPOINT, bed=pos)
+                self.assertFalse(known_bed_for_sleep(state))
+
+    def test_missing_camp_bed_cools_bind_and_is_removed_from_both_ledgers(self):
+        world = SpawnBedWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        foot = (2, 64, 0)
+        memo.set_camp(WORKPOINT, bed=foot)
+        self.assertEqual(BindSpawnBed.blocked(state), "")
+
+        with self.assertRaises(EnvBlocked) as denied:
+            drive(make(BIND, {}), ex, state)
+
+        self.assertEqual(denied.exception.wake_on, "cooldown")
+        self.assertGreater(denied.exception.retry_after_s, 0)
+        self.assertIsNone(memo.get_camp()["bed"])
+        self.assertNotIn(foot, memo.stations("bed"))
+        self.assertFalse(known_bed_for_sleep(state))
+        self.assertTrue(BindSpawnBed.blocked(state))
+        self.assertEqual(ex.acts, [])
+
+    def test_unloaded_bed_is_temporarily_blocked_without_removing_the_record(self):
+        world = SpawnBedWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        foot = (2, 64, 0)
+        memo.record_station(BED, foot)
+        get_block = world.get_block
+
+        def observe(pos):
+            if tuple(pos) == foot:
+                raise ApiError("not_loaded", "chunks loading")
+            return get_block(pos)
+
+        with patch.object(world, "get_block", side_effect=observe):
+            with self.assertRaises(EnvBlocked):
+                drive(make(BIND, {}), ex, state)
+
+        self.assertIn(foot, memo.stations("bed"))
+        self.assertFalse(known_bed_for_sleep(state))
+        self.assertTrue(BindSpawnBed.blocked(state))
+
+    def test_sleep_discovery_of_missing_bed_stops_both_skills_from_retrying(self):
+        for foot, tick in (((2, 64, 0), 15000), ((8, 64, 0), 12400)):
+            with self.subTest(tick=tick):
+                world = SpawnBedWorld(is_day=tick < 12542, time_of_day=tick, armor_points=6)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_camp(foot, bed=foot)
+                rules = RulePlanner()
+                sleep = choose_sleep_priority(rules, state, state.snapshot())
+                self.assertIsNotNone(sleep)
+
+                with self.assertRaises(Replan):
+                    drive(sleep.skill, ex, state)
+
+                self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                self.assertTrue(BindSpawnBed.blocked(state))
+                self.assertEqual(ex.acts, [])
 
     def checkpoint(self, memo):
         path = Path(self.enterContext(TemporaryDirectory())) / "checkpoint.json"
