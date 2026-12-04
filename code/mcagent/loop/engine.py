@@ -54,7 +54,9 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from . import brake_ledger
-from .idle_filler import FILLER_BUDGET_S, FILLER_MIN_GAP_S, idle_filler_site, record_idle_filler_miss, safe_to_fill
+from .idle_filler import (
+    FILLER_BUDGET_S, FILLER_MIN_GAP_S, HEALTH_RECOVERY_WAKES, idle_filler_site, record_idle_filler_miss, safe_to_fill,
+)
 from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
@@ -2182,17 +2184,19 @@ class MainLoop:
                     night = is_night_shelter_window(self.state.st)
                     night_shelter_stall = night and target_gid == NightShelter.goal
                     night_hold = target_gid in self._tier3_rejected_night_goals and night
+                    wake = decision.idle_wake_on
+                    tier1_pending = False
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
                         and not night_hold
-                        and getattr(decision, "idle_wake_on", None) not in ("day", MINE_RETURN_WAKE)
+                        and wake not in ("day", MINE_RETURN_WAKE) and wake not in HEALTH_RECOVERY_WAKES
                         and (
                             getattr(decision, "cooldown_blocked", False)
                             or env_stalled
                             or "冷却" in (decision.reason or "")
                         )
                     )
-                    if is_cooldown_idle and getattr(decision, "idle_wake_on", None) == MINE_RETRY_WAKE:
+                    if is_cooldown_idle and wake == MINE_RETRY_WAKE:
                         card_hit("C-318", "执行层遵守矿道短等待，不强清冷却或升级外迁")
                         is_cooldown_idle = False
                     if is_cooldown_idle and self._failure_tier < 3:
@@ -2205,10 +2209,12 @@ class MainLoop:
                         else:
                             self._idle_spin_pos = cur_pos
                             self._idle_spin_count = 1
+                        try_local_retry = self._failure_tier == 0 and not (night_shelter_stall or goal_explore_exhausted)
+                        tier1_pending = try_local_retry and self._idle_spin_count == 1
 
                         if self._idle_spin_count >= 2 or goal_explore_exhausted:
                             idle_kind = "同位环境挂起空转" if env_stalled else "同位冷却空转"
-                            if self._failure_tier == 0 and not (night_shelter_stall or goal_explore_exhausted):
+                            if try_local_retry:
                                 clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
                                 cleared = clear_fn(self.state, goal_id=blocked_gid, include_relocate=False) if callable(clear_fn) else []
                                 if cleared:
@@ -2274,8 +2280,7 @@ class MainLoop:
                             force_observation |= decision.idle_wake_on == "night_safety_recheck"
                     if (decision.skill is None and not filled_gap and isinstance(self.planner, CampaignPlanner)
                             and self._clock() - last_work_end >= FILLER_MIN_GAP_S):
-                        if (is_cooldown_idle and self._failure_tier == 0 and self._idle_spin_count == 1
-                                and not (night_shelter_stall or goal_explore_exhausted)):
+                        if tier1_pending:
                             card_hit("C-795", "同位冷却首拍先等 Tier 1 local_retry，不插入填充")
                         else:
                             decision = self.planner._choose_idle_filler(self.state, decision) or decision
@@ -2312,8 +2317,12 @@ class MainLoop:
                         release()
                     continue
 
-                if decision.filler and not safe_to_fill(self.state):
-                    continue
+                recovery_filler = decision.filler and decision.idle_wake_on in HEALTH_RECOVERY_WAKES
+                if decision.filler:
+                    if not safe_to_fill(self.state, recovery_hold=recovery_filler):
+                        continue
+                    if recovery_filler:
+                        card_hit("C-831", f"{decision.idle_wake_on} 安全驻留期间原地派发 {decision.skill.name}")
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
@@ -2420,7 +2429,8 @@ class MainLoop:
                             done = active_skill.step(self.executor, self.state)
                         else:
                             if (canopy_context != self._canopy_recovery.context(self.state, self.executor)
-                                    or not safe_to_fill(self.state)):
+                                    or not safe_to_fill(self.state, recovery_hold=recovery_filler)
+                                    or (recovery_filler and self._pos_tuple(self.state.st) != skill_start_pos)):
                                 safety_preempted = True
                                 raise Replan("填充活交还安全层")
                             with request_deadline(deadline, self._clock):

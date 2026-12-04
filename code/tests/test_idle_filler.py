@@ -26,9 +26,10 @@ class IdleFillerTests(unittest.TestCase):
     def setUp(self):
         self.clock = _FakeClock(initial=0)
         self.planner = CampaignPlanner(clock=self.clock)
-        self.idle = PlanDecision(None, "idle", "候选技能均在冷却", cooldown_blocked=True)
+        self.idle = PlanDecision(None, "idle", "等待候选技能", cooldown_remaining_s=20)
         reset_world_memo()
         self.addCleanup(reset_world_memo)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
 
     def test_underground_filler_mines_only_reachable_observed_ore(self):
         world = RichGridWorld(blocks={(0, 63, 0): "stone", (-2, 65, 0): "coal_ore",
@@ -74,6 +75,15 @@ class IdleFillerTests(unittest.TestCase):
         dec = self.planner._choose_idle_filler(state, replace(self.idle, cooldown_remaining_s=8))
         self.assertEqual(dec.skill.name, "gather_wood")
 
+    def test_only_confirmed_waits_allow_filler(self):
+        world = RichGridWorld(items={"oak_log": 3})
+        world.st.update(is_day=True, time_of_day=4000)
+        _, state = world.session()
+        unknown = replace(self.idle, cooldown_remaining_s=None, cooldown_blocked=True)
+        self.assertIsNone(self.planner._choose_idle_filler(state, unknown))
+        self.assertEqual(self.planner._choose_idle_filler(state, replace(unknown, env_stalled=True)).skill.name,
+                         "gather_wood")
+
     def test_day_surface_clears_sixteen_blocks_and_fifteen_seconds_since_hurt(self):
         world = RichGridWorld(items={"oak_log": 3})
         world.st.update(is_day=True, time_of_day=4000, nearest_hostile={"type": "zombie", "dist": 12.6})
@@ -117,6 +127,89 @@ class IdleFillerTests(unittest.TestCase):
         self.assertEqual(state.count("beef"), 0)
         self.assertTrue(any(lease.expected_output == "cooked_beef" for lease in lease_book_for(state).active_leases()))
 
+    def test_recovery_wait_cooks_without_approaching_distant_furnace_or_lease(self):
+        near, far = (1, 64, 0), (7, 64, 0)
+        world = _Sprint15World(blocks={(0, 63, 0): "stone", near: "furnace", far: "furnace"},
+                               items={"beef": 1, "coal": 1})
+        world.st["health"] = 4
+        ex, state = world.session()
+        state.set_safety_intent({"kind": "eat", "severity": "soft", "has_food": False})
+        book = lease_book_for(state)
+        book.register_lease(far, dimension="overworld", station_kind="furnace", input_item="beef",
+                            expected_output="cooked_beef", count=1, consumer="gather_food", started_at=0)
+        idle = PlanDecision(None, "idle", "等待食物或回血", idle_wake_on="food_or_health_recovered")
+        skill = self.planner._choose_idle_filler(state, idle).skill
+        window_view = world.window_view
+
+        def view(target, **kwargs):
+            if world.furnace_in.get(near, {}).get("beef") and world.furnace_fuel.get(near, {}).get("coal"):
+                world.furnace_in[near].clear()
+                world.furnace_fuel[near].clear()
+                world.furnace_out[near] = {"cooked_beef": 1}
+            return window_view(target, **kwargs)
+
+        with patch.object(world, "window_view", side_effect=view):
+            drive(skill, ex, state)
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual({tuple(fields["target"]["pos"]) for op, fields in world.calls
+                          if op in ("window_view", "window_act")}, {near})
+        self.assertEqual(book.get_lease(far, dimension="overworld").approach_failures, 0)
+
+    def test_recovery_wait_does_not_foray_even_with_prey_seeds_or_ore(self):
+        world = RichGridWorld(blocks={(0, 63, 0): "grass_block", (1, 64, 0): "coal_ore"},
+                              items={"oak_log": 8, "stone_pickaxe": 1})
+        world.st.update(is_day=True, time_of_day=4000, health=4)
+        _, state = world.session()
+        idle = PlanDecision(None, "idle", "等待回血", idle_wake_on="health_recovered")
+        with patch("mcagent.loop.idle_filler._nearby_prey", return_value=True):
+            self.assertIsNone(self.planner._choose_idle_filler(state, idle))
+        remember_underground(state)
+        self.assertIsNone(self.planner._choose_idle_filler(state, idle))
+
+    def test_recovery_wait_crafts_at_current_stance_but_not_under_threat(self):
+        for item, supplies in (("stone_pickaxe", {"cobblestone": 3, "stick": 2}),
+                               ("furnace", {"cobblestone": 8})):
+            with self.subTest(item=item):
+                world = RichGridWorld(blocks={(0, 63, 0): "stone", (1, 64, 0): "crafting_table"}, items=supplies)
+                world.st.update(is_day=True, time_of_day=4000, health=4)
+                ex, state = world.session()
+                loop = self._loop(world, ex, state)
+                idle = PlanDecision(None, "idle", "等待回血", idle_wake_on="health_recovered")
+                state.set_status({**world.status(), "nearest_hostile": {"name": "zombie", "dist": 15.9}})
+                self.assertIsNone(self.planner._choose_idle_filler(state, idle))
+                state.set_status(world.status())
+                state.last_hurt_at = time.monotonic()
+                state.last_hurt_info = {"source": "zombie"}
+                self.assertIsNone(self.planner._choose_idle_filler(state, idle))
+                state.clear_recent_hurt()
+                state.set_safety_intent({"kind": "heal", "severity": "soft"})
+                inventory = world.inventory
+
+                start = self.clock()
+
+                def select(*_):
+                    if self.clock() == start:
+                        self.clock.advance(1)
+                    return idle
+
+                with (patch.object(self.planner, "select", side_effect=select),
+                      patch.object(world, "inventory", side_effect=lambda: {**inventory(), "empty_slots": 20})):
+                    result = loop.run()
+                self.assertEqual((result.skills_completed, state.count(item), ex.acts), (1, 1, ["craft"]))
+
+    def test_recovery_wait_does_not_walk_to_out_of_reach_worktable(self):
+        world = RichGridWorld(blocks={(0, 63, 0): "stone", (7, 64, 0): "crafting_table"},
+                              items={"cobblestone": 3, "stick": 2})
+        world.st.update(is_day=True, time_of_day=4000, health=4)
+        ex, state = world.session()
+        idle = PlanDecision(None, "idle", "等待回血", idle_wake_on="health_recovered")
+        skill = self.planner._choose_idle_filler(state, idle).skill
+        with self.assertRaisesRegex(EnvBlocked, "没有找到已核实可达的工作台"):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+
     def test_safety_wait_and_emergency_take_priority(self):
         world = RichGridWorld(items={"oak_log": 3})
         world.st.update(is_day=True, time_of_day=4000)
@@ -142,7 +235,7 @@ class IdleFillerTests(unittest.TestCase):
 
         def idle(*_):
             self.clock.advance(0.85)
-            return PlanDecision(None, "idle", "等待观测")
+            return self.idle
 
         with patch.object(self.planner, "select", side_effect=idle):
             result = loop.run()
@@ -162,7 +255,7 @@ class IdleFillerTests(unittest.TestCase):
             if state.count("oak_log") >= 4:
                 return PlanDecision(None, "idle", "完成", stop_episode=True)
             if wood.is_cooling(state):
-                return replace(self.idle, blocked_goal_id="prep_wood", cooldown_remaining_s=20)
+                return replace(self.idle, cooldown_blocked=True, blocked_goal_id="prep_wood")
             return PlanDecision(wood, "rule", "主线补木")
 
         with (patch.dict(_COOLDOWN, {wood.cooldown_key(state): time.time() + 60}),
@@ -182,7 +275,7 @@ class IdleFillerTests(unittest.TestCase):
         def idle(*_):
             if self.clock() == 0:
                 self.clock.advance(1)
-            return PlanDecision(None, "idle", "无可派发工作")
+            return self.idle
 
         with (patch.object(self.planner, "select", side_effect=idle),
               patch.object(self.planner, "record_environment_block") as env,

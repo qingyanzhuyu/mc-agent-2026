@@ -14,10 +14,10 @@ from .mining import try_craft_spare_stone_pick
 from .night_shelter import hostile_clear, is_night_shelter_window, shelter_at_stance
 from .observations import observe_block
 from .ore_ledger import mine_reachable_ores_and_record
-from .recipes import craft_recipe
+from .recipes import _table_position, craft_recipe
 from .sightline import block_cell, can_reach_block, eye_to_block_dist
 from .survival_farm import _gather_wheat
-from .survival_food import food_hunt_stance_ready
+from .survival_food import GatherFood, food_hunt_stance_ready
 from .voxel_cache import track_local_mutation
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
@@ -106,14 +106,40 @@ class IdleSeeds(Skill):
 class IdleGear(Skill):
     name = "idle_gear"
     goal = "idle:gear:{item}"
-    params = {"item": Param(str, "备用装备", choices=("stone_pickaxe", "stone_sword", "torch"))}
+    params = {
+        "item": Param(str, "备用装备", choices=("stone_pickaxe", "stone_sword", "torch", "furnace")),
+        "stationary": Param(bool, "只用当前可达的工作台", default=False),
+    }
+
+    @property
+    def attempted_scope(self) -> str:
+        return f"{self.goal}:stationary" if self.args["stationary"] else self.goal
 
     def run(self, ex, state):
         item = self.args["item"]
         st = state.refresh_status(ex.client, max_age_s=0)
+        if self.args["stationary"]:
+            table = yield from _table_position(ex, state, local_only=True)
+            yield from craft_recipe(ex, state, item, goal_qty=state.count(item) + 1, table_pos=table,
+                                    guard_nonstackable_output=True, allow_slot_clear=False)
+            return
         if shelter_at_stance(state, st) is not None:
             state.refresh_inventory(ex.client)
             yield from craft_recipe(ex, state, item, goal_qty=state.count(item) + 1, shelter_only=True,
                                     allow_slot_clear=False)
         elif item != "stone_pickaxe" or not (yield from try_craft_spare_stone_pick(ex, state, preemptive=True)):
             raise Replan("无可达工作台或安全工位，未补备用石镐")
+
+
+class IdleCook(GatherFood):
+    """Cook-only variant: a distant worksite miss must not cool normal food dispatch."""
+
+    verified = "offline"
+    stationary_cook = True
+
+    def __init__(self):
+        super().__init__(hunt=False)
+
+    @property
+    def attempted_scope(self) -> str:
+        return "idle:cook"

@@ -110,7 +110,7 @@ from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
-from .idle_filler import FILLER_MIN_COOLDOWN_S, choose_idle_work
+from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_idle_work
 from .bed_dispatch import (
     BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
 )
@@ -5394,18 +5394,24 @@ class CampaignPlanner:
         return goal is not None and goal.for_state(state).skill == skill.name
 
     def _choose_idle_filler(self, state: State, idle: PlanDecision) -> Optional[PlanDecision]:
+        wake = idle.idle_wake_on
+        recovery_hold = wake in HEALTH_RECOVERY_WAKES
         if (self.mode != "campaign" or self.target_goal or idle.skill is not None or idle.safety_escape
-                or idle.stop_episode or idle.idle_wake_on not in
-                (None, "day", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE)):
+                or idle.stop_episode or not (recovery_hold or wake in
+                (None, "day", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
             return None
-        if (remaining := idle.cooldown_remaining_s) is not None and remaining < FILLER_MIN_COOLDOWN_S:
+        remaining = idle.cooldown_remaining_s
+        if remaining is not None and remaining < FILLER_MIN_COOLDOWN_S:
             if remaining >= 1.0:
                 card_hit("C-795", "主线剩余冷却不足 8 秒，保留原调度")
             return None
-        skill = choose_idle_work(self.rules, state, night_hold=idle.idle_wake_on == "day")
+        if remaining is None and wake is None and not idle.env_stalled:
+            card_hit("C-831", "没有冷却期限或挂起信号，瞬时空档不派填充")
+            return None
+        skill = choose_idle_work(self.rules, state, night_hold=wake == "day", recovery_hold=recovery_hold)
         if skill is None:
             return None
-        return PlanDecision(skill, "idle_filler", idle.reason, objective_deferred=True, filler=True,
+        return PlanDecision(skill, "idle_filler", idle.reason, objective_deferred=True, filler=True, idle_wake_on=wake,
                             cooldown_remaining_s=idle.cooldown_remaining_s)
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:

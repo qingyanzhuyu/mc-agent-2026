@@ -8,7 +8,7 @@ from ..cardhit import card_hit
 from ..planner.skill_choice import meets_verification
 from ..skills.camp_plan import empty_slot_count
 from ..skills.furnace_lease import best_fuel_for
-from ..skills.idle_work import IdleGear, IdleOre, IdleSeeds, IdleWood, idle_surface_threat_clear
+from ..skills.idle_work import IdleCook, IdleGear, IdleOre, IdleSeeds, IdleWood, idle_surface_threat_clear
 from ..skills.items import bare, best_pickaxe, stack_remaining_durability
 from ..skills.mine_return import mine_exit_recovery_active
 from ..skills.night_shelter import (hostile_clear, is_night_shelter_window, pending_shelter_entry,
@@ -26,18 +26,28 @@ from .starter_skills import total_cobble, total_logs
 FILLER_BUDGET_S = 30.0
 FILLER_MIN_GAP_S = 1.0
 FILLER_MIN_COOLDOWN_S = 8.0
+HEALTH_RECOVERY_WAKES = frozenset(("health_recovered", "food_or_health_recovered"))
 _LOCAL_MISS_S = 90.0
 _NEAR_PREY = 8
 _FOOD_STOCK = 12
 
 
-def safe_to_fill(state):
+def safe_to_fill(state, *, recovery_hold=False):
     st = state.snapshot()
+    intent = state.safety_intent
+    waiting_for_recovery = (
+        recovery_hold and isinstance(intent, dict) and intent.get("severity") == "soft"
+        and (intent.get("kind") == "heal" or (intent.get("kind") == "eat" and intent.get("has_food") is False))
+    )
     if not (state.world_scope()[0] == "overworld" and st.get("ready") is True and st.get("alive") is True
-            and st.get("pos") is not None and food_hunt_stance_ready(st) and state.hp >= 10
-            and not (state.in_safe_mode or state.safety_intent or state.get_in_wall() is not None
+            and st.get("pos") is not None and food_hunt_stance_ready(st) and state.hp > 0
+            and not (state.in_safe_mode or (intent and not waiting_for_recovery) or state.get_in_wall() is not None
                      or state.get_recent_hurt(max_age_s=5.0) or state.has_contact_fire(st)
                      or st.get("is_sleeping") or pending_shelter_entry(state, st) or mine_exit_recovery_active(state))):
+        return False
+    if recovery_hold:
+        return not state.get_active_escape() and idle_surface_threat_clear(state, st)
+    if state.hp < 10:
         return False
     if shelter_at_stance(state, st) is not None or is_underground(state):
         return True
@@ -99,8 +109,8 @@ def _internal(rules, state, skill):
     return None
 
 
-def choose_idle_work(rules, state, *, night_hold):
-    if state.inventory_dirty or not safe_to_fill(state):
+def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
+    if state.inventory_dirty or not safe_to_fill(state, recovery_hold=recovery_hold):
         return None
     st = state.snapshot()
     can_add = empty_slot_count(state) != 0
@@ -109,8 +119,23 @@ def choose_idle_work(rules, state, *, night_hold):
 
     def gear(item):
         if not craft_window_backoff_reason(state, item):
-            return _internal(rules, state, IdleGear(item=item))
+            return _internal(rules, state, IdleGear(item=item, stationary=recovery_hold))
         return None
+
+    if recovery_hold:
+        if can_add and "gather_food" in rules.registry:
+            cook = IdleCook()
+            if cook.can_start(state) and (skill := _internal(rules, state, cook)) is not None:
+                return skill
+        if can_add:
+            if needs_pick and (skill := gear("stone_pickaxe")) is not None:
+                return skill
+            if stone >= 8 and not state.count("furnace") and (skill := gear("furnace")) is not None:
+                return skill
+            if stone >= 2 and sticks >= 1 and not state.count("stone_sword"):
+                if (skill := gear("stone_sword")) is not None:
+                    return skill
+        return rules._try_make("drop_junk", {}, state)
 
     if (info := shelter_at_stance(state, st)) is not None:
         if not shelter_static_allowed(state, st, info):

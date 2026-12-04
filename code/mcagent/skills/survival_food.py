@@ -493,12 +493,14 @@ def _try_harvest(op: str, fn, pos):
     return True
 
 
-def _reach_block(ex, state, pos, reach: float, *, deadline: float = math.inf, local_only=False):
+def _reach_block(ex, state, pos, reach: float, *, deadline: float = math.inf, local_only=False, stationary=False):
     if monotonic() >= deadline:
         return False
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, pos, reach=reach):
         return True
+    if stationary:
+        return False
     stand = _stand_for(ex, st, reach=reach, block_pos=pos) if _on_ground(st) else None
     if local_only and stand is None:
         return False
@@ -517,6 +519,7 @@ def _find_or_place_stations(
     unleased: FurnaceLeaseBook | None = None,
     available: Callable[[tuple[int, int, int]], bool] | None = None,
     on_placement_failure: Callable[[str], None] | None = None,
+    stationary: bool = False,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     dim, memo = _state_dim(st), memo_for(state)
@@ -525,6 +528,10 @@ def _find_or_place_stations(
     stance = block_cell(st["pos"]) if st.get("pos") else None
     if monotonic() >= deadline:
         return []
+
+    def reachable(cell):
+        return not stationary or can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, reject_waterlogged=True)
+
     cells = [cell for cell in memo.stations(memo_kind, dimension=dim)
              if (not st.get("pos") or eye_to_block_dist(st, cell) <= _MAX_MEMO_STATION_DIST)
              and (unleased is None or unleased.get_lease(cell, dimension=dim) is None)
@@ -542,12 +549,12 @@ def _find_or_place_stations(
             raise
         if terrain.used_section:
             card_hit("C-489", "补粮从区块段按名称核验已知工作站")
-        if kind in allowed:
+        if kind in allowed and reachable(cell):
             found[tuple(cell)] = kind
-        else:
+        elif kind not in allowed:
             memo.remove_station(memo_kind, cell, dimension=dim)
     if not found and monotonic() < deadline:
-        scan = scan_blocks(ex, state, allowed, radius=16, limit=4, skill_name=skill_name)
+        scan = scan_blocks(ex, state, allowed, radius=6 if stationary else 16, limit=4, skill_name=skill_name)
         if scan.get("ready") is False:
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描工作站")
         for blk in scan.get("blocks") or ():
@@ -556,19 +563,27 @@ def _find_or_place_stations(
                 memo.record_station(kind, cell, dimension=dim)
                 if unleased is not None and unleased.get_lease(cell, dimension=dim) is not None:
                     continue
-                if available is not None and not available(cell):
+                if (available is not None and not available(cell)) or not reachable(cell):
                     continue
                 found[cell] = kind
     place_failure = ""
     if not found and st.get("pos") and (item := next((n for n in allowed if state.count(n) > 0), None)):
+        check_status = None
+        if stationary:
+            def check_status(now):
+                if (now.get("pos") != st.get("pos") or _state_dim(now) != dim
+                        or not now.get("ready") or not now.get("alive")
+                        or not food_hunt_stance_ready(now) or not hostile_clear(now, 16)):
+                    raise Replan("就地放炉前站位或敌情已变化，交还安全调度") from ApiError("interrupted")
+
         for cand in _neighbors(_cell(st["pos"])):
             if monotonic() >= deadline:
                 break
-            if _standable_cell(ex, cand):
+            if _standable_cell(ex, cand) and reachable(cand):
                 if monotonic() >= deadline:
                     break
                 try:
-                    yield from place_block(ex, state, item, cand)
+                    yield from place_block(ex, state, item, cand, check_status=check_status)
                 except Replan as exc:
                     code, _ = failure(exc)
                     if code in ("interrupted", "dead") or "抢占" in str(exc):
@@ -636,6 +651,7 @@ class GatherFood(Skill):
     verified = "live"
     cooldown_s = 15.0
     idle_hunt_radius: int | None = None  # Rule-only short hunt; never follow old food landmarks.
+    stationary_cook = False  # Internal cook-only variant: no approach, clearing cover or reclaiming stations.
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -833,13 +849,17 @@ class GatherFood(Skill):
             if monotonic() >= deadline:
                 return
             pos, dim = list(lease.pos), lease.dimension
+            if self.stationary_cook and not (yield from _reach_block(
+                ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=True,
+            )):
+                continue
             scope, epoch = state.world_scope(), ex._preempt_epoch
             kind = SkillTerrain(ex, (lease.pos,), fresh=True).name(lease.pos)
             if kind and kind != lease.station_kind:
                 book.complete_lease(pos, dimension=dim)
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
                 continue
-            reached = yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)
+            reached = self.stationary_cook or (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline))
             st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
             if _state_dim(st) != dim:
                 raise Replan("回炉期间维度已变化")
@@ -868,9 +888,10 @@ class GatherFood(Skill):
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已空"
                     elif (yield from collect_leased(ex, state, lease, view=view)) > 0:
                         _refresh_inv(ex, state)
-                        yield from _reclaim_food_furnace(
-                            ex, state, lease.station_kind, pos, scope=scope, epoch=epoch, deadline=deadline,
-                        )
+                        if not self.stationary_cook:
+                            yield from _reclaim_food_furnace(
+                                ex, state, lease.station_kind, pos, scope=scope, epoch=epoch, deadline=deadline,
+                            )
                     else:
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
                     continue
@@ -931,6 +952,7 @@ class GatherFood(Skill):
                     ex, state, "furnace", _FOOD_STATIONS, self.name,
                     newly_placed=newly_placed_furnaces, deadline=deadline, unleased=book, available=available,
                     on_placement_failure=self._record_cook_placement_failure,
+                    stationary=self.stationary_cook,
                 )
                 if not stations:
                     break
@@ -939,7 +961,9 @@ class GatherFood(Skill):
             attempted.add(pos)
             if book.get_lease(pos, dimension=dim) is not None:
                 continue
-            if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)):
+            if not (yield from _reach_block(
+                ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=self.stationary_cook,
+            )):
                 continue
             if monotonic() >= deadline:
                 return
@@ -975,10 +999,11 @@ class GatherFood(Skill):
                 _refresh_inv(ex, state)
                 used = True
             if used and self._target_reached(state):
-                yield from _reclaim_food_furnace(
-                    ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
-                    newly_placed=pos in newly_placed_furnaces,
-                )
+                if not self.stationary_cook:
+                    yield from _reclaim_food_furnace(
+                        ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
+                        newly_placed=pos in newly_placed_furnaces,
+                    )
                 return
             if window_section(view, "output"):
                 continue
@@ -1041,10 +1066,11 @@ class GatherFood(Skill):
                     if lease is not None and book.get_lease(pos, dimension=dim) is lease:
                         book.complete_lease(pos, dimension=dim)
                     break
-            yield from _reclaim_food_furnace(
-                ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
-                newly_placed=pos in newly_placed_furnaces,
-            )
+            if not self.stationary_cook:
+                yield from _reclaim_food_furnace(
+                    ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
+                    newly_placed=pos in newly_placed_furnaces,
+                )
             return
         if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
                 and not (self._made_progress(state) or self._target_reached(state))):
