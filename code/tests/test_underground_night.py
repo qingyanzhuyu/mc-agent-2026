@@ -351,18 +351,18 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertIs(book.get_lease(station), lease)
         self.assertTrue(state.is_in_sealed_shelter())
 
-    def test_sealed_mine_eats_before_cutting_or_waits_if_rations_are_gone(self):
+    def test_sealed_mine_eats_before_cutting_or_rechecks_if_rations_are_gone(self):
         world = MineWorld()
         _, state, planner = self.seal(world)
         world.st.update(health=20, food=16)
         state.refresh_status(world, max_age_s=0)
         self.assertEqual(planner.choose(state).skill.name, 'eat_food')
-        world.st.update(health=10, food=14)
+        world.st.update(health=10, food=13)
         state.refresh_status(world, max_age_s=0)
         self.assertEqual(planner.choose(state).skill.name, 'eat_food')
         world.items.pop('bread')
         state.set_inventory(world.inventory())
-        self.assertEqual(planner.choose(state).skill.name, 'night_shelter')
+        self.assertIsNone(planner.choose(state).skill)
         self.assertTrue(state.is_in_sealed_shelter())
 
     def test_full_health_and_food_without_rations_dispatches_diamond_in_sealed_scope(self):

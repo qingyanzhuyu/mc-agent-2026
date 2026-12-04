@@ -62,6 +62,7 @@ from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed,
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
+    DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
     is_night_pickaxe_window, is_night_shelter_window, night_respawn_eligible,
     pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, should_open_shelter,
@@ -1868,10 +1869,14 @@ class RulePlanner:
                            objective_trigger=choice.objective_trigger)
         if (not choice.safety_escape and critical_food_shortage(state)
                 and food_sensitive_departure(skill, state, critical=True)):
-            gated = (self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
-                     if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
-            return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
-                           objective_trigger=choice.objective_trigger)
+            if (skill.name in ("mine_diamond", "smelt_iron") and deep_sealed_mine(state, state.st)
+                    and safe_for_night_work(state, state.st, clear_dist=12.0)):
+                card_hit("C-967", "深层封口内采矿不是离站，低血无余粮仍保留已可派作业")
+            else:
+                gated = (self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
+                         if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
+                return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
+                               objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state) and is_underground(state):
             st = state.st
             if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
@@ -2873,12 +2878,14 @@ class RulePlanner:
             else (raw_intent.strip().lower() if isinstance(raw_intent, str) else "")
         )
         mine_needs_food = mine and food < MINE_WORK_MIN_FOOD
+        deep_mine = mine and deep_sealed_mine(state, st)
+        mine_meal_safe = not deep_mine or hostile_clear(st, DEEP_MINE_WORK_CLEARANCE)
 
         # 没有可派发的逃生技能时，也不能在残血近敌期退回进食。
-        if (
-            food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
-            or mine_needs_food
-        ) and (mine or not low_night_hp or _night_recovery_allowed(state, st)) and not eat_threat_reason(st):
+        if (mine_meal_safe and (mine or not low_night_hp or _night_recovery_allowed(state, st))
+                and not eat_threat_reason(st) and (
+                    food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
+                    or mine_needs_food)):
             eat = self._try_make("eat_food", {}, state)
             if eat is not None:
                 if mine_needs_food and food > 14 and hp >= 18 and intent_kind not in ("heal", "eat"):
@@ -3968,6 +3975,10 @@ class RulePlanner:
                 skill, goal_id = work
                 if mine:
                     card_hit("C-646", f"封口矿道独立派发 {skill.name}，不继承外部探矿挂起")
+                    if (deep_sealed_mine(state, st)
+                            and (skill.name == "smelt_shelter_iron" or state.hp < 14.0
+                                 or st.get("food", 20) < MINE_WORK_MIN_FOOD or not hostile_clear(st, 12.0))):
+                        card_hit("C-967", f"深层封口矿道优先派发 {skill.name} 而不等天亮")
                 if skill.name in ("mine_diamond", "craft_diamond_gear") and not getattr(skill, "covered_mining", False):
                     return self._dispatch_diamond_work(work, sealed=True)
                 if skill.name == "craft_gear" and skill.args.get("item") == "iron_pickaxe":
@@ -3978,10 +3989,10 @@ class RulePlanner:
                     self._last_selected_goal_id = goal_id
                     card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
-            if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=mine,
-                                       ignore_environment=mine)) is not None:
-                if mine:
-                    return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
+            if mine:
+                card_hit("C-967", "封口矿道暂不可作业，仅短驻复核而不启动等天亮技能")
+                return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，下一轮复核")
+            if (wait := self._try_make(NightShelter.name, {}, state)) is not None:
                 if pause := shelter_mining_safety_pause(state, info):
                     card_hit("C-249", "派发封口等待，采石须重新确认安全")
                     return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")

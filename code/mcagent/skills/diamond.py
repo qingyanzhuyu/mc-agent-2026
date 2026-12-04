@@ -58,7 +58,8 @@ from .mining import (
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import (
-    NightShelter, is_night_shelter_window, night_work_safety, safe_for_night_work, shelter_at_stance, should_open_shelter,
+    DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD, DEEP_MINE_WORK_MIN_HP, NightShelter, deep_sealed_mine,
+    is_night_shelter_window, night_work_safety, safe_for_night_work, shelter_at_stance, should_open_shelter,
 )
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
@@ -1136,9 +1137,7 @@ class MineDiamond(Skill):
         self._mine_scope = None
         self._local_stance_failure = False
         if is_night_shelter_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
-            self._mine_scope = mine_work_scope(self.goal, shelter)
-            if state.count("diamond") < self.args["count"]:
-                yield from mine_enclosed_branch(ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS))
+            yield from self._mine_sealed(ex, state, shelter)
             return
         if _stance_cooling(state) and state.count("diamond") < self.args["count"]:
             raise Replan("同格采钻站位失败冷却，先出洞或换位")
@@ -1149,7 +1148,14 @@ class MineDiamond(Skill):
                 yield from self._mine(ex, state)
             except _SealAtNightfall:
                 st = state.refresh_status(ex.client, max_age_s=0)
-                yield from seal_mine(ex, state, st)
+                if mine_shelter_at_stance(state, st) is None:
+                    yield from seal_mine(ex, state, st)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if (deep_sealed_mine(state, st) and (shelter := mine_shelter_at_stance(state, st)) is not None
+                        and mine_work_ready(state, st, shelter, _IRON_PICKS)
+                        and state.count("diamond") < self.args["count"]):
+                    card_hit("C-967", "入夜封口确认后同一采钻技能切入封闭矿段")
+                    yield from self._mine_sealed(ex, state, shelter)
         except (DiamondStanceUnconfirmed, DiamondStanceBlocked):
             if _same_descent_context(ex, state, scope, epoch) and (key := _stance_key(state)) is not None:
                 self._local_stance_failure = True
@@ -1162,6 +1168,11 @@ class MineDiamond(Skill):
                 else:
                     _LAST_STANCE_MISS[state] = key
             raise
+
+    def _mine_sealed(self, ex, state, shelter):
+        self._mine_scope = mine_work_scope(self.goal, shelter)
+        if state.count("diamond") < self.args["count"]:
+            yield from mine_enclosed_branch(ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS))
 
     def is_cooling(self, state=None) -> bool:
         return (state is not None and mine_shelter_at_stance(state) is None and _stance_cooling(state)
@@ -1234,6 +1245,14 @@ class MineDiamond(Skill):
                     night_work = False
                     card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
                 return
+            if shelter is None:
+                if mine_shelter_at_stance(state, status) is not None:
+                    raise _SealAtNightfall("入夜已在封口矿道，切入封闭矿段作业")
+                pos = status.get("pos")
+                if (not night_work and pos and pos[1] < DEEP_MINE_WORK_MAX_Y
+                        and status.get("health", 0) >= DEEP_MINE_WORK_MIN_HP
+                        and status.get("food", 0) >= DEEP_MINE_WORK_MIN_FOOD and can_seal_mine(state, status)):
+                    raise _SealAtNightfall("已沿深层矿道下行至黄昏，验证封口后接着挖")
             min_hp = 10.0 if covered_work and not self.start_from_shelter else 14.0
             if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp):
                 stop_night_work(status, reason)
@@ -1347,6 +1366,8 @@ class MineDiamond(Skill):
         check_budget()
         trail_scope = state.world_scope()
         night_work = is_night_shelter_window(status)
+        if night_work and mine_shelter_at_stance(state, status) is not None:
+            raise _SealAtNightfall("夜间开工站位已封口，切入封闭矿段作业")
         if night_work and not _diamond_night_enclosure(state, status):
             raise Replan("夜间采钻前未确认安全矿道或封口避难坑")
         shelter = shelter_at_stance(state, status) if night_work else None

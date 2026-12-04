@@ -12,13 +12,14 @@ from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, recorded_mine_waypoints
-from .mine_shaft import branch_mine_level, saved_shaft_route
+from .mine_shaft import DIAMOND_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
-    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, prepare_mining_pick,
+    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
+    prepare_mining_pick,
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
-    _box_solid, _is_solid_stable, hostile_clear, is_night_shelter_window,
+    DEEP_MINE_WORK_CLEARANCE, _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
 from .ore_ledger import mine_reachable_ores_and_record
@@ -136,16 +137,26 @@ def check_mine_seals(ex, state, info):
     return True
 
 
-def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
-    return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'mining_exhausted'))
+def mine_work_safe(state, st, info):
+    return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
             and state.is_in_sealed_shelter() and is_night_shelter_window(st)
-            and st.get('on_ground') is True and st.get('food', 0) >= MINE_WORK_MIN_FOOD
-            and state.count(_BUILDING_BLOCK) > 0
-            and bool(_picks(state, info['exit_pick_uses'] + 1, picks))
+            and st.get('on_ground') is True
+            and (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st))
             and safe_for_night_work(state, st, clear_dist=12.0))
 
 
+def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
+    return (not info.get('mining_exhausted') and mine_work_safe(state, st, info)
+            and state.count(_BUILDING_BLOCK) > 0
+            and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
+
+
 def mine_work_candidates(state, st, info):
+    if deep_sealed_mine(state, st) and mine_work_safe(state, st, info):
+        from .shelter_work import SmeltShelterIron
+
+        if state.count('raw_iron') or info.get('work_stations'):
+            yield SmeltShelterIron.name, {}
     if mine_work_ready(state, st, info):
         if block_cell(st['pos'])[1] <= -16 and state.count('diamond') < 4:
             yield 'mine_diamond', {'count': 4}
@@ -394,21 +405,23 @@ def mine_shelter_retreat(state, st):
 
 def mine_enclosed_branch(ex, state, info, *, ores, picks):
     """Use the existing fishbone routing, but reserve the exit and repair every new face."""
-    start = block_cell(state.pos)
+    st = state.refresh_status(ex.client, max_age_s=0)
     reserve = info['exit_pick_uses'] + 1
     state.refresh_inventory(ex.client)
     allowed = _picks(state, reserve, picks)
-    if not mine_work_ready(state, state.st, info, picks):
+    if not mine_work_ready(state, st, info, picks):
         raise Replan('当前不宜继续开挖封口矿段')
+    start = block_cell(st['pos'])
     if not check_mine_seals(ex, state, info):
         raise Replan('已记录的矿道封口不再完好')
     repairs_before = len(info['breach_plugs'])
     size_before = len(info['mine_cells'])
     cut_picks = allowed
 
-    def candidate(cell):
+    def candidate(cell, *, descending=False):
         st = state.st
-        if (not start[1] <= cell[1] <= start[1] + 1 or is_protected_cell(cell)
+        if ((not descending and not start[1] <= cell[1] <= start[1] + 1)
+                or is_protected_cell(cell) or _up(cell) in info['mine_cells']
                 or cell in info['exit_plan']['seal_cells'] or cell in info['breach_plugs']
                 or not can_reach_block(ex, st, cell)):
             return False
@@ -430,7 +443,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
             card_hit('C-646', '封口矿段的普通岩层放行石镐，保留铁级镐采钻')
         return cut_picks or None
 
-    def before_cut(cell):
+    def before_cut(cell, *, descending=False):
         # A previous guard can precede an equip/validation failure without actually digging.
         yield from repair_mine_cut(ex, state, info)
         state.refresh_inventory(ex.client)
@@ -438,7 +451,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
         if (not mine_work_ready(state, st, info, picks)
                 or not cut_picks.issubset(_picks(state, reserve, cut_picks))):
             raise Replan('保留封口材料、出口耐久或补粮，暂停支线开挖')
-        if not candidate(cell):
+        if not candidate(cell, descending=descending):
             raise MineStepUnsafe('cut', '封口支线的开凿面不再隔绝外部空腔')
         info['pending_cut'] = cell
         state.set_sealed_shelter(info)
@@ -486,7 +499,54 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
         mined = yield from guarded(mine_reachable_ores_and_record(
             ex, state, candidates=((bare(b.get('name')), c) for c, b in blocks.items()),
             eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
+            in_place_hostile_clearance=DEEP_MINE_WORK_CLEARANCE if deep_sealed_mine(state, state.st) else 8.0,
         ))
+
+    if (not mined and ores == DIAMOND_ORES and deep_sealed_mine(state, state.st)
+            and block_cell(state.pos)[1] > DIAMOND_LAYER_Y):
+        origin = x, y, z = block_cell(state.pos)
+        # One bounded step per batch; the next dispatch can eat, smelt, or change jobs.
+        for dx, dz in CARDINALS:
+            landing = (x + dx, y - 1, z + dz)
+            cuts = (landing, _up(landing), _up(landing, 2))
+            if any(c in info['exit_plan']['seal_cells'] or c in info['breach_plugs']
+                   or _up(c) in info['mine_cells'] or is_protected_cell(c) for c in cuts):
+                continue
+            if any(c in info['mine_cells'] for c in cuts):
+                continue
+            if any(foreign or bare(block.get('name')) in DIAMOND_ORES
+                   for block, foreign in (_boundary_open(ex, c, info['work_air']) for c in cuts)):
+                continue
+            cut_picks = yield from prepare_branch_picks(cuts)
+            if not cut_picks:
+                break
+
+            def after_dig():
+                return True if (yield from repair_mine_cut(ex, state, info)) else None
+
+            def before_action(st, cell):
+                if cell is None and (not mine_work_ready(state, st, info, picks)
+                                     or not all(c in info['work_air'] for c in cuts)):
+                    raise Replan('下阶前未确认封口矿段仍可安全作业')
+
+            def after_step(_st):
+                info['mine_cells'][landing] = origin
+                state.set_sealed_shelter(info)
+                card_hit('C-967', '保留原封口和上行落点，确认深层矿道下阶')
+
+            try:
+                dest, plugged = yield from mine_step(
+                    ex, state, landing, allowed_picks=cut_picks, plug_caves=False, known_air=info['work_air'],
+                    before_dig=lambda cell: before_cut(cell, descending=True),
+                    after_dig=after_dig,
+                    before_action=before_action, after_step=after_step, strict=True,
+                )
+            except MineStepUnsafe as exc:
+                if exc.stage != 'cut' or info.get('pending_cut'):
+                    raise
+                continue
+            if dest is not None or plugged:
+                break
     progress = mined or len(info['mine_cells']) > size_before or len(info['breach_plugs']) > repairs_before
     if not progress:
         info['mining_exhausted'] = True

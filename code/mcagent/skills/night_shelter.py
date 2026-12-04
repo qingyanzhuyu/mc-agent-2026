@@ -63,6 +63,10 @@ _WORK_POLL_S = 15.0
 _WORK_WAIT_MIN_S = 0.2
 _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
+DEEP_MINE_WORK_MAX_Y = 40
+DEEP_MINE_WORK_MIN_HP = 8.0
+DEEP_MINE_WORK_MIN_FOOD = 14
+DEEP_MINE_WORK_CLEARANCE = 3.0
 _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
 _SOLID_LANDING_RADIUS = 12
@@ -570,10 +574,28 @@ def _covered_night_stance(state: "State", st: Mapping[str, Any], client) -> bool
     return any(bare(roof.get("name")) in _NATURAL_MINE_CEILING for roof in roofs.values())
 
 
+def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
+    pos = st.get("pos")
+    return (
+        _move_position(pos) and pos[1] < DEEP_MINE_WORK_MAX_Y
+        and st.get("on_ground") is True and is_night_shelter_window(st) and not _dawn_reached(st)
+        and (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine"
+        and bool(info.get("cap")) and state.is_in_sealed_shelter()
+    )
+
+
 def night_work_safety(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
 ) -> tuple[str, bool]:
     """Return the blocker (if any) and whether the vertical hostile exemption was used."""
+    if deep_sealed_mine(state, st):
+        food = st.get("food")
+        if not _is_finite_num(food) or food < DEEP_MINE_WORK_MIN_FOOD:
+            return "food", False
+        reason = _night_work_blocker(state, st, clear_dist=DEEP_MINE_WORK_CLEARANCE, min_hp=DEEP_MINE_WORK_MIN_HP)
+        if not reason and (st.get("health", 20.0) < min_hp or not hostile_clear(st, clear_dist)):
+            card_hit("C-967", "深层封口矿道饱食达标，按八血和三格敌情继续作业")
+        return reason, False
     reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp)
     if reason:
         return reason, False
@@ -3006,12 +3028,6 @@ class NightShelter(Skill):
         raise self._route_blocked("避难所出口", failed)
 
     def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
-        if info.get("kind") == "mine":
-            from .mine_shelter import check_mine_seals
-
-            return (check_mine_seals(ex, state, info) and self.work_ready is not None
-                    and self.work_ready(state, info, now) is not None)
-
         from .registry import make
         from .shelter_work import (
             clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
@@ -3099,12 +3115,6 @@ class NightShelter(Skill):
                 raise Replan("未确认角色仍在避难站位")
             if shelter_hazard(state, st):
                 return "emergency"
-            mine = info.get("kind") == "mine"
-            if mine:
-                from .mine_shelter import mine_shelter_hazard
-
-                if info.get("opening") or mine_shelter_hazard(state, st, info):
-                    return "emergency"
             dawn = not state.in_safe_mode and _dawn_reached(st)
             if self._mining_safe_sample and (
                 dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
@@ -3113,7 +3123,7 @@ class NightShelter(Skill):
                 self._mining_safe_sample = None
             wake_deadline = deadline
             if dawn:
-                if mine or not _dawn_should_wait(ex, st):
+                if not _dawn_should_wait(ex, st):
                     return "exit"
                 now = time.monotonic()
                 if dawn_deadline is None:
@@ -3139,12 +3149,6 @@ class NightShelter(Skill):
                     if lease_woke_early:
                         card_hit("C-243", "本洞炉批到期早于例行拍，提前复核唤醒")
                     return "stay"
-                info = state.get_sealed_shelter()
-                if mine:
-                    if info is None:
-                        continue  # Recheck death and stance before the next wait action.
-                    if info.get("opening"):
-                        return "emergency"
                 now = time.monotonic()
             lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
             remaining = wake_deadline - now
@@ -4748,23 +4752,19 @@ class NightShelter(Skill):
             retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
 
         retreat = retreat or bool(info.get("building") or info.get("retreat"))
-        if retreat or info.get("opening") or (not state.in_safe_mode and _dawn_reached(st)):
-            outcome = "emergency" if retreat else "exit"
-        elif not check_mine_seals(ex, state, info):
-            outcome = "emergency"
-        else:
-            outcome = yield from self._wait_inside(ex, state)
+        if not (retreat or info.get("opening") or (not state.in_safe_mode and _dawn_reached(st))):
+            if check_mine_seals(ex, state, info):
+                card_hit("C-967", "矿道封口复核后立即交还工作调度，不进入洞内等待")
+                self._completed_safely = True
+                return
+            retreat = True
 
-        if outcome == "dead":
-            state.set_sealed_shelter(None)
-            return
-        if outcome in ("exit", "emergency"):
-            info = shelter_at_stance(state, state_snap(state))
-            if info is None or info.get("kind") != "mine":
-                raise Replan("矿道避难状态已失效，不能拆除旧封口")
-            if outcome == "emergency":
-                info["retreat"] = True
-            yield from open_mine_shelter(ex, state, info)
+        info = shelter_at_stance(state, state_snap(state))
+        if info is None or info.get("kind") != "mine":
+            raise Replan("矿道避难状态已失效，不能拆除旧封口")
+        if retreat:
+            info["retreat"] = True
+        yield from open_mine_shelter(ex, state, info)
         self._completed_safely = True
 
     def _finish_inside(self, ex, state, info):

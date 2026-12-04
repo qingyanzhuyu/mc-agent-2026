@@ -659,18 +659,18 @@ def _dry_edge(
     return _check_dry_edge(ex, geometry, evidence, force=force, snapshot=snapshot)
 
 
-def _status_hazard(st: Mapping[str, Any]) -> bool:
+def _status_hazard(st: Mapping[str, Any], *, hostile_clearance: float = 8.0) -> bool:
     hostile = st.get("nearest_hostile")
     dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
     return (any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
-            or (type(dist) in (int, float) and dist < 8.0))
+            or (type(dist) in (int, float) and dist < hostile_clearance))
 
 
-def _safe_status(st: Mapping[str, Any], dim: str, *, grounded: bool) -> bool:
+def _safe_status(st: Mapping[str, Any], dim: str, *, grounded: bool, hostile_clearance: float = 8.0) -> bool:
     return (_cell(st.get("pos")) is not None and _status_dimension(st, dim) == dim
             and st.get("alive") is not False and st.get("ready") is not False
             and (st.get("on_ground") is True if grounded else st.get("on_ground") is not False)
-            and not _status_hazard(st))
+            and not _status_hazard(st, hostile_clearance=hostile_clearance))
 
 
 def _status_dimension(st: Mapping[str, Any], fallback: str) -> str:
@@ -1216,6 +1216,7 @@ def mine_reachable_ores_and_record(
     collect_on_dig: str | None = None,
     pickup_origin: Cell | None = None, pick_order: Callable[[str], Iterable[str]] | None = None,
     skip_ore: Callable[[Cell], bool] | None = None,
+    in_place_hostile_clearance: float = 8.0,
 ) -> Generator[dict, None, int]:
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
@@ -1238,13 +1239,16 @@ def mine_reachable_ores_and_record(
     ``dig_guard`` rechecks excavation after equipping. ``collect_on_dig`` requires
     a near pickup stance and confirms collection of that item in inventory.
     Each pickup cut checks space for the selected ore, including during a vein sweep.
+    ``in_place_hostile_clearance`` is for guarded digs from a verified enclosure;
+    approaches, detours and anchored pickup keep the ordinary eight-block guard.
     """
     anchored = pickup_origin is not None
     allow_step = allow_step and not anchored
     grounded = allow_step or anchored
+    clearance = 8.0 if grounded else in_place_hostile_clearance
     if (not allow_step and not candidates and eligible_ores is None and allowed_picks is None
             and not anchored and pick_order is None and skip_ore is None
-            and before_dig is None and after_mine is None and dig_guard is None
+            and before_dig is None and after_mine is None and dig_guard is None and clearance == 8.0
             and dig_reason == "opportunistic_ore" and collect_in_place and collect_on_dig is None):
         return (yield from _mine_reachable_in_place(
             ex, state, blocks=blocks, scan_radius=scan_radius, max_mine=max_mine, dimension=dimension,
@@ -1286,8 +1290,10 @@ def mine_reachable_ores_and_record(
 
     epoch = ex._preempt_epoch
     st = state.refresh_status(ex.client, max_age_s=0)
-    if not _safe_status(st, dim, grounded=grounded) or _preempted(ex, state, epoch):
+    if not _safe_status(st, dim, grounded=grounded, hostile_clearance=clearance) or _preempted(ex, state, epoch):
         return 0
+    if clearance < 8.0 and _status_hazard(st):
+        card_hit("C-967", "封口矿道原地采矿不因三格外敌怪停挖")
     origin = feet_pos(st)
     origin_cell = block_cell(origin)
     if anchored and origin_cell != pickup_origin:
@@ -1335,7 +1341,7 @@ def mine_reachable_ores_and_record(
         if (state.world_scope() != scope or _preempted(ex, state, epoch) or _hurt(before, st)
                 or st.get("alive") is False or _status_dimension(st, dim) != dim):
             raise Replan("interrupted: 顺手采矿期间受伤、死亡、切换维度或被抢占")
-        safe = _safe_status(st, dim, grounded=grounded)
+        safe = _safe_status(st, dim, grounded=grounded, hostile_clearance=clearance)
         displaced = expected is not None and not _at(st, expected)
         if displaced:
             if not after_dig:
