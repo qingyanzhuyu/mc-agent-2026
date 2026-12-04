@@ -226,29 +226,24 @@ def _pad_supported(ex, cell, cache, changes, cuts, *, prefetched):
 def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
           swimming: bool, allow_cut: bool, allow_water: bool, target: Cell | None = None,
           max_drop: int = _MAX_DROP, prefetched: bool = False, high: bool = False,
-          allow_pad: bool = False, changes=None, local_exit: bool = False):
+          allow_pad: bool = False, changes=None):
     x, y, z = block_cell(pos)
     changes = changes or {}
     cols = [(x + dx, z + dz) for dx, dz in _DIRS]
     # Only a centered player can release a single known support without relying on side columns.
-    if allow_cut and not local_exit and abs(pos[0] - x - 0.5) <= 0.14 and abs(pos[2] - z - 0.5) <= 0.14:
+    if allow_cut and abs(pos[0] - x - 0.5) <= 0.14 and abs(pos[2] - z - 0.5) <= 0.14:
         cols.append((x, z))
     if target is not None:
         cols = [p for p in cols if p == target[::2]]
     cols = [(tx, tz) for tx, tz in cols if (tx + 0.5 - origin[0]) ** 2 + (tz + 0.5 - origin[2]) ** 2 <= 16]
     drop = min(max_drop, _HIGH_STEP_DROP) if high else max_drop
     low = y if swimming else max(math.ceil(pos[1] - drop), math.ceil(origin[1] - 10))
-    # Look one step up only when requested; a low roof can still allow a short drop.
-    local_rise = local_exit and target is not None and target[1] > y
+    # Snow can hide the only intermediate perch. Permit one rise out of the starting pocket.
     rise = False
-    if local_rise or (high and (x, y, z) == block_cell(origin)):
+    if high and (x, y, z) == block_cell(origin):
         overhead = (x, y + 2, z)
         _fill_missing(ex, (overhead,), cache, prefetched=prefetched)
         rise = _name(changes.get(overhead, cache[overhead])) in _OPEN
-    if local_rise:
-        if not rise:
-            return
-        low = y + 1
     top = y + 1 + int(swimming or rise)
     _fill_missing(ex, ((tx, h, tz) for tx, tz in cols for h in range(low - 1, top + 2)), cache,
                   prefetched=prefetched)
@@ -257,8 +252,6 @@ def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
         overlaps = abs(pos[0] - tx - 0.5) < 0.85 and abs(pos[2] - tz - 0.5) < 0.85
         cap = (tx, top + 1, tz)
         roof = _name(changes.get(cap, cache[cap]))
-        if local_exit and (not roof or roof in _UNSAFE_ROOF_BLOCKS):
-            continue
         cuts: list[Cell] = []
         for h in range(top, low - 1, -1):
             cell = (tx, h, tz)
@@ -296,7 +289,7 @@ def _bank_exists(ex, hop: _Hop, origin: Point3, cache: dict[Cell, dict], *, pref
     ))
 
 
-def _plan_hop_work(ex, pose, hop, cache, changes):
+def _plan_high_work(ex, pose, hop, cache, changes, tread):
     """Forecast edits in order: a new pad can block later sightlines just like a natural block."""
     changes = changes.copy()
 
@@ -310,8 +303,6 @@ def _plan_hop_work(ex, pose, hop, cache, changes):
             return None
         changes[cut] = _PLANNED_AIR
     if hop.pad:
-        x, y, z = hop.cell
-        tread = (x, y - 1, z)
         if not can_reach_block(ex, pose, tread, passable=_OPEN, reject_waterlogged=True, read_block=read):
             return None
         changes[tread] = _PLANNED_PAD
@@ -357,7 +348,7 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
             next_changes = changes
             if high and (hop.cuts or hop.pad):
                 pose = st if first is None else {**st, "pos": here}
-                next_changes = _plan_hop_work(ex, pose, hop, cache, changes)
+                next_changes = _plan_high_work(ex, pose, hop, cache, changes, tread)
                 if next_changes is None:
                     continue
             if hop.wet:
@@ -377,72 +368,6 @@ def _check_receipt(receipt: dict) -> None:
         raise ApiError("interrupted", f"树冠脱困被 {cause} 中断", {"cause": cause})
     if receipt.get("dimension_changed"):
         raise Replan("树冠脱困期间切维")
-
-
-def step_off_blocked_canopy(ex, state, st):
-    """Clear at most two vegetation blocks on one verified adjacent dry hop."""
-    scope, epoch = state.world_scope(), ex._preempt_epoch
-    if not can_rework_canopy(state, st):
-        return False
-    pos = feet_pos(st)
-    here = block_cell(pos)
-    if not _solid(_below(ex, here, 1)[1]):
-        return False
-
-    def usable(hop):
-        x, y, z = hop.cell
-        return not (is_protected_cell(hop.cell) or is_protected_cell((x, y + 1, z)))
-
-    cache: dict[Cell, dict] = {}
-
-    def observed_hops(cache, target=None):
-        return _hops(ex, pos, pos, cache, swimming=False, allow_cut=True, allow_water=False,
-                     max_drop=_HIGH_STEP_DROP, target=target, local_exit=True)
-
-    def pick_hop(hops):
-        candidates = sorted(filter(usable, hops),
-                            key=lambda h: (_canopy(h.floor) or _trunk(h.floor), len(h.cuts), h.cell[1]))
-        return next((h for h in candidates if not h.cuts or _plan_hop_work(ex, st, h, cache, {}) is not None), None)
-
-    hop = pick_hop(observed_hops(cache))
-    if hop is None:
-        x, y, z = here
-        hop = pick_hop(h for dx, dz in _DIRS for h in observed_hops(cache, (x + dx, y + 1, z + dz)))
-    if hop is None:
-        return False
-
-    def confirm():
-        fresh = state.refresh_status(ex.client, max_age_s=0)
-        if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                or not can_rework_canopy(state, fresh) or feet_pos(fresh) != pos):
-            raise Replan("补木脱困前站位或安全状态已变化")
-        current = next((step for step in observed_hops({}, hop.cell) if step.cell == hop.cell and usable(step)), None)
-        if current is None:
-            raise Replan("补木脱困的相邻落脚列已变化")
-        return fresh, current
-
-    for cut in hop.cuts:
-        fresh, current = confirm()
-        if cut not in current.cuts:
-            continue
-        if current.cuts[0] != cut or not can_reach_block(ex, fresh, cut, passable=_OPEN, reject_waterlogged=True):
-            raise Replan("无法安全清开补木脱困缺口")
-        card_hit("C-1188", "为已核验的相邻落脚清理树叶或根系")
-        receipt = ex.dig(cut, collect=False, stop_on=_STOP, retries=0)
-        yield rec("dig", receipt, pos=cut, reason="wood_canopy_gap")
-        _check_receipt(receipt)
-    _, current = confirm()
-    if current.cuts:
-        raise Replan("补木脱困缺口尚未清空")
-    dest = foot_center(hop.cell)
-    card_hit("C-1188", "放弃远端寻路，仅移动到已核验的相邻干地")
-    receipt = ex.move_to(pos=dest, rng=0, timeout=5.0, retries=0, stop_on=_STOP)
-    yield rec("move_to", receipt, pos=dest, reason="wood_canopy_step")
-    _check_receipt(receipt)
-    landed = settle_dry_landing(ex, state)
-    return (state.world_scope() == scope and ex._preempt_epoch == epoch
-            and can_rework_canopy(state, landed) and block_cell(feet_pos(landed)) == hop.cell
-            and _solid(_below(ex, hop.cell, 1)[1]))
 
 
 class CanopyRouteUnavailable(Replan):
