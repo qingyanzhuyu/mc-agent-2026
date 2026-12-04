@@ -76,10 +76,19 @@ class _Hold:
     stalled_band: _TreadBand | None = None
     cell_retry_at: float | None = None
     for_bypass: bool = False
+    safety_return: bool = False
+
+    @property
+    def retry_while_released(self) -> bool:
+        # A failed open tread or a cell backoff can clear without a voxel edit.
+        # Keep timed retries for these holds, but don't monopolize dispatch after the second failure.
+        return (not self.safety_return and self.stalled_band is None and self.retry_count >= 1
+                and (self.cell_retry_at is not None or bool(self.failed_open)
+                     or not (self.no_resupply or self.no_route_with_pick)))
 
     @property
     def released(self) -> bool:
-        if self.stalled_band is not None:
+        if self.stalled_band is not None or self.retry_while_released:
             return True
         if self.cell_retry_at is not None:
             return False
@@ -215,6 +224,12 @@ def reset_pending_return(state) -> bool:
     mine.hold = mine.return_trip = mine.probe_cell = None
     mine.last_stalled_band = None
     return True
+
+
+def defer_pending_return(state) -> None:
+    """Yield dispatch while retaining the mine latch, hold and route evidence."""
+    if (mine := _mine(state)) is not None:
+        mine.pending, mine.hint = False, True
 
 
 def _outside_return_area(mine: _Mine, pos) -> bool:
@@ -586,7 +601,8 @@ def observe_surface_return(ex, state) -> None:
     if now < mine.next_probe and mine.probe_cell == cell:
         return
     mine.next_probe, mine.probe_cell = now + _PROBE_S, cell
-    if hold is not None and (not hold.released or hold.stalled_band is not None) and now < hold.retry_at:
+    timed_retry = hold is not None and (not hold.released or hold.retry_while_released)
+    if hold is not None and (timed_retry or hold.stalled_band is not None) and now < hold.retry_at:
         mine.next_probe = min(mine.next_probe, hold.retry_at)
     pillar_retry = False
     try:
@@ -644,7 +660,7 @@ def observe_surface_return(ex, state) -> None:
         if not ready_inventory:
             return
         changed = _hold_changed(ex, state, st, cell, mine, hold)
-        retry = (not hold.released and now >= hold.retry_at
+        retry = (timed_retry and now >= hold.retry_at
                  and (pillar_retry or hold.no_resupply or has_usable_pick(state)))
     except _MissingVoxels:
         return
@@ -654,9 +670,9 @@ def observe_surface_return(ex, state) -> None:
         return
     if (changed or retry) and mine.scope == _scope(state) and _rest_cell(state.st) == cell:
         mine.hold = None
+        if hold.released:
+            mine.pending = True
         if changed:
-            if hold.released:
-                mine.pending = True
             mine.retry_cell, mine.retry_count = None, 0
             mine.failed_work.clear()
             card_hit("C-105", "原路、工位或补给证据变化，恢复返表")
@@ -902,9 +918,11 @@ def surface_return_hold(state) -> EnvBlocked | None:
     return None
 
 
-def _park(mine, hold):
+def _park(mine, hold, *, retry_from=None):
     hold.parked_at = monotonic()
-    if not hold.landing and hold.cell == mine.retry_cell:
+    # An ordinary retry still counts if it climbed to a new cell but found no exit there.
+    if not hold.landing and (hold.cell == mine.retry_cell
+                             or (not hold.safety_return and retry_from == mine.retry_cell)):
         hold.retry_count = mine.retry_count
     mine.hold, mine.next_probe = hold, hold.parked_at + _PROBE_S
     mine.probe_cell = hold.cell
@@ -912,6 +930,8 @@ def _park(mine, hold):
         mine.pending, mine.hint = False, True
         if hold.stalled_band is not None:
             card_hit("C-718", "同片短阶两次开挖未净升，暂缓返表并释放地下调度")
+        elif hold.retry_while_released or (hold.retry_count and hold.cell != mine.retry_cell):
+            card_hit("C-1002", "第二次返表仍无安全退路，退避期间放行地下作业")
         elif hold.no_route_with_pick:
             card_hit("C-552", "余镐够用但同格重探无安全退路，放行地下调度")
         else:
@@ -927,6 +947,7 @@ class ReturnToSurface(Skill):
     verified = "live"
     goal = "mine_exit_route"
     cooldown_s = 1.0
+    safety_return = False  # Set by the planner for a safety-critical ascent, not a model argument.
 
     @classmethod
     def blocked(cls, state):
@@ -969,6 +990,7 @@ class ReturnToSurface(Skill):
         ex, state = guard.ex, guard.state
         previous_stall, mine.last_stalled_band = mine.last_stalled_band, None
         st, cell = guard.landing()
+        start_cell = cell
         start_y = cell[1]
         state.refresh_inventory(ex.client)
         _remember_route(state, mine)  # The legacy helper may prune return waypoints on failure.
@@ -1208,5 +1230,6 @@ class ReturnToSurface(Skill):
                               state.inventory, hard, station.checked if station else {},
                               failed_open=search.failed_open, no_resupply=no_resupply,
                               no_route_with_pick=observed and not need_pick, stalled_band=stalled_band,
-                              cell_retry_at=next_cell_retry(state, search.blocks), for_bypass=for_bypass))
+                              cell_retry_at=next_cell_retry(state, search.blocks), for_bypass=for_bypass,
+                              safety_return=self.safety_return), retry_from=start_cell)
         raise Replan("地下矿道尚未返表，从已核验落点继续")

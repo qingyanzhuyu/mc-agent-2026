@@ -91,7 +91,7 @@ from ..skills.spawn_shelter import (
 )
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    landing_retry_remaining, return_deferred,
+    defer_pending_return, landing_retry_remaining, return_deferred,
 )
 from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
 from ..skills.survey import SurveyIsland
@@ -1822,12 +1822,20 @@ class RulePlanner:
             return cls(**args)
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
+    def _surface_dispatch_deferred(self, state: State, *, safety_return: bool = False) -> bool:
+        return return_deferred(state) or (
+            brake_ledger.area_banned(ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return)
+            and is_underground(state)
+        )
+
     def _choose_surface_return(self, state: State, reason: str, *, safety_return: bool = False) -> PlanDecision:
-        if return_deferred(state):
-            return PlanDecision(None, "idle", f"当前矿道无可用退路：{reason}", env_stalled=True)
+        if self._surface_dispatch_deferred(state, safety_return=safety_return):
+            return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", env_stalled=True)
         self._last_selected_goal_id = self._wood_stock_pending = None
         skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
         if skill is not None:
+            if safety_return and isinstance(skill, ReturnToSurface):
+                skill.safety_return = True
             card_hit("C-105", reason)
             return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True,
                                 brake_safety_return=safety_return)
@@ -1843,9 +1851,13 @@ class RulePlanner:
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state) and not return_deferred(state):
             if return_pending(state):
-                return self._choose_surface_return(state, "继续已开始的返表任务",
-                                                   safety_return=not (has_usable_pick(state) or can_make_local_pick(state))
-                                                   or critical_food_shortage(state))
+                safety_return = (not (has_usable_pick(state) or can_make_local_pick(state))
+                                 or critical_food_shortage(state))
+                if not safety_return and self.brake_blocks(ReturnToSurface.name, state):
+                    defer_pending_return(state)
+                    card_hit("C-1002", "返表区域禁用，解除挂起优先级并放行地下作业")
+                    return None
+                return self._choose_surface_return(state, "继续已开始的返表任务", safety_return=safety_return)
             if not has_usable_pick(state) and not can_make_local_pick(state):
                 if (replacement := self._choose_brake_response(state, pick_only=True)) is not None:
                     return replacement
@@ -2382,7 +2394,7 @@ class RulePlanner:
         retry_error: EnvBlocked | None = None,
         ignore_environment: bool = False,
     ) -> Optional[Skill]:
-        if self._requires_surface_skill(name, state) and return_deferred(state):
+        if self._requires_surface_skill(name, state) and self._surface_dispatch_deferred(state):
             return None
         cls = self.registry.get(name)
         if cls is None:
@@ -2457,7 +2469,7 @@ class RulePlanner:
                         pickaxe_prep: bool = False, stone_plus: bool = False,
                         safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
-        if self._requires_surface_skill(name, state) and return_deferred(state):
+        if self._requires_surface_skill(name, state) and self._surface_dispatch_deferred(state):
             return None, "当前矿道返表暂缓，此技能需要地表", None
         cls = self.registry.get(name)
         if cls is None:

@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
-from mcagent.loop.policy import PlanDecision
+from mcagent.loop import brake_ledger
+from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base, diamond_site, mine_exit_steps, mine_return, surface_return
@@ -1094,6 +1095,41 @@ class SurfaceReturnTest(unittest.TestCase):
             clock.sleep(1)
             self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)
 
+    def test_area_banned_pending_return_runs_local_work_without_exposed_ore(self):
+        world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
+        ex, state = self.session(world)
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+        with self.assertRaises(EnvBlocked) as failure:
+            drive(ReturnToSurface(), ex, state)
+        self.assertTrue(surface_return.return_pending(state))
+        for _ in range(3):
+            brake_ledger.record_failure(state, ReturnToSurface.name, "env_blocked", "env_blocked",
+                                       str(failure.exception), failure.exception, now=self.clock())
+        self.assertTrue(brake_ledger.area_banned(ReturnToSurface.name, state, now=self.clock()))
+
+        decision = planner.select(state, [])
+
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual(decision.skill.name, "mine_stone")
+        self.assertNotEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertFalse(surface_return.return_pending(state))
+        self.assertTrue(surface_return.is_underground(state))
+
+    def test_area_banned_pending_return_still_dispatches_when_no_pick_can_be_made(self):
+        _, state = self.session(ExitWorld(FLOOR))
+        surface_return.remember_underground(state)
+        surface_return._mine(state).pending = True
+        for _ in range(3):
+            brake_ledger.record_failure(state, ReturnToSurface.name, "replan", "stalled",
+                                       "无安全短阶", None, now=self.clock())
+        self.assertTrue(brake_ledger.area_banned(ReturnToSurface.name, state, now=self.clock()))
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+
+        decision = planner.select(state, [])
+
+        self.assertIsInstance(decision.skill, ReturnToSurface)
+        self.assertTrue(decision.brake_safety_return)
+
     def test_main_loop_retries_landing_hold_even_if_status_still_has_no_rest_cell(self):
         world = ExitWorld(FLOOR, start=START)
         world.st["on_ground"] = False
@@ -1453,32 +1489,56 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.cuts, [(0, 61, 0)])
 
-    def test_parked_healthy_pick_waits_for_cell_backoff_after_three_route_failures(self):
+    def test_repeated_open_tread_failure_allows_local_work_during_both_backoffs(self):
         self.enterContext(patch("mcagent.skills.action_cell_backoff.monotonic", side_effect=self.clock))
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
         ex, state = self.session(world)
         rules = RulePlanner(ledger=(), min_verified="live")
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
         with self.assertRaises(EnvBlocked):
             drive(rules.make_relocate_skill(state), ex, state)
-        for wait in (45, 90):
-            self.clock.return_value += wait - 1
-            surface_return.observe_surface_return(ex, state)
-            self.assertIsNone(rules.choose(state).skill)
-            self.clock.return_value += 1
-            surface_return.observe_surface_return(ex, state)
-            skill = rules.choose(state).skill
-            self.assertIsInstance(skill, ReturnToSurface)
-            with self.assertRaises(EnvBlocked):
-                drive(skill, ex, state)
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
+
+        self.clock.return_value += 89
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+        self.assertEqual(world.moves.count(EAST), 2)
+        self.clock.return_value += 1
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
         self.assertEqual(world.moves.count(EAST), 3)
         world.edges.add((START, EAST))
         self.clock.return_value += 299
         surface_return.observe_surface_return(ex, state)
-        self.assertIsNone(rules.choose(state).skill)
+        self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
         self.clock.return_value += 1
         surface_return.observe_surface_return(ex, state)
         self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.moves.count(EAST), 4)
+
+    def test_second_failed_ascent_releases_dispatch_even_after_climbing_one_tread(self):
+        world = ExitWorld({**FLOOR, (1, 59, 0): "stone", (1, 64, 0): "bedrock"}, {"stone_pickaxe": 1})
+        ex, state = self.session(world)
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+        with self.assertRaises(EnvBlocked):
+            drive(planner.make_relocate_skill(state), ex, state)
+
+        world.edges.add((START, EAST))
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        decision = planner.select(state, [])
+        self.assertIsInstance(decision.skill, ReturnToSurface)
+        with self.assertRaises(EnvBlocked):
+            drive(decision.skill, ex, state)
+        self.assertEqual(tuple(state.pos), EAST)
+
+        decision = planner.select(state, [])
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual(decision.skill.name, "mine_stone")
 
     def test_parked_low_pick_retries_failed_tread_reachable_by_backtracking(self):
         pocket, exit_pos = (-0.5, 60, 0.5), (2.5, 61, 0.5)
