@@ -262,7 +262,13 @@ def _dry_gravity(block):
 def intact_gravity_footing(read, cell, blocks):
     """Standing or walking on intact sand/gravel doesn't need a skyward cut path."""
     base = above(cell, -1)
-    if not (_dry_gravity(blocks.get(base, {})) and footing(cell, blocks, surface=True, gravity_cap=True)):
+    return (footing(cell, blocks, surface=True, gravity_cap=True)
+            and supported_gravity_floor(read, base, blocks.get(base, {})))
+
+
+def supported_gravity_floor(read, base, block):
+    """Check the dry gravity column below a stance independently of its clearance."""
+    if not _dry_gravity(block):
         return False
     column = tuple(above(base, -dy) for dy in range(1, _MAX_CAP_LAYERS + 1))
     under = read(column)

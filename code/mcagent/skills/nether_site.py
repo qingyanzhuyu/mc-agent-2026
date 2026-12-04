@@ -7,6 +7,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import rec
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, is_clear_space
+from .mine_exit_steps import supported_gravity_floor
 from .observations import observe_block
 from .sightline import eye_to_block_dist
 
@@ -91,7 +92,7 @@ def _flag(block, key):
 
 def _stable_block(block, *, stance=False):
     name = bare(block.get("name"))
-    if _flag(block, "waterlogged"):
+    if name in GRAVITY or _flag(block, "waterlogged"):
         return False
     if name in SOLID or name.endswith("_ore"):
         return True
@@ -122,8 +123,11 @@ def _clearance_cells(positions):
 
 
 def _standable(ex, pos, *, through_portal=False, terrain=None, fresh=False):
-    # The material whitelist and the waterlogged check require a real floor observation.
-    if not _stable_block(observe_block(ex, _ground(pos), force=fresh), stance=True):
+    # Gravity blocks can support footing, but never serve as portal foundations.
+    floor_cell = _ground(pos)
+    floor_block = observe_block(ex, floor_cell, force=fresh)
+    stable = _stable_block(floor_block, stance=True)
+    if not stable and bare(floor_block.get("name")) not in GRAVITY:
         return False
     if terrain is None:
         terrain = SkillTerrain(ex, _clearance_cells((pos,)), fresh=fresh)
@@ -133,6 +137,13 @@ def _standable(ex, pos, *, through_portal=False, terrain=None, fresh=False):
             continue
         if name not in _STANCE_COVER or not _stance_clear(terrain.block(cell)):
             return False
+    if not stable:
+        if not supported_gravity_floor(
+            lambda cells: {cell: observe_block(ex, cell, force=fresh) for cell in cells},
+            floor_cell, floor_block,
+        ):
+            return False
+        card_hit("C-1324", "干燥砂砾下方承重已核验，允许作为站位")
     return True
 
 

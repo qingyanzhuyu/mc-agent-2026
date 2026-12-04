@@ -20,6 +20,7 @@ from mcagent.skills.nether_cast import _collect_lava, _cool, _source_routes
 from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
+from mcagent.skills.nether_site import _stable, _standing
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -1793,9 +1794,73 @@ class PortalTests(unittest.TestCase):
         ex, state = world.session()
         return drive(BuildAndEnterPortal(**kwargs), ex, state), ex, state
 
-    def test_build_recovers_unsettled_start_or_steps_off_partial_footing(self):
-        for airborne in (True, False):
-            with self.subTest(airborne=airborne):
+    def test_gravity_floor_requires_dry_support_and_is_not_a_portal_foundation(self):
+        for material, layers, support, waterlogged, loaded, safe in (
+            ("sand", 1, "stone", False, True, True),
+            ("sand", 2, "stone", False, True, True),
+            ("red_sand", 1, "stone", False, True, True),
+            ("gravel", 1, "stone", False, True, True),
+            ("sand", 1, "air", False, True, False),
+            ("sand", 2, "water", False, True, False),
+            ("gravel", 1, "stone_slab", False, True, False),
+            ("sand", 1, "stone", True, True, False),
+            ("sand", 1, "stone", False, False, False),
+            ("suspicious_sand", 1, "stone", False, True, False),
+        ):
+            with self.subTest(material=material, layers=layers, support=support,
+                              waterlogged=waterlogged, loaded=loaded):
+                floor_cell, support_cell = (0, 63, 0), (0, 63 - layers, 0)
+                extra = {(0, 63 - i, 0): material for i in range(layers)}
+                extra[support_cell] = support
+                world = NetherWorld(extra=extra)
+                if waterlogged:
+                    world.properties[support_cell] = {"waterlogged": True}
+                if not loaded:
+                    world.unloaded.add(support_cell)
+                ex, state = world.session()
+                self.assertIs(_standing(ex, state.st), safe)
+                self.assertFalse(_stable(ex, floor_cell))
+
+    def test_supported_gravity_floor_keeps_portal_start_clearance_checks(self):
+        for head, wet, safe in (("air", False, True), ("stone", False, False), ("air", True, False)):
+            with self.subTest(head=head, in_water=wet):
+                world = NetherWorld(extra={(0, 63, 0): "sand", (0, 62, 0): "stone", (0, 65, 0): head})
+                world.st["in_water"] = wet
+                ex, state = world.session()
+                self.assertIs(_standing(ex, state.st, through_portal=True), safe)
+
+    def test_portal_start_without_safe_footing_is_not_redispatched_in_same_chunk(self):
+        world = NetherWorld(items=_departure_supplies(), extra={
+            (x, 63, z): "stone_slab" for x, z in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
+        })
+        world.st["is_day"] = True
+        ex, state = world.session()
+        now = 100.0
+        planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether",
+                              clock=lambda: now)
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, BuildAndEnterPortal, reason)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(skill, ex, state)
+        planner.record_environment_block(skill, caught.exception, state)
+        self.assertEqual(ex.acts, [])
+
+        for elapsed, x in ((9, 0.6), (17, 1.5), (18, 1.5)):
+            now = 100.0 + elapsed
+            state.set_status({**world.status(), "pos": [x, 64, 0.5]})
+            planner.refresh_environment_blocks(state)
+            skill, reason = planner.expand_objective_skill(state)
+            self.assertIsNone(skill, reason)
+            self.assertIn("未确认主世界的安全站位", reason)
+
+        state.set_status({**world.status(), "pos": [32.5, 64, 0.5]})
+        planner.refresh_environment_blocks(state)
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, BuildAndEnterPortal, reason)
+
+    def test_build_starts_on_supported_sand_or_recovers_from_unsafe_pose(self):
+        for footing in ("airborne", "stone_slab", "sand"):
+            with self.subTest(footing=footing):
                 missing = _FRAME.at(0, 2)
                 repair = {p: "obsidian" for p in _FRAME.ring if p != missing}
                 world = NetherWorld(items={"obsidian": 1, "flint_and_steel": 1},
@@ -1804,17 +1869,18 @@ class PortalTests(unittest.TestCase):
                 world.queue("interact", _activate(_FRAME))
                 ex, state = world.session()
                 status = world.status
-                if airborne:
+                if footing == "airborne":
                     samples = iter((False, False))
                     world.status = lambda timeout=10: {**status(timeout), "on_ground": next(samples, True)}
                 else:
-                    world.blocks[0, 63, 0] = "stone_slab"
+                    world.blocks[0, 63, 0] = footing
+                    world.blocks[0, 62, 0] = "stone"
 
                 steps = drive(BuildAndEnterPortal(build_only=True), ex, state)
-                if airborne:
-                    self.assertFalse(any(step["op"] == "move_to" for step in steps))
-                else:
+                if footing == "stone_slab":
                     self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [1, 64, 0]))
+                else:
+                    self.assertFalse(any(step["op"] == "move_to" for step in steps))
                 self.assertEqual(world.get_block(missing)["name"], "obsidian")
                 entry, = memo_for(state).active_portals(dimension="overworld")
                 self.assertIn(entry, (_FRAME.at(1, 1), _FRAME.at(2, 1)))
@@ -1830,6 +1896,9 @@ class PortalTests(unittest.TestCase):
 
     def test_casts_contained_portal_and_enters_without_mining_obsidian(self):
         self._cast_and_enter()
+
+    def test_casts_and_enters_from_a_supported_sand_start(self):
+        self._cast_and_enter(sand_start=True)
 
     def test_casts_with_one_bucket_and_nearby_lava_pool(self):
         for unmapped_water in (False, True):
@@ -1943,7 +2012,7 @@ class PortalTests(unittest.TestCase):
                 world.assert_exhausted()
 
     def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False,
-                        unreachable_pool=False, unmapped_water=False):
+                        unreachable_pool=False, unmapped_water=False, sand_start=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
         if unreachable_pool and not pool:
             existing = _FRAME.ring[:-1]  # With nine frame blocks, only one carried lava bucket is needed.
@@ -1959,6 +2028,8 @@ class PortalTests(unittest.TestCase):
             world.items.update(water_bucket=1, cooked_beef=0, stone_sword=1)
             world.st.update(is_day=True, time_of_day=1000)
         world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
+        if sand_start:
+            world.blocks.update({(0, 63, 0): "sand", (0, 62, 0): "sand", (0, 61, 0): "stone"})
         floor = world.blocks.copy()
         if positive_entry:
             world.st["pos"] = [0.5, 64, 2.5]
