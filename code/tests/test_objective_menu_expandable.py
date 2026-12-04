@@ -207,7 +207,8 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 eligible, suspended = collect_objective_candidates(self.state, completed_advs=completed)
                 self.assertEqual({row.goal_id for row in eligible} & {lodestone, crafter}, expected.keys())
                 reasons = {row.goal_id: row.message for row in suspended}
-                lodestone_missing = "磁石绑定物资未齐" if "redstone" in supplies else "磁石缺铁锭、红石或石材"
+                lodestone_missing = ("物资被预留、数量不足" if "redstone" in supplies
+                                     else "尚未获取红石或指南针")
                 for gid, missing in ((lodestone, lodestone_missing), (crafter, "缺少红石或合成器前置组件")):
                     skill, reason = planner.for_objective(gid).expand_objective_skill(self.state)
                     if gid in expected:
@@ -215,26 +216,31 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                         self.assertEqual(skill.name, expected[gid])
                     else:
                         self.assertIsNone(skill)
-                        tactical_reason = "尚缺现场机会或物资" if gid == lodestone and not supplies else missing
-                        self.assertIn(tactical_reason, reason)
+                        self.assertIn(missing, reason)
                         self.assertIn(missing, reasons[gid])
 
-    def test_lodestone_nearby_ore_without_actual_stock_does_not_open_goal(self):
+    def test_lodestone_redstone_evidence_requires_local_harvestable_ore(self):
         chain = (GOAL_MAP["use_lodestone"],)
         memo = memo_for(self.state)
-        self.inventory(iron_pickaxe=1, iron_ingot=5, crafting_table=1, chiseled_stone_bricks=8)
+        self.inventory(iron_pickaxe=1)
 
         def assert_blocked():
             blocked = chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo)
             self.assertIsNotNone(blocked)
             self.assertEqual(blocked[0], "use_lodestone")
-            self.assertIn("磁石缺铁锭、红石或石材", blocked[1])
+            self.assertIn("尚未获取红石或指南针", blocked[1])
 
         ore = [4, 63, 0]
-        memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore)
+        memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore, dimension="the_nether")
+        memo.record_seen("redstone_ore", "redstone_ore", [4, -50, 0])
         assert_blocked()
-        self.inventory(iron_pickaxe=1, iron_ingot=5, crafting_table=1, chiseled_stone_bricks=8, redstone=1)
+        memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore)
         self.assertIsNone(chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo))
+        self.inventory(stone_pickaxe=1)
+        assert_blocked()
+        self.inventory(iron_pickaxe=1)
+        memo.mark_depleted(ore, category="redstone_ore")
+        assert_blocked()
 
     def test_empty_objective_menu_does_not_dispatch_blocked_local_skills(self):
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})

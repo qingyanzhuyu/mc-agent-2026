@@ -181,9 +181,7 @@ from .night_prep import (
     choose_food_scout, choose_food_survey, choose_hungry_pit_handoff, critical_food_shortage, day_food_handoff_due,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
-from .objective_opportunities import (
-    BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready, lodestone_chest_supply, lodestone_inputs_ready,
-)
+from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
 from .post_diamond import choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_field_ready
@@ -2686,15 +2684,6 @@ class RulePlanner:
     ) -> tuple[Optional[Skill], str, Optional[float]]:
         if overworld_return_needed(goal, state):
             return self._diagnose_skill(ReturnToOverworld.name, {}, state)
-        if goal.id == "use_lodestone":
-            memo = memo_for(state)
-            if not lodestone_inputs_ready(state, state.st, memo):
-                if (item := lodestone_chest_supply(state, state.st, memo)) and (
-                    stored := self._chest_supply(state, {item: 1})
-                ):
-                    card_hit("C-1228", f"从已知箱藏取 {item} 补齐磁石绑定配方")
-                    return stored, f"从附近箱子补齐磁石绑定物资 {item}", None
-                return None, "磁石绑定物资未齐，暂不派发", None
         if goal.skill == SmeltIron.name and (stored := self._chest_smelting_input(state, args)):
             return stored, "从附近箱子补齐冶炼物资", None
         if goal.id == "prep_wood" and (stored := self._chest_prerequisite(state, goal.done_items)):

@@ -16,7 +16,7 @@ from ..skills.combat_scene import (
 from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
-from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
+from ..skills.lodestone import AttuneLodestone
 from ..skills.mine_return import _ceiling_cells, is_in_known_mine
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
@@ -301,24 +301,6 @@ def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
     return item is not None and not _enchant_crafts(state, item, make_station=not known_enchanting_table(state)).missing
 
 
-def lodestone_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> str:
-    if state.inventory_dirty:
-        return "绑定磁石前需核对背包"
-    if lodestone_inputs_ready(state, status, memo):
-        return ""
-    if (state.count("redstone") >= 1 and state.count("iron_ingot") >= 5
-            and _ready_score_site(state, status)):
-        return ""  # A safe iron/redstone budget is an opportunity, not a ready-to-bind recipe.
-    if lodestone_chest_supply(state, status, memo):
-        return ""
-    return "磁石缺铁锭、红石或石材，且没有可用的已成磁石与指南针"
-
-
-def _ready_score_site(state: State, status: Mapping[str, Any]) -> bool:
-    return (not state.safety_intent and status.get("ready") is True and status.get("on_ground") is True
-            and not status.get("is_sleeping") and safe_for_night_work(state, status, clear_dist=8, min_hp=10))
-
-
 def immediate_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
 ) -> bool:
@@ -343,10 +325,12 @@ def immediate_opportunity_ready(
     if goal_id in NATURAL_OPPORTUNITY_GOALS:
         return _natural_opportunity_ready(goal_id, state, status, memo)
     if goal_id in READY_SCORE_OPPORTUNITY_GOALS:
-        if state.inventory_dirty or not _ready_score_site(state, status):
+        if (state.inventory_dirty or state.safety_intent or status.get("ready") is not True
+                or status.get("on_ground") is not True or status.get("is_sleeping")
+                or not safe_for_night_work(state, status, clear_dist=8, min_hp=10)):
             return False
         if goal_id == "use_lodestone":
-            return lodestone_inputs_ready(state, status, memo)
+            return AttuneLodestone.materials_ready(state)
         if goal_id == "crafters_crafting_crafters":
             return not CrafterChain.blocked(state)
         return enchant_inputs_ready(state, status)
@@ -449,7 +433,14 @@ def local_opportunity_reason(
         return enchant_goal_blocker(state, status, memo)
 
     if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
-        return lodestone_goal_blocker(state, status, memo)
+        if state.count("compass") or state.count("lodestone") or state.count("redstone"):
+            return ""
+        if not query_harvestable_memo_ores(
+            state, ("redstone_ore",), dimension=state.world_scope()[0], origin=status,
+        ):
+            card_hit("C-460", "缺指南针和可采红石，挂起 use_lodestone")
+            return "尚未获取红石或指南针，待深矿采得红石后再绑定磁石"
+        return ""
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
         if state.ready and (blocked := CrafterChain.blocked(state)):
             if record_env_miss and not state.inventory_dirty:

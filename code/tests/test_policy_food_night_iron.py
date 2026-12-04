@@ -1120,10 +1120,10 @@ class FoodAndNightIronTests(unittest.TestCase):
 
     def test_no_startable_ranked_goal_caps_routine_scout_in_same_chunk(self):
         goal = next(g for g in GOALS if g.id == "use_lodestone")
-        registry = {name: REGISTRY[name] for name in (goal.skill, "scout_island")}
+        registry = {name: REGISTRY[name] for name in (goal.skill, "craft_iron_gear", "scout_island")}
         planner = RulePlanner(registry, ledger=(goal,), clock=lambda: self.now)
-        # Pass the basic mineral-stock gate, but leave lodestone stone materials short.
-        world = GridWorld(items={"iron_pickaxe": 1, "crafting_table": 1, "iron_ingot": 5, "redstone": 1})
+        # Pass the lodestone opportunity gate, but leave compass crafting short of iron.
+        world = GridWorld(items={"iron_pickaxe": 1, "crafting_table": 1, "redstone": 1})
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
 
