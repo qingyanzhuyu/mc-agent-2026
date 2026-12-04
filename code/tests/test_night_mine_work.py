@@ -4,13 +4,15 @@ from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter, safe_for_night_work
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from mcagent.skills.workstations import temp_station
 from tests.test_night_productive_and_box import _ProductiveWorld, _rock_floor
@@ -347,6 +349,80 @@ class NightMineWorkTests(unittest.TestCase):
 
         self.assertEqual(actions(world), [])
         self.assertEqual(state.count('crafting_table'), 1)
+
+    def portable_mine_furnace(self):
+        world = FurnaceMineWorld()
+        ex, state, _ = self.seal(world)
+        planner = RulePlanner(ledger=())
+        slot = (0, world.y, -1)
+        info = state.get_sealed_shelter()
+        slot_air = (slot, (0, world.y + 1, -1))
+        info['work_air'] += slot_air
+        info['mining_exhausted'] = True
+        state.set_sealed_shelter(info)
+        for cell in slot_air:
+            del world.blocks[cell]
+        world.items.update(raw_iron=2, coal=1, furnace=1)
+        state.set_inventory(world.inventory())
+        return world, ex, state, planner, slot
+
+    def test_only_furnace_slot_overlapping_player_yields_to_shelter_wait(self):
+        world, ex, state, planner, slot = self.portable_mine_furnace()
+        world.st['pos'][2] = 0.3
+        state.set_status(world.status())
+
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertEqual(actions(world), [])
+
+        # A later observation with clearance must still allow the portable furnace.
+        world.st['pos'][2] = 0.5
+        state.set_status(world.status())
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'smelt_shelter_iron')
+        book = lease_book_for(state)
+        now = 0.0
+
+        def finish_batch(_):
+            nonlocal now
+            now = book.get_lease(slot).ready_at
+            world.furnace_in[slot].clear()
+            world.furnace_fuel[slot].clear()
+            world.furnace_out[slot] = {'iron_ingot': 2}
+
+        with (
+            patch.object(book, '_clock', lambda: now),
+            patch('mcagent.skills.shelter_work.monotonic', lambda: now),
+            patch('mcagent.skills.shelter_work.sleep', side_effect=finish_batch),
+        ):
+            drive(skill, ex, state)
+
+        self.assertEqual(actions(world), [('place', slot), ('dig', slot)])
+        self.assertEqual(state.count('iron_ingot'), 2)
+        self.assertEqual(state.count('furnace'), 1)
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_rejected_furnace_placement_waits_but_does_not_block_existing_furnace(self):
+        world, ex, state, planner, slot = self.portable_mine_furnace()
+        world.queue('place', ApiError('no_support'))
+        with patch.object(voxel_cache_for(state), '_clock', return_value=0.0):
+            skill = planner.choose(state).skill
+            self.assertEqual(skill.name, 'smelt_shelter_iron')
+            with self.assertRaises(EnvBlocked):
+                drive(skill, ex, state)
+
+            self.assertIsInstance(planner.choose(state).skill, NightShelter)
+            self.assertEqual(actions(world), [('place', slot)])
+            self.assertEqual(state.count('raw_iron'), 2)
+            self.assertEqual(state.count('furnace'), 1)
+
+            world.blocks[slot] = 'furnace'
+            memo_for(state).record_station('furnace', slot)
+            skill = planner.choose(state).skill
+            self.assertEqual(skill.name, 'smelt_shelter_iron')
+            drive(skill, ex, state)
+
+        self.assertEqual(world.furnace_in[slot], {'raw_iron': 2})
+        self.assertEqual(actions(world), [('place', slot)])
 
     def test_temporary_mine_furnace_does_not_use_reserved_exit_durability(self):
         for spare in (0, 1):
