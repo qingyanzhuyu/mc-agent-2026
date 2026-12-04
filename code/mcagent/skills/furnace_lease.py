@@ -666,22 +666,44 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
 def view_iron_lease(
     ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease, *, state: State | None = None,
 ) -> Generator[dict, None, dict]:
-    """Open an already checked iron station once; only a GUI open failure defers it."""
+    """Open a checked station, retrying a transient no_window once before deferring."""
     if book.iron_window_deferred(lease):
         raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
-    try:
-        if state is None:
-            view = ex.window_view(target, retries=0)
-        else:
+    state = ex.state if state is None else state
+    origin, hp = state.st.get("pos"), state.hp
+    scope, epoch, hurt_at = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+
+    def context_changed() -> bool:
+        intent = state.safety_intent or {}
+        return (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or state.last_hurt_at != hurt_at or state.hp < hp or state.in_safe_mode
+                or (intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", math.inf)))
+
+    for attempt in range(2):
+        try:
             view = attempt_cell_action(state, "window_view", lease.pos, lambda: ex.window_view(target, retries=0))
-    except Replan as exc:
-        cause = window_open_timeout(exc)
-        if cause is not None and (delay := book.record_iron_window_timeout(lease)):
-            card_hit("C-188", "活跃铁锭租约开窗超时，按炉位与维度退避")
-            yield rec("iron_lease_window_deferred", pos=list(lease.pos), dimension=lease.dimension,
-                      backoff_s=delay, error_code=cause.code)
-            raise IronWindowDeferred(str(exc)) from cause
-        raise
+        except Replan as exc:
+            cause = window_open_timeout(exc)
+            if cause is None or context_changed():
+                raise
+            if attempt == 0 and cause.code == "no_window":
+                yield rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
+                time.sleep(0.3)
+                if context_changed():
+                    raise
+                current = state.refresh_status(ex.client, max_age_s=0)
+                if (not origin or current.get("pos") != origin or current.get("alive") is False
+                        or current.get("ready") is False or context_changed()):
+                    raise Replan("铁炉复开前站位或安全状态已变化") from None
+                card_hit("C-1053", "铁炉租约遇 no_window，原地复核安全后重开一次")
+                continue
+            if delay := book.record_iron_window_timeout(lease):
+                card_hit("C-188", "活跃铁锭租约开窗超时，按炉位与维度退避")
+                yield rec("iron_lease_window_deferred", pos=list(lease.pos), dimension=lease.dimension,
+                          backoff_s=delay, error_code=cause.code)
+                raise IronWindowDeferred(str(exc)) from cause
+            raise
+        break
     observed = isinstance(view.get("sections"), dict)
     station_window = bare(view.get("window")).strip() in SMELTING_STATIONS
     if observed and station_window:

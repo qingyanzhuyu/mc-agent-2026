@@ -4,7 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from requests import ReadTimeout
 
@@ -13,7 +13,9 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.furnace_lease import FurnaceLeaseBook, collect_leased, lease_book_for
+from mcagent.skills.furnace_lease import (
+    FurnaceLeaseBook, IronWindowDeferred, collect_leased, lease_book_for, view_iron_lease,
+)
 from mcagent.skills.iron import SmeltIron, has_ready_iron_lease
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
@@ -236,6 +238,84 @@ class IronPickupRouteBackoffTests(unittest.TestCase):
 
 def open_timeout():
     return ApiError("window_timeout", "Event windowOpen did not fire within timeout of 20000ms")
+
+
+class IronWindowRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.make_furnace()
+        self.sleep = self.enterContext(patch("mcagent.skills.furnace_lease.time.sleep"))
+
+    def make_furnace(self):
+        self.world = FurnaceWorld([])
+        self.ex, self.state = self.world.session()
+        self.book = lease_book_for(self.state)
+        self.lease = self.book.register_lease(FURNACE, input_item="raw_iron", count=2, ready_at=0)
+        self.target = {"pos": list(FURNACE)}
+        self.no_window = ApiError("no_window", "furnace did not open a GUI")
+
+    def observe(self):
+        return view_iron_lease(self.ex, self.target, self.book, self.lease, state=self.state)
+
+    def test_single_no_window_returns_the_reopened_view_without_backoff(self):
+        partial = _station_view(input_count=1, output=1)
+
+        def observe():
+            self.assertEqual((yield from self.observe()), partial)
+
+        with (
+            patch.object(self.world, "window_view", side_effect=[self.no_window, partial]),
+            patch.object(self.ex, "window_view", wraps=self.ex.window_view) as opens,
+            patch.object(self.book, "record_iron_window_timeout", wraps=self.book.record_iron_window_timeout) as defer,
+        ):
+            drive(observe(), self.ex)
+
+        self.sleep.assert_called_once_with(0.3)
+        self.assertEqual(opens.call_args_list, [call(self.target, retries=0)] * 2)
+        defer.assert_not_called()
+        self.assertFalse(self.book.iron_window_deferred(self.lease))
+
+    def test_two_no_window_receipts_defer_the_lease(self):
+        with patch.object(self.world, "window_view", side_effect=self.no_window) as opens:
+            with self.assertRaises(IronWindowDeferred):
+                drive(self.observe(), self.ex)
+
+        self.sleep.assert_called_once_with(0.3)
+        self.assertEqual(opens.call_count, 2)
+        self.assertTrue(self.book.iron_window_deferred(self.lease))
+        self.assertIs(self.book.get_lease(FURNACE), self.lease)
+
+    def test_no_window_does_not_reopen_or_defer_after_context_changes(self):
+        for change, update in (
+            ("movement", lambda: self.world.st.update(pos=[0.75, 64.0, 0.5])),
+            ("dimension", lambda: self.world.st.update(dimension="the_nether")),
+            ("hurt", lambda: self.world.st.update(health=19)),
+            ("safe mode", lambda: setattr(self.state, "safe_mode_until", float("inf"))),
+            ("preemption", lambda: self.ex.emergency("避险")),
+        ):
+            with self.subTest(change=change):
+                self.make_furnace()
+                self.sleep.side_effect = lambda _: update()
+                with patch.object(self.world, "window_view", side_effect=[self.no_window, _station_view()]) as opens:
+                    with self.assertRaises(Replan) as stopped:
+                        drive(self.observe(), self.ex)
+                self.assertNotIsInstance(stopped.exception, IronWindowDeferred)
+                opens.assert_called_once()
+                self.assertFalse(self.book.iron_window_deferred(self.lease))
+
+    def test_each_active_smelting_poll_can_reopen_once(self):
+        partial = _station_view(input_count=1, output=1)
+        complete = _station_view(output=2)
+        with patch.object(self.world, "window_view", side_effect=[
+            partial, self.no_window, partial, self.no_window, complete,
+        ]) as opens, patch.object(self.state._safety_wake, "wait", return_value=False):
+            drive(SmeltIron(count=2)._poll_and_take(
+                self.ex, self.state, FURNACE, self.target, 2, since=0, first_lease=self.lease,
+            ), self.ex)
+
+        self.assertEqual(opens.call_count, 5)
+        self.assertEqual(self.sleep.call_args_list, [call(0.3), call(0.3)])
+        self.assertEqual(self.state.count("iron_ingot"), 2)
+        self.assertIsNone(self.book.get_lease(FURNACE))
 
 
 class IronWindowBackoffTests(unittest.TestCase):
