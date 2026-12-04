@@ -436,6 +436,37 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
     return picks.union(CONSERVATION_PICKS) if cheaper else picks
 
 
+def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, bool]:
+    """Reclaiming a work table can leave the bot behind the planned cut."""
+    status = _safe_status(ex, state, "overworld")
+    if not _same_descent_context(ex, state, scope, epoch):
+        raise Replan("采钻备镐期间角色状态变化或安全抢占")
+    actual, tip = _cell(status["pos"]), path[-1]
+    if actual == tip:
+        return False
+
+    error = f"采钻备镐后未能安全返回阶梯末端: actual={actual} expected={tip}"
+    start = next((i for i in range(len(path) - 2, -1, -1) if path[i] == actual), None)
+    if start is None:
+        raise Replan(error)
+    src = tuple(status["pos"])
+    for i in range(start, len(path) - 1):
+        target = path[i + 1]
+        if not _stair_edge(path[i], target):
+            raise Replan(error)
+        dest = _center(target)
+        if not (yield from _walk_edge(
+            ex, state, src, dest, dim="overworld", scope=scope, epoch=epoch, single_step=True,
+            reason="diamond_restock_rejoin",
+        )):
+            raise Replan(error)
+        src = dest
+    status = _safe_status(ex, state, "overworld")
+    if _cell(status["pos"]) != tip or not _same_descent_context(ex, state, scope, epoch):
+        raise Replan(error)
+    return True
+
+
 def _remember_lava(ex, state, memo, status, seen):
     """Record dry-stance opportunities and return those available for this action."""
     sources = list(mine_lava_sources(ex, state, status))
@@ -2736,6 +2767,12 @@ class MineDiamond(Skill):
                         descent_stopped = True
                         shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None
                                            and origin[1] > 0)
+                        if (shallow_stopped and stairs == 0 and all(
+                            reason in ("roof", "visited", "cut_fluid", "face_fluid")
+                            for reason in descent_reasons.values()
+                        )):
+                            shallow_stopped = False
+                            card_hit("C-924", "零级下探仅遇顶板、已访问列或流体，改为换区块唤醒")
                         continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
@@ -2874,9 +2911,16 @@ class MineDiamond(Skill):
                     continue
                 if snapshot:
                     card_hit("C-513", "中层绕洞使用区块段快照复用开凿格")
+                scope, epoch = state.world_scope(), ex._preempt_epoch
                 picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
-                if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
-                    raise Replan("中层绕洞开凿前站位变化，停止掘进")
+                if (yield from _rejoin_path_tip(ex, state, path, scope=scope, epoch=epoch)):
+                    # A changed cut needs a fresh pick budget, not the pre-reclaim one.
+                    live = mining_blocks(ex, cuts, force=True)
+                    if any(_dry_name(live.get(cell, {})) != name
+                           or (name not in AIR and live.get(cell, {}).get("diggable") is False)
+                           for cell, name in zip(cuts, names)):
+                        continue
+                    card_hit("C-924", "中层绕洞备镐移位后沿核验路径回到开凿站位")
                 try:
                     with closing(horizontal_step(
                         ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
@@ -3061,31 +3105,7 @@ class MineDiamond(Skill):
         names = [_dry_name(observed[cell]) for cell in cuts]
         scope, epoch = state.world_scope(), ex._preempt_epoch
         picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
-        status = _safe_status(ex, state, "overworld")
-        if not _same_descent_context(ex, state, scope, epoch):
-            raise Replan("采钻下阶备镐期间角色状态变化或安全抢占")
-        actual = _cell(status["pos"])
-        if actual != origin:
-            # Reclaiming the table can walk back up the shaft to collect it.
-            error = f"采钻备镐后未能安全返回阶梯末端: actual={actual} expected={origin}"
-            start = next((i for i in range(len(path) - 2, -1, -1) if path[i] == actual), None)
-            if start is None:
-                raise Replan(error)
-            src = tuple(status["pos"])
-            for i in range(start, len(path) - 1):
-                target = path[i + 1]
-                if not _stair_edge(path[i], target):
-                    raise Replan(error)
-                dest = _center(target)
-                if not (yield from _walk_edge(
-                    ex, state, src, dest, dim="overworld", scope=scope, epoch=epoch, single_step=True,
-                    reason="diamond_restock_rejoin",
-                )):
-                    raise Replan(error)
-                src = dest
-            status = _safe_status(ex, state, "overworld")
-            if _cell(status["pos"]) != origin or not _same_descent_context(ex, state, scope, epoch):
-                raise Replan(error)
+        if (yield from _rejoin_path_tip(ex, state, path, scope=scope, epoch=epoch)):
             card_hit("C-892", "备镐移位后沿核验过的干阶回到下探末端")
             observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True)
             if observed is None or names != [_dry_name(observed[cell]) for cell in cuts]:

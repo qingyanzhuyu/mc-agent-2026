@@ -4735,6 +4735,76 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["window/view", "craft", "equip"])
         world.assert_exhausted()
 
+    def test_zero_stair_roof_veto_waits_for_chunk_change(self):
+        directions = ("east", "south", "west", "north")
+        y = 66
+        for roof in ("spruce_leaves", "water"):
+            with self.subTest(roof=roof):
+                world = self._blocked_stair_world(y=y, hazard="stone")
+                for x, z in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+                    world.blocks[x, y + 2, z] = roof
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(MineDiamond(count=1), ex, state)
+
+                self.assertIn("0/", blocked.exception.searched_volume)
+                for direction in directions:
+                    self.assertIn(f"{direction}=roof", blocked.exception.searched_volume)
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(blocked.exception.retry_after_s, 0.0)
+                self.assertEqual(ex.acts, [])
+
+    def test_hollow_detour_rejoins_path_before_cutting_after_pick_restock(self):
+        start, lower, origin, target = (0, 12, 0), (1, 11, 0), (2, 11, 0), (3, 11, 0)
+        for missing_support in (False, True):
+            with self.subTest(missing_support=missing_support):
+                path = [start, lower, origin]
+                known_air = {(x, y + dy, z) for x, y, z in path for dy in (0, 1)}
+                known_air.add((1, 13, 0))  # Headroom for the descending edge.
+                blocks = {(x, y, z): "stone" for x in range(-1, 5)
+                          for y in range(9, 15) for z in range(-1, 2)}
+                blocks.update(dict.fromkeys(known_air, "air"))
+                world = ProspectWorld(start=(2.5, 11.0, 0.5), blocks=blocks, exposures={})
+                ex, state = world.session()
+
+                def restock(_ex, _state, **kwargs):
+                    # Reclaiming the work table ends at the upper tread.
+                    world.items[STONE], world.picks[STONE] = 1, 100
+                    world.st["pos"] = [0.5, 12.0, 0.5]
+                    if missing_support:
+                        world.blocks[2, 10, 0] = "air"
+                        world.invalidate_block_cache((2, 10, 0))
+                    yield from ()
+                    return True
+
+                def down_step(*args, **kwargs):
+                    yield from ()
+
+                with patch("mcagent.skills.diamond.restock_conservation_pick", new=restock):
+                    flow = MineDiamond(count=1)._detour_around_hollow(
+                        ex, state, path, {(x, z) for x, _, z in path}, (1, 0),
+                        lambda *_args, **_kwargs: None,
+                        lambda pos, **_: path.append(tuple(map(floor, pos))), down_step,
+                        ore_hint=None, known_air=known_air, max_steps=1,
+                    )
+                    if missing_support:
+                        with self.assertRaisesRegex(Replan, "备镐后未能安全返回阶梯末端"):
+                            drive(flow, ex)
+                    else:
+                        drive(flow, ex)
+
+                moves = [tuple(map(floor, req["pos"])) for op, req in world.calls if op == "move_to"]
+                cuts = [(tuple(req["pos"]), req["stance"]) for op, req in world.calls if op == "dig"]
+                if missing_support:
+                    self.assertEqual(moves, [lower])
+                    self.assertEqual(cuts, [])
+                    self.assertEqual(path, [start, lower, origin])
+                else:
+                    self.assertEqual(moves, [lower, origin, target])
+                    self.assertEqual(cuts, [((3, 12, 0), origin), (target, origin)])
+                    self.assertEqual(path, [start, lower, origin, target])
+
 
 class DiamondGoalRecoveryTests(unittest.TestCase):
     def assert_dispatch(self, planner, state, name, **args):
