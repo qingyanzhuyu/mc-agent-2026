@@ -6008,6 +6008,11 @@ class NightShelter(Skill):
                     state.set_sealed_shelter(None)
                     return
                 if outcome == "stay":
+                    # Keep the result with this enclosure, even if a short job runs next.
+                    if (self.args["max_wait_s"] > 0 and state.is_in_sealed_shelter()
+                            and (current := state.get_sealed_shelter()) is not None
+                            and not current.get("waited_in_sealed_mine")):
+                        state.set_sealed_shelter({**current, "waited_in_sealed_mine": True})
                     self._completed_safely = True
                     return
                 retreat = outcome == "emergency"
