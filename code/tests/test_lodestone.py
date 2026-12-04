@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone
 from mcagent.skills.recipes import RECIPES, _ingredient_items
@@ -35,6 +36,13 @@ class LodestoneWorld(ScriptedWorld):
         self.binding = None
         self.expose_tracker = expose_tracker
         self.selected = None
+
+    def make_narrow_stair(self):
+        self.blocks.update({(x, y, z): "stone" for x in range(-2, 3) for y in range(63, 68) for z in range(-2, 3)})
+        for cell in ((0, 64, 0), (0, 65, 0), (1, 64, 0), (1, 65, 0), (-1, 65, 0), (-1, 66, 0)):
+            del self.blocks[cell]
+        self.blocks[0, 64, -1] = "bedrock"
+        self.st["is_day"] = False
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -79,6 +87,68 @@ class LodestoneFurnaceWorld(LodestoneWorld):
 
 
 class LodestoneTests(unittest.TestCase):
+    def test_narrow_mine_stair_carves_and_binds_without_plugging_the_exit(self):
+        world = LodestoneWorld(items={
+            "iron_ingot": 5, "redstone": 1, "chiseled_stone_bricks": 8, "stone_pickaxe": 1,
+        }, placed=False)
+        world.make_narrow_stair()
+        # A reachable bench at the end of the flat tread, not in the recess.
+        table_pos = _STONE
+        world.blocks[table_pos] = "crafting_table"
+        table = _find(("crafting_table", table_pos))
+        world.queue("advancements", _progress())
+        world.queue("find_blocks", _find(), _find(), table, table)
+        world.queue("craft", _craft, _craft)
+        world.queue("equip", _equip)
+        world.queue("interact", _bind)
+        ex, state = world.session()
+
+        steps = drive(AttuneLodestone(), ex, state)
+
+        self.assertEqual([tuple(args["pos"]) for method, args in world.calls if method == "dig"],
+                         [(0, 65, 1), (0, 64, 1)])
+        self.assertTrue(steps[-1]["variant_confirmed"])
+        self.assertEqual(world.binding, (0, 64, 1))
+        self.assertNotIn(_PLACEMENT, world.blocks)
+        self.assertNotIn((-1, 65, 0), world.blocks)
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+        world.assert_exhausted()
+
+    def test_protected_stair_niche_hangs_before_preparing_stone(self):
+        world = LodestoneWorld(items={
+            "compass": 1, "iron_ingot": 1, "cobblestone": 20, "coal": 2, "stone_pickaxe": 1,
+        }, placed=False)
+        world.make_narrow_stair()
+        world.queue("advancements", _progress())
+        world.queue("find_blocks", _find(), _find(), _find())
+        world.queue("dig", ApiError("protected_region", "server restored the wall"))
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(AttuneLodestone(), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "placement_sites:2")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.blocks[0, 65, 1], "stone")
+        world.assert_exhausted()
+
+    def test_new_local_crafting_table_uses_niche_not_retreat(self):
+        world = LodestoneFurnaceWorld(items={
+            "compass": 1, "iron_ingot": 1, "cobblestone": 20, "coal": 2, "stone_pickaxe": 1, "crafting_table": 1,
+        }, placed=False)
+        world.make_narrow_stair()
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(AttuneLodestone(), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "placement_sites:2")
+        self.assertEqual(world.blocks[0, 64, 1], "crafting_table")
+        self.assertNotIn(_PLACEMENT, world.blocks)
+        self.assertEqual(ex.acts, ["dig", "dig", "place"])
+
     @patch("mcagent.skills.lodestone.time.sleep")
     def test_smelt_lodestone_stone_with_local_furnace_and_fuel(self, _sleep):
         for items, fuel, reuse in (
@@ -147,34 +217,43 @@ class LodestoneTests(unittest.TestCase):
                                  [_STONE] if reuse else [])
                 world.assert_exhausted()
 
-    @patch("mcagent.skills.lodestone._placement_sites", return_value=[])
-    def test_smelt_stone_without_placement_site_waits_for_chunk_move(self, _sites):
+    def test_smelt_stone_without_placement_site_waits_for_chunk_move(self):
         world = LodestoneFurnaceWorld(items={
             "compass": 1, "iron_ingot": 1, "cobblestone": 20, "coal": 2, "crafting_table": 1,
         }, placed=False)
+        world.blocks = {(0, 63, 0): "stone"}
         world.queue("advancements", _progress())
         ex, state = world.session()
 
-        with self.assertRaisesRegex(EnvBlocked, "制备磁石前") as caught:
+        with self.assertRaises(EnvBlocked) as caught:
             drive(AttuneLodestone(), ex, state)
-        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.missing_predicate, "placement_sites:2")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertEqual(ex.acts, [])
 
-    @patch("mcagent.skills.lodestone._placement_sites", side_effect=[[_PLACEMENT], []])
-    def test_placement_site_lost_after_crafting_waits_for_chunk_move(self, _sites):
-        world = LodestoneFurnaceWorld(items={"lodestone": 1, "iron_ingot": 4, "redstone": 1}, placed=False)
+    def test_placement_site_lost_after_crafting_waits_for_chunk_move(self):
+        world = LodestoneWorld(items={"lodestone": 1, "iron_ingot": 4, "redstone": 1}, placed=False)
         world.blocks[_CHEST] = "crafting_table"
         world.queue("advancements", _progress())
+        world.queue("find_blocks", _find(), _find(("crafting_table", _CHEST)))
+
+        def craft_then_block_site(w, **kwargs):
+            for cell in ((1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)):
+                w.blocks[cell] = "bedrock"
+            w.invalidate_block_cache(full=True)
+            return _craft(w, **kwargs)
+
+        world.queue("craft", craft_then_block_site)
         ex, state = world.session()
 
-        with self.assertRaisesRegex(EnvBlocked, "已有磁石") as caught:
+        with self.assertRaises(EnvBlocked) as caught:
             drive(AttuneLodestone(), ex, state)
-        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.missing_predicate, "placement_sites:2")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertEqual(ex.acts, ["craft"])
         self.assertEqual(state.count("compass"), 1)
         self.assertEqual(state.count("lodestone"), 1)
+        world.assert_exhausted()
 
     def test_existing_world_stone_checks_held_and_confirms_binding_without_progress(self):
         world = LodestoneWorld()
