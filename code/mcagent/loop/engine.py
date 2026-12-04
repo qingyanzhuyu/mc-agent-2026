@@ -3257,6 +3257,12 @@ class MainLoop:
                             retry_delay = 0.0
                         elif route_deferred or sleep_pause is not None:
                             self._fast_fail_streak = None
+                            if route_deferred and not needs_session_recovery:
+                                retry_after = getattr(e, "retry_after_s", 0.0) or 30.0
+                                cooldown_s = min(60.0, max(15.0, retry_after))
+                                active_skill.mark_failed(cooldown_s=cooldown_s)
+                                retry_delay = 0.5
+                                card_hit("C-1309", f"悦灵接近暂缓，技能冷却 {cooldown_s:g} 秒")
                             self._record_brake_result(
                                 active_skill, brake_outcome, code, str(e), environment or e,
                                 main_path=main_path, safety_return=decision.brake_safety_return,
