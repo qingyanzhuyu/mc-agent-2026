@@ -31,6 +31,7 @@ from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protect
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
+from ..skills.nether_cast_access import lava_anchors
 from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
@@ -216,6 +217,8 @@ class GoalSpec:
             if memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state):
                 card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
                 return ()
+            if _portal_cast_prep_iron(state) is not None:
+                return ()  # Iron for the cast kit is a live material deficit, not a mining advancement.
             if bare(state.st.get("dimension") or "overworld") == "overworld" and obsidian_pick_ready(state):
                 # Held tools can pursue frame stock before acquiring iron for ignition.
                 return tuple(pid for pid in self.prereq_goals if pid != "smelt_iron")
@@ -254,6 +257,18 @@ class GoalSpec:
             if water_inputs:
                 return replace(self, prereq_items=(water_inputs[-1][0],),
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
+        if self.id == "enter_the_nether" and not self.prereq_items:
+            iron = _portal_cast_prep_iron(state)
+            if iron is not None and not memo_for(state).has_active_portal(dimension="overworld"):
+                need = f"iron_ingot>={iron}"
+                shortfall = iron - state.count("iron_ingot")
+                if shortfall > 0:
+                    card_hit("C-1258", "已知岩浆源，先补铸门工具所缺的铁锭，不展开钻镐链")
+                    return replace(self, prereq_items=(need,),
+                                   gather_fallbacks=((need, "smelt_iron", (("count", shortfall),)),))
+                card_hit("C-1258", "铸门桶铁料齐备，不等钻石镐")
+                return replace(self, prereq_items=(_OBSIDIAN_BUCKET_SUPPLY[0],),
+                               gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,))
         if (self.id == "enter_the_nether" and not self.prereq_items
                 and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
                 and bare(state.st.get("dimension") or "overworld") == "overworld"
@@ -280,6 +295,23 @@ class GoalSpec:
             self, skill_args=args, prereq_items=(need,),
             gather_fallbacks=(*_diamond_pick_fallbacks(cost), (need, "mine_diamond", (("count", cost),))),
         )
+
+
+def _portal_cast_prep_iron(state: State) -> int | None:
+    """Iron needed to fund a witnessed cast route before investing in a diamond pick."""
+    if (not state.ready or state.inventory_dirty or state.world_scope()[0] != "overworld"
+            or state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT or obsidian_pick_ready(state)
+            or not iron_pick_count(state)):
+        return None
+    igniter = portal_igniter(state)
+    if igniter is None and not state.count("flint"):
+        return None
+    bucket_iron = 0 if state.count("bucket") or state.count("water_bucket") else _BUCKET_INGOTS
+    ignition_iron = 0 if igniter else 1
+    iron = bucket_iron + ignition_iron
+    if not bucket_iron and state.count("iron_ingot") >= iron:
+        return None  # cast_supplied already covers the complete kit.
+    return iron if lava_anchors(state) else None
 
 
 def _obsidian_water_inputs(state: State):

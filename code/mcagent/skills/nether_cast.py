@@ -44,10 +44,17 @@ def cast_supplied(state) -> bool:
         return False
     if not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
         return False
-    if not (state.count("water_bucket") or (state.count("bucket") and _local(
-            state.st, _anchors(state, "water", "water_source")))):
+    if state.count("water_bucket"):
+        return bool(state.count("lava_bucket") or lava_anchors(state))
+    if not state.count("bucket"):
         return False
-    return bool(state.count("lava_bucket") or lava_anchors(state))
+    lava = bool(lava_anchors(state))
+    if _local(state.st, _anchors(state, "water", "water_source")):
+        return lava or bool(state.count("lava_bucket"))
+    if lava:
+        # _require_cast_water checks the ledger and scans from dry land before travelling to lava.
+        card_hit("C-1258", "已有空桶和岩浆源线索，交铸门流程实查水源")
+    return lava
 
 
 def _fresh(ex, cell):
