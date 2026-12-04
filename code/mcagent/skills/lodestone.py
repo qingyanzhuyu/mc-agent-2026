@@ -9,10 +9,7 @@ from dataclasses import dataclass
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
-from .enchant import (
-    _approach_block, _craft_plan, _inventory_rows, _nearby_blocks, _place_checked, _placement_sites,
-    _require_placement_sites, _site_state,
-)
+from .enchant import _approach_block, _craft_plan, _inventory_rows, _nearby_blocks, _place_checked, _placement_sites, _site_state
 from .encounter import _completed, _verify_advancement
 from .field import equip_item
 from .furnace import collect_furnace, inspect_furnace, load_furnace
@@ -104,7 +101,7 @@ def _stonecutter_ops(mat: str, qty: int, option: int, input_sec: str, output_sec
     ]
 
 
-def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED, *, candidates=None, niche=None):
+def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED, *, candidates=None):
     """使用附近或背包中的切石机，将石砖/石头 1:1 切成雕纹石砖以节省石材。"""
     deficit = max(0, needed - state.count(_CHISELED))
     if deficit <= 0:
@@ -118,12 +115,9 @@ def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED
     if candidates:
         sc_pos = yield from _approach_block(ex, state, candidates[0])
     elif state.count(_STONECUTTER) >= 1:
-        if niche is not None:
-            sites, _ = yield from _require_placement_sites(ex, state, preferred=niche)
-        else:
-            sites = _placement_sites(ex, state)
-            if not sites:
-                return False
+        sites = _placement_sites(ex, state)
+        if not sites:
+            return False
         sc_pos = yield from _place_checked(ex, state, _STONECUTTER, sites[0])
         newly_placed = True
     else:
@@ -265,7 +259,7 @@ def _stone_supply(state, fallback, *, nearby_cutter=False):
     return None
 
 
-def _fire_stone(ex, state, count, fuel, *, table_pos, niche=None):
+def _fire_stone(ex, state, count, fuel, *, table_pos):
     for candidate in _nearby_blocks(ex, state, ("furnace",)):
         if has_active_furnace_lease(state, candidate[0]):
             continue
@@ -277,15 +271,16 @@ def _fire_stone(ex, state, count, fuel, *, table_pos, niche=None):
             newly_placed = False
             break
     else:
-        if not state.count("furnace") and not _can_make_furnace(state, count):
+        sites = _placement_sites(ex, state)
+        if not sites or (not state.count("furnace") and not _can_make_furnace(state, count)):
             raise EnvBlocked("8 格内无空闲普通熔炉，且无可就地放置的随身熔炉",
                              missing_predicate="station_ready:furnace", searched_volume="半径 8 格",
                              wake_on="chunk_moved")
-        sites, preferred = yield from _require_placement_sites(ex, state, preferred=niche)
         if not state.count("furnace"):
             yield from craft_recipe(ex, state, "furnace", table_pos=table_pos)
             card_hit("C-909", "未找到空炉，预留烧石圆石后就地合成临时熔炉")
-            sites, _ = yield from _require_placement_sites(ex, state, preferred=preferred)
+            if not (sites := _placement_sites(ex, state)):
+                raise Replan("已合成熔炉，需重新找到承重并有退路的放置格")
         pos = yield from _place_checked(ex, state, "furnace", sites[0])
         newly_placed = True
         target = {"pos": pos}
@@ -396,6 +391,11 @@ def _attune(ex, state, pos):
     yield rec("lodestone_advancement_evidence", None, advancement_confirmed=confirmed)
 
 
+def _lodestone_site_blocked(message: str) -> EnvBlocked:
+    return EnvBlocked(message, missing_predicate="station_ready:lodestone",
+                      searched_volume="当前位置四邻放置格及退路", wake_on="chunk_moved")
+
+
 @register
 class AttuneLodestone(Skill):
     name = "attune_lodestone"
@@ -478,7 +478,6 @@ class AttuneLodestone(Skill):
         if reason := self.blocked(state):
             raise Replan(reason)
         pos = yield from _find_stone(ex, state)
-        niche = None
         if pos is None and _can_use_stonecutter_materials(state):
             yield from cut_chiseled_bricks_at_stonecutter(ex, state, needed=_CHISELED_NEEDED)
         requirements = {_COMPASS: 1}
@@ -490,12 +489,10 @@ class AttuneLodestone(Skill):
                 candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
             if (supply := _stone_supply(state, fallback, nearby_cutter=bool(candidates))) is not None:
                 count, _, cut, make_cutter = supply
-                try:
-                    _, niche = yield from _require_placement_sites(ex, state)
-                except EnvBlocked:
+                if not _placement_sites(ex, state):
                     card_hit("C-1043", "制备磁石前无安全放置格，挂起至换区块")
-                    raise
-                table_pos = yield from ensure_crafting_table_ready(ex, state, local_only=True, placement_pos=niche)
+                    raise _lodestone_site_blocked("制备磁石前需找到承重并有退路的放置格")
+                table_pos = yield from ensure_crafting_table_ready(ex, state, local_only=True)
                 if table_pos is None:
                     raise crafting_table_unavailable()
                 if count:
@@ -506,20 +503,18 @@ class AttuneLodestone(Skill):
                     if state.count(fuel.item) < fuel.count:
                         yield from craft_recipe(ex, state, fuel.item, goal_qty=fuel.count)
                         card_hit("C-909", "将原木拆成足量木板供临时烧石")
-                    yield from _fire_stone(ex, state, count, fuel, table_pos=table_pos, niche=niche)
+                    yield from _fire_stone(ex, state, count, fuel, table_pos=table_pos)
                 if make_cutter:
                     card_hit("C-622", "石材不足以手合雕纹石砖，制作切石机走 1:1 路线")
                     yield from craft_recipe(ex, state, _STONECUTTER)
                 if cut:
-                    yield from cut_chiseled_bricks_at_stonecutter(ex, state, candidates=candidates, niche=niche)
+                    yield from cut_chiseled_bricks_at_stonecutter(ex, state, candidates=candidates)
         prepare = _craft_plan(state, requirements, _CRAFTABLE)
-        if pos is None and prepare.missing:
+        if pos is None and (prepare.missing or not _placement_sites(ex, state)):
             missing = "、".join(f"{name} ×{count}" for name, count in prepare.missing)
-            raise EnvBlocked(f"8 格内没有可达磁石或容器且自制条件不足（{missing}）",
+            raise EnvBlocked(f"8 格内没有可达磁石或容器且自制条件不足（{missing or '缺安全落点'}）",
                              missing_predicate="station_ready:lodestone",
                              searched_volume="半径 8 格 5 个磁石和 5 个容器候选及四邻落点", wake_on="chunk_moved")
-        if pos is None and prepare.steps:
-            _, niche = yield from _require_placement_sites(ex, state, preferred=niche)
         yield from prepare.run(ex, state)
         # 合成工作台可能改变站位，先重扫，再选新落点。
         if pos is not None and prepare.steps:
@@ -528,10 +523,9 @@ class AttuneLodestone(Skill):
                 raise Replan("指南针已制备，需重新找到可达磁石")
             pos = yield from _approach_block(ex, state, reused[0])
         if pos is None:
-            try:
-                sites, _ = yield from _require_placement_sites(ex, state, preferred=niche)
-            except EnvBlocked:
+            sites = _placement_sites(ex, state)
+            if not sites:
                 card_hit("C-1043", "制备后复查无安全放置格，挂起至换区块")
-                raise
+                raise _lodestone_site_blocked("已有磁石，需找到承重并有退路的放置格")
             pos = yield from _place_checked(ex, state, _STONE, sites[0])
         yield from _attune(ex, state, pos)

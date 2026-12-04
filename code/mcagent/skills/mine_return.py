@@ -2731,8 +2731,6 @@ def _find_adjacent_table_spot(
         for cells, floors in groups:
             blocks = mining_blocks(ex, cells + floors, state=state, force=force, snapshot=snapshot)
             for cell, floor in zip(cells, floors):
-                if expected_pos is not None and cell != tuple(expected_pos):
-                    continue
                 spot = bare(blocks[cell].get("name"))
                 if (spot in AIR and _dry_block(blocks[floor])
                         and bare(blocks[floor].get("name")) in _VALID_TABLE_SUPPORTS
@@ -2944,7 +2942,6 @@ def _clear_soft_table_spot(ex: Executor, state: State, st: dict) -> Generator[di
 
 def _place_local_crafting_table(
     ex: Executor, state: State, *, mine_local: bool = False,
-    placement_pos: Cell | None = None,
     check_local_setup: Callable[[dict], None] | None = None,
     on_placed: Callable[[list[int]], None] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
@@ -2956,7 +2953,7 @@ def _place_local_crafting_table(
         return None
     try:
         if mine_local:
-            found = _find_adjacent_table_spot(ex, state, st, mine_local=True, force=True, expected_pos=placement_pos)
+            found = _find_adjacent_table_spot(ex, state, st, mine_local=True, force=True)
             pos = found[0] if found else None
             if pos is not None:
                 base = block_cell(st.get("pos") or state.pos)
@@ -2970,7 +2967,7 @@ def _place_local_crafting_table(
             raise
         yield rec("dig", error_code=code, reason="clear_crafting_table_spot")
         return None
-    if pos is None and placement_pos is None and mine_local and best_pickaxe(state) is None:
+    if pos is None and mine_local and best_pickaxe(state) is None:
         if check_local_setup is not None:
             st, _, _ = _cur_status(ex, state)
             check_local_setup(st)
@@ -3175,7 +3172,6 @@ def _existing_local_crafting_table(
 def _local_crafting_table(
     ex: Executor, state: State, *, can_supply: bool, budget: _ExitWalkBudget | None = None,
     skip_scan: bool = False, allow_walk: bool = True,
-    placement_pos: Cell | None = None,
     check_local_setup: Callable[[dict], None] | None = None,
     on_placed: Callable[[list[int]], None] | None = None,
     ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
@@ -3193,8 +3189,8 @@ def _local_crafting_table(
         if check_local_setup is not None:
             st, _, _ = _cur_status(ex, state)
             check_local_setup(st)
-        if (_find_adjacent_table_spot(ex, state, st, mine_local=True, force=True, expected_pos=placement_pos) is None
-                and (placement_pos is not None or best_pickaxe(state) is not None or _soft_table_cell(ex, state, st) is None)):
+        if (_find_adjacent_table_spot(ex, state, st, mine_local=True, force=True) is None
+                and (best_pickaxe(state) is not None or _soft_table_cell(ex, state, st) is None)):
             return None, "无可用工作台（放台空间不足）"
         if ensure_table_space is not None:
             check_craft_window_backoff(state, "crafting_table")
@@ -3209,7 +3205,6 @@ def _local_crafting_table(
         raise Replan("井下造台时角色死亡或切维")
     pos = yield from _place_local_crafting_table(
         ex, state, mine_local=True, check_local_setup=check_local_setup, on_placed=on_placed,
-        placement_pos=placement_pos,
     )
     return (pos, "") if pos is not None else (None, "无可用工作台（放台空间不足）")
 
@@ -3221,13 +3216,12 @@ def ensure_crafting_table_ready(
     reserve_planks: int = 0,
     skip_nearby_scan: bool = False,
     local_only: bool = False,
-    placement_pos: Cell | None = None,
     check_local_setup: Callable[[dict], None] | None = None,
     on_placed: Callable[[list[int]], None] | None = None,
     ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
     existing_only: bool = False,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """就地模式不返表；若指定 placement_pos，新放的工作台不得占用其他格。"""
+    """确保工作台可用；就地模式不返表，可复核走近、准备或放台并记录已确认放台。"""
     if local_only:
         state.refresh_inventory(ex.client)
         stock = _plank_types(state)
@@ -3236,7 +3230,6 @@ def ensure_crafting_table_ready(
         )
         pos, _ = yield from _local_crafting_table(
             ex, state, can_supply=can_supply and not existing_only, skip_scan=skip_nearby_scan,
-            placement_pos=placement_pos,
             check_local_setup=check_local_setup, on_placed=on_placed, ensure_table_space=ensure_table_space,
         )
         return pos
