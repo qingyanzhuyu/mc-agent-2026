@@ -132,7 +132,6 @@ from ..skills.survival_food import (
     raw_meat_count,
 )
 from ..skills.t4_quick_exploits import DecoratedPotSherds
-from ..skills.village_run import VillageDeparturePaused, village_plan_ready, village_run_anchor
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
@@ -2523,12 +2522,6 @@ class RulePlanner:
                     and (prep := focus_gear_prerequisite(goal, state, memo_for(state), self.completed_advancements))
                     and (parent := self.ledger_map.get(prep)) is not None):
                 return blocked_branch(gear_preparation_view(parent, state, self.completed_advancements), seen)
-            if (goal.id == "trade" and goal.id in focused and goal.id not in self._abandoned_goals
-                    and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)):
-                st = state.st
-                if (anchor := village_run_anchor(state, st)) is not None and not village_plan_ready(state, st, anchor):
-                    card_hit("C-1214", "记忆村庄仍可用，仅因当前出发条件暂缓定向交易")
-                    return VillageDeparturePaused(st)
             for key in goal.active_prereqs(state):
                 prereq = self.ledger_map.get(key)
                 if prereq and not is_prereq_satisfied(prereq, state, self.completed_advancements):
@@ -5840,11 +5833,6 @@ class RulePlanner:
                 if len(blocked) == 1 and isinstance(pause := blocked.get(SleepInBed.name), BedWindowPause):
                     card_hit("C-704", "聚焦睡眠仅等待时间窗口，不离开已知床位外迁")
                     return PlanDecision(None, "idle", "等待睡眠窗口开放", idle_wake_on=pause.wake_on)
-                if (len(blocked) == 1 and isinstance(trade_pause := blocked.get("trade"), VillageDeparturePaused)
-                        and trade_pause.wake_on == "day"):
-                    card_hit("C-1214", "定向交易等待白天，不放弃目标或改派外迁")
-                    return PlanDecision(None, "idle", "等待白天再赴已知交易地点",
-                                        objective_deferred=True, idle_wake_on="day")
                 if is_underground(state):
                     return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
                 if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:

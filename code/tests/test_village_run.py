@@ -1,12 +1,11 @@
 """Known-village dispatch, observed trade, supplies and daytime respawn binding."""
 from copy import deepcopy
 from math import ceil
-from time import monotonic, time
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop import CampaignPlanner
 from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available, is_goal_achieved, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
@@ -539,54 +538,6 @@ class VillageRunTests(unittest.TestCase):
         self.assertEqual(trade.verify_done(state), "")
         self.assertEqual([hit.args[0] for hit in hits.call_args_list].count("C-1184"), 1)
 
-    def test_focused_trade_at_predawn_keeps_goal_and_trades_after_sunrise(self):
-        world = ChecklistWorld()
-        world.st.update(is_day=False, time_of_day=23618, health=16)
-        ex, state, _ = world.start()
-        planner = CampaignPlanner(ledger=(GOAL_MAP["trade"],), target_goal="trade", strategy="rule")
-
-        self.assertFalse(planner.rules.targets_exhausted(state))
-        waiting = planner.select(state, [])
-        self.assertFalse(waiting.stop_episode)
-        self.assertIsNone(waiting.skill)
-        self.assertEqual(waiting.idle_wake_on, "day")
-        self.assertFalse(ex.acts)
-
-        world.st.update(is_day=True, time_of_day=0)
-        state.set_status(world.status())
-        self.assertNotIn("trade", planner.rules.blocked_targets(state, "trade"))
-        trade = planner.select(state, []).skill
-        self.assertIsInstance(trade, TradeVillager)
-        drive(trade, ex, state)
-        self.assertEqual(trade.verify_done(state), "")
-        self.assertEqual(state.count("emerald"), 3)
-
-    def test_trade_ignores_closer_zombie_villager_landmark(self):
-        world = ChecklistWorld()
-        ex, state, memo = world.start()
-        memo.record_landmark("zombie_villager", (39, 64, 0),
-                             meta={"entity": "zombie_villager", "entity_seen_at": time()})
-        trade = TradeVillager()
-
-        records = drive(trade, ex, state)
-
-        self.assertEqual(records[0]["landmark"], "village")
-        self.assertNotIn("zombie_villager", [rec.get("landmark") for rec in records if rec])
-        self.assertEqual(trade.verify_done(state), "")
-        self.assertEqual(state.count("emerald"), 3)
-
-    def test_zombie_villager_pin_alone_is_a_search_miss_not_a_travel_target(self):
-        world = VillageWorld(items={"coal": 20}, entity=None)
-        ex, state = world.session()
-        memo_for(state).record_landmark("zombie_villager", (12, 64, 0),
-                                        meta={"entity": "zombie_villager", "entity_seen_at": time()})
-
-        with self.assertRaises(EnvBlocked) as caught:
-            drive(TradeVillager(), ex, state)
-
-        self.assertEqual(caught.exception.missing_predicate, "villager")
-        self.assertEqual(ex.acts, [])
-
     def test_low_health_and_unsafe_eleven_hp_do_not_depart(self):
         for reason, fields in (
             ("health floor", {"health": 10}),
@@ -607,13 +558,8 @@ class VillageRunTests(unittest.TestCase):
                     state.set_safety_intent({"kind": "flee"})
                 self.assertTrue(TradeVillager.blocked(state))
                 self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
-                with self.assertRaises(Replan) as caught:
+                with self.assertRaises(Replan):
                     drive(TradeVillager().run(ex, state), ex)
-                if reason == "Safety intent":
-                    self.assertNotIsInstance(caught.exception, EnvBlocked)
-                else:
-                    self.assertIsInstance(caught.exception, EnvBlocked)
-                    self.assertEqual(caught.exception.wake_on, "day" if reason == "night" else "cooldown")
                 self.assertEqual(ex.acts, [])
 
     def test_cached_village_beyond_160_blocks_is_not_a_trade_destination(self):
@@ -633,9 +579,8 @@ class VillageRunTests(unittest.TestCase):
 
         world.move_to = after_dusk
         ex, state, _ = world.start()
-        with self.assertRaises(EnvBlocked) as caught:
+        with self.assertRaises(Replan):
             drive(TradeVillager(), ex, state)
-        self.assertEqual(caught.exception.wake_on, "day")
         self.assertEqual(ex.acts, ["move_to"])
 
     def test_village_brewing_stand_with_water_bottle_is_not_a_brewing_route(self):

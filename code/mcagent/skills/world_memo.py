@@ -1896,18 +1896,12 @@ class WorldResourceMemo:
     ) -> list[tuple[str, Cell, bool]]:
         """Return matching anchors with a flag for stale or undated entity-only sightings."""
         dim = _norm_dim(dimension)
-        tags = tuple(bare(tag).strip().lower() for tag in req.split("|"))
-        # Species are exact; only biome/structure tags admit variant names.
-        variant_tags = tuple(tag for tag in tags if tag not in species)
+        tags = tuple(req.split("|"))
         cutoff = time.time() - 1200
         with self._lock:
             anchors = []
             for (d, tag), items in self._landmarks.items():
-                if d != dim:
-                    continue
-                if tag not in tags and not any(_biome_tag_matches(alt, tag) for alt in variant_tags):
-                    if tag == "zombie_villager" and "villager" in tags and "villager" in species:
-                        card_hit("C-1214", "交易寻路跳过误匹配的僵尸村民地标")
+                if d != dim or not any(_biome_tag_matches(alt, tag) for alt in tags):
                     continue
                 for cell, meta in items:
                     entity_only = (tag in species or meta.get("entity")) and not (
