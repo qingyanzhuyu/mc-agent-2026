@@ -3345,8 +3345,10 @@ class RulePlanner:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
 
-        if not urgent and not underground and (migration := choose_barren_migration(self, state)) is not None:
-            return migration
+        if not urgent and not underground:
+            migration = choose_barren_migration(self, state, opening=not self.target_goal or self._autonomous_target)
+            if migration is not None:
+                return migration
 
         if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
             return food_handoff

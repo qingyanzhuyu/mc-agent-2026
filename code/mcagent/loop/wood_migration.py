@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 from ..cardhit import card_hit
+from ..client import ApiError, FATAL
 from ..runtime import EnvBlocked, Replan, safety_proximity_hostile
 from ..skills import nav_control
 from ..skills.items import AIR, bare
@@ -11,7 +12,7 @@ from ..skills.night_shelter import hostile_clear
 from ..skills.sightline import block_cell, point3
 from ..skills.terrain_scan import READ_ONLY_TERRAIN_MAX_AGE_S, terrain_blocks
 from ..skills.voxel_cache import voxel_cache_for
-from ..skills.world_memo import memo_for
+from ..skills.world_memo import ALL_LOG_BLOCKS, memo_for
 
 _LOG_BIOMES = {
     "oak_log": "forest", "birch_log": "birch_forest", "spruce_log": "taiga", "jungle_log": "jungle",
@@ -23,6 +24,9 @@ _OPEN = AIR - {"void_air"}
 _WATER = ("water", "flowing_water")
 _WOOD_WATER_ROUTE = "gather_wood:water"
 _SHORT_CROSSING = 16.0
+STARTUP_WOOD_RADIUS = 32
+STARTUP_WOOD_MIN_LOGS = 20
+STARTUP_WOOD_RANGE = 200
 
 
 def _observed_blocks(found):
@@ -67,11 +71,83 @@ def record_barren_failure(state, skill, error):
         card_hit("C-1149", "同一片海岸确认缺木、缺粮且隔水受阻，登记贫瘠区")
 
 
-def choose_barren_migration(rules, state):
-    from ..skills.barren_migration import RelocateBarrenArea
+def _log_scan(client, radius, limit, types=ALL_LOG_BLOCKS):
+    return _observed_blocks(client.find_blocks(types=list(types), radius=radius, limit=limit))
+
+
+def startup_wood_logs(client, pos, radius=STARTUP_WOOD_RADIUS):
+    from .starter_skills import _is_buried_mineshaft_log
+
+    limit = 64 if radius == STARTUP_WOOD_RADIUS else 256
+    return {block_cell(cell) for name, cell in _log_scan(client, radius, limit)
+            if name in ALL_LOG_BLOCKS and math.dist(pos, cell) <= radius
+            and not _is_buried_mineshaft_log(pos, cell, "overworld", False)}
+
+
+def _startup_wood_lead(client, memo, pos):
+    candidates = []
+    for x, y, z in startup_wood_logs(client, pos, 128):
+        target = (x + 0.5, y, z + 0.5)
+        distance = math.hypot(target[0] - pos[0], target[2] - pos[2])
+        if distance <= STARTUP_WOOD_RANGE and not memo.crosses_void_edge(pos, target):
+            candidates.append(((x, y, z), distance))
+    best = None
+    for cell, distance in candidates:
+        if distance < 8:
+            continue
+        density = sum(math.dist(cell, other) <= STARTUP_WOOD_RADIUS for other, _ in candidates)
+        if density >= STARTUP_WOOD_MIN_LOGS:
+            key = (-density, distance, cell)
+            if best is None or key < best:
+                best = key
+    return None if best is None else best[2]
+
+
+def _consider_startup_wood(rules, state, memo, *, pos, safe):
+    from .goals import IRON_OR_BETTER_PICKS
+    from ..skills.items import best_pickaxe
+
+    client = rules.station_client
+    if (memo.startup_wood_checked or client is None or state.terrain_view is None
+            or state.inventory_dirty or state.world_scope()[0] != "overworld"
+            or (spawn := memo.get_spawn()) is None
+            or pos is None or math.dist(pos, spawn) > STARTUP_WOOD_RADIUS
+            or memo.get_camp() is not None or memo.get_respawn_bed() is not None
+            or memo.get_mine_shaft() is not None
+            or memo.shelter_works(dimension="overworld", server=state.st.get("server"))
+            or best_pickaxe(state) in IRON_OR_BETTER_PICKS
+            or "minecraft:story/iron_tools" in rules.completed_advancements
+            or not safe(state, state.st)):
+        return
+    memo.startup_wood_checked = True
+    scope = state.world_scope()
+    try:
+        if len(startup_wood_logs(client, pos)) >= STARTUP_WOOD_MIN_LOGS:
+            return
+        lead = _startup_wood_lead(client, memo, pos)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return  # Optional site survey; normal opening remains available.
+    if lead is not None and scope == state.world_scope():
+        memo.startup_wood_plan = pos, lead
+
+
+def choose_barren_migration(rules, state, *, opening=False):
+    from ..skills.barren_migration import RelocateBarrenArea, _position, startup_wood_safe
+    from ..planner.skill_choice import meets_verification
     from .policy import PlanDecision
 
+    memo = memo_for(state)
+    cls = rules.registry.get(RelocateBarrenArea.name)
+    if opening and cls is not None and meets_verification(cls, rules.min_verified):
+        _consider_startup_wood(rules, state, memo, pos=_position(state.st), safe=startup_wood_safe)
+
     if (skill := rules._try_make(RelocateBarrenArea.name, {}, state)) is not None:
+        if memo.startup_wood_plan is not None:
+            card_hit("C-1168", "开局近处原木不足，派往128格雷达内的密林")
+            return PlanDecision(skill, "rule", "开局原木稀疏，迁往已观测的密林",
+                                objective_deferred=True, environment_recovery=True)
         card_hit("C-1149", "白天优先继续离开已确认的贫瘠出生区")
         return PlanDecision(skill, "rule", "贫瘠出生区缺木缺粮，优先定向迁往资源岸",
                             objective_deferred=True, environment_recovery=True)
@@ -83,11 +159,11 @@ def scan_distant_wood(ex, state, memo, dim, *, skip_log):
     if bare(dim) != "overworld" or wooded_radar(memo, state.pos, dim) is not None:
         return
     scope = state.world_scope()
-    found = ex.client.find_blocks(types=list(_LOG_BIOMES), radius=128, limit=64)
+    logs = _log_scan(ex.client, 128, 64, _LOG_BIOMES)
     if scope != state.world_scope():
         return
     recorded = False
-    for name, pos in _observed_blocks(found):
+    for name, pos in logs:
         if skip_log(pos):
             card_hit("C-444", "远距外迁雷达不把深层原木标为林地方向")
             continue

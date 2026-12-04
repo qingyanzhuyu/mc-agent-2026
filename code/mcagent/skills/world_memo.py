@@ -811,6 +811,8 @@ class WorldResourceMemo:
         self._camps: dict[str, dict[str, Any]] = {}
         self._barren_areas: dict[Cell, _BarrenArea] = {}
         self._active_barren_origin: Cell | None = None
+        self.startup_wood_checked = False
+        self.startup_wood_plan: tuple[Point3, Cell] | None = None
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
@@ -854,6 +856,8 @@ class WorldResourceMemo:
             self._camps.clear()
             self._barren_areas.clear()
             self._active_barren_origin = None
+            self.startup_wood_checked = False
+            self.startup_wood_plan = None
             self._shelter_work.clear()
             self._mine_shafts.clear()
             self._mine_shelter_exit = None
@@ -2132,6 +2136,19 @@ class WorldResourceMemo:
         with self._lock:
             return any(math.hypot(x - ex, z - ez) < lim for ex, ez in self._void_edges.get(dim, ()))
 
+    def crosses_void_edge(self, start: Point3, end: Point3, *, margin: float = 8) -> bool:
+        """Check the whole Overworld bearing against known edge points, not just its endpoint."""
+        x, _, z = start
+        dx, dz = end[0] - x, end[2] - z
+        length_sq = dx * dx + dz * dz
+        with self._lock:
+            for ex, ez in self._void_edges.get("overworld", ()):
+                rx, rz = ex + 0.5 - x, ez + 0.5 - z
+                t = max(0, min(1, (rx * dx + rz * dz) / length_sq)) if length_sq else 0
+                if (rx - t * dx) ** 2 + (rz - t * dz) ** 2 < margin ** 2:
+                    return True
+        return False
+
     def record_blocked_region(self, skill_name: str, chunk: tuple, *, ttl_s: float = 120.0) -> None:
         """记录指定技能在目标区块上的临时受阻标记（带 TTL 冷却）。"""
         key = (str(skill_name).strip(), tuple(int(v) for v in chunk))
@@ -2313,6 +2330,14 @@ class WorldResourceMemo:
             area.arrival = arrival
             self._active_barren_origin = None
             self.checkpoint_revision += 1
+
+    def finish_startup_wood_migration(self, pos: Point3 | None = None) -> None:
+        """Clear the opening trip; adopt a verified landing without changing the respawn anchor."""
+        with self._lock:
+            self.startup_wood_plan = None
+            if pos is not None and "overworld" not in self._camps:
+                self._camps["overworld"] = _new_camp(block_cell(pos))
+                self.checkpoint_revision += 1
 
     def set_camp(
         self,
@@ -3683,6 +3708,9 @@ class WorldResourceMemo:
                 self._camps = new_camps
                 self._barren_areas = new_barren_areas
                 self._active_barren_origin = active_barren_origin
+                # A resumed account must not repeat the first-segment site survey.
+                self.startup_wood_checked = True
+                self.startup_wood_plan = None
                 for dim, camp in new_camps.items():
                     self._seed_camp_chests_locked(dim, camp)
                 self._shelter_work.clear()
