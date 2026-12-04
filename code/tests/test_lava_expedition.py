@@ -54,6 +54,94 @@ class BankWorld(ExpeditionWorld):
 
 
 class MemoLavaBankTests(unittest.TestCase):
+    def test_waits_for_dry_landing_at_the_shaft_mouth_before_descending(self):
+        start = (0, 50, 0)
+        shaft = [(8 + i, 47 - i, 0) for i in range(5)]
+        source = (17, 42, 0)
+
+        class DelayedLandingWorld(ExpeditionWorld):
+            landing_reads = 0
+
+            def move_to(self, *args, pos, rng=1, **kwargs):
+                result = super().move_to(*args, pos=pos, rng=rng, **kwargs)
+                if block_cell(pos) == shaft[0] and rng == 1:
+                    self.st["pos"][1] += 0.9
+                    self.st["on_ground"] = False
+                    self.landing_reads = 3
+                    result["pos"] = self.st["pos"].copy()
+                return result
+
+            def status(self, timeout=10):
+                if self.landing_reads:
+                    self.landing_reads -= 1
+                    if not self.landing_reads:
+                        self.st.update(pos=[8.5, 47, 0.5], on_ground=not self.wet, in_water=self.wet)
+                return super().status(timeout)
+
+        for wet in (False, True):
+            with self.subTest(wet=wet):
+                world = DelayedLandingWorld(start, source, bucket=1, iron_pickaxe=1)
+                world.wet = wet
+                world.open_stance(start, headroom=21)
+                for tread in shaft:
+                    world.open_stance(tread, headroom=3)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft(shaft[0], lowest_pos=shaft[-1], route=shaft)
+                memo.record_seen("lava_source", "lava", source)
+                if wet:
+                    with self.assertRaises(Replan):
+                        drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(ex.acts, ["move_to"])
+                    self.assertFalse(memo.lava_cooling(source))
+                else:
+                    drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertIn(shaft[-1], [block_cell(q["pos"]) for op, q in world.calls if op == "move_to"])
+
+    def test_replaces_a_worn_pick_before_spending_the_exit_reserve(self):
+        class RefitWorld(BankWorld):
+            passive_dig_drops = frozenset({"crafting_table"})
+
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                if self.get_block(pos)["name"] == "crafting_table":
+                    return ExpeditionWorld.dig(self, pos, collect, tool=tool, stop_on=stop_on)
+                return super().dig(pos, collect, tool=tool, stop_on=stop_on)
+
+            def craft(self, item, count=1, **kwargs):
+                self.calls.append(("craft", {"item": item, "count": count}))
+                assert count == 1
+                if item == "crafting_table":
+                    self.items["oak_planks"] -= 4
+                    self.items[item] = 1
+                else:
+                    assert item == "stone_pickaxe" and "crafting_table" in self.blocks.values()
+                    self.items[item] = 1
+                    self.items["cobblestone"] -= 3
+                    self.items["stick"] -= 2
+                    self.stone_uses = 131
+                return {"crafted": item, "gained": 1}
+
+        for cobblestone, succeeds in ((16, True), (4, False)):
+            with self.subTest(cobblestone=cobblestone):
+                world = RefitWorld(y=-19, uses=5, source_x=4, cobblestone=cobblestone)
+                world.items.update(stick=2, oak_planks=4)
+                world.open_stance((-1, -19, 0), headroom=3)
+                world.open_stance((2, -19, 0), headroom=3)
+                ex, state = world.start_expedition()
+                if succeeds:
+                    drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertEqual(world.uses, 5)
+                    self.assertEqual([q["item"] for op, q in world.calls if op == "craft"],
+                                     ["crafting_table", "stone_pickaxe"])
+                    self.assertEqual(state.count("crafting_table"), 1)
+                    self.assertNotIn("crafting_table", world.blocks.values())
+                else:
+                    with self.assertRaisesRegex(EnvBlocked, "封口材料和出口镐耐久"):
+                        drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(ex.acts, [])
+
     def test_bucket_cools_only_the_blocked_source_and_cuts_to_its_pool_neighbor(self):
         world = BankWorld(source_x=2)
         start, blocked = (0, -20, 0), (0, -21, 1)

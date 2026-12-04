@@ -414,6 +414,20 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
             self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
         self.assertIn("C-1260", [call.args[0] for call in hits.call_args_list])
 
+    def test_focused_lava_does_not_spend_iron_on_a_second_bucket(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "time_of_day": 6000, "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}, {"name": "iron_ingot", "count": 4},
+                                       {"name": "iron_pickaxe", "count": 1}, {"name": "stone_pickaxe", "count": 1},
+                                       {"name": "crafting_table", "count": 1}, {"name": "cobblestone", "count": 16}]})
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        planner = CampaignPlanner(target_goal="lava_bucket", mode="campaign", strategy="rule")
+
+        self.assertEqual(planner.rule_objective(state).goal_id, "lava_bucket")
+        skill, reason = planner.rules.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
+
     def test_lava_with_completed_iron_does_not_report_a_skipped_prerequisite(self):
         state = State()
         state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
