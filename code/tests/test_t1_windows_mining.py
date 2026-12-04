@@ -235,15 +235,13 @@ class WindowScriptsTests(unittest.TestCase):
 
     def test_furnace_output_confirms_delayed_inventory_without_repeating_take(self):
         empty_output = window(output=[])
-        for receipt, stale in (
-            (empty_output, 1),
-            ({"done": [{"op": "take", "from": "output", "took": {"iron_ingot": 1}}],
-              "window": window("blast_furnace", output=[])}, 2),
-        ):
-            with self.subTest(receipt=receipt):
-                world = ScriptedWorld(items={"iron_ingot": 2})
+        committed = {"done": [{"op": "take", "from": "output", "took": {"iron_ingot": 2}}],
+                     "window": window("blast_furnace", output=[])}
+        for receipt, stale in ((empty_output, 1), (committed, 2), (committed, 3), (committed, 4)):
+            with self.subTest(stale=stale):
+                world = ScriptedWorld(items={"iron_ingot": 1})
                 ex, state = world.session()
-                before = window(output=[{"name": "iron_ingot", "count": 1}])
+                before = window(output=[{"name": "iron_ingot", "count": 2}])
                 after = {"items": [{"name": "iron_ingot", "count": 3}]}
                 world.queue("inventory", *([state.inventory] * stale), after)
                 world.queue("window_act", receipt)
@@ -256,8 +254,8 @@ class WindowScriptsTests(unittest.TestCase):
 
                 with patch("mcagent.skills.windows.sleep") as wait:
                     drive(collect(), ex)
-                self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)][:stale])
-                self.assertEqual((result["count"], state.count("iron_ingot")), (1, 3))
+                self.assertEqual(wait.call_args_list, [call(0.15), call(0.25), call(0.5), call(0.8)][:stale])
+                self.assertEqual((result["count"], state.count("iron_ingot")), (2, 3))
                 self.assertEqual(ex.acts, ["window/act"])
                 world.assert_exhausted()
 
@@ -266,11 +264,11 @@ class WindowScriptsTests(unittest.TestCase):
         ex, state = world.session()
         before = window(output=[{"name": "iron_ingot", "count": 1}])
         world.queue("window_act", window(output=[]))
-        world.queue("inventory", state.inventory, state.inventory, state.inventory)
+        world.queue("inventory", *([state.inventory] * 5))
         with patch("mcagent.skills.windows.sleep") as wait:
             with self.assertRaisesRegex(Replan, "背包铁锭未确认增加 1 个"):
                 drive(collect_furnace(ex, state, TARGET, item="iron_ingot", view=before), ex)
-        self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)])
+        self.assertEqual(wait.call_args_list, [call(0.15), call(0.25), call(0.5), call(0.8)])
         self.assertEqual(ex.acts, ["window/act"])
         world.assert_exhausted()
 
