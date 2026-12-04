@@ -1,8 +1,11 @@
 import math
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
+from mcagent.skills import landmark_nav
+from mcagent.skills.buried_landmark import BuriedTravel
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.survey import DiscoverStructure
 from mcagent.skills.testing import drive
@@ -69,6 +72,54 @@ class BuriedLandmarkDigTests(unittest.TestCase):
                 drive(flow, ex, state)
                 self.assertIn("dig", ex.acts)
                 self.assertTrue(memo.landmark_accesses(kind)[0][2])
+
+    def test_buried_move_timeout_mid_step_retries_an_offset_waypoint_after_landing(self):
+        target = (50, 64, 0)
+        world = BiomeWorld(blocks={(x, 63, z): "stone" for x in range(51) for z in (-1, 0, 1)})
+        ex, state = world.session()
+        travel = BuriedTravel(ex, state, "trial_chambers", state.st, target=target)
+        elapsed = 0.0
+
+        def time_out_first_move(w, _):
+            w.on_move = None
+            w.st.update(pos=[0.5, 64.4, 0.5], on_ground=False)
+            raise ApiError("timeout", "move timed out mid-step")
+
+        def land(delay):
+            nonlocal elapsed
+            elapsed += delay
+            world.st.update(pos=[0.5, 64, 0.5], on_ground=True)
+
+        world.on_move = time_out_first_move
+        route = walk_to_landmark_anchor(ex, state, state.st, target, label=travel.kind, buried=travel)
+        with (patch.object(landmark_nav, "monotonic", lambda: elapsed),
+              patch.object(landmark_nav, "sleep", land)):
+            drive(route, ex)
+
+        first, retry, arrival = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertNotEqual(first, retry)
+        self.assertEqual(arrival, target)
+        self.assertEqual(block_cell(state.pos), target)
+
+    def test_buried_route_without_waypoint_cools_route_after_landing(self):
+        target = (6, 64, 0)
+        world = BiomeWorld()
+        ex, state = world.session()
+        travel = BuriedTravel(ex, state, "trial_chambers", state.st, target=target)
+
+        def no_dry_stands(_):
+            world.st.update(pos=[0.5, 64.4, 0.5], on_ground=False)
+            return []
+
+        def land(_):
+            world.st.update(pos=[0.5, 64, 0.5], on_ground=True)
+
+        route = walk_to_landmark_anchor(
+            ex, state, state.st, target, label=travel.kind, buried=travel, final_stands=no_dry_stands,
+        )
+        with patch.object(landmark_nav, "sleep", land), self.assertRaises(LandmarkRouteBlocked):
+            drive(route, ex)
+        self.assertTrue(memo_for(state).is_blocked(target, dimension="overworld", category="landmark"))
 
     def test_eleven_hp_and_distant_skeleton_allow_excavation(self):
         world, ex, state, memo, _ = self._world(surface_y=-27, hp=11)

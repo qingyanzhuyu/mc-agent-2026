@@ -535,6 +535,11 @@ def walk_to_landmark_anchor(
         if target is None:
             after = state.refresh_status(ex.client, max_age_s=0)
             check_interruption()
+            if field_travel and after.get("on_ground") is False:
+                after = _sample_landmark_landing(ex, state, after, check_interruption)
+                check_interruption()
+                if after.get("on_ground") is True:
+                    card_hit("C-1138", "无航点退出前短时复读确认落地")
             check_damage(st, after)
             after = yield from guard(after)
             if check_status is not None:
@@ -581,6 +586,11 @@ def walk_to_landmark_anchor(
                 raise
             after = state.refresh_status(ex.client, max_age_s=0)
             check_interruption()
+            if field_travel and after.get("on_ground") is False:
+                after = _sample_landmark_landing(ex, state, after, check_interruption)
+                check_interruption()
+                if after.get("on_ground") is True:
+                    card_hit("C-1138", "航段超时或受阻后短时复读确认落地")
             check_damage(st, after)
             if check_status is not None:
                 check_status(after)
