@@ -4228,7 +4228,9 @@ class DiamondTests(unittest.TestCase):
                 self.assertGreater(world.picks[IRON], 230)
                 world.assert_exhausted()
 
-    def test_descent_keeps_initial_lapis_pickup_but_leaves_redstone_with_low_wear(self):
+    def test_descent_retries_lapis_at_next_stance_but_leaves_redstone_with_low_wear(self):
+        deep_lapis = (1, -53, -2)
+        unused_lapis = (5, -56, 0)
         deep_ore = (4, -56, -2)
         deep_redstone = (4, -56, 2)
         landings = [(x, -53 - x, 0) for x in range(1, 5)]
@@ -4237,21 +4239,24 @@ class DiamondTests(unittest.TestCase):
             items={IRON: 1}, held=IRON, picks={IRON: 20},
             blocks={**dict.fromkeys(cuts, "deepslate"),
                     **{(x, y - 1, z): "deepslate" for x, y, z in landings},
+                    **dict.fromkeys((deep_lapis, unused_lapis), "deepslate_lapis_ore"),
                     LAPIS: "lapis_ore", deep_ore: "deepslate_diamond_ore", deep_redstone: "redstone_ore"},
             exposed=(LAPIS,),
         )
         ex, state = world.session()
 
         def descend(world, *, pos, **kwargs):
-            self.assertEqual(state.count("lapis_lazuli"), 1)
+            self.assertEqual(state.count("lapis_lazuli"), 0 if pos[0] == 1.5 else 1)
             world.st["pos"] = pos
+            if pos[0] == 1.5:
+                world.exposed.append(deep_lapis)
             if pos[0] == 4.5:
-                world.exposed.extend((deep_ore, deep_redstone))
+                world.exposed.extend((deep_ore, deep_redstone, unused_lapis))
             return {"pos": pos}
 
         def spend_pick(world, *, pos, **kwargs):
             world.picks[IRON] -= 1
-            return _dig("lapis_lazuli" if tuple(pos) == LAPIS else None)(world, pos=pos)
+            return _dig("lapis_lazuli" if tuple(pos) == deep_lapis else None)(world, pos=pos)
 
         def mine_diamond(world, *, pos, **kwargs):
             self.assertEqual([entry.pos for entry in memo_for(state).query("redstone_ore")],
@@ -4259,13 +4264,15 @@ class DiamondTests(unittest.TestCase):
             self.assertEqual(state.count("redstone"), 0)
             return _dig("diamond")(world, pos=pos)
 
-        world.queue("dig", *[spend_pick] * (1 + len(cuts)), mine_diamond)
+        world.queue("dig", *[spend_pick] * (2 + len(cuts)), mine_diamond)
         world.queue("move_to", *[descend for _ in landings])
-        steps = drive(MineDiamond(count=1), ex, state)
+        with patch("mcagent.skills.diamond.sleep"):
+            steps = drive(MineDiamond(count=1), ex, state)
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
-                         [LAPIS, *cuts, deep_ore])
+                         [LAPIS, *cuts[:3], deep_lapis, *cuts[3:], deep_ore])
         self.assertEqual((state.count("diamond"), state.count("redstone")), (1, 0))
         self.assertEqual(world.blocks[deep_redstone], "redstone_ore")
+        self.assertEqual(world.blocks[unused_lapis], "deepslate_lapis_ore")
         self.assertTrue(memo_for(state).is_blocked(LAPIS, category="lapis_ore"))
         world.assert_exhausted()
 
@@ -4453,6 +4460,46 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(state.count("redstone"), 1)
                 world.assert_exhausted()
 
+    def test_lapis_requires_pickup_room_before_dig_but_can_merge_in_full_bag(self):
+        for lapis in (0, 2):
+            with self.subTest(lapis=lapis):
+                items = {IRON: 1}
+                if lapis:
+                    items["lapis_lazuli"] = lapis
+                world = PackedDiamondWorld(
+                    free_slots=0, items=items, held=IRON, picks={IRON: 20},
+                    blocks={LAPIS: "deepslate_lapis_ore"}, exposed=(LAPIS,),
+                )
+                ex, state = world.session()
+                tried = set()
+                if not lapis:
+                    steps = drive(collect_bonus_ores(ex, state, max_blocks=0, tried=tried), ex)
+                    self.assertIn("lapis_skip_full_bag", [row["op"] for row in steps])
+                    self.assertIn(LAPIS, world.blocks)
+                    self.assertEqual(ex.acts, [])
+                    del world.items["kept_stack_0"], world.items["kept_stack_1"]
+
+                world.queue("dig", _dig("lapis_lazuli"))
+                drive(collect_bonus_ores(ex, state, max_blocks=0, tried=tried), ex)
+                self.assertEqual(state.count("lapis_lazuli"), lapis + 1)
+                self.assertNotIn(LAPIS, world.blocks)
+                world.assert_exhausted()
+
+    def test_two_uncollected_lapis_attempts_still_leave_ordinary_bonus_budget(self):
+        veins = (LAPIS, (0, -52, -3), (0, -52, 4))
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={**dict.fromkeys(veins, "lapis_ore"), REDSTONE: "redstone_ore"},
+                             exposed=(*veins, REDSTONE))
+        world.queue("dig", _dig(), _dig(), _dig("redstone"))
+        ex, state = world.session()
+        with patch("mcagent.skills.diamond.sleep"):
+            steps = drive(collect_bonus_ores(ex, state, max_blocks=1), ex)
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
+                         [*veins[:2], REDSTONE])
+        self.assertIn(veins[2], world.blocks)
+        self.assertEqual((state.count("lapis_lazuli"), state.count("redstone")), (0, 1))
+        world.assert_exhausted()
+
     def test_bonus_at_stable_stop_does_not_complete_short_diamond_batch(self):
         world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
                              blocks={LAPIS: "lapis_ore"}, exposed=(LAPIS,))
@@ -4471,22 +4518,23 @@ class DiamondTests(unittest.TestCase):
         world.queue("dig", _dig("diamond"))
         return world
 
-    def test_missing_bonus_drop_preserves_diamond_and_spends_one_attempt(self):
+    def test_missing_bonus_drop_preserves_diamond_and_retries_lapis_at_same_stance(self):
         world = self._world_with_bonus_after_diamond()
         further = (0, -52, -3)
         world.blocks[further] = "deepslate_lapis_ore"
         world.exposed.append(further)
-        world.queue("dig", _dig(), _dig("redstone"))
+        world.queue("dig", _dig(), _dig("lapis_lazuli"), _dig("redstone"))
         ex, state = world.session()
-        steps = drive(MineDiamond(count=1), ex, state)
+        with patch("mcagent.skills.diamond.sleep"):
+            steps = drive(MineDiamond(count=1), ex, state)
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
-                         [ORE, LAPIS, REDSTONE])
+                         [ORE, LAPIS, further, REDSTONE])
         self.assertEqual((state.count("diamond"), state.count("lapis_lazuli"), state.count("redstone")),
-                         (1, 0, 1))
+                         (1, 1, 1))
         pending = next(row for row in steps if row["op"] == "bonus_ore_drop_pending")
         self.assertEqual((pending["pos"], pending["item"]), (list(LAPIS), "lapis_lazuli"))
         self.assertTrue(memo_for(state).is_blocked(LAPIS, category="lapis_ore"))
-        self.assertIn(further, world.blocks)
+        self.assertTrue(memo_for(state).is_blocked(further, category="lapis_ore"))
         world.assert_exhausted()
 
     def test_bonus_errors_other_than_uncollected_drop_still_interrupt(self):

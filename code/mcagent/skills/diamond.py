@@ -13,7 +13,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
 from .base import Param, Skill, failure, rec
-from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
+from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count, full_without_pickup_stack
 from .deep_dark import diamond_opportunity
 from .declutter import drop_junk_in_place
 from .diamond_branch import nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin
@@ -672,7 +672,7 @@ def collect_bonus_ores(
     keep_last_pick: bool = False,
     optional_space: bool = False,
 ) -> Generator[dict, None, int]:
-    """Spend bounded, independent ore quotas before using the ordinary bonus budget."""
+    """Spend bounded ore quotas separately; lapis needs a confirmed pickup within two breaks."""
     status = _safe_status(ex, state, "overworld")
     origin = _cell(status["pos"])
     needs_lapis = state.count("lapis_lazuli") < 3
@@ -726,12 +726,11 @@ def collect_bonus_ores(
     candidates.sort(key=lambda item: (
         not (prioritize_lapis and item[1] in LAPIS_ORES), eye_to_block_dist(status, item[0]), item[0],
     ))
-    if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
-        return 0
     tried_set = tried if tried is not None else set()
     vc = _voxel_cache(state)
     mined = 0
     mined_lapis = False
+    lapis_attempts = 0
     mined_redstone = 0
     for pos, bname in candidates:
         use_lapis_quota = needs_lapis and bname in LAPIS_ORES
@@ -742,7 +741,7 @@ def collect_bonus_ores(
                             or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
             continue
         if use_lapis_quota:
-            if not prioritize_lapis or mined_lapis:
+            if not prioritize_lapis or mined_lapis or lapis_attempts >= 2:
                 continue
         elif not use_redstone_quota and mined >= max_blocks:
             continue
@@ -753,12 +752,17 @@ def collect_bonus_ores(
         if not (_in_reach(ex, status, pos, reach=DIG_EYE_REACH)
                 and _safe_side_cut(ex, origin, pos, protected, materials=BONUS_ORES)):
             continue
-        if (mined or mined_lapis or mined_redstone) and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
+        pick = _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1)
+        if pick is None:
             break
         if keep_last_pick and _terrain_pick_stock(state)[1] <= 1:
             break  # Leave a diamond-capable pick for the main target.
+        if use_lapis_quota and full_without_pickup_stack(state, ("lapis_lazuli",)):
+            card_hit("C-623", "lapis_skip_full_bag：满包且无可并堆青金石，保留矿块和配额")
+            yield rec("lapis_skip_full_bag", pos=list(pos))
+            continue
         tried_set.add(pos)
-        yield from _hand_pick(ex, state, 1)
+        yield from equip_item(ex, state, pick, min_durability=1)
         category, family, drop_item = _BONUS_ORE_INFO[bname]
         _fresh_inventory(ex, state)
         if not (yield from _ensure_ore_space(ex, state, drop_item, optional=optional_space or use_redstone_quota)):
@@ -775,6 +779,8 @@ def collect_bonus_ores(
             origin = stand_cell
             continue
         before = state.count(drop_item)
+        if use_lapis_quota:
+            lapis_attempts += 1
         scope, epoch, hp, last_hurt = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
         try:
             yield from mine_block_batch(
@@ -803,8 +809,11 @@ def collect_bonus_ores(
         if memo is not None and recovered:
             memo.mark_depleted(pos, dimension="overworld", category=category)
         if use_lapis_quota:
-            mined_lapis = True
-            card_hit("C-623", f"使用独立青金石配额挖出 {bname}，当前持有 {state.count(drop_item)}")
+            if recovered and (lapis_after := state.count(drop_item)) > before:
+                mined_lapis = True
+                card_hit("C-623", f"使用独立青金石配额挖出 {bname}，当前持有 {lapis_after}")
+            else:
+                card_hit("C-623", "青金石掉落未入包，未消耗配额")
         elif not use_redstone_quota:
             mined += 1
         if is_redstone:
@@ -1972,9 +1981,11 @@ class MineDiamond(Skill):
                     or cell == lapis_scan_cell):
                 return
             lapis_scan_cell = cell
-            mined_lapis = bool((yield from within_budget(collect_bonus_ores(
+            before = state.count("lapis_lazuli")
+            collected = yield from within_budget(collect_bonus_ores(
                 ex, state, protected=path, max_blocks=0, keep_last_pick=True,
-            ))))
+            ))
+            mined_lapis = bool(collected) and state.count("lapis_lazuli") > before
 
         def sweep_redstone(cell, *, blocks=None, tried=None):
             nonlocal mined_redstone
@@ -2976,8 +2987,8 @@ class MineDiamond(Skill):
                     deferred_branch = branch_room and long_middle_descent and not partial_recovery
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
                     if not stop_descent:
+                        yield from sweep_lapis(origin)
                         if not stairs:
-                            yield from sweep_lapis(origin)
                             yield from sweep_redstone(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
