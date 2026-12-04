@@ -146,6 +146,35 @@ class LodestoneTests(unittest.TestCase):
                                  [_STONE] if reuse else [])
                 world.assert_exhausted()
 
+    @patch("mcagent.skills.lodestone._placement_sites", return_value=[])
+    def test_smelt_stone_without_placement_site_waits_for_chunk_move(self, _sites):
+        world = LodestoneFurnaceWorld(items={
+            "compass": 1, "iron_ingot": 1, "cobblestone": 20, "coal": 2, "crafting_table": 1,
+        }, placed=False)
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "制备磁石前") as caught:
+            drive(AttuneLodestone(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+
+    @patch("mcagent.skills.lodestone._placement_sites", side_effect=[[_PLACEMENT], []])
+    def test_placement_site_lost_after_crafting_waits_for_chunk_move(self, _sites):
+        world = LodestoneFurnaceWorld(items={"lodestone": 1, "iron_ingot": 4, "redstone": 1}, placed=False)
+        world.blocks[_CHEST] = "crafting_table"
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "已有磁石") as caught:
+            drive(AttuneLodestone(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(state.count("compass"), 1)
+        self.assertEqual(state.count("lodestone"), 1)
+
     def test_existing_world_stone_checks_held_and_binds_then_confirms_progress(self):
         world = LodestoneWorld()
         world.queue("advancements", _progress(), _progress(True))

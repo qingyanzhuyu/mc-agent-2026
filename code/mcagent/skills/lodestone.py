@@ -384,6 +384,11 @@ def _attune(ex, state, pos):
     yield rec("lodestone_advancement_evidence", None, advancement_confirmed=confirmed)
 
 
+def _lodestone_site_blocked(message: str) -> EnvBlocked:
+    return EnvBlocked(message, missing_predicate="station_ready:lodestone",
+                      searched_volume="当前位置四邻放置格及退路", wake_on="chunk_moved")
+
+
 @register
 class AttuneLodestone(Skill):
     name = "attune_lodestone"
@@ -478,7 +483,8 @@ class AttuneLodestone(Skill):
             if (supply := _stone_supply(state, fallback, nearby_cutter=bool(candidates))) is not None:
                 count, _, cut, make_cutter = supply
                 if not _placement_sites(ex, state):
-                    raise Replan("制备磁石前需找到承重并有退路的放置格")
+                    card_hit("C-1043", "制备磁石前无安全放置格，挂起至换区块")
+                    raise _lodestone_site_blocked("制备磁石前需找到承重并有退路的放置格")
                 table_pos = yield from ensure_crafting_table_ready(ex, state, local_only=True)
                 if table_pos is None:
                     raise crafting_table_unavailable()
@@ -512,6 +518,7 @@ class AttuneLodestone(Skill):
         if pos is None:
             sites = _placement_sites(ex, state)
             if not sites:
-                raise Replan("已有磁石，需找到承重并有退路的放置格")
+                card_hit("C-1043", "制备后复查无安全放置格，挂起至换区块")
+                raise _lodestone_site_blocked("已有磁石，需找到承重并有退路的放置格")
             pos = yield from _place_checked(ex, state, _STONE, sites[0])
         yield from _attune(ex, state, pos)
