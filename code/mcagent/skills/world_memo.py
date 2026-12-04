@@ -3,7 +3,7 @@
 遵守 `AGENTS.md` §9（一文件一职责、零阻塞动作、零 HTTP 调用、导入不触发 `@register`）：
 - 坐标经 `skills.sightline.block_cell` 规整为整数角点 `(bx, by, bz)`；
 - 兼容 `/find_blocks` 明细与摘要模式；普通黑曜石只记资源，哭泣黑曜石另记废弃传送门指纹；
-- 常规技能复用已返回的扫描结果与状态快照采集地标，不发额外观察请求；
+- 常规技能复用已返回的扫描结果与状态快照采集地标、资源和工作站，不发额外观察请求；
 - 状态粘性：`protected`/`depleted` 永久保留，`reachable` 不被 `untested` 降级，
   `unreachable` 在冷却窗（默认 120s，可注入单调时钟）内不被重扫洗白；
 - 按 `State` 弱引用隔离台账；`summarize()`/`format_memo_summary()` 绝不输出三维坐标（J17）。
@@ -167,6 +167,15 @@ _PASSIVE_BLOCK_LANDMARKS = {
     "lava": "surface_lava",
     **SCULK_LANDMARKS,
 }
+_PASSIVE_RESOURCE_CATEGORIES = {
+    **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
+    "sugar_cane": "sugar_cane",
+    "bookshelf": "bookshelf",
+    "crying_obsidian": "obsidian",
+}
+_PASSIVE_STATIONS = frozenset({
+    "crafting_table", "furnace", "blast_furnace", "enchanting_table", "brewing_stand",
+})
 _PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
 _PASSIVE_BIOMES = frozenset({
     "badlands", "wooded_badlands", "eroded_badlands",
@@ -3747,7 +3756,7 @@ def harvest_passive_landmarks(
     biome: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
 ) -> None:
-    """Record already observed hits in their scan dimension, without reading from the API."""
+    """Record landmarks, resources and stations from existing hits in their scan dimension."""
     st = (state.st or {}) if snapshot is None else snapshot
     if st.get("ready") is False or st.get("alive") is False:
         return
@@ -3758,13 +3767,18 @@ def harvest_passive_landmarks(
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
         (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
     ):
+        is_block = source == "block"
         for row in rows or ():
             name = bare(row.get("name"))
-            if (tag := tags.get(name)) is None:
-                continue
-            if tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld":
-                continue
-            if source == "block" and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints:
+            tag = tags.get(name)
+            category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
+            is_station = is_block and name in _PASSIVE_STATIONS
+            if tag is not None and (
+                (tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld")
+                or (is_block and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints)
+            ):
+                tag = None
+            if tag is None and category is None and not is_station:
                 continue
             pos = row.get("pos")
             if tag == "surface_lava" and (
@@ -3775,11 +3789,18 @@ def harvest_passive_landmarks(
             if memo is None:
                 memo = memo_for(state)
             try:
-                meta = {source: name, "source": "passive_scan"}
-                memo.record_landmark(tag, pos, dimension=dim, meta=meta)
-                if tag in _EXACT_SCULK_LANDMARKS:
-                    memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
-            except Replan:
+                if category is not None:
+                    memo.record_seen(category, name, pos, dimension=dim, status="untested")
+                    card_hit("C-1125", "复用扫描命中登记稀缺资源")
+                if is_station:
+                    memo.record_station(name, pos, dimension=dim)
+                    card_hit("C-1125", "复用扫描命中登记工作站")
+                if tag is not None:
+                    meta = {source: name, "source": "passive_scan"}
+                    memo.record_landmark(tag, pos, dimension=dim, meta=meta)
+                    if tag in _EXACT_SCULK_LANDMARKS:
+                        memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
+            except (Replan, ValueError):
                 continue  # Invalid coordinates must not interrupt the scan caller.
 
     if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
