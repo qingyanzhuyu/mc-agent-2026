@@ -1,0 +1,234 @@
+"""Bounded last-resort tactics after two observed local flee stalls."""
+from __future__ import annotations
+
+import math
+import time
+from contextlib import closing
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import Replan
+from .base import failure, rec
+from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
+from .combat_eval import (
+    STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, decide_combat_or_flee,
+    observe_nearby_hostiles, stalled_flee_kind,
+)
+from .encounter import _held_weapon_name, pillar_up, wait_attack_cooldown, weapon_cooldown_s
+from .escape import (
+    _avoids_recent_seal, _is_fast_breachable, _is_soft_overhang, _try_seal_underground_tunnel, _tunnel_mouth,
+    is_dry_landing,
+)
+from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, total_placeable
+from .safety_escape import _active_safety_kind
+from .sightline import block_cell, can_reach_block, feet_pos, point3
+from .tunnel_seal import tunnel_hostile_isolated
+from .voxel_cache import voxel_cache_for
+
+_OPEN_HEADROOM = AIR - {"void_air"}
+_MAX_STRIKES = 4
+_RETURN_WAIT_S = 1.2
+_RETURN_POLL_S = 0.15
+
+
+def can_defend_from_stance(state, st):
+    return (is_dry_landing(st) and dry_combat_stance(st) and state.hp > 0 and st.get("in_air") is not True
+            and _active_safety_kind(state) != "void_risk" and state.get_in_wall() is None
+            and not state.has_contact_fire(st) and not state.get_support().get("risk"))
+
+
+def _safe_stance(state, st, scope):
+    return (state.world_scope(), state.connection_epoch) == scope and can_defend_from_stance(state, st)
+
+
+def _wall_pocket(ex, state, st, target, scope):
+    """Cut one dry, walled cell directly away from the mob, then seal the old stance."""
+    threat = point3(target["pos"])
+    origin = block_cell(st["pos"])
+    x, y, z = origin
+    ax, az = st["pos"][0] - threat[0], st["pos"][2] - threat[2]
+    if math.hypot(ax, az) < 0.1:
+        return False
+    dx, dz = ((1 if ax > 0 else -1), 0) if abs(ax) >= abs(az) else (0, (1 if az > 0 else -1))
+    nx, nz = x + dx, z + dz
+    pocket = nx, y, nz
+    cuts = ((nx, y + 1, nz), pocket)
+    shell = [(nx, y - 1, nz), (nx, y + 2, nz), (x, y + 2, z)]
+    for dy in (0, 1):
+        shell.extend(((nx + dx, y + dy, nz + dz), (nx - dz, y + dy, nz + dx),
+                      (nx + dz, y + dy, nz - dx), (x - dz, y + dy, z + dx), (x + dz, y + dy, z - dx)))
+    if not _avoids_recent_seal(state, *cuts):
+        return False
+    terrain = SkillTerrain(ex, (*cuts, *shell), fresh=True)
+    if not all(terrain.name(p) in SOLID_SUPPORT for p in shell):
+        return False
+    pick = best_pickaxe(state)
+    blocks = [terrain.block(p) for p in cuts]
+    if not all(bare(b.get("name")) in SOLID_SUPPORT and _is_fast_breachable(b, bool(pick)) for b in blocks):
+        return False
+    card_hit("C-970", "濒死且无法垫高，向远敌侧开凿已核验的干燥封闭壁龛")
+    if pick and any(not _is_soft_overhang(bare(b.get("name"))) for b in blocks) and _held_weapon_name(state, st) != pick:
+        yield rec("equip", ex.equip(pick), item=pick, tactical="stalled_cover")
+    for cell in cuts:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _safe_stance(state, st, scope) or block_cell(st["pos"]) != origin or not can_reach_block(ex, st, cell):
+            return False
+        result = ex.dig(pos=list(cell), collect=False, stop_on=("death",))
+        yield rec("dig", result, pos=list(cell), tactical="stalled_cover")
+        check_interrupted(result)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not _safe_stance(state, st, scope) or block_cell(st["pos"]) != origin:
+        return False
+    entrance = [nx + 0.5, st["pos"][1], nz + 0.5]
+    result = ex.move_to(pos=entrance, rng=0, timeout=1.2, retries=0, stop_on=("death",))
+    yield rec("move_to", result, pos=entrance, tactical="stalled_cover")
+    check_interrupted(result)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not _safe_stance(state, st, scope) or block_cell(st["pos"]) != pocket:
+        return False
+    threat = next((e["pos"] for e in observe_nearby_hostiles(ex, state, radius=6, require_entities=True)
+                   if e.get("id") == target["id"] and e.get("pos") is not None), None)
+    if threat is None or _tunnel_mouth(tuple(st["pos"]), tuple(threat))[0] != origin:
+        return False
+    sealed = yield from _try_seal_underground_tunnel(ex, state, st, threat, voxel_cache_for(state), scope[0][0])
+    return sealed and tunnel_hostile_isolated(state, state.st, ex.client)
+
+
+def _take_cover(ex, state, st, target, scope, blocks, *, allow_pocket):
+    x, y, z = block_cell(st["pos"])
+    terrain = SkillTerrain(ex, ((x, y + 2, z), (x, y + 3, z)), fresh=True)
+    if terrain.name((x, y + 2, z)) in _OPEN_HEADROOM:
+        height = 2 if blocks >= 2 and terrain.name((x, y + 3, z)) in _OPEN_HEADROOM else 1
+        card_hit("C-970", "贴身险情或击退留下空窗，优先原地跳垫")
+        if (yield from pillar_up(ex, state, height=height)):
+            return "pillar"
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _safe_stance(state, st, scope):
+            return None
+    if allow_pocket and blocks >= 2 and target.get("pos") is not None:
+        if (yield from _wall_pocket(ex, state, st, target, scope)):
+            return "sealed"
+    return None
+
+
+def _backstep(ex, st, target_pos):
+    x, y, z = feet_pos(st)
+    tx, _, tz = point3(target_pos)
+    if math.hypot(tx - x, tz - z) < 0.1:
+        return
+    yaw = math.atan2(x - tx, z - tz)
+    if level_backstep_clear(ex, st, yaw, distance=0.5):
+        pos = [x + 0.5 * math.sin(yaw), y, z + 0.5 * math.cos(yaw)]
+        result = ex.move_to(pos=pos, rng=0, timeout=0.8, retries=0, stop_on=("death",))
+        yield rec("move_to", result, pos=pos, tactical="stalled_backstep")
+        check_interrupted(result)
+
+
+class StalledDefense:
+    """Defense progress survives a preemption between actions, including during cover."""
+
+    def __init__(self):
+        self.acted = False
+
+    def run(self, ex, state):
+        with closing(_defend(ex, state)) as gen:
+            while True:
+                try:
+                    step = next(gen)
+                except StopIteration as done:
+                    return done.value
+                result = step.get("result")
+                if result and not step.get("error_code") and (
+                    (step["op"] == "dig" and result.get("dug"))
+                    or (step["op"] == "place" and result.get("placed"))
+                    or (step["op"] == "attack" and (result.get("hits") or result.get("killed")))
+                ):
+                    self.acted = True
+                yield step
+
+
+def _defend(ex, state):
+    scope = (state.world_scope(), state.connection_epoch)
+    locked_id = None
+    cool_since = None
+    cooldown_s = 0.0
+    wait_until = None
+    strikes = 0
+    cover_checked = 0
+    equipped_this_round = False
+    while True:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _safe_stance(state, st, scope):
+            return None
+        if state.inventory_dirty:
+            state.refresh_inventory(ex.client)
+        decision = decide_combat_or_flee(ex, state, stalled=True, locked_target_id=locked_id)
+        target = decision.target
+        if not target:
+            break
+        kind = stalled_flee_kind(target, radius=STALLED_FLEE_TRACK_RANGE)
+        blocks = total_placeable(state)
+        critical = state.hp <= 3
+        out_of_reach = target["dist"] > STALLED_FLEE_STRIKE_RANGE
+        cover_priority = 2 if critical or kind == "creeper" else 1
+        if (blocks and cover_priority > cover_checked
+                and (cover_priority == 2 or decision.action != "fight" or not stalled_flee_kind(target))):
+            cover_checked = cover_priority
+            cover = yield from _take_cover(ex, state, st, target, scope, blocks, allow_pocket=kind == "melee" and critical)
+            if cover:
+                return cover
+            continue  # Cover may have moved us or changed the equipped tool; recheck before a swing.
+        if decision.action != "fight" or strikes >= _MAX_STRIKES:
+            break
+        if out_of_reach:
+            # Recheck only the locked target after knockback, without chasing it.
+            now = time.monotonic()
+            if wait_until is None:
+                wait_until = now + _RETURN_WAIT_S
+                card_hit("C-970", "反击击退目标后原地有界复查，不因离开 3 格触发圈退出")
+            remaining = wait_until - now
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, _RETURN_POLL_S))
+            continue
+        if cool_since is not None:
+            wait_attack_cooldown(cool_since, cooldown_s)
+            cool_since = None
+            continue  # A creeper or new critical HP can preempt the next swing during cooldown.
+        weapon = decision.weapon
+        locked_id = target["id"]
+        if _held_weapon_name(state, st) != weapon:
+            if equipped_this_round:
+                break
+            equipped_this_round = True
+            yield rec("equip", ex.equip(weapon), item=weapon, tactical="stalled_counterattack")
+            continue
+        # §4.6 chase=false faces the observed target without pathfinding toward it.
+        card_hit("C-970", "两次水平位移不足 0.35m，贴身近战怪改为有界原地反击")
+        try:
+            result = ex.attack(locked_id, timeout_ms=600, max_hits=1, chase=False, weapon="hand", stop_on=("death",))
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            if code not in ("out_of_reach", "blocked_by_wall"):
+                raise
+            yield rec("attack", entity_id=locked_id, weapon=weapon, tactical="stalled_counterattack", error_code=code)
+            break
+        cool_since = time.monotonic()
+        interval_ms = result.get("interval_ms")
+        cooldown_s = max(weapon_cooldown_s(weapon), interval_ms / 1000 if type(interval_ms) in (int, float) else 0)
+        yield rec("attack", result, entity_id=locked_id, weapon=weapon, tactical="stalled_counterattack")
+        check_interrupted(result)
+        if not (result.get("hits") or result.get("killed")):
+            break
+        strikes += 1
+        wait_until = None
+        cover_checked = 0
+        equipped_this_round = False
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _safe_stance(state, st, scope):
+            return None
+        if target.get("pos") is not None and (state.hp > 3 or not blocks):
+            yield from _backstep(ex, st, target["pos"])
+        if result.get("killed"):
+            return "fought"
+    return "fought" if strikes else None

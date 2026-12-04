@@ -37,6 +37,17 @@ NEVER_MELEE_MOBS: frozenset[str] = frozenset({
 })
 RANGED_MOBS: frozenset[str] = frozenset({"skeleton", "stray", "bogged", "pillager", "parched"})
 FAST_PURSUIT_MOBS: frozenset[str] = frozenset({"spider", "cave_spider", *RANGED_MOBS})
+_STALLED_MELEE = frozenset({
+    "zombie", "husk", "drowned", "zombie_villager", "spider", "cave_spider", "slime", "magma_cube",
+    "silverfish", "endermite",
+})
+_STALLED_FLEE_RANGE = 3.0
+STALLED_FLEE_STRIKE_RANGE = 3.2
+STALLED_FLEE_TRACK_RANGE = 5.5
+_STALLED_WEAPONS = tuple(sorted(
+    (*PRIMARY_WEAPONS, ("copper_sword", 4.8), ("copper_axe", 4.7), ("golden_axe", 4.2)),
+    key=lambda weapon: weapon[1], reverse=True,
+))
 _MOB_BASE_THREAT: dict[str, tuple[float, float]] = {
     "zombie": (20.0, 3.2), "husk": (20.0, 3.4), "drowned": (20.0, 3.4), "zombie_villager": (20.0, 3.2),
     "spider": (16.0, 3.0), "cave_spider": (12.0, 4.2), "slime": (16.0, 3.0),
@@ -175,6 +186,17 @@ def _best_owned(state: "State", st: Mapping[str, Any], table: Sequence[tuple[str
         if (hasattr(state, "count") and state.count(item) >= 1) or held_name == item:
             return item, dps
     return None, 0.0
+
+
+def best_melee_weapon(state: "State", st: Mapping[str, Any]) -> str | None:
+    return _best_owned(state, st, _STALLED_WEAPONS)[0]
+
+
+def stalled_flee_kind(target: Mapping[str, Any], *, radius: float = _STALLED_FLEE_RANGE) -> str:
+    if type(target.get("id")) is not int or not 0.0 <= _num(target.get("dist"), math.inf) <= radius:
+        return ""
+    name = bare(target.get("name")).strip().lower()
+    return "creeper" if name == "creeper" else "melee" if name in _STALLED_MELEE else ""
 
 
 def evaluate_combat_power(state: "State", hostiles: Sequence[Mapping[str, Any]]) -> CombatPowerAssessment:
@@ -622,9 +644,30 @@ def _refresh_st(ex: "Executor", state: "State") -> dict[str, Any]:
     return state.refresh_status(ex.client, max_age_s=0) if hasattr(state, "refresh_status") else _state_snapshot(state)
 
 
-def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.0) -> TacticalDecision:
+def decide_combat_or_flee(
+    ex: "Executor", state: "State", *, radius: float = 10.0, stalled: bool = False,
+    locked_target_id: int | None = None,
+) -> TacticalDecision:
     """综合双方战力与躲避可行性，决定当下反杀 (`fight`) 或躲避 (`flee`)。"""
     st = _state_snapshot(state)
+    if stalled:
+        radius = _STALLED_FLEE_RANGE if locked_target_id is None else STALLED_FLEE_TRACK_RANGE
+        seen = observe_nearby_hostiles(ex, state, radius=radius, require_entities=True)
+        close = [mob for mob in seen if mob["dist"] <= _STALLED_FLEE_RANGE]
+        target = next((mob for mob in close if stalled_flee_kind(mob) == "creeper"), None)
+        if target is None:
+            target = next((mob for mob in seen if mob.get("id") == locked_target_id
+                           and stalled_flee_kind(mob, radius=radius) == "melee"), None)
+        if target is None:
+            target = next((mob for mob in close if stalled_flee_kind(mob) == "melee"), None)
+        power = evaluate_combat_power(state, close)
+        evasion = EvasionAssessment(False, 0.0, 0, False, "连续两次撤离未产生有效位移")
+        # Measured failed retreats override the usual HP and win-ratio floors, not hard vetoes.
+        if (target is not None and stalled_flee_kind(target, radius=radius) == "melee"
+                and not state.in_safe_mode and not power.force_flee
+                and (weapon := best_melee_weapon(state, st)) is not None):
+            return TacticalDecision("fight", weapon, target, power, evasion, evasion.reason)
+        return TacticalDecision("flee", None, target, power, evasion, evasion.reason)
     all_hostiles = observe_nearby_hostiles(ex, state, radius=max(radius, 16.0))
     hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=radius)
     outer_creepers = [

@@ -5,7 +5,7 @@ import math
 import time
 from collections.abc import Mapping
 from functools import partial
-from typing import Any, Callable, Generator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
@@ -19,6 +19,9 @@ from .registry import register
 from .sightline import block_cell
 from .terrain_scan import OCCLUDED, has_terrain_view, terrain_block
 from .voxel_cache import get_block_snapshot
+
+if TYPE_CHECKING:
+    from .stalled_defense import StalledDefense
 
 
 BlockReader = Callable[[tuple[int, int, int]], Mapping[str, Any] | None]
@@ -230,6 +233,9 @@ class EmergencyEscape(Skill):
     goal = "safety:{intent}"
     cooldown_s = 1.0
     verified = "live"
+    stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
+    _stalled_defense: StalledDefense | None = None
+    _stalled_fight_done = False
 
     _start_pos: Optional[tuple[float, float, float]] = None
     _start_hostile_dist: Optional[float] = None
@@ -248,6 +254,10 @@ class EmergencyEscape(Skill):
     _cooling_resurface_stalled: bool = False
     _surface_boat_id: int | None = None
     _night_open_water: bool = False
+
+    @property
+    def stalled_flee_acted(self) -> bool:
+        return self._stalled_defense is not None and self._stalled_defense.acted
 
     @staticmethod
     def _has_active_hazard(state: Any, st: dict[str, Any]) -> bool:
@@ -349,6 +359,19 @@ class EmergencyEscape(Skill):
             self._contact_fire = (
                 intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
             )
+            if intent == "flee" and self.stalled_flee:
+                from ..loop.flee_retry import consume_close_flee_stalls
+                from .stalled_defense import StalledDefense
+
+                consume_close_flee_stalls(state)
+                self._stalled_defense = StalledDefense()
+                defense = yield from self._stalled_defense.run(ex, state)
+                if defense is not None:
+                    self._cover_taken = defense == "pillar"
+                    self._sealed_corridor = defense == "sealed"
+                    self._stalled_fight_done = defense == "fought"
+                    card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
+                    return True
             if escape_step is not None:
                 if intent == "surface":
                     from ..loop.context import is_daytime
@@ -497,7 +520,7 @@ class EmergencyEscape(Skill):
 
         if intent == "flee":
             step_error = "脱离未完成：未找到可确认的安全退路" if self._flee_step_ok is False else ""
-            if self._sealed_corridor or self._cover_taken:
+            if self._sealed_corridor or self._cover_taken or self._stalled_fight_done:
                 return ""
             hostile = safety_proximity_hostile(state, st, filter_neutral=False)
             if not hostile:

@@ -76,7 +76,7 @@ from ..skills.ocean_departure import DepartOceanSpawn
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
-from ..skills.safety_escape import BlockReader, surface_escape_required
+from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_descent import COVERED_MINING_STAIR
@@ -132,7 +132,7 @@ from .diamond_push import (
     diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
     next_core_gear_upgrade,
 )
-from .flee_retry import flee_hostile_isolated, flee_stall_active, take_fast_flee_stall
+from .flee_retry import flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_fast_flee_stall
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_environment import goal_env_hold, record_goal_env_failure
@@ -2124,7 +2124,8 @@ class RulePlanner:
             state, state.st, read_block=read_block,
         )
         stall_backoff = not physical_hazard and flee_stall_active(state)
-        if close_only and fight is None and not physical_hazard and not stall_backoff:
+        defend = not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+        if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         covered_recovery = mine_wait and covered_water_recovery_pending(state)
@@ -2198,7 +2199,16 @@ class RulePlanner:
                 and close_spider_candidate(self.station_client, state, state.snapshot()) is not None):
             return PlanDecision(GatherString(defend=True), "rule", "井下单只蜘蛛已贴近，原地防守")
         stalled_flee = intent == "flee" and stall_backoff
-        esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
+        esc = None
+        if intent == "flee" and defend:
+            esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
+            if isinstance(esc, EmergencyEscape):
+                esc.stalled_flee = True
+            else:
+                esc = None
+        defending = esc is not None
+        if not defending and not (defer_surface or stalled_flee):
+            esc = self._build_emergency_escape(intent, state, confirmed=confirmed)
         if covered_recovery and intent == "surface" and fight is None and relog_reason is None and (
             not physical_hazard or (esc is not None and esc.is_cooling(state))
         ):
@@ -2206,7 +2216,7 @@ class RulePlanner:
                 return PlanDecision(step, "rule", "有顶水路冷却期间尝试已核验短步", safety_escape=True)
         can_scout = not mine_wait and allow_scout and (physical_hazard or not night_respawn_eligible(state))
         fast_scout = None
-        if can_scout and not physical_hazard and intent == "flee" and take_fast_flee_stall(state):
+        if can_scout and not (physical_hazard or defending) and intent == "flee" and take_fast_flee_stall(state):
             fast_scout = self._try_make("scout_island", {"radius": 24}, state)
         if esc is not None and fast_scout is None:
             if floating:
@@ -2215,7 +2225,8 @@ class RulePlanner:
                 card_hit("C-737", "井下仍涉水，恢复有界脱险复查而非无限驻留")
             if fight is not None:
                 fight.attempted_escape = True
-            return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
+            reason = "两次撤退无位移，改用有界近距自保" if defending else f"安全意图应急脱险 ({intent}: {why})"
+            return PlanDecision(esc, "rule", reason, safety_escape=True)
         if floating and self._floating_surface.attempted:
             # ScoutIsland can call the same shore primitive; wait instead of bypassing the budget.
             return PlanDecision(None, "idle", f"浮水登岸退避中 ({why})", safety_escape=True)
