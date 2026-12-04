@@ -925,14 +925,22 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
                  excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
     # An explicit slot set is for placing a carried station in a known work area.
+    from .mine_shelter import KIND as MINE_SHELTER
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
-    from .shelter_work import _RECESS_STATIONS, _room, check_shelter_station_recess, low_health_station_work
+    from .shelter_work import (
+        _RECESS_STATIONS, _mine_station_slots, _room, check_shelter_station_recess, low_health_station_work,
+        require_shelter_worksite,
+    )
 
     if kind != "crafting_table" and kind not in _SMELTING_STATIONS:
         raise ValueError(f"不支持的临时工位：{kind}")
     allowed = available or (lambda _: True)
     scope, epoch = state.world_scope(), ex._preempt_epoch
     health, hurt_at = state.hp, state.last_hurt_at
+    mine_table = kind == "crafting_table" and (info := shelter_at_stance(state, st)) is not None and (
+        info.get("kind") == MINE_SHELTER
+    )
+    origin = block_cell(st["pos"]) if mine_table else None
 
     def checked_stance():
         now = state.refresh_status(ex.client, max_age_s=0)
@@ -946,6 +954,10 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         if type(food) in (int, float) and food < DEEP_MINE_NO_FOOD_MINE_FLOOR and deep_sealed_mine(state, now):
             raise Replan("封口矿道饱食不足八，只可使用现有工位，不设置或回收临时工位")
         require_temp_station_clear(now)
+        if mine_table:
+            now, current = require_shelter_worksite(ex, state)
+            if block_cell(now["pos"]) != origin or current.get("kind") != MINE_SHELTER:
+                raise Replan("矿道合成工位的已核验站位发生变化")
         if check is not None:
             check()
         return now
@@ -968,7 +980,12 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         checked_stance()
         return (yield from work(cell))
     state.refresh_inventory(ex.client)
-    if slots is not None and not state.count(kind):
+    if mine_table:
+        slots = _mine_station_slots(state, st, info)
+        excavate = False
+        if not slots:
+            raise TempStationUnavailable("矿道内没有已核验的离路工作台位")
+    if slots is not None and not mine_table and not state.count(kind):
         raise TempStationUnavailable(f"背包没有便携 {kind}", missing_supplies=True)
     recess = None
     check_recess = None

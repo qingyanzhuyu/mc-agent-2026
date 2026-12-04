@@ -67,7 +67,9 @@ from .mine_shaft import (
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
     sweep_descent_side_ores,
 )
-from .mine_shelter import can_seal_mine, mine_enclosed_branch, mine_shelter_at_stance, mine_work_ready, mine_work_scope
+from .mine_shelter import (
+    can_seal_mine, mine_enclosed_branch, mine_shelter_at_stance, mine_work_ready, mine_work_scope, seal_mine,
+)
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
@@ -1390,6 +1392,10 @@ class SmeltSafetyInterrupted(Replan):
     """Leave the smelting batch in place and yield to the loop's survival policy."""
 
 
+class _SealIronAtNightfall(SmeltSafetyInterrupted):
+    """Unwind an open trip before any more mining, furnace or return actions."""
+
+
 def _smelt_event_cursor(ex: "Executor", state: "State") -> int:
     # Drain before loading (or starting a new recovery), not after the first view.
     state.drain(ex.client)
@@ -1867,8 +1873,7 @@ class SmeltIron(Skill):
         if blocker:
             raise _TripRetreat(blocker)
         if can_seal_mine(state, st):
-            card_hit("C-646", "长趟采铁遇入夜，交回就地封口后再续采")
-            raise SmeltSafetyInterrupted("自家矿道已入夜，先就地封口再续采铁")
+            raise _SealIronAtNightfall("自家矿道已入夜，先就地封口再续采铁")
         return st
 
     def _replace_trip_pick(self, ex, state, reserve, protected):
@@ -2338,8 +2343,7 @@ class SmeltIron(Skill):
                 and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
                 and not self._trip_interrupted(ex, state) and (st := refresh_worksite(ex, state)) is not None):
             if can_seal_mine(state, st):
-                card_hit("C-646", "长趟采铁触线且入夜，交回就地封口而非返表")
-                raise SmeltSafetyInterrupted("触线时自家矿道已入夜，交回就地封口而非返表")
+                raise _SealIronAtNightfall("触线时自家矿道已入夜，先就地封口再续采铁")
             card_hit("C-237", "触线保存炉内进度后沿现有矿道返程")
             try:
                 if not (yield from return_to_surface_from_mine(ex, state, target_y=self._trip_exit_y)):
@@ -5375,6 +5379,7 @@ class SmeltIron(Skill):
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         self._mine_scope = None
         self._sealed_mine_work = False
+        self._sealed_at_nightfall = False
         if (shelter := mine_shelter_at_stance(state)) is not None:
             self._mine_scope = mine_work_scope(self.goal, shelter)
             if self.args["collect_only"]:
@@ -5494,7 +5499,17 @@ class SmeltIron(Skill):
                      and state.world_scope()[0] == "overworld")
         if long_trip:
             _require_prospect_furnace(ex, state, nearby)
-            if (yield from self._run_long_trip(ex, state, target=remaining_goal if restoring_pick else target_count)):
+            try:
+                if (yield from self._run_long_trip(ex, state, target=remaining_goal if restoring_pick else target_count)):
+                    return
+            except _SealIronAtNightfall:
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if self._trip_interrupted(ex, state):
+                    raise SmeltSafetyInterrupted("封口前探铁工作站被安全层中断")
+                yield from seal_mine(ex, state, st)
+                self._sealed_at_nightfall = True
+                card_hit("C-1229", "长趟采铁入夜就地封口，交回封闭采矿和炉务队列")
+                yield rec("iron_trip_sealed", pos=list(state.pos))
                 return
         pick_target = remaining_goal if restoring_pick else None
         cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter) if self.covered_mining else None
@@ -5791,6 +5806,8 @@ class SmeltIron(Skill):
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         if getattr(self, "_sealed_mine_work", False):
             return ""  # Enclosed mining produces ore or branch progress, not ingots.
+        if getattr(self, "_sealed_at_nightfall", False):
+            return ""  # The confirmed seal is the handoff to the next local work decision.
         if getattr(self, "_trip_smelted", 0) or state.count("iron_ingot") > before_counts.get("iron_ingot", 0):
             return ""
         if getattr(self, "_picked_up_bucket", False):

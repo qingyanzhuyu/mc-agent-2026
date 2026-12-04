@@ -1221,10 +1221,12 @@ class MineDiamond(Skill):
                 if mine_shelter_at_stance(state, st) is None:
                     yield from seal_mine(ex, state, st)
                 st = state.refresh_status(ex.client, max_age_s=0)
-                if (deep_sealed_mine(state, st) and (shelter := mine_shelter_at_stance(state, st)) is not None
+                if ((shelter := mine_shelter_at_stance(state, st)) is not None
                         and mine_work_ready(state, st, shelter, _IRON_PICKS)
                         and state.count("diamond") < self.args["count"]):
                     card_hit("C-967", "入夜封口确认后同一采钻技能切入封闭矿段")
+                    if not deep_sealed_mine(state, st):
+                        card_hit("C-1229", "浅层自家矿道封口后仍可安全下探采钻")
                     yield from self._mine_sealed(ex, state, shelter)
         except (DiamondStanceUnconfirmed, DiamondStanceBlocked):
             if _same_descent_context(ex, state, scope, epoch) and (key := _stance_key(state)) is not None:

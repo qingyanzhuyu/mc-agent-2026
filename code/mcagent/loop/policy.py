@@ -4720,8 +4720,10 @@ class RulePlanner:
                         card_hit("C-986", "封口矿道内按计分缺口派夜活")
                     else:
                         card_hit("C-986", "封口矿道内无计分缺口，开有界同层支道")
-                    return PlanDecision(skill, "rule", "封口矿道内就地补料或开凿同层支道",
+                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args['item']}",
                                         objective_deferred=True, goal_work_for=goal_id)
+                if mine:
+                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}")
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
                 if info.get("refuge_only") and self.environment_block(mine_work_scope(NightShelter.goal, info)):
@@ -4730,6 +4732,8 @@ class RulePlanner:
                     )
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
+                    if best_pickaxe(state) is None or info.get("mining_exhausted"):
+                        return PlanDecision(wait, "rule", "封口内无可用镐或矿面，等炉务、补给或天亮")
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
                 return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",
                                     idle_wake_on="day")
@@ -4756,6 +4760,9 @@ class RulePlanner:
             card_hit("C-515", "夜间无木海上落脚点已确认，离岛优先于尝试封洞")
             return ocean
         if (camp := self._try_make("enter_spawn_shelter", {}, state)) is not None:
+            if self.first_iron_rush(state) and (entry := self._choose_dusk_mine_entry(state)) is not None:
+                card_hit("C-1229", "首铁镐前先派安全下矿，不为等天亮返回营地")
+                return entry
             card_hit("C-472", "安全夜间站位优先返回附近 Tier 1+ 营地避难所")
             return PlanDecision(camp, "rule", f"回营地入室避险 ({reason})")
         if (entry := self._choose_dusk_mine_entry(state)) is not None:
@@ -4881,12 +4888,13 @@ class RulePlanner:
         return None
 
     def _choose_dusk_mine_seal(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
-        if (not return_pending(state) and can_seal_mine(state, st)
+        if (not return_pending(state) and shelter_at_stance(state, st) is None and can_seal_mine(state, st)
                 and (skill := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                              ignore_environment=True)) is not None):
             if not is_night_shelter_window(st):
                 card_hit("C-986", "黄昏在地下不再返表")
-            return PlanDecision(skill, "rule", "黄昏/夜间就地封住已记录的矿道", objective_deferred=True)
+            return PlanDecision(skill, "rule", "黄昏/夜间就地封住已记录的矿道，随后继续矿务",
+                                objective_deferred=True)
         return None
 
     def _choose_mine_supply(
@@ -4996,8 +5004,11 @@ class RulePlanner:
             for name, args in mine_work_candidates(
                 state, state.st, shelter, diamond_count=diamond_count,
                 iron_count=8 if needs_gear else shield_iron, bucket_prep_only=quota is not None,
+                first_iron=self._first_iron_phase(state),
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
+                    if name == CraftIronGear.name and args["item"] == "iron_pickaxe":
+                        card_hit("C-1229", "炉后留在原矿道用已核验工位合成首把铁镐")
                     if quota is not None and name != MineDiamond.name:
                         card_hit("C-1021", f"封口矿道内补桶套件：{name} {args}")
                     return PlanDecision(skill, "rule", "封口矿道内采钻或补基础铁器")
@@ -5366,6 +5377,9 @@ class RulePlanner:
                 and (pick := best_pickaxe(state)) in STONE_OR_BETTER_PICKS
                 and (pos := st.get("pos")) and is_in_known_mine(state, pos)
                 and safe_for_night_work(state, st, clear_dist=12.0)):
+            if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
+                card_hit("C-1229", "圆石已足仍有可封矿梯，先封口继续作业而非原地等天亮")
+                return seal
             # Local cooking, lease pickup and iron gear have already had priority.
             if (pick in IRON_OR_BETTER_PICKS
                     and (block := self.environment_block(MineDiamond.goal)) is not None

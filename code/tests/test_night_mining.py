@@ -117,9 +117,8 @@ class NightMiningTests(unittest.TestCase):
                 world.calls.clear()
                 skill = make('night_mine_materials', {'item': 'flint'})
                 with patch('mcagent.skills.night_mine_materials.monotonic', return_value=1000):
-                    with self.assertRaises(EnvBlocked) as miss:
-                        drive(skill, ex, state)
-                self.assertGreater(miss.exception.retry_after_s, 30)
+                    [deferred] = drive(skill, ex, state)
+                self.assertGreater(deferred['retry_after_s'], 30)
                 with patch('mcagent.skills.night_mine_materials.monotonic', return_value=1031):
                     self.assertFalse(make('night_mine_materials', {'item': 'flint'}).can_start(state))
                 self.assertEqual(world.calls, [])
@@ -134,9 +133,10 @@ class NightMiningTests(unittest.TestCase):
         skill = make('night_mine_materials', {'item': 'flint'})
         world.calls.clear()
         # Unlike collected drops, the default collect=False dig does not add loot to this fixture.
-        with patch('mcagent.skills.night_mine_materials.sleep'), self.assertRaises(EnvBlocked) as miss:
-            drive(skill, ex, state)
-        self.assertGreater(miss.exception.retry_after_s, 30)
+        with patch('mcagent.skills.night_mine_materials.sleep'):
+            records = drive(skill, ex, state)
+        [deferred] = [row for row in records if row['op'] == 'night_mine_material_deferred']
+        self.assertGreater(deferred['retry_after_s'], 30)
         self.assertEqual([(op, tuple(req['pos'])) for op, req in world.calls if op in ('dig', 'place')],
                          [('place', cell), ('dig', cell)])
         self.assertEqual(state.count('gravel'), 0)
@@ -343,7 +343,7 @@ class NightMiningTests(unittest.TestCase):
         drive(choice.skill, ex, state)
         self.assertEqual(world.containers[chest], {'lapis_lazuli': 8})
 
-    def test_nearby_camp_takes_priority_over_mine_at_night(self):
+    def test_nearby_night_camp_yields_to_safe_mine_entry_during_first_iron_rush(self):
         world = _SurfaceWorld(tick=12300)
         route = world.staircase(30)
         _, state = world.session()
@@ -356,6 +356,10 @@ class NightMiningTests(unittest.TestCase):
         state.set_status({**state.st, 'time_of_day': 12600, 'is_day': False})
         choice = rules.choose(state)
         self.assertEqual(choice.skill and choice.skill.name, 'enter_spawn_shelter', choice.reason)
+
+        opening = RulePlanner(registry=rules.registry, gate_first_iron=True)
+        choice = opening.choose(state)
+        self.assertEqual(choice.skill and choice.skill.name, 'night_mine_entry', choice.reason)
 
     def observe_from_sections(self, world, state):
         gateway = _Gateway()

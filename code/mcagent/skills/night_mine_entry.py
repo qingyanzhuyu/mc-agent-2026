@@ -40,6 +40,8 @@ _SURFACE_VOXEL_MAX_AGE_S = 60.0
 SURFACE_MINE_ENTRY_DIRECTION = 'surface_mine_entry_direction'
 _NO_SAFE_DIRECTION = '地表四向均未确认可安全开凿的下阶与拆封余量'
 _ENTRY_CHUNK_COOLDOWN_S = 60.0
+_NO_SEAL_KEY = 'night_mine_entry:no_seal'
+_NO_SEAL_COOLDOWN_S = 120.0
 
 
 def _entry_chunk(cell):
@@ -309,6 +311,8 @@ class NightMineEntry(Skill):
         if voxel_cache_for(state).is_unreachable(NightMineEntry.name, cell, dimension='overworld'):
             card_hit('C-1191', '拒绝从仍处于冷却的同一站位下井')
             return _UNSAFE_SURFACE
+        if voxel_cache_for(state).is_unreachable(_NO_SEAL_KEY, cell, dimension='overworld'):
+            return '本站下矿未找到可封闭的干燥矿阶，暂缓重试'
         if confirmed_surface(state) != cell and is_in_known_mine(state, st['pos'], recorded_only=True):
             return '已在已知矿道内，交给原矿道封口或撤离'
         if not state.inventory_dirty and (not state.count('cobblestone') or not _picks(state, 1)):
@@ -358,13 +362,13 @@ class NightMineEntry(Skill):
             card_hit('C-1224', '地表四向开凿和拆封预算检查失败，冷却当前区块 60 秒')
             raise _direction_block()
         short = entry[1] - route[-1][1] < _MAX_DROP
-        if short or not can_seal_mine(state, st) or not _sealable(ex, state, st, route[-1], route[-2]):
+        if not can_seal_mine(state, st) or not _sealable(ex, state, st, route[-1], route[-2]):
+            voxel_cache_for(state).mark_unreachable(
+                _NO_SEAL_KEY, entry, dimension='overworld', ttl_s=_NO_SEAL_COOLDOWN_S,
+            )
             for lower, upper in pairwise(reversed(route)):
                 yield from trip.walk(lower, upper)
-            if short:
-                card_hit('C-986', '新矿梯不足八格，沿记录的干燥阶梯退回地表')
-            reason = '新矿梯未能安全下探八格' if short else '新矿梯未确认可封口'
-            raise Replan(f'{reason}，沿已验原路返回地表')
+            raise Replan('新矿梯未确认可封口，沿已验原路返回地表')
         memo = memo_for(state)
         # Do not replace a different primary mine. The new route is still reusable in this life.
         if memo.get_mine_shaft() is None:
@@ -372,4 +376,7 @@ class NightMineEntry(Skill):
             memo.set_mine_shaft(entry, lowest_pos=root, heading=(root[0] - rear[0], root[2] - rear[2]), route=route)
         remember_underground(state, refuge_entry_y=entry[1])
         yield from seal_mine(ex, state, trip.stance(route[-1]))
+        if short:
+            card_hit('C-1229', '不足八格但已确认干燥可拆封口，留在浅矿继续作业')
+            yield rec('night_mine_short_entry', pos=list(route[-1]), depth=entry[1] - route[-1][1])
         card_hit('C-986', '黄昏开凿并逐阶记录干燥新矿梯，封口过夜')

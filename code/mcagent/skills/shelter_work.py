@@ -12,7 +12,10 @@ from .combat_control import check_interrupted
 from .furnace import _is_inventory_full, _take_with_space
 from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_and_lease, queued_fuel_capacity
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe, stack_remaining_durability
-from .mine_shelter import KIND as MINE_SHELTER, check_mine_seals, mine_work_safe, mine_work_scope
+from .mine_shelter import (
+    KIND as MINE_SHELTER, _picks, check_mine_seals, mine_work_ready, mine_work_safe, mine_work_scope, repair_mine_cut,
+)
+from .mining import prepare_mining_pick
 from .night_furnace import local_iron_furnaces
 from .night_shelter import (
     DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_MIN_FOOD,
@@ -28,7 +31,7 @@ from .sightline import (
     DIG_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist,
     face_neighbors, sight_envelope,
 )
-from .voxel_cache import voxel_cache_for
+from .voxel_cache import track_local_mutation, voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import memo_for
 from .workstations import _TEMP_EXCAVATABLE, TempStationUnavailable, temp_station
@@ -38,6 +41,7 @@ _IRON_STATIONS = ("blast_furnace", "furnace")
 _SHELTER_FURNACE_LOAD_KEY = "shelter_furnace_load"
 _SHELTER_FURNACE_LOAD_RETRY_S = 120.0
 _MINE_FURNACE_PLACEMENT_KEY = "mine_shelter_furnace_placement"
+_MINE_FURNACE_RECESS_KEY = "mine_shelter_furnace_recess"
 _MINE_LEASE_REACH_KEY = "mine_shelter_lease_reach"
 _IRON_PICKS = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
 _IRON_GEAR = ("iron_sword", "iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
@@ -564,17 +568,19 @@ def _can_place_station(st, info, kind, *, carried):
     return info.get("kind") != "surface_box" or bool(info.get("work_air"))
 
 
-def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupied=None):
+def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupied=None, foot_only=False):
     from .nav import overlaps_player_aabb
 
     if st.get("on_ground") is not True:
         return None
 
-    x, y, z = block_cell(info["pos"])
+    x, y, z = block_cell(st["pos"] if foot_only else info["pos"])
     _, reserved = _room(info)
     reserved.add(tuple(info["cap"]))
     interior = {(x, y, z), (x, y + 1, z)}
     cells = {p for inside in interior for p in face_neighbors(inside) if p[1] == inside[1]}
+    if foot_only:
+        cells = {p for p in cells if p[1] == y}
     if only is not None:
         cells.intersection_update((only,))
     dim, memo = info["dim"], memo_for(state)
@@ -656,7 +662,7 @@ def _mine_station_slots(state, st, info):
     from .field import _support_cells
     from .nav import overlaps_player_aabb
 
-    # Mine work cannot cut a recess or occupy the stance, ascent, or plugs.
+    # Keep stations off the stance, ascent and plugs.
     air, reserved = _room(info)
     pos = st["pos"]
     stance = block_cell(pos)
@@ -672,6 +678,43 @@ def _mine_station_slots(state, st, info):
     cache, dim = voxel_cache_for(state), info["dim"]
     return {p for p in clear
             if not cache.is_unreachable(_MINE_FURNACE_PLACEMENT_KEY, p, dimension=dim, stance_cell=stance)}
+
+
+def _can_make_mine_furnace_recess(state, st, info):
+    return (mine_work_ready(state, st, info) and not voxel_cache_for(state).is_unreachable(
+        _MINE_FURNACE_RECESS_KEY, block_cell(st["pos"]), dimension=info["dim"],
+    ))
+
+
+def _make_mine_furnace_recess(ex, state, st, info):
+    """Open at most one fully walled foot-level cell without changing the retreat route."""
+    origin, epoch = block_cell(st["pos"]), ex._preempt_epoch
+
+    if (cell := _station_recess(ex, state, st, info, expected_air=False, foot_only=True)) is not None:
+        allowed = _picks(state, info["exit_pick_uses"] + 1)
+        pick = yield from prepare_mining_pick(ex, state, allowed=allowed, stop_on=lambda: ("hurt", "death"))
+        st, live = require_shelter_worksite(ex, state)
+        if block_cell(st["pos"]) != origin or ex._preempt_epoch != epoch or live["scope"] != info["scope"]:
+            raise Replan("开凿炉龛前站位或安全条件变化")
+        if (mine_work_ready(state, st, live, frozenset((pick,)))
+                and _station_recess(ex, state, st, live, only=cell, expected_air=False, foot_only=True) == cell):
+            live["pending_cut"] = cell
+            state.set_sealed_shelter(live)
+            with track_local_mutation(ex, state, cell, kind="dig"):
+                result = ex.dig(list(cell), collect=False, tool=pick, stop_on=("hurt", "death"), retries=0)
+            yield rec("dig", result, pos=list(cell), reason="night_mine_furnace_recess")
+            check_interrupted(result)
+            if ex._preempt_epoch != epoch:
+                raise Replan("开凿炉龛被安全调度抢占，先复核开凿格")
+            if (yield from repair_mine_cut(ex, state, live)):
+                return live
+            if cell in live["work_air"]:
+                card_hit("C-1229", "保留原封口和撤离耐久，确认矿内单格炉龛")
+                return live
+    voxel_cache_for(state).mark_unreachable(
+        _MINE_FURNACE_RECESS_KEY, origin, dimension=info["dim"], ttl_s=_SHELTER_FURNACE_LOAD_RETRY_S,
+    )
+    return info
 
 
 def _mine_furnace_face(info, cell):
@@ -1050,6 +1093,9 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     kind = next((kind for kind in kinds if kind not in stations and state.count(kind)
                  and _can_place_station(st, info, kind, carried=True)), None)
     slots = _mine_station_slots(state, st, info) if mine else None
+    if mine and kind == "furnace" and not slots and _can_make_mine_furnace_recess(state, st, info):
+        info = yield from _make_mine_furnace_recess(ex, state, st, info)
+        slots = _mine_station_slots(state, st, info)
     if (not _can_place_station(st, info, kind or "furnace", carried=kind is not None)
             or (mine and (kind is None or not slots))
             or (kind is None and "furnace" in stations)):
@@ -1247,7 +1293,10 @@ class SmeltShelterIron(Skill):
         if state.count("raw_iron") and (
             _can_load(state, st, info, _IRON_STATIONS,
                       can_place=not mine or st["food"] >= DEEP_MINE_NO_FOOD_MINE_FLOOR)
-            or (mine and _known_mine_furnaces(state, st, info))
+            or (mine and (_known_mine_furnaces(state, st, info) or (
+                state.count("furnace") and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
+                and _can_make_mine_furnace_recess(state, st, info)
+            )))
         ):
             return ""
         return "没有可就地冶炼的粗铁、燃料或空闲熔炉"
