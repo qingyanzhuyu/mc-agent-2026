@@ -8,7 +8,9 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
+from mcagent.skills.camp_access import (
+    observe_camp_deposit_access, observe_camp_withdraw_access, withdraw_on_backoff, withdraw_route_allowed,
+)
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.camp_field import field_stash_blocker, pressure_chests
 from mcagent.skills.sightline import block_center
@@ -107,6 +109,24 @@ class CampWithdrawBackoffTests(unittest.TestCase):
     def set_position(world, state, x):
         world.st["pos"] = [x, 64.0, 0.5]
         state.set_status(world.status())
+
+    def test_surface_rejects_unrouted_deep_chest(self):
+        cell, origin = (0, 50, 0), (0.5, 67.0, 0.5)
+        _, _, state, skill = self.scene(cell, {(0, 66, 0): "stone"}, origin=origin)
+        self.assertFalse(withdraw_route_allowed(state, state.st, "overworld", cell, origin))
+        self.assertFalse(skill.can_start(state))
+
+    def test_deep_home_chest_requires_registered_stair_route(self):
+        origin, entry = (0.5, 67.0, 0.5), (0, 67, 0)
+        door, forward, cell = (8, 60, 0), (1, 0), (10, 60, -1)
+        _, _, state, _ = self.scene(cell, {}, origin=origin)
+        memo = memo_for(state)
+        memo.set_home_room(entry, door, forward)
+        self.assertFalse(withdraw_route_allowed(state, state.st, "overworld", cell, origin))
+
+        memo.set_home_room(entry, door, forward, route=[(x, 67 - x, 0) for x in range(8)])
+        self.assertTrue(withdraw_route_allowed(state, state.st, "overworld", cell, origin))
+        self.assertFalse(withdraw_route_allowed(state, state.st, "overworld", (10, 60, 1), origin))
 
     def test_no_stand_backs_off_box_even_from_outside_failed_start_area(self):
         world, ex, state, skill = self.scene((8, 68, 0), {(0, 63, 0): "stone", (-13, 63, 0): "stone"})
@@ -292,6 +312,49 @@ class FieldStashTests(unittest.TestCase):
         self.assertEqual((station["scope"], station["role"]), ("field", "field"))
         self.assertEqual(memo.get_camp(dimension=self.DIM), main)
         self.assertEqual(world.containers[self.MAIN_CHEST], self.MAIN_STOCK)
+
+    def test_pressure_deposit_skips_unreachable_chest_and_uses_next(self):
+        world, ex, state, memo = self.scene()
+        blocked, available = (0, 60, 0), (7, 64, 0)
+        for cell in (blocked, available):
+            world.blocks[cell] = "chest"
+            world.containers[cell] = {}
+        world.blocks.update({(x, 63, 0): "grass_block" for x in range(4, 9)})
+        memo.set_camp(blocked, chests={"vault": blocked, "bulk": available})
+        origin = tuple(state.pos)
+        self.assertEqual([cell for _, cell in pressure_chests(state, state.st)], [blocked, available])
+
+        deposit = ManageCampChest(mode="deposit")
+        drive(deposit, ex, state)
+
+        self.assertEqual(deposit.verify_done(state), "")
+        self.assertTrue(withdraw_on_backoff(state, self.DIM, blocked, origin))
+        self.assertEqual(world.containers[blocked], {})
+        self.assertGreater(world.containers[available].get("lapis_lazuli", 0), 0)
+        self.assertGreater(world.inventory()["empty_slots"], 0)
+
+    def test_exhausted_pressure_candidates_dispatch_field_stash_on_next_pick(self):
+        world, ex, state, memo = self.scene()
+        blocked = (0, 60, 0)
+        world.blocks[blocked] = "chest"
+        world.containers[blocked] = {}
+        memo.set_camp(blocked, chests={"vault": blocked})
+        planner = RulePlanner(ledger=())
+        deposit = planner._choose_inventory_storage(state).skill
+        self.assertEqual(deposit.args["mode"], "deposit")
+
+        with self.assertRaises(EnvBlocked) as result:
+            drive(deposit, ex, state)
+        error = result.exception
+        self.assertEqual((error.wake_on, error.retry_after_s), ("cooldown", 120.0))
+        planner.record_environment_block(deposit, error, state)
+        stash = planner._choose_inventory_storage(state).skill
+        self.assertEqual(stash.args["mode"], "field_stash")
+        drive(stash, ex, state)
+
+        self.assertEqual(stash.verify_done(state), "")
+        self.assertGreater(world.inventory()["empty_slots"], 0)
+        self.assertEqual(world.containers[blocked], {})
 
     def test_withdraw_requested_lapis_from_field_chest(self):
         bag = dict(self.BAG, iron_nugget=9)
