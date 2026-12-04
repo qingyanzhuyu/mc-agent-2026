@@ -18,7 +18,7 @@ from .landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor,
 )
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_underground, underground_lava_sources
-from .mine_return import is_underground_in_mine
+from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
 from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
 from .mining_terrain import mining_block, mining_name, section_mining_blocks
@@ -35,6 +35,7 @@ from .world_memo import is_lava_bucket_source, memo_for
 _RADIUS = 32
 _MEMO_RANGE = 160
 _MEMO_MAX_VERTICAL_GAP = 12
+_MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
 _ROUTE_COOLDOWN_S = 300.0
@@ -156,9 +157,17 @@ def _grounded_cell(ex, status):
                      if (nx, nz) != (x, z)]
         snapshot = _stance_snapshot(ex, neighbors)
         supports = [p for p in neighbors if _dry_support(mining_block(ex, _stance_cells(p)[0], snapshot=snapshot))]
-        if len(supports) == 1 and _clear_feet(ex, supports[0], snapshot=snapshot):
-            card_hit("C-933", "格边落地且净空，采用脚框覆盖的唯一干实心承重点")
-            return supports[0]
+        candidate = min(
+            (p for p in supports if _clear_feet(ex, p, snapshot=snapshot)),
+            key=lambda p: (p[0] + 0.5 - pos[0]) ** 2 + (p[2] + 0.5 - pos[2]) ** 2,
+            default=None,
+        )
+        if candidate is not None:
+            if len(supports) > 1:
+                card_hit("C-956", "脚框跨多个干实底，采用最近且有净空的站位")
+            else:
+                card_hit("C-933", "格边落地且净空，采用脚框覆盖的唯一干实心承重点")
+            return candidate
     raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
 
 
@@ -561,6 +570,35 @@ def _blocked(missing):
     )
 
 
+def _surface_lava_wait(state, status):
+    """C-991 leaves ascent to the main loop; classify an off-level surface lead."""
+    if not is_underground(state):
+        return None
+    memo = memo_for(state)
+    dimension = status["dimension"]
+    anchors, surface_anchors = _lava_anchors(memo, dimension)
+    y = status["pos"][1]
+    exits = [trail[0] for trail in recorded_mine_waypoints(state)]
+    if shaft := memo.get_mine_shaft(dimension=dimension):
+        exits.append(_foot_center(shaft["entry"]))
+    candidates = (cell for cell in anchors
+                  if _is_surface_anchor(cell, surface_anchors) and abs(cell[1] - y) > _MEMO_MAX_VERTICAL_GAP
+                  and (eye_to_block_dist(status, cell) <= _MEMO_RANGE
+                       or any(eye_to_block_dist(exit_pos, cell) <= _MEMO_RANGE for exit_pos in exits)))
+    if next(available_landmark_anchors(memo, candidates, dimension=dimension), None) is None:
+        return None
+    night = is_night_shelter_window(status)
+    deep = y < _MIN_LAVA_ASCENT_Y
+    card_hit("C-956", "深井不为地表岩浆启动返表" if deep and not night
+             else "返表条件未就绪，挂起地表取浆")
+    return EnvBlocked(
+        "已知岩浆在地表，等待安全或出井后再取浆",
+        missing_predicate="surface_lava_exit_ready",
+        searched_volume="地下矿道状态",
+        wake_on="day" if night else "chunk_moved",
+    )
+
+
 def _fill_underground(ex, state, status, sources):
     def bucket_site(pose, source):
         if _lava_source(_observe(ex, source, force=True)) and _mine_source_in_reach(ex, pose, source):
@@ -584,6 +622,8 @@ def _fill_underground(ex, state, status, sources):
     except LavaTunnelMiss:
         pass
     _LOCAL_MISS[state] = (_scan_region(state, state.st), monotonic())
+    if not found and (pause := _surface_lava_wait(state, state.st)) is not None:
+        raise pause
     raise _blocked("safe_lava_access" if found else "lava_source")
 
 
@@ -763,6 +803,8 @@ class FillLavaBucket(Skill):
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
         underground = lava_underground(state, ex)
         if reason := self.blocked(state, underground=underground):
+            if underground and (pause := _surface_lava_wait(state, status)) is not None:
+                raise pause
             raise Replan(reason)
         start = _grounded_cell(ex, status)
         choice = None if underground else _remembered_approach(ex, state, status, start)

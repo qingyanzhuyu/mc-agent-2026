@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.diamond import MineDiamond, collect_bonus_ores
 from mcagent.skills.enchant import (
     EnchantItem,
@@ -25,6 +25,7 @@ from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.lodestone import AttuneLodestone, cut_chiseled_bricks_at_stonecutter
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survival_camp import SleepInBed, plan_wool_dyeing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
@@ -240,6 +241,44 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
         self.assertFalse(ex.acts)
         world.assert_exhausted()
 
+    def test_underground_surface_lava_waits_without_starting_ascent(self):
+        for y, fresh_status, wake_on in (
+            (-57, {}, "chunk_moved"),
+            (40, {"is_day": False, "time_of_day": 15000}, "day"),
+            (40, {"health": 8}, "chunk_moved"),
+            (40, {"held_controls": {"keys": ["forward"]}}, "chunk_moved"),
+        ):
+            with self.subTest(y=y, fresh_status=fresh_status):
+                world = ScriptedWorld(pos=(0.5, y, 0.5), blocks={(0, y - 1, 0): "stone"},
+                                      items={"bucket": 1})
+                world.st.update(dimension="overworld", is_day=True)
+                if wake_on != "day":
+                    world.queue("find_blocks", {"blocks": []})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft((0, 70, 0), lowest_pos=(0, y, 0))
+                memo.record_landmark("surface_lava", (40, 70, 0))
+                # The environment can change between dispatch and the first fresh status.
+                self.assertEqual(FillLavaBucket.blocked(state), "")
+                world.st.update(fresh_status)
+
+                with (patch.object(ReturnToSurface, "run",
+                                   side_effect=AssertionError("不应为地表岩浆启动返表")),
+                      self.assertRaises(EnvBlocked) as paused):
+                    drive(FillLavaBucket(), ex, state)
+
+                self.assertEqual(paused.exception.missing_predicate, "surface_lava_exit_ready")
+                self.assertEqual(paused.exception.wake_on, wake_on)
+                self.assertFalse(ex.acts)
+                world.assert_exhausted()
+
+    def test_grounded_cell_uses_nearest_clear_support_at_corner(self):
+        supports = {(-1, 63, 0): "stone", (0, 63, -1): "stone"}
+        for blocked_head, stance in (({}, (0, 64, -1)), ({(0, 65, -1): "stone"}, (-1, 64, 0))):
+            with self.subTest(blocked_head=blocked_head):
+                ex, state = GridWorld(pos=(0.17, 64, 0.05), blocks={**supports, **blocked_head}).session()
+                self.assertEqual(_grounded_cell(ex, state.st), stance)
+
     def test_grounded_cell_accepts_cover_low_top_and_unique_dry_edge(self):
         for pos, blocks, stance in (
             ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 64, 0): "short_grass"}, (0, 64, 0)),
@@ -250,10 +289,9 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
                 ex, state = GridWorld(pos=pos, blocks=blocks).session()
                 self.assertEqual(_grounded_cell(ex, state.st), stance)
 
-    def test_grounded_cell_rejects_blocked_head_and_ambiguous_or_hazardous_edge(self):
+    def test_grounded_cell_rejects_blocked_head_and_hazardous_edge(self):
         for pos, blocks in (
             ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 65, 0): "tall_grass"}),
-            ((0.1, 64, 0.1), {(-1, 63, 0): "stone", (0, 63, -1): "stone"}),
             ((0.1, 64, 0.5), {(-1, 63, 0): "stone", (0, 64, 0): "lava"}),
         ):
             with self.subTest(pos=pos, blocks=blocks):

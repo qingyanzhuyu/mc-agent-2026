@@ -4336,7 +4336,8 @@ class FillLavaBucketTests(unittest.TestCase):
 
                 with self.assertRaises(EnvBlocked) as caught:
                     drive(FillLavaBucket(), ex, state)
-                self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                expected = "surface_lava_exit_ready" if category == "surface_lava" else "lava_source"
+                self.assertEqual(caught.exception.missing_predicate, expected)
                 self.assertFalse(memo.is_blocked(anchor, category="landmark"))
                 self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
@@ -4364,7 +4365,8 @@ class FillLavaBucketTests(unittest.TestCase):
                 with patch.object(ReturnToSurface, "run", side_effect=AssertionError("unexpected surface return")):
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(FillLavaBucket(), ex, state)
-                self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                self.assertEqual(caught.exception.missing_predicate, "surface_lava_exit_ready")
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
                 self.assertFalse(memo.is_blocked(world.source, category="landmark"))
                 world.assert_exhausted()
@@ -4391,9 +4393,10 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["interact"])
                 else:
                     self.assertIn("夜间", FillLavaBucket.blocked(state))
-                    with self.assertRaisesRegex(Replan, "夜间") as caught:
+                    with self.assertRaises(EnvBlocked) as caught:
                         drive(FillLavaBucket(), ex, state)
-                    self.assertNotIsInstance(caught.exception, EnvBlocked)
+                    self.assertEqual(caught.exception.missing_predicate, "surface_lava_exit_ready")
+                    self.assertEqual(caught.exception.wake_on, "day")
                     self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
 
