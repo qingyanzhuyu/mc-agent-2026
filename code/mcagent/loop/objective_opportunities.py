@@ -27,8 +27,8 @@ from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
-    _can_craft_campfire, _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target,
+    TACTICAL_FISHING_RADIUS, CatchAquaticMob, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
+    _count_logs, _count_planks, _has_campfire,
 )
 from ..skills.target import HitBullseye, bullseye_target_ready
 from ..skills.t4_quick_exploits import CrafterChain
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
@@ -317,8 +317,6 @@ def immediate_opportunity_ready(
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
         ))
-    if goal_id == "tame_an_animal":
-        return observed_taming_target(state, status, memo, radius=24) is not None
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)

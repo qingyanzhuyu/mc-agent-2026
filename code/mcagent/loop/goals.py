@@ -1317,11 +1317,12 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="tame_animal",
+        prereq_goals=("prep_wood",),
         done_advancements=("minecraft:husbandry/tame_an_animal",),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=30.0,
+        est_cost_s=140.0,
         stage="graduated",
         editable_files=_T2_OVERWORLD_EDITABLE,
     ),
@@ -3609,9 +3610,7 @@ def survival_readiness_multiplier(
     mult *= string_weight
 
     # 提权只给能直接执行的驯服步骤，不给其前置目标。
-    if (step_goal.id == root_goal.id == "tame_an_animal"
-            and immediate_opportunity_ready("tame_an_animal", state, st, resolved_memo)):
-        card_hit("C-613", "24 格内实见匹配食物的狼猫或可试乘坐骑，提权即时驯服")
+    if step_goal.id == root_goal.id == "tame_an_animal" and has_taming_items(state):
         mult *= 3.5
     if betsy_ready:
         card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
@@ -3699,11 +3698,6 @@ def rank_actionable_goals(
                     or (node.id == "enter_the_nether" and frame_ready)
                     or end_goal_bypasses_iron(node.id, state)):
                 return allow_node(node)
-            if (node.id == "tame_an_animal" and not state.inventory_dirty
-                    and immediate_opportunity_ready(node.id, state, state.st, resolved_memo)
-                    and allow_node(node)):
-                card_hit("C-613", "首镐前仅放行现场可执行的驯服步骤")
-                return True
             if not deferred_for_rush:
                 card_hit("C-372", "规则排序推迟非首镐目标")
                 deferred_for_rush = True
@@ -3764,8 +3758,7 @@ def rank_actionable_goals(
         ):
             continue
         if any(
-            (core_active or node.id == "prep_ominous_bottle"
-             or (chain_available is None and node.id == "tame_an_animal"))
+            (core_active or node.id == "prep_ominous_bottle")
             and side_target_confirmed_reachable(
                 node, state, status if status is not None else state.snapshot(), resolved_memo,
                 completed_advs=completed_advs,
