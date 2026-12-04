@@ -10,6 +10,7 @@ import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
+from time import sleep
 from typing import Any
 
 from ..cardhit import card_hit
@@ -26,7 +27,7 @@ from .mine_return import (
 )
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
-    _CLEAR_AIR, _cut_allowed_picks, _dry_name, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
+    _CLEAR_AIR, _cut_allowed_picks, _dry_name, _footing, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
     dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig, restock_conservation_pick,
     safe_mine_column, under_feet,
 )
@@ -50,6 +51,7 @@ from .sightline import (
     DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
     ray_clear_to_point, voxel_line_cells,
 )
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
@@ -81,6 +83,9 @@ _PLUG_WATER = WATER_BLOCKS - {"bubble_column"}
 _PLUG_LAVA = frozenset({"lava", "flowing_lava"})
 _PLUG_FLUIDS = _PLUG_WATER | _PLUG_LAVA
 _DESCENT_PLUG_BLOCKS = ("cobblestone", "cobbled_deepslate", "dirt")
+_DESCENT_PLUG_FLOORS = _SOLID_ENCLOSURE | {"gravel", "sand", "red_sand"}
+_DESCENT_WET_PLANTS = frozenset({"seagrass", "tall_seagrass", "kelp", "kelp_plant"})
+_PLUG_REACH_MISSES = frozenset({"out_of_reach", "no_los", "los_blocked"})
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
 _BONUS_NAV_MISSES = frozenset((*NAV_FAIL_CODES, "timeout", "read_timeout", "out_of_reach"))
 _ENTRY_CATEGORY = "mine_shaft_entry"
@@ -1038,76 +1043,196 @@ def _lava_plug_isolated(ex: Executor, status: Mapping[str, Any], origin: Cell, c
     return any(a and b for a, b in pairwise(solids))
 
 
+def _descent_plug_footing(ex: Executor, origin: Cell, status: Mapping[str, Any]) -> bool:
+    # Same dry support/clearance observations as dry_footing, also allowing partial treads.
+    support, feet, head = _footing(ex, origin, force=True)
+    partial = ("_stairs", "_slab")
+    if head not in _CLEAR_AIR:
+        return False
+    if feet in _CLEAR_AIR:
+        return support in _DESCENT_PLUG_FLOORS or (
+            support.endswith(partial) and not support.startswith("waterlogged:")
+        )
+    return (feet.endswith(partial) and not feet.startswith("waterlogged:")
+            and status["pos"][1] > origin[1])
+
+
 def plug_descent_fluids(
     ex: Executor, state: State, origin: Cell, landing: Cell, *,
     protected: Collection[Cell], max_blocks: int, guard: Callable[[Mapping[str, Any], Cell], bool] | None,
+    shaft_clearance: Collection[Cell] = (),
 ) -> Generator[dict, None, set[str] | None]:
-    """Replace liquid in the three cuts or their six-neighbor envelope without moving."""
+    """Plug liquids in the landing envelope from the current dry tread."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    state.refresh_inventory(ex.client)
-    stock = sum(state.count(item) for item in _DESCENT_PLUG_BLOCKS)
-    if max_blocks <= 0 or not stock:
-        return None
-    blocks = mining_blocks(ex, _mine_column_cells(landing), force=True)
-    targets = [(cell, name) for cell, block in blocks.items()
-               if (name := bare(block.get("name"))) in _PLUG_FLUIDS]
-    if len(targets) > min(stock, max_blocks) or any(cell in protected for cell, _ in targets):
-        return None
+    cells = _mine_column_cells(landing)
+    remaining = max_blocks
+
+    def read_stock():
+        state.refresh_inventory(ex.client)
+        return sum(state.count(item) for item in _DESCENT_PLUG_BLOCKS)
+
+    def need_props(name):
+        # A section name alone cannot distinguish a source from flowing water.
+        return name in _PLUG_WATER or WATERLOGGABLE_OR_SNOW_PROPS(name)
+
+    def read_targets():
+        return {cell: block for cell, block in mining_blocks(ex, cells, force=True, need_props=need_props).items()
+                if matches_fluid(block) or bare(block.get("name")) in _DESCENT_WET_PLANTS}
+
+    def skip(why):
+        card_hit("C-1011", "堵水放弃原因已记录")
+        yield rec("plug_skip", {"why": why, "landing": landing, "targets": len(targets),
+                                "stock": stock, "remaining": remaining})
 
     def current_stance():
         status, here = _cur_cell(ex, state)
         if not _same_descent_context(ex, state, scope, epoch):
             raise Replan("下探封堵期间中断或切换维度")
-        if here != origin or not _grounded_dry(status) or not dry_footing(ex, origin, SOLID_SUPPORT):
-            return None
-        return status
+        if here == origin and _grounded_dry(status) and _descent_plug_footing(ex, origin, status):
+            return status
+        return None
 
+    def can_place_from(stance, cell):
+        return can_reach_block(ex, stance, cell, reach=PLACE_EYE_REACH, passable=AIR | _PLUG_WATER,
+                               reject_waterlogged=True)
+
+    def is_source(block):
+        return (bare(block.get("name")) in _PLUG_WATER
+                and str((block.get("properties") or {}).get("level")) == "0")
+
+    targets = read_targets()
     if not targets:
-        return set()
+        return set()  # The caller still rechecks the entire descent column.
+    stock = read_stock()
+    if remaining <= 0:
+        return (yield from skip("budget"))
+    if not stock:
+        return (yield from skip("no_stock"))
     status = current_stance()
     if status is None:
-        return None
-    if any(not _lava_plug_isolated(ex, status, origin, cell) for cell, name in targets if name in _PLUG_LAVA):
-        return None
-    targets.sort(key=lambda target: (
-        target[1] != "water" or str((blocks[target[0]].get("properties") or {}).get("level")) != "0",
-        -eye_to_block_dist(status, target[0]),
-    ))
+        return (yield from skip("stance"))
+    if any(not _lava_plug_isolated(ex, status, origin, cell)
+           for cell, block in targets.items() if bare(block.get("name")) in _PLUG_LAVA):
+        return (yield from skip("lava_isolation"))
+
     plugged = set()
-    for cell, original in targets:
-        if (status is None or (guard is not None and not guard(status, cell))
-                or overlaps_player_aabb(status["pos"], cell)):
-            return None
-        name = bare(mining_block(ex, cell, force=True).get("name"))
-        liquid = _PLUG_WATER if original in _PLUG_WATER else _PLUG_LAVA
-        if name in AIR - {"void_air"} or name in SOLID_SUPPORT:
-            continue  # The source plug may have drained this flow. The caller rechecks the full cut.
-        if (name not in liquid
-                or (liquid == _PLUG_LAVA and not _lava_plug_isolated(ex, status, origin, cell))
-                or not can_reach_block(ex, status, cell, reach=PLACE_EYE_REACH,
-                                       passable=AIR | _PLUG_WATER, reject_waterlogged=True)):
-            return None
-        item = next((item for item in _DESCENT_PLUG_BLOCKS if state.count(item)), None)
-        if item is None:
-            return None
-        pos = list(cell)
+    retry_cell = None
+    settle_flow = False
+    while targets:
+        if any(cell in protected for cell in targets):
+            return (yield from skip("protected"))
+        if any(bare(block.get("name")) not in _PLUG_FLUIDS for block in targets.values()):
+            return (yield from skip("verify"))  # Waterlogged blocks, bubble columns and plants are not plugs.
+        sources = [cell for cell, block in targets.items() if is_source(block)]
+        if settle_flow and not sources and any(bare(block.get("name")) in _PLUG_WATER for block in targets.values()):
+            # Neighboring flow updates can arrive after the source placement receipt.
+            sleep(0.5)
+            targets = read_targets()
+            settle_flow = False
+            status = current_stance()
+            if status is None:
+                return (yield from skip("stance"))
+            continue
+        pressure = len(targets) > min(stock, remaining)
+        if remaining <= 0 or (pressure and (not stock or not sources)):
+            return (yield from skip("budget"))
+        cell = retry_cell or max(sources or targets, key=lambda pos: eye_to_block_dist(status, pos))
+        liquid = _PLUG_WATER if bare(targets[cell].get("name")) in _PLUG_WATER else _PLUG_LAVA
         kind = "water" if liquid == _PLUG_WATER else "lava"
+        observed = mining_block(ex, cell, force=True, need_props=need_props)
+        name = bare(observed.get("name"))
+        if name not in liquid:
+            if not matches_fluid(observed) and name in _CLEAR_AIR | SOLID_SUPPORT:
+                del targets[cell]
+                retry_cell = None
+                continue
+            return (yield from skip("verify"))
+        source = is_source(observed)
+        if cell in sources and not source:
+            targets[cell] = observed
+            retry_cell = None
+            continue
+        if guard is not None and not guard(status, cell):
+            return (yield from skip("guard"))
+        if overlaps_player_aabb(status["pos"], cell):
+            return (yield from skip("overlap"))
+        if kind == "lava" and not _lava_plug_isolated(ex, status, origin, cell):
+            return (yield from skip("lava_isolation"))
+
+        why = "reach"
+        if can_place_from(status, cell):
+            item = next((item for item in _DESCENT_PLUG_BLOCKS if state.count(item)), None)
+            if item is None:
+                return (yield from skip("no_item"))
+            pos = list(cell)
+            remaining -= 1  # An unconfirmed place may still consume a block.
+            try:
+                with track_local_mutation(ex, state, cell, kind="fluid"):
+                    receipt = ex.place(item, pos=pos, stop_on=("hurt", "death"), retries=0)
+            except Replan as exc:
+                if _is_preemption(exc):
+                    raise
+                code = failure(exc)[0]
+                yield rec("place", pos=pos, item=item, reason=f"plug_{kind}", error_code=code)
+                why = ("reach" if code in _PLUG_REACH_MISSES else
+                       {"missing_item": "no_item", "blocked_by_self": "overlap",
+                        "protected_region": "protected"}.get(code, "verify"))
+                if why == "no_item":
+                    state.invalidate_inventory()
+                stock = read_stock()
+            else:
+                yield rec("place", receipt, pos=pos, item=item, reason=f"plug_{kind}")
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan("下探封堵期间中断或切换维度")
+                status, stock = current_stance(), read_stock()
+                if status is None:
+                    return (yield from skip("stance"))
+                if bare(mining_block(ex, cell, force=True).get("name")) != item:
+                    return (yield from skip("verify"))
+                plugged.add(kind)
+                retry_cell = None
+                if kind == "water" and cell in shaft_clearance:
+                    card_hit("C-1011", "井道旁流入水格放行封堵")
+                if source:
+                    if pressure:
+                        card_hit("C-1011", "堵水独立预算先堵水源")
+                    targets = read_targets()
+                    settle_flow = True
+                else:
+                    del targets[cell]
+                continue
+
+        if why != "reach" or kind == "lava" or retry_cell is not None or remaining <= 0:
+            return (yield from skip(why))
+        status = current_stance()
+        if status is None:
+            return (yield from skip("stance"))
+        if guard is not None and not guard(status, cell):
+            return (yield from skip("guard"))
+        # Preflight a point away from the target but within the same dry tread.
+        x, y, z = status["pos"]
+        dx, dz = cell[0] - origin[0], cell[2] - origin[2]
+        norm = math.hypot(dx, dz) or 1
+        point = [min(origin[0] + 0.68, max(origin[0] + 0.32, x - 0.5 * dx / norm)), y,
+                 min(origin[2] + 0.68, max(origin[2] + 0.32, z - 0.5 * dz / norm))]
+        retry_stance = {"pos": point, "sneaking": status.get("sneaking")}
+        if ((x, y, z) == tuple(point) or overlaps_player_aabb(point, cell)
+                or not can_place_from(retry_stance, cell)):
+            return (yield from skip("reach"))
+        retry_cell = cell
         try:
-            with track_local_mutation(ex, state, cell, kind="fluid"):
-                receipt = ex.place(item, pos=pos, stop_on=("hurt", "death"), retries=0)
+            result = ex.move_to(pos=point, rng=0, timeout=3, retries=0, stop_on=("hurt", "death"))
         except Replan as exc:
             if _is_preemption(exc):
                 raise
-            yield rec("place", pos=pos, item=item, reason=f"plug_{kind}", error_code=failure(exc)[0])
-            return None
-        yield rec("place", receipt, pos=pos, item=item, reason=f"plug_{kind}")
-        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            yield rec("move_to", pos=point, reason="plug_reach_resync", error_code=failure(exc)[0])
+            return (yield from skip("reach"))
+        yield rec("move_to", result, pos=point, reason="plug_reach_resync")
+        if result.get("interrupted_by") or result.get("dimension_changed"):
             raise Replan("下探封堵期间中断或切换维度")
         status = current_stance()
-        if status is None or bare(mining_block(ex, cell, force=True).get("name")) != item:
-            return None
-        plugged.add(kind)
-        state.refresh_inventory(ex.client)
+        if status is None:
+            return (yield from skip("stance"))
     return plugged
 
 

@@ -127,6 +127,7 @@ _DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
 _DESCENT_OBSERVATION_MAX_AGE_S = 1.0
 _DESCENT_DIRECTIONS = dict(zip(CARDINALS, ("east", "south", "west", "north")))
 _MAX_STAIR_PATCH = 6
+_MAX_DESCENT_FLUID_PLUGS = 6
 DIAMOND_SHAFT_RESUME_Y = 16
 DIAMOND_SHAFT_RETURN_RADIUS = 160.0
 _SHAFT_APPROACH_RADIUS = 64.0
@@ -3594,23 +3595,28 @@ class MineDiamond(Skill):
                 force_probe = True
         card_hit("C-775", "记录下探四向否决原因")
         yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
-        remaining = _MAX_STAIR_PATCH
+        remaining_patch = _MAX_STAIR_PATCH
+        remaining_fluid = _MAX_DESCENT_FLUID_PLUGS
         fluid_vetoes = ("cut_fluid", "face_fluid")
 
-        def bounded_patch(flow):
-            nonlocal remaining
+        def bounded_patch(flow, *, fluid=False):
+            nonlocal remaining_patch, remaining_fluid
             with closing(flow):
                 while True:
                     try:
                         action = next(flow)
                     except StopIteration as done:
                         return done.value
-                    remaining -= 1
+                    if action["op"] == "place":
+                        if fluid:
+                            remaining_fluid -= 1
+                        else:
+                            remaining_patch -= 1
                     yield action
 
         for dx, dz in dirs:
             prior = rejected.get((dx, dz))
-            if remaining == 0 or prior is None or not (prior.repairs or prior.reason in fluid_vetoes):
+            if prior is None or not (prior.repairs or prior.reason in fluid_vetoes):
                 continue
             landing = (x + dx, y - 1, z + dz)
             if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
@@ -3620,15 +3626,18 @@ class MineDiamond(Skill):
             fluid_recovery = issue.reason in fluid_vetoes or (observed is not None and prior.reason in fluid_vetoes)
             plugged = ()
             if observed is None and fluid_recovery:
-                protected = {_above(cell, dy) for cell in {origin, *path} for dy in (-1, 0, 1)}
-                protected.update(patch_air or known_air or ())
+                protected = {origin, _above(origin, 1), *path}
+                # Old clearance is evidence for the hit marker, not a placement veto.
+                shaft_clearance = ({_above(cell, dy) for cell in {origin, *path} for dy in (-1, 0, 1)}
+                                   | set(patch_air or known_air or ())) - protected
                 plugged = yield from bounded_patch(plug_descent_fluids(
-                    ex, state, origin, landing, protected=protected, max_blocks=remaining, guard=fluid_guard,
-                ))
+                    ex, state, origin, landing, protected=protected, max_blocks=remaining_fluid, guard=fluid_guard,
+                    shaft_clearance=shaft_clearance,
+                ), fluid=True)
                 if plugged is None:
                     continue
                 observed = probe(landing, force=True)
-            elif observed is None and patch_guard is not None and 0 < len(issue.repairs) <= remaining:
+            elif observed is None and patch_guard is not None and 0 < len(issue.repairs) <= remaining_patch:
                 if (yield from bounded_patch(_patch_descent_faces(
                     ex, state, origin, landing, issue.repairs, guard=patch_guard,
                 ))):

@@ -166,6 +166,126 @@ class BranchTravelTests(unittest.TestCase):
         self.assertFalse(any(op == "dig" for op, _ in world.calls))
 
 
+class DescentFluidTests(unittest.TestCase):
+    origin = (0, 64, 0)
+    landing = (1, 63, 0)
+    water = (1, 65, 0)
+
+    def world(self, *, floor="stone", stock=5):
+        return GridWorld(blocks={(0, 63, 0): floor, self.water: "water"},
+                         items={"cobblestone": stock})
+
+    def plug(self, world, *, protected=(), budget=6, guard=None):
+        ex, state = world.session()
+        return drive(mine_shaft.plug_descent_fluids(
+            ex, state, self.origin, self.landing, protected=protected, max_blocks=budget, guard=guard,
+        ), ex)
+
+    def test_plug_skip_reasons_leave_target_untouched(self):
+        for why in ("no_stock", "budget", "protected", "stance", "lava_isolation",
+                    "guard", "overlap", "reach", "no_item", "verify"):
+            with self.subTest(why=why):
+                stock = 0 if why == "no_stock" else 5
+                budget = 0 if why == "budget" else 6
+                world = self.world(floor="air" if why == "stance" else "stone", stock=stock)
+                cell, liquid = self.water, "lava" if why == "lava_isolation" else "water"
+                if why == "overlap":
+                    world.st["pos"][0] = 0.85
+                if why == "reach":
+                    # The tread and the wall conceal the lowest cut from both positions.
+                    cell = self.landing
+                    world.blocks[1, 64, 0] = world.blocks[self.water] = "stone"
+                world.blocks[cell] = liquid
+                if why in ("no_item", "verify"):
+                    def place(item, pos, **kwargs):
+                        if why == "no_item":
+                            world.items[item] = 0
+                            raise ApiError("missing_item", item)
+                        return {"placed": item}  # Receipt without the block changing.
+                    world.place = place
+                steps = self.plug(world, budget=budget,
+                                  protected=(cell,) if why == "protected" else (),
+                                  guard=(lambda *_: False) if why == "guard" else None)
+                attempted = why in ("no_item", "verify")
+                self.assertEqual([step["op"] for step in steps], ["place", "plug_skip"] if attempted else ["plug_skip"])
+                self.assertEqual(steps[-1]["result"], {
+                    "why": why, "landing": self.landing, "targets": 1,
+                    "stock": 0 if why == "no_item" else stock,
+                    "remaining": budget - attempted,
+                })
+                self.assertEqual(world.blocks[cell], liquid)
+
+    def test_plugs_from_dry_gravel_sand_or_stair_footing(self):
+        for floor in ("dirt", "gravel", "sand", "stone_brick_stairs"):
+            with self.subTest(floor=floor):
+                world = self.world(floor=floor)
+                steps = self.plug(world)
+                self.assertEqual([step["op"] for step in steps], ["place"])
+                self.assertEqual(world.blocks[self.water], "cobblestone")
+                self.assertEqual(world.blocks[0, 63, 0], floor)
+
+    def test_waterlogged_stair_is_not_a_dry_plug_footing(self):
+        world = self.world(floor="stone_brick_stairs")
+        get_block = world.get_block
+
+        def observe(pos):
+            block = get_block(pos)
+            if block["name"] == "stone_brick_stairs":
+                block["properties"] = {"waterlogged": True}
+            return block
+
+        world.get_block = observe
+        steps = self.plug(world)
+        self.assertEqual([(step["op"], step["result"]["why"]) for step in steps], [("plug_skip", "stance")])
+        self.assertEqual(world.blocks[self.water], "water")
+
+    def test_gateway_reach_miss_retries_from_same_tread(self):
+        world = self.world()
+        place = world.place
+
+        def place_from_back(item, pos, **kwargs):
+            if world.st["pos"][0] >= 0.5:
+                raise ApiError("out_of_reach", "placement face blocked from this position")
+            return place(item, pos, **kwargs)
+
+        world.place = place_from_back
+        steps = self.plug(world, budget=2)
+        self.assertEqual([step["op"] for step in steps], ["place", "move_to", "place"])
+        self.assertEqual(block_cell(world.st["pos"]), self.origin)
+        self.assertEqual(world.blocks[self.water], "cobblestone")
+        self.assertEqual(world.items["cobblestone"], 4)
+
+    def test_over_stock_plugs_source_and_waits_for_flow_recheck(self):
+        for drains in (True, False):
+            with self.subTest(drains=drains):
+                world = self.world()
+                flows = {(1, 64, 0), (1, 63, 0), (2, 64, 0), (2, 65, 0),
+                         (1, 65, 1), (1, 65, -1), (2, 63, 0)}
+                world.blocks.update(dict.fromkeys(flows, "water"))
+                get_block = world.get_block
+
+                def observe(pos):
+                    block = get_block(pos)
+                    if block["name"] == "water":
+                        block["properties"] = {"level": "0" if tuple(pos) == self.water else 1}
+                    return block
+
+                def update_flow(_):
+                    if drains and world.blocks[self.water] == "cobblestone":
+                        for cell in flows:
+                            world.blocks[cell] = "air"
+
+                world.get_block = observe
+                with patch.object(mine_shaft, "sleep", update_flow):
+                    steps = self.plug(world)
+                self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "place"], [self.water])
+                skips = [step["result"] for step in steps if step["op"] == "plug_skip"]
+                self.assertEqual(skips, [] if drains else [{
+                    "why": "budget", "landing": self.landing, "targets": 7, "stock": 4, "remaining": 5,
+                }])
+                self.assertTrue(all(world.blocks[cell] == ("air" if drains else "water") for cell in flows))
+
+
 class MineShaftTests(unittest.TestCase):
     def test_horizontal_step_enters_each_newly_cut_cell(self):
         ranges = []

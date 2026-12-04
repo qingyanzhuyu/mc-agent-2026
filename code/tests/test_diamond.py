@@ -1541,6 +1541,60 @@ class DiamondTests(unittest.TestCase):
         self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in plugged[:3]))
         self.assertEqual(world.st["pos"], [1.5, 48.0, 0.5])
 
+    def test_descent_plugs_inflow_beside_shaft_even_with_no_face_patch_budget(self):
+        world = self._fluid_stair_world(fill=10)
+        origin, landing = (0, 49, 0), (1, 48, 0)
+        source = (1, 50, 1)
+        flows = ((1, 50, 0), (2, 50, 0))
+        world.blocks[1, 50, -1] = "stone"
+        get_block, place = world.get_block, world.place
+
+        def observe(pos, **kwargs):
+            block = get_block(pos, **kwargs)
+            if block["name"] == "water":
+                block["properties"] = {"level": 0 if tuple(pos) == source else 2}
+            return block
+
+        def place_and_drain(item, pos, **kwargs):
+            receipt = place(item, pos, **kwargs)
+            if tuple(pos) == source:
+                for cell in flows:
+                    world.blocks[cell] = "air"
+                    world.invalidate_block_cache(cell)
+            return receipt
+
+        ex, state = world.session()
+        with (patch.object(world, "get_block", observe), patch.object(world, "place", place_and_drain),
+              patch.object(diamond, "_MAX_STAIR_PATCH", 0)):
+            steps = drive(MineDiamond(count=1)._down_step(
+                ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None,
+                directions=((1, 0),), recover_water=False,
+                patch_air={source}, patch_guard=lambda _: True,
+            ), ex)
+        self.assertEqual(steps[0]["result"]["reasons"]["east"], "cut_fluid")
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "place"], [source])
+        self.assertEqual(world.blocks[source], "cobblestone")
+        self.assertTrue(all(world.blocks[cell] == "air" for cell in flows))
+        self.assertEqual(tuple(map(floor, state.pos)), landing)
+
+    def test_descent_spends_fluid_budget_across_directions_even_on_unconfirmed_place(self):
+        world = self._blocked_stair_world(fill=10, hazard="stone")
+        east, west = (1, 61, 0), (-1, 61, 0)
+        world.blocks[east] = world.blocks[west] = "water"
+        world.queue("place", {"placed": "cobblestone"})
+        ex, state = world.session()
+        origin = (0, 60, 0)
+        with patch.object(diamond, "_MAX_DESCENT_FLUID_PLUGS", 1):
+            steps = drive(MineDiamond(count=1)._down_step(
+                ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None,
+                directions=((1, 0), (-1, 0)), recover_water=False,
+            ), ex)
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "place"], [east])
+        self.assertEqual([(step["result"]["landing"], step["result"]["why"], step["result"]["remaining"])
+                          for step in steps if step["op"] == "plug_skip"],
+                         [((1, 59, 0), "verify", 0), ((-1, 59, 0), "budget", 0)])
+        self.assertEqual(ex.acts, ["place"])
+
     def test_descends_after_covering_lava_beyond_two_solid_blocks(self):
         world = self._blocked_stair_world(y=49, fill=1, hazard="stone")
         world.st["pos"][0] = 0.2
