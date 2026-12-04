@@ -85,6 +85,7 @@ RECIPES: dict[str, Recipe] = {
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
+    "wooden_sword": Recipe((("#planks", 2), ("stick", 1))),
     "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
     # Java 1.21.11 copper equipment uses the 3×3 window.
     "copper_pickaxe": Recipe((("copper_ingot", 3), ("stick", 2))),

@@ -631,7 +631,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     self.assertFalse(goal_opportunity_available(goal, state), goal.id)
                 self.assertEqual(rank_actionable_goals(state, ledger), [])
 
-    def test_bow_and_rod_string_gate_recovers_with_stock_or_same_level_mineshaft(self):
+    def test_bow_and_rod_string_gate_recovers_with_stock_or_nearby_mineshaft(self):
         for goal_id, gear, needed in (("shoot_arrow", "bow", 3), ("fishy_business", "fishing_rod", 2)):
             with self.subTest(goal=goal_id):
                 state = self._empty_state()
@@ -639,7 +639,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                                   "is_day": False, "on_ground": True})
                 memo = memo_for(state)
                 memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, 33, 0))
-                memo.record_landmark("mineshaft", (7, 43, 0))
+                memo.record_landmark("mineshaft", (7, 59, 0))  # Outside even the known-mine window.
                 sword = {"name": "stone_sword", "count": 1}
                 goal = GOAL_MAP[goal_id]
 
@@ -652,7 +652,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     self.assertEqual(goal_opportunity_available(goal, state, memo=memo), expected, item)
 
                 state.set_inventory({"items": [sword]})
-                memo.record_landmark("mineshaft", (7, 33, 0))
+                memo.record_landmark("mineshaft", (7, 43, 0))
                 self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
 
     def test_string_goals_dispatch_with_exact_recipe_or_finished_gear_before_first_kill(self):

@@ -21,7 +21,9 @@ from mcagent.skills.mine_shaft import (
     plug_or_detour_water,
     resolve_shaft_entry,
 )
+from mcagent.skills.recipes import _record_window_failure
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.string_gather import GatherString, string_source_observed
 from mcagent.skills.survival_camp import SleepInBed
 from mcagent.skills.survival_farm import BreedAnimal
 from mcagent.skills.testing import GridWorld, drive
@@ -466,6 +468,193 @@ class Sprint2BreedAndSleepTests(unittest.TestCase):
         self.assertIsNotNone(camp)
         assert camp is not None
         self.assertIsNotNone(camp["bed"])
+
+
+class _StringWebWorld(_ScanGridWorld):
+    held = None
+    passive_dig_drops = frozenset({"crafting_table"})
+
+    def inventory(self):
+        inv = super().inventory()
+        inv["empty_slots"] = 36 - len(inv["items"])
+        if self.held:
+            inv["held"] = {"name": self.held, "count": 1}
+        return inv
+
+    def craft(self, item, count=1, *, stop_on=None):
+        self.calls.append(("craft", {"item": item}))
+        if item.endswith("_sword") and "crafting_table" not in self.blocks.values():
+            raise AssertionError("sword crafted without a table")
+        ingredients, output = {
+            "crafting_table": ({"oak_planks": 4}, 1),
+            "stick": ({"oak_planks": 2}, 4),
+            "stone_sword": ({"cobblestone": 2, "stick": 1}, 1),
+            "wooden_sword": ({"oak_planks": 2, "stick": 1}, 1),
+        }[item]
+        for name, qty in ingredients.items():
+            if self.items.get(name, 0) < qty * count:
+                raise AssertionError(f"missing {name} for {item}")
+            self.items[name] -= qty * count
+        self.items[item] = self.items.get(item, 0) + output * count
+        return {"crafted": item, "gained": output * count}
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        self.held = item
+        return result
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        result = super().dig(pos, collect=False, stop_on=stop_on)
+        if result["dug"] == "cobweb" and collect and tool == "hand" and self.held in (
+            "stone_sword", "wooden_sword",
+        ):
+            self.items["string"] = self.items.get("string", 0) + 1
+        return result
+
+
+class Sprint2GatherStringLeadTests(unittest.TestCase):
+    def test_mineshaft_hint_accepts_both_vertical_directions_within_16_blocks(self):
+        for dy, expected in ((-17, False), (-10, True), (10, True), (17, False)):
+            with self.subTest(dy=dy):
+                _, state = _session(GridWorld(items={"stone_sword": 1}))
+                memo = memo_for(state)
+                memo.record_landmark("mineshaft", (1, 64 + dy, 0))
+                self.assertIs(string_source_observed(state, memo, is_day=False), expected)
+
+    def test_known_mine_accepts_deeper_lead_only_within_local_radius(self):
+        for x, expected in ((3, True), (20, False)):
+            with self.subTest(x=x):
+                _, state = _session(GridWorld(pos=(0.5, 40, 0.5), items={"stone_sword": 1}))
+                memo = memo_for(state)
+                memo.set_mine_shaft((20, 60, 0), heading=(-1, 0), lowest_pos=(0, 40, 0))
+                memo.record_landmark("mineshaft", (x, 21, 0))
+                self.assertIs(string_source_observed(state, memo, is_day=False), expected)
+
+    def test_spider_memory_last_60_seconds_only_during_daylight(self):
+        _, state = _session(GridWorld(items={"stone_sword": 1}))
+        now = 100.0
+        memo = WorldResourceMemo(clock=lambda: now)
+        self.assertFalse(string_source_observed(state, memo, is_day=False))
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 7, "name": "spider", "type": "other", "pos": [2.5, 64, 0.5], "health": 16},
+        ])
+        now += 45
+        self.assertTrue(string_source_observed(state, memo, is_day=True))
+        self.assertFalse(string_source_observed(state, memo, is_day=False))
+        now += 16
+        self.assertFalse(string_source_observed(state, memo, is_day=True))
+
+    def test_mine_hint_without_sword_needs_complete_materials_and_a_worksite(self):
+        for items in (
+            {"shears": 1, "crafting_table": 1},
+            {"iron_pickaxe": 1, "crafting_table": 1},
+            {"oak_planks": 5, "stick": 1},
+            {"cobblestone": 2, "stick": 1},
+        ):
+            with self.subTest(items=items):
+                world = _StringWebWorld(blocks={(0, 63, 0): "stone"}, items=items)
+                world.st.update(dimension="overworld", is_day=False)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("mineshaft", (10, 54, 1))
+                self.assertFalse(string_source_observed(state, memo, is_day=False))
+                self.assertIn("剑", GatherString.blocked(state))
+                with self.assertRaisesRegex(EnvBlocked, "剑"):
+                    drive(GatherString(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_spider_only_does_not_trigger_sword_crafting(self):
+        world = _StringWebWorld(
+            blocks={(0, 63, 0): "stone"}, items={"cobblestone": 2, "stick": 1, "crafting_table": 1},
+        )
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 7, "name": "spider", "type": "other", "pos": [2.5, 64, 0.5], "health": 16},
+        ])
+        self.assertFalse(string_source_observed(state, memo, is_day=True))
+        self.assertTrue(GatherString.blocked(state))
+        with self.assertRaisesRegex(EnvBlocked, "已登记矿井"):
+            drive(GatherString(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_mine_sword_crafting_is_blocked_by_backoff_or_an_unsafe_stance(self):
+        for blocker in ("3×3", "2×2", "nearby_hostile", "no_support"):
+            with self.subTest(blocker=blocker):
+                floor = {} if blocker == "no_support" else {(0, 63, 0): "stone"}
+                world = _StringWebWorld(blocks=floor, items={"oak_planks": 8})
+                world.st.update(dimension="overworld", is_day=False)
+                if blocker == "nearby_hostile":
+                    world.st["nearest_hostile"] = {"id": 2, "name": "zombie", "dist": 3}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("mineshaft", (10, 54, 1))
+                if blocker in ("2×2", "3×3"):
+                    _record_window_failure(state, blocker)
+                if blocker != "no_support":  # Terrain is rechecked at execution, not in the planner.
+                    self.assertFalse(string_source_observed(state, memo, is_day=False))
+                    self.assertTrue(GatherString.blocked(state))
+                with self.assertRaises(EnvBlocked):
+                    drive(GatherString(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_crafts_sword_before_cutting_a_web_using_existing_or_temporary_table(self):
+        for items, recipes, existing in (
+            ({"cobblestone": 2, "stick": 1, "shears": 1}, ["stone_sword"], True),
+            ({"cobblestone": 2, "stick": 1, "crafting_table": 1}, ["stone_sword"], False),
+            ({"oak_planks": 8, "iron_pickaxe": 1}, ["crafting_table", "stick", "wooden_sword"], False),
+        ):
+            with self.subTest(items=items):
+                web = (10, 54, 1)
+                base = {(x, 63 - x, 0): "stone" for x in range(11)}
+                base.update({(-1, 63, 0): "stone", web: "cobweb"})
+                table = (-1, 64, 0)
+                if existing:
+                    base[table] = "crafting_table"
+                world = _StringWebWorld(blocks=base, items=items)
+                world.st.update(dimension="overworld", is_day=False)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("mineshaft", web)
+                if existing:
+                    memo.record_station("crafting_table", table)
+                self.assertTrue(string_source_observed(state, memo, is_day=False))
+                self.assertEqual(GatherString.blocked(state), "")
+                drive(GatherString(count=1), ex, state)
+                self.assertEqual(state.count("string"), 1)
+                self.assertEqual(state.count(recipes[-1]), 1)
+                self.assertEqual([args["item"] for action, args in world.calls if action == "craft"], recipes)
+                if existing:
+                    self.assertNotIn("place", ex.acts)
+                else:
+                    self.assertEqual(ex.acts.count("place"), 1)
+                stationary = [action for action in ex.acts if action not in ("move_to", "craft", "place")]
+                self.assertEqual(stationary, ["equip", "dig"] if existing else ["dig", "equip", "dig"])
+                self.assertEqual(world.blocks.get(table), "crafting_table" if existing else None)
+                self.assertEqual(state.count("crafting_table"), 0 if existing else 1)
+
+    def test_height_offset_web_is_reached_by_dry_stairs_and_never_across_a_wet_tread(self):
+        for slope, wet in ((-1, False), (1, False), (-1, True)):
+            with self.subTest(slope=slope, wet=wet):
+                web = (10, 64 + 10 * slope, 1)
+                blocks = {(x, 63 + x * slope, 0): "stone" for x in range(11)}
+                blocks[web] = "cobweb"
+                if wet:
+                    blocks[(5, 64 + 5 * slope, 0)] = "water"
+                world = _StringWebWorld(blocks=blocks, items={"stone_sword": 1})
+                world.st.update(dimension="overworld", is_day=False)
+                ex, state = world.session()
+                memo_for(state).record_landmark("mineshaft", web)
+                if wet:
+                    with self.assertRaises(EnvBlocked):
+                        drive(GatherString(count=1), ex, state)
+                    self.assertEqual(ex.acts, [])
+                else:
+                    drive(GatherString(count=1), ex, state)
+                    self.assertEqual(state.count("string"), 1)
+                    moves = [args["pos"] for action, args in world.calls if action == "move_to"]
+                    self.assertEqual(moves, [[x + 0.5, 64 + x * slope, 0.5] for x in range(1, 11)])
 
 
 if __name__ == "__main__":

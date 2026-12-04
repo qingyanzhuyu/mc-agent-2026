@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from heapq import heappop, heappush
 from math import dist
 from time import monotonic
 
@@ -9,6 +10,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
+from .brake_remedies import place_own_station, reclaim_own_station
 from .combat_materials import carried_sword
 from .combat_control import check_interrupted, check_preempted
 from .combat_scene import Encounter, _aim, _open_retreat, gate_reason, interrupted
@@ -24,18 +26,30 @@ from .field import (
     scan_entities,
 )
 from .items import AIR, PASSABLE_COVER, bare
+from .mine_return import _local_crafting_table, is_in_known_mine
+from .night_shelter import hostile_clear
 from .nav import _hop_center
 from .observations import observe_block, refresh_inventory
+from .ore_ledger import _dry_edge, _walk_edge
+from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .registry import register
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .world_memo import memo_for
 
 _WEB_RADIUS = 24
 _MINE_RADIUS = 32
+_MINE_LEAD_Y = 16
+_KNOWN_MINE_RADIUS = 24
+_MINE_STAIR_STEPS = 32
+_MINE_STAIR_SEARCH = 64
 _WEB_REACH = 4.2
 _NO_SOURCE_RETRY_S = 180
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _CLEAR = AIR | PASSABLE_COVER
+_TABLE = "crafting_table"
+_PLANKS = _ingredient_items("#planks")
+_SWORD_STONE = _ingredient_items(RECIPES["stone_sword"].ingredients[0][0])
+_MISSING_WEB_SWORD = "采线缺剑：现场制剑需要已登记矿井、足够材料及不在退避的安全近场工作台"
 
 
 def _unavailable(reason, *, retry_after_s=45):
@@ -45,23 +59,94 @@ def _unavailable(reason, *, retry_after_s=45):
                       wake_on="cooldown", retry_after_s=retry_after_s)
 
 
-def _mineshaft_leads(st, memo):
+def _mineshaft_leads(state, st, memo):
     try:
-        y = block_cell(feet_pos(st))[1]
+        origin = feet_pos(st)
     except Replan:
         return
+    y = block_cell(origin)[1]
+    in_mine = None
     for cell in memo.landmarks("mineshaft", dimension=st.get("dimension") or "overworld"):
-        if abs(cell[1] - y) <= 2 and eye_to_block_dist(st, cell) <= _MINE_RADIUS:
+        dy = abs(cell[1] - y)
+        if dy <= _MINE_LEAD_Y and eye_to_block_dist(st, cell) <= _MINE_RADIUS:
             yield cell
+        elif _MINE_LEAD_Y < dy <= _KNOWN_MINE_RADIUS and dist(origin, _hop_center(cell)) <= _KNOWN_MINE_RADIUS:
+            if in_mine is None:
+                in_mine = is_in_known_mine(state, origin, require_record=True)
+            if in_mine:
+                yield cell
+
+
+def _safe_sword_worksite(state, st):
+    return (not gate_reason(state, st, min_health=12) and hostile_clear(st, 8.0)
+            and not state.safety_intent and not state.get_active_escape()
+            and state.get_in_wall() is None and not state.has_contact_fire(st))
+
+
+def _sword_recipe(state, *, make_table):
+    """Budget shared planks before starting; don't rely on mixed-wood gateway crafting."""
+    missing_stick = not state.count("stick")
+    if craft_window_backoff_reason(state, "stone_sword") or (
+        (make_table or missing_stick) and craft_window_backoff_reason(state, _TABLE if make_table else "stick")
+    ):
+        return None
+    planks = [state.count(name) for name in _PLANKS]
+
+    def spend_planks(qty):
+        # Spending from the largest pile is worst-case for the next same-wood recipe.
+        largest = max(range(len(planks)), key=planks.__getitem__)
+        if planks[largest] < qty:
+            return False
+        planks[largest] -= qty
+        return True
+
+    if make_table and not spend_planks(RECIPES[_TABLE].ingredients[0][1]):
+        return None
+    if missing_stick and not spend_planks(RECIPES["stick"].ingredients[0][1]) and state.count("bamboo") < 2:
+        return None
+    if sum(state.count(name) for name in _SWORD_STONE) >= RECIPES["stone_sword"].ingredients[0][1]:
+        return "stone_sword"
+    if max(planks) >= RECIPES["wooden_sword"].ingredients[0][1]:
+        return "wooden_sword"
+    return None
+
+
+def _portable_sword_recipe(state):
+    if not state.is_in_sealed_shelter():
+        return _sword_recipe(state, make_table=not state.count(_TABLE))
+    return None
+
+
+def _can_prepare_web_sword(state, st, memo):
+    if not _safe_sword_worksite(state, st):
+        return False
+    if _portable_sword_recipe(state):
+        return True
+    dim = state.world_scope()[0]
+    return bool(_sword_recipe(state, make_table=False) and any(
+        eye_to_block_dist(st, pos) <= STATION_EYE_REACH
+        and not memo.is_blocked(pos, dimension=dim, category="station")
+        for pos in memo.stations(_TABLE, dimension=dim)
+    ))
 
 
 def string_source_observed(state, memo, *, is_day):
     """Planner hint from existing observations; execution verifies each source."""
     st = state.snapshot()
     sword = carried_sword(state)
+    # Java 1.21.11: shears recover the web itself; a pickaxe does not harvest it.
     if sword is None:
+        if next(_mineshaft_leads(state, st, memo), None) is not None and _can_prepare_web_sword(state, st, memo):
+            card_hit("C-977", "已登记矿井且安全近场可制剑，开放缺剑采线")
+            return True
         return False
-    if next(_mineshaft_leads(st, memo), None) is not None:
+    other_level = False
+    for lead in _mineshaft_leads(state, st, memo):
+        if abs(lead[1] - block_cell(st["pos"])[1]) <= 2:
+            return True
+        other_level = True
+    if other_level:
+        card_hit("C-977", "采线门禁接受已登记的上下邻层矿井")
         return True
     if (is_day is not True or bare(st.get("dimension")) != "overworld"
             or sword not in _STRONG_SWORDS or gate_reason(state, st, min_health=12)):
@@ -70,16 +155,22 @@ def string_source_observed(state, memo, *, is_day):
         origin = feet_pos(st)
     except Replan:
         return False
-    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
-    return any(spider_candidate(row, origin) and not spider_cooling(state, row["id"])
-               and day_hunt_clear(None, st, rows, row["id"]) for row in rows)
+    scope = state.world_scope()
+    rows = memo.recent_objective_entities(scope, max_age_s=60)
+    for row in rows:
+        if (spider_candidate(row, origin) and not spider_cooling(state, row["id"])
+                and day_hunt_clear(None, st, rows, row["id"])):
+            if not memo.recent_objective_entities(scope, max_age_s=12):
+                card_hit("C-977", "白天采线门禁接受超过 12 秒的蜘蛛观测")
+            return True
+    return False
 
 
 def _string_source_blocker(state, st):
     if string_source_observed(state, memo_for(state), is_day=overworld_day(st)):
         return ""
     card_hit("C-872", "缺线且未见线源，拦截采线派发")
-    return "未观测到可用线源（蜘蛛网、同层矿井或白天落单蜘蛛）"
+    return "未观测到可用线源（蜘蛛网、邻近矿井或白天落单蜘蛛）"
 
 
 def _require_footing(ex, state, st, *, hp=12):
@@ -110,15 +201,21 @@ def _stand_near(ex, st, anchor, *, reach_web):
     return None
 
 
-def _known_mineshaft(ex, state, st):
+def _known_mineshaft(ex, state, st, *, stairs_only):
     # A rail is a lead, not permission to dig or descend blindly into a mine.
     blocked = False
-    for cell in sorted(_mineshaft_leads(st, memo_for(state)), key=lambda p: eye_to_block_dist(st, p)):
-        if eye_to_block_dist(st, cell) <= _WEB_REACH:
+    leads = tuple(_mineshaft_leads(state, st, memo_for(state)))
+    if not leads:
+        return None
+    y = block_cell(st["pos"])[1]
+    for cell in sorted(leads, key=lambda p: (abs(p[1] - y) > 2, eye_to_block_dist(st, p))):
+        stairs = abs(cell[1] - y) > 2
+        if (stairs_only and not stairs) or eye_to_block_dist(st, cell) <= _WEB_REACH:
             continue
-        if bare(observe_block(ex, cell, force=True).get("name")) in {"rail", "cobweb"}:
-            if dest := _stand_near(ex, st, cell, reach_web=False):
-                return dest
+        name = bare(observe_block(ex, cell, force=True).get("name"))
+        if name in {"rail", "cobweb"}:
+            if dest := _stand_near(ex, st, cell, reach_web=stairs and name == "cobweb"):
+                return dest, stairs
             blocked = True
     if blocked:
         raise _unavailable("矿井线索已复核，但没有安全落脚点")
@@ -130,19 +227,84 @@ def _check_attempt(ex, state, scope, epoch):
         raise Replan("采线期间世界已变化或技能被抢占")
 
 
+def _mine_stair_route(ex, origin, dest):
+    """Search only short, supported walking edges; never excavate toward a hint."""
+    start, goal = block_cell(origin), block_cell(dest)
+
+    def estimate(cell):
+        return max(abs(cell[1] - goal[1]), abs(cell[0] - goal[0]) + abs(cell[2] - goal[2]))
+
+    distance = estimate(start)
+    pending = [(distance, distance, start)]
+    parents = {}
+    depth = {start: 0}
+    evidence = {}
+    for _ in range(_MINE_STAIR_SEARCH):
+        if not pending:
+            break
+        cost, remaining, here = heappop(pending)
+        steps = cost - remaining
+        if steps != depth[here]:
+            continue
+        if here == goal:
+            route = []
+            while here != start:
+                route.append(_hop_center(here))
+                here = parents[here]
+            return route[::-1]
+        src = origin if here == start else _hop_center(here)
+        x, y, z = here
+        dy = (goal[1] > y) - (goal[1] < y)
+        for dx, dz in _CARDINAL:
+            for rise in ((dy, 0) if dy else (0,)):
+                nxt = x + dx, y + rise, z + dz
+                remaining = estimate(nxt)
+                if steps + 1 + remaining > _MINE_STAIR_STEPS or steps + 1 >= depth.get(nxt, _MINE_STAIR_STEPS + 1):
+                    continue
+                if _dry_edge(ex, src, _hop_center(nxt), evidence, single_step=True) is not None:
+                    parents[nxt], depth[nxt] = here, steps + 1
+                    heappush(pending, (steps + 1 + remaining, remaining, nxt))
+    return None
+
+
+def _follow_mine_stairs(ex, state, st, dest, scope, epoch):
+    src = feet_pos(st)
+    route = _mine_stair_route(ex, src, dest)
+    if not route:
+        raise _unavailable("邻层矿井未确认有连续干燥台阶")
+    used_stairs = False
+    for point in route:
+        _check_attempt(ex, state, scope, epoch)
+        _require_web_stance(ex, state, state.refresh_status(ex.client, max_age_s=0))
+        landed = yield from _walk_edge(ex, state, src, point, dim=scope[0], scope=scope, epoch=epoch,
+                                       single_step=True, reason="string_mineshaft_stair")
+        if landed is None:
+            raise _unavailable("邻层矿井台阶已变化或未抵达确认站位")
+        if not used_stairs and point[1] != src[1]:
+            used_stairs = True
+            card_hit("C-977", "沿复核的干燥台阶走向已登记的邻层矿井")
+        src = point
+
+
 def _cut_webs(ex, state, target_count, sword, scope, epoch):
     scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
     _check_attempt(ex, state, scope, epoch)
     if not scan["ready"]:
         raise _unavailable("区块尚未就绪，不能确认蜘蛛网", retry_after_s=_NO_SOURCE_RETRY_S)
     st = state.snapshot()
-    if not scan["blocks"] and (dest := _known_mineshaft(ex, state, st)) is not None:
+    local_web = any(abs(row["pos"][1] - st["pos"][1]) <= 3 for row in scan["blocks"])
+    approach = None if local_web else _known_mineshaft(ex, state, st, stairs_only=bool(scan["blocks"]))
+    if approach is not None:
+        dest, stairs = approach
         _require_web_stance(ex, state, st)
-        try:
-            card_hit("C-612", "沿已记录矿井到确认的落脚点后复扫蜘蛛网")
-            yield from move_local(ex, state, dest, rng=0, max_distance=34, retries=0, stop_on=_STOP_ON)
-        except LocalMoveMiss as exc:
-            raise _unavailable("矿井线索的安全站位暂不可达") from exc
+        if stairs:
+            yield from _follow_mine_stairs(ex, state, st, dest, scope, epoch)
+        else:
+            try:
+                card_hit("C-612", "沿已记录矿井到确认的落脚点后复扫蜘蛛网")
+                yield from move_local(ex, state, dest, rng=0, max_distance=34, retries=0, stop_on=_STOP_ON)
+            except LocalMoveMiss as exc:
+                raise _unavailable("矿井线索的安全站位暂不可达") from exc
         scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
         _check_attempt(ex, state, scope, epoch)
         if not scan["ready"]:
@@ -349,6 +511,55 @@ def _hunt_spider(ex, state, sword, target_count, scope, epoch):
                        retry_after_s=spider_retry_remaining(state) or _NO_SOURCE_RETRY_S)
 
 
+def _prepare_web_sword(ex, state, scope, epoch):
+    def check_worksite():
+        st = state.refresh_status(ex.client, max_age_s=0)
+        _check_attempt(ex, state, scope, epoch)
+        if not _safe_sword_worksite(state, st):
+            raise _unavailable("制剑站位已不安全")
+        _require_footing(ex, state, st)
+        return st
+
+    st = check_worksite()
+    if next(_mineshaft_leads(state, st, memo_for(state)), None) is None:
+        raise _unavailable(_MISSING_WEB_SWORD)
+    recipe = _sword_recipe(state, make_table=False)
+    if recipe is None:
+        raise _unavailable(_MISSING_WEB_SWORD)
+    table, _ = yield from _local_crafting_table(ex, state, can_supply=False, allow_walk=False)
+    temporary = None
+    try:
+        if table is None:
+            if (recipe := _portable_sword_recipe(state)) is None:
+                raise _unavailable(_MISSING_WEB_SWORD)
+            check_worksite()
+            temporary = table = yield from place_own_station(
+                ex, state, _TABLE, available=lambda pos: not craft_table_cooling(state, pos),
+            )
+            if table is None:
+                raise _unavailable("采线缺剑：未确认安全放台位")
+        if not state.count("stick"):
+            yield from craft_recipe(
+                ex, state, "stick", empty_retries=0, allow_slot_clear=False, check_request=check_worksite,
+            )
+        yield from craft_recipe(
+            ex, state, recipe, table_pos=table, empty_retries=0, allow_slot_clear=False,
+            guard_nonstackable_output=state.is_in_sealed_shelter(), check_request=check_worksite,
+        )
+    except GeneratorExit:
+        temporary = None  # Never issue recovery actions when the skill is aborted.
+        raise
+    finally:
+        if temporary is not None and state.world_scope() == scope and ex._preempt_epoch == epoch:
+            yield from reclaim_own_station(ex, state, _TABLE, temporary)
+    _check_attempt(ex, state, scope, epoch)
+    refresh_inventory(ex, state)
+    if (sword := carried_sword(state)) is None:
+        raise _unavailable("制剑后背包未确认有剑，停止采网")
+    card_hit("C-977", f"矿井采线前确认现场合成的 {sword} 入包")
+    return sword
+
+
 def collect_day_spider_drops(ex, state, target_id, target_count):
     scope, epoch = state.world_scope(), ex._preempt_epoch
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -386,8 +597,8 @@ class GatherString(Skill):
         st = state.snapshot()
         if reason := gate_reason(state, st, min_health=12):
             return reason
-        if not carried_sword(state):
-            return "采线需要一把剑"
+        if carried_sword(state) is None:
+            return "" if string_source_observed(state, memo_for(state), is_day=overworld_day(st)) else _MISSING_WEB_SWORD
         return _string_source_blocker(state, st) if state.count("string") < 2 else ""
 
     def can_start(self, state):
@@ -402,10 +613,10 @@ class GatherString(Skill):
         target_count = self.args["count"]
         if state.count("string") >= target_count:
             return
-        if (sword := carried_sword(state)) is None:
-            raise Replan("采线需要一把剑")
-        card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
         scope, epoch = state.world_scope(), ex._preempt_epoch
+        if (sword := carried_sword(state)) is None:
+            sword = yield from _prepare_web_sword(ex, state, scope, epoch)
+        card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
         yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
         if state.count("string") < target_count:
             yield from _hunt_spider(ex, state, sword, target_count, scope, epoch)
