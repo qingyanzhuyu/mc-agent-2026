@@ -346,7 +346,9 @@ class ChargeRespawnAnchor(Skill):
             if _fresh_bag(ex, state).count("glowstone") < 1:
                 raise Replan("背包缺少萤石（glowstone），停止充能（严禁空手右键）")
             check_request()
-            receipt = ex.interact(pos=list(anchor_pos), item="glowstone", stop_on=("hurt", "death"))
+            # Every click needs its own fresh dimension and charge checks, including after a busy reply.
+            card_hit("C-618", "已复核下界与锚充能，本次右键不由执行器重发")
+            receipt = ex.interact(pos=list(anchor_pos), item="glowstone", stop_on=("hurt", "death"), retries=0)
             yield rec("interact", receipt, pos=list(anchor_pos), item="glowstone")
             if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
                 raise Replan("重生锚充能已中断")
