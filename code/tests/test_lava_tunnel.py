@@ -287,7 +287,8 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertTrue(memo.is_blocked(source, category="landmark", error_code="no_safe_lava_access"))
         self.assertFalse(memo.lava_cooling(neighbor))
         self.assertFalse(memo.is_blocked(other, category="landmark"))
-        self.assertEqual({entry.pos for entry in memo.query("lava_source")}, {source, neighbor, other})
+        self.assertEqual({entry.pos for entry in memo.query("lava_source")}, {neighbor, other})
+        self.assertEqual({cell for pool in memo.lava_pools() for cell in pool.sources}, {source, neighbor, other})
 
 
     def test_fluid_ahead_or_above_causes_dry_detour(self):
@@ -318,7 +319,8 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         memo = memo_for(state)
         self.assertTrue(memo.lava_cooling(source))
-        self.assertEqual([entry.pos for entry in memo.query("lava_source")], [source])
+        self.assertEqual(memo.query("lava_source"), [])
+        self.assertEqual([cell for pool in memo.lava_pools() for cell in pool.sources], [source])
 
     def test_budget_never_digs_a_twenty_fifth_block(self):
         source = (22, -30, 0)

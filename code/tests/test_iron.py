@@ -4465,7 +4465,8 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertEqual(world.blocks[(4, -55, 0)], "stone")
                     memo = memo_for(state)
                     self.assertTrue(memo.lava_cooling(source))
-                    self.assertEqual([entry.pos for entry in memo.query("lava_source")], [source])
+                    self.assertEqual(memo.query("lava_source"), [])
+                    self.assertEqual([cell for pool in memo.lava_pools() for cell in pool.sources], [source])
                 else:
                     drive(FillLavaBucket(), ex, state)
                     self.assertEqual(ex.acts[0], "move_to")

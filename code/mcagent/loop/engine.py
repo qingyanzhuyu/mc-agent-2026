@@ -38,7 +38,7 @@ from ..skills.enchant import enchant_book_material_needs
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
-from ..skills.landmark_nav import LandmarkTravelPaused, pending_landmark_route
+from ..skills.landmark_nav import SURFACE_LAVA_MIN_Y, LandmarkTravelPaused, pending_landmark_route
 from ..skills.iron_lava import survey_lava_stance
 from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
 from ..skills.mine_shelter import mine_transition_relog_protected
@@ -1245,6 +1245,7 @@ class MainLoop:
         panorama = self._radar_needs_panorama
         radius = max(1, min(128, int(self.config.radar_scan_radius)))
         lava_leads_without_access = False
+        buried_lava_ignored = False
         lanes: tuple[dict[str, tuple[str, ...]] | None, ...] = _roadside_structure_blocks(dim)
         if dim == "overworld" and ((empty_bucket := self.state.count("bucket") > 0)
                                    or self.state.count("water_bucket") > 0):
@@ -1254,8 +1255,16 @@ class MainLoop:
                     and not all(is_goal_achieved(GOAL_MAP[goal], self.state, self._server_advancements)
                                 for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))):
                 sources = memo.query("lava_source", dimension=dim)
-                if not any(entry.status == "reachable" and math.dist(pos, block_center(entry.pos)) <= radius
-                           and not memo.lava_cooling(entry.pos, dimension=dim) for entry in sources):
+                for entry in sources:
+                    if (entry.status != "reachable" or math.dist(pos, block_center(entry.pos)) > radius
+                            or memo.lava_cooling(entry.pos, dimension=dim)):
+                        continue
+                    # A verified underground bank is not evidence of surface access.
+                    if pos[1] >= SURFACE_LAVA_MIN_Y > entry.pos[1]:
+                        buried_lava_ignored = True
+                        continue
+                    break
+                else:
                     lava_leads_without_access = bool(sources)
                     lanes = (*lanes, _RADAR_LAVA_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
@@ -1318,6 +1327,8 @@ class MainLoop:
                         card_hit("C-1296", "持桶且仍缺岩浆线进度与可用源格，后台远扫岩浆")
                         if lava_leads_without_access:
                             card_hit("C-1333", "已记岩浆没有近场可用岸位，继续远扫其他岩浆")
+                        if buried_lava_ignored:
+                            card_hit("C-1334", "深层已记站位不阻断地表岩浆远扫")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     else:
                         if i:

@@ -151,6 +151,30 @@ class LavaLedgerTests(unittest.TestCase):
         self.now += 86_400  # Well after cooldown, without pinning its exact duration.
         self.assertEqual(self.memo.lava_candidates(), [source])
 
+    def test_checkpoint_route_failures_hide_only_the_blocked_sources_until_cooldown_expires(self):
+        route_miss, no_bank, sibling = (0, 33, 2), (10, -48, 2), (11, -48, 2)
+        for source in (route_miss, no_bank, sibling):
+            self.memo.observe_lava(source, _lava(source))
+        self.memo.mark_unreachable(route_miss, category="lava_expedition", error_code="deep_lava_route_miss")
+        self.memo.cool_lava_source(no_bank, cooldown_s=300)
+        # An explicit resource row must not bypass the route failure either.
+        self.memo.record_seen("lava_source", "lava", no_bank, status="reachable")
+        self.memo.observe_lava(no_bank, _lava(no_bank), dimension="the_nether")
+
+        with TemporaryDirectory() as tmp, patch("mcagent.skills.world_memo.time.time", return_value=10_000.0):
+            checkpoint = Path(tmp) / "memo.json"
+            self.memo.save_checkpoint(checkpoint)
+            loaded = WorldResourceMemo(clock=lambda: self.now)
+            self.assertTrue(loaded.load_checkpoint(checkpoint))
+
+        for category in ("lava", "lava_source"):
+            self.assertEqual([e.pos for e in loaded.query(category)], [sibling])
+        self.assertEqual([e.pos for e in loaded.query("lava_source", dimension="the_nether")], [no_bank])
+        self.now += 120
+        self.assertCountEqual([e.pos for e in loaded.query("lava_source")], [route_miss, sibling])
+        self.now += 180
+        self.assertCountEqual([e.pos for e in loaded.query("lava_source")], [route_miss, no_bank, sibling])
+
     def test_checkpoint_restores_route_successes_depletion_and_failure_history(self):
         used, sibling, stance = (0, -55, 0), (1, -55, 0), (0, -54, 1)
         route = ((0, -54, 3), (0, -54, 2), stance)

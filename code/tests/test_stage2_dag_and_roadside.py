@@ -732,6 +732,30 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
 
                 self.assertIn(new, {entry.pos for entry in memo.query("lava_source")})
 
+    def test_lava_radar_scans_when_only_deep_pools_are_remembered_at_surface(self):
+        for has_stance in (False, True):
+            with self.subTest(has_stance=has_stance):
+                clock = _FakeClock()
+                new = (96, 63, 10)
+                lava = {"name": "lava", "properties": {"level": 0}}
+                world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [{**lava, "pos": new}]})
+                loop, state, _ = self._make_loop(world, clock=clock)
+                state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+                memo = memo_for(state)
+                for deep in ((24, 33, 10), (48, -48, 10)):
+                    memo.observe_lava(deep, lava)
+                    if has_stance:
+                        x, y, z = deep
+                        memo.record_lava_stance(deep, (x - 1, y + 1, z), route_kind="mine")
+
+                loop._maybe_radar_scan()
+                loop._radar_pending.result(timeout=2)
+                loop._maybe_radar_scan()
+
+                self.assertEqual([call for call in world.find_blocks_calls if "lava" in call["types"]],
+                                 [{"types": ["lava", "lava_cauldron"], "radius": 128, "limit": 64}])
+                self.assertIn(new, {entry.pos for entry in memo.query("lava_source")})
+
     def test_empty_lava_scan_is_not_repeated_in_the_same_cell_when_bucket_changes(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock)
