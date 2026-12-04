@@ -253,14 +253,27 @@ def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, 
     return True
 
 
+def drop_with_pickup_tracking(ex: Executor, state: State, item: str, count: int, *, stop_on=None) -> dict:
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    pos = _observed_pos(state)
+    remaining = state.count(item) - count
+    receipt = ex.drop(item, count, stop_on=stop_on)
+    # A confirmed action can outlive its caller if Safety aborts at the yield.
+    if (pos is not None and not receipt.get("interrupted_by") and not receipt.get("dimension_changed")
+            and state.world_scope() == scope and ex._preempt_epoch == epoch):
+        _remember_drop(state, scope, pos, item, remaining)
+    return receipt
+
+
 class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
 
 def drop_junk_in_place(
     ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
+    allow_recent_pickup: bool = False, stop_on=None,
 ):
-    """Drop surplus using the requested quotas, preserving reservations and pickup backoff."""
+    """Drop surplus within carry quotas. Only furnace recovery may override the site pickup backoff."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
     slots = empty_slot_count(state)
@@ -277,7 +290,7 @@ def drop_junk_in_place(
                 raise Replan("就地清包被安全状态或世界变更中断")
         plan = [row for row in select_junk(state, aggressive=aggressive)
                 if row[0] not in attempted and row[0] not in protected]
-        if not plan or pickup_backoff_remaining(state) > 0:
+        if not plan or (not allow_recent_pickup and pickup_backoff_remaining(state) > 0):
             return
         if not aimed:
             aimed = True
@@ -289,14 +302,10 @@ def drop_junk_in_place(
         item, count = plan[0]
         attempted.add(item)
         before = state.count(item)
-        pos = _observed_pos(state)
-        receipt = ex.drop(item, count)
-        # A confirmed action can outlive this generator if Safety aborts at the yield.
-        if (pos is not None and not receipt.get("interrupted_by")
-                and state.world_scope() == scope and ex._preempt_epoch == epoch):
-            _remember_drop(state, scope, pos, item, before - count)
+        receipt = drop_with_pickup_tracking(ex, state, item, count, stop_on=stop_on)
         yield rec("drop", receipt, item=item, count=count)
-        if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
+        if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                or state.world_scope() != scope or ex._preempt_epoch != epoch):
             raise Replan("就地清包被安全状态或世界变更中断")
         state.refresh_inventory(ex.client)
         remaining = state.count(item)

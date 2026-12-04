@@ -11,8 +11,12 @@ from ..client import _is_falling_block
 from ..runtime import Executor, Replan, State, _dry_grounded
 from .base import failure, rec
 from .camp_plan import empty_slot_count
-from .declutter import _PLAIN_FIELDS, drop_junk_in_place, select_junk
+from .declutter import (
+    _PLAIN_FIELDS, aim_open_throw_direction, drop_junk_in_place, drop_with_pickup_tracking,
+    pickup_backoff_remaining, select_junk,
+)
 from .items import AIR, STONE_OR_BETTER_PICKS, bare
+from .observations import refresh_inventory
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block
 from .voxel_cache import Cell, get_cached_blocks
 from .windows import (
@@ -45,57 +49,81 @@ def _furnace_has_room(state: State, view: dict, section: str, item: str, count: 
     return sum(max(0, limit - size) for size in sizes) >= count
 
 
+def _slot_clearing_drops(
+    state: State, excluded: set[str], *, aggressive: bool,
+) -> tuple[int, list[tuple[int, str]], set[str]]:
+    excess = {name: count for name, count in select_junk(state, aggressive=aggressive) if name not in excluded}
+    stacks: dict[str, list[int]] = {}
+    for row in state.inventory.get("items") or ():
+        if isinstance(row, Mapping) and (name := bare(row.get("name"))) in excess:
+            stacks.setdefault(name, []).append(row["count"])
+    narrow = []
+    partial_only = set()
+    for name, sizes in stacks.items():
+        sizes.sort()
+        count = sizes[-1]
+        # §4.13 drops by name. The excess must cover a slot regardless of stack order.
+        if count > excess[name]:
+            partial_only.add(name)
+        elif len(sizes) == 1 or count < sizes[0] + sizes[1]:
+            narrow.append((count, name))
+    return len(stacks) - len(partial_only), narrow, partial_only
+
+
 def _free_slot_for_furnace(
     ex: Executor, state: State, target_item: str, scope: tuple, protected: Collection[str],
 ) -> Generator[dict, None, bool]:
-    state.refresh_inventory(ex.client)
+    world_scope, _, _, epoch = scope
+    state.refresh_status(ex.client, max_age_s=0)
+    state.refresh_inventory(ex.client)  # Reuse the inventory snapshot from the rejected take when still clean.
     if state.inventory_dirty or _output_take_scope(ex, state) != scope:
         return False
     excluded = {target_item, *protected}
+    stop_on = ("hurt", "death")
+    aimed = False
     for aggressive in (False, True):
-        excess = {name: count for name, count in select_junk(state, aggressive=aggressive) if name not in excluded}
-        stacks: dict[str, list[int]] = {}
-        for row in state.inventory.get("items") or ():
-            if isinstance(row, Mapping) and (name := bare(row.get("name"))) in excess:
-                stacks.setdefault(name, []).append(row["count"])
-        candidates = []
-        partial_only = set()
-        for name, sizes in stacks.items():
-            sizes.sort()
-            count = sizes[-1]
-            # §4.13 drops by name. Only drop if the excess covers a slot
-            # regardless of stack order; prefer a count that cannot clear two.
-            if count > excess[name]:
-                partial_only.add(name)
-            elif not aggressive and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
-                candidates.append((count, name))
-        if candidates:
-            break
-        if empty_slot_count(state) != 0:
-            return False
-        if len(stacks) == len(partial_only):
+        while True:
+            clearable, candidates, partial_only = _slot_clearing_drops(state, excluded, aggressive=aggressive)
+            pickup_risk = pickup_backoff_remaining(state) > 0
+            target_slots = 2 if pickup_risk or clearable > 1 else 1
+            if (empty_slot_count(state) or 0) >= target_slots:
+                return True
+            if aggressive or target_slots == 2 or not candidates:
+                break
+            if not aimed:
+                aimed = True
+                if (yield from aim_open_throw_direction(ex, state, scope=world_scope, epoch=epoch)):
+                    card_hit("C-1052", "熔炉窄清槽先转向开阔处抛投")
+                    refresh_inventory(ex, state)
+                    if state.inventory_dirty or _output_take_scope(ex, state) != scope:
+                        return False
+                    continue  # A pickup during the turn may change the best drop or the slot target.
+            count, name = min(candidates)
+            before = state.count(name)
+            receipt = drop_with_pickup_tracking(ex, state, name, count, stop_on=stop_on)
+            yield rec("drop", receipt, item=name, count=count)
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("熔炉就地清槽动作被中断")
+            state.refresh_inventory(ex.client)
+            return (not state.inventory_dirty and _output_take_scope(ex, state) == scope
+                    and before - state.count(name) == count)
+        if not clearable:
             continue
         if aggressive:
-            card_hit("C-926", f"熔炉常规清包未腾槽，按紧急配额为 {target_item} 清槽")
-        yield from drop_junk_in_place(ex, state, target_slots=1, protected=excluded | partial_only,
-                                      aggressive=aggressive)
+            card_hit("C-926", f"熔炉常规清包未腾足空槽，按紧急配额为 {target_item} 清槽")
+        if target_slots == 2:
+            card_hit("C-1052", f"熔炉为领取 {target_item} 尝试预留两格，应对地面掉落抢槽")
+        yield from drop_junk_in_place(ex, state, target_slots=target_slots, protected=excluded | partial_only,
+                                      aggressive=aggressive, allow_recent_pickup=pickup_risk, stop_on=stop_on)
         if state.inventory_dirty or _output_take_scope(ex, state) != scope:
             return False
-        if (empty_slot_count(state) or 0) > 0:
+        slots = empty_slot_count(state) or 0
+        if slots:
             if not aggressive:
-                card_hit("C-801", f"熔炉缺少窄清槽候选，白名单清出空槽供领取 {target_item}")
-            return True
-    else:
-        return False
-    count, name = min(candidates)
-    before = state.count(name)
-    receipt = ex.drop(name, count, stop_on=("hurt", "death"))
-    yield rec("drop", receipt, item=name, count=count)
-    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        raise Replan("熔炉就地清槽动作被中断")
-    state.refresh_inventory(ex.client)
-    return (not state.inventory_dirty and _output_take_scope(ex, state) == scope
-            and before - state.count(name) == count)
+                card_hit("C-801", f"熔炉白名单清出空槽供领取 {target_item}")
+            if slots >= target_slots or not pickup_risk:
+                return True
+    return (empty_slot_count(state) or 0) > 0
 
 
 def _is_inventory_full(exc: Replan) -> bool:

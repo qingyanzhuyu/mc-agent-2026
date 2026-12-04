@@ -1,11 +1,13 @@
 """Furnace recovery after a definite capacity rejection (API §4.9, §4.13)."""
 import unittest
+from math import pi
 from unittest.mock import DEFAULT, patch
 
 from mcagent.client import ApiError
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import Replan
 from mcagent.skills.base import failure
+from mcagent.skills.declutter import pickup_backoff_remaining
 from mcagent.skills.furnace import collect_furnace, load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
 from mcagent.skills.testing import drive
@@ -16,13 +18,21 @@ TARGET = {"pos": [1, 64, 0]}
 
 
 class FurnaceWorld(BagWorld):
-    def __init__(self, stacks, item="iron_ingot", section="output", *, reject_retry=False, count=2):
+    def __init__(self, stacks, item="iron_ingot", section="output", *,
+                 reject_retry=False, count=2, ground_pickup=None):
         super().__init__(stacks + [("stone", 64)] * (36 - len(stacks)),
                          blocks={tuple(TARGET["pos"]): "furnace"})
         self.sections = {section: [{"name": item, "count": count}]}
         self.take_error_details = {}
         self.reject_retry = reject_retry
         self.takes = 0
+        self.ground_pickup = ground_pickup
+        self.retry_empty_slots = None
+
+    def pick_up(self, item, count):
+        occupied = {row["slot"] for row in self.stacks}
+        empty = next(i for i in range(36) if i not in occupied)
+        self.stacks.append({"name": item, "count": count, "slot": empty})
 
     def window_view(self, target, *, stop_on=None):
         return {"window": "furnace", "sections": self.sections.copy()}
@@ -36,6 +46,10 @@ class FurnaceWorld(BagWorld):
             self.sections[op["to"]] = [{"name": op["item"], "count": op["count"]}]
         else:
             self.takes += 1
+            if self.takes == 2:
+                self.retry_empty_slots = self.inventory()["empty_slots"]
+                if self.ground_pickup and self.retry_empty_slots:
+                    self.pick_up(*self.ground_pickup)
             section = op["from"]
             slot, = self.sections[section]
             item, count = slot["name"], slot["count"]
@@ -45,9 +59,7 @@ class FurnaceWorld(BagWorld):
                 raise ApiError("inventory_full", "no room",
                                {"take_attempt": self.takes, **self.take_error_details})
             if merge is None:
-                occupied = {row["slot"] for row in self.stacks}
-                empty = next(i for i in range(36) if i not in occupied)
-                self.stacks.append({"name": item, "count": count, "slot": empty})
+                self.pick_up(item, count)
             else:
                 merge["count"] += count
             self.sections[section] = []
@@ -78,6 +90,30 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
         self.assertEqual([(row["item"], row["count"]) for row in steps if row["op"] == "drop"],
                          [("cobblestone", 64)])
 
+    def test_single_stack_turns_away_from_furnace_and_tracks_pickup(self):
+        world = FurnaceWorld([("diorite", 8)])
+        world.st["yaw"] = -pi / 2  # Facing the furnace to the east.
+        ex, state = world.session()
+        drop = world.drop
+
+        def drop_against_furnace(item, count, *, stop_on=None):
+            receipt = drop(item, count, stop_on=stop_on)
+            if world.st["yaw"] == -pi / 2:
+                world.pick_up(item, count)
+            return receipt
+
+        with patch.object(world, "drop", side_effect=drop_against_furnace):
+            drive(collect_furnace(ex, state, TARGET, item="iron_ingot"), ex)
+
+        self.assertEqual([op for op, _ in world.calls if op in ("look", "drop")], ["look", "drop"])
+        self.assertAlmostEqual(world.st["yaw"], pi / 2)
+        self.assertEqual(state.count("iron_ingot"), 2)
+
+        world.stacks[:] = [stack for stack in world.stacks if stack["name"] != "iron_ingot"]
+        world.pick_up("diorite", 8)
+        state.set_inventory(world.inventory())
+        self.assertGreater(pickup_backoff_remaining(state), 0)
+
     def test_collect_output_retries_after_emergency_drop(self):
         world = FurnaceWorld([("sand", 32), ("sand", 32), ("copper_ingot", 64)], item="copper_ingot")
         ex, state = world.session()
@@ -89,12 +125,36 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
         self.assertEqual(state.count("copper_ingot"), 66)
         self.assertEqual(state.count("sand"), 16)
 
-    def test_leased_output_retries_after_real_window_full_rejection(self):
+    def test_recent_pickup_uses_aggressive_quota_if_needed_for_second_slot(self):
+        world = FurnaceWorld([("diorite", 8), ("sand", 32), ("sand", 32)])
+        ex, state = world.session()
+        drive(collect_furnace(ex, state, TARGET, item="iron_ingot"), ex)
+        self.assertEqual(world.retry_empty_slots, 1)
+        self.assertEqual(state.count("sand"), 64)
+
+        # The first throw comes back before another batch is ready to take.
+        world.stacks[:] = [stack for stack in world.stacks if stack["name"] != "iron_ingot"]
+        world.pick_up("diorite", 8)
+        state.set_inventory(world.inventory())
+        world.takes = 0
+        world.sections["output"] = [{"name": "iron_ingot", "count": 2}]
+        world.ground_pickup = ("cobblestone", 6)
+
+        drive(collect_furnace(ex, state, TARGET, item="iron_ingot"), ex)
+
+        self.assertEqual(world.retry_empty_slots, 2)
+        self.assertEqual(state.count("cobblestone"), 6)
+        self.assertEqual(state.count("sand"), 16)
+        self.assertEqual(state.count("iron_ingot"), 2)
+        self.assertEqual(world.sections["output"], [])
+
+    def test_leased_output_retries_despite_pickup_during_window_take(self):
         for metal in ("iron", "copper"):
             with self.subTest(metal=metal):
                 pos = tuple(TARGET["pos"])
                 item = f"{metal}_ingot"
-                world = FurnaceWorld([("diorite", 6), ("andesite", 13)], item=item, count=4)
+                world = FurnaceWorld([("diorite", 6), ("andesite", 13)], item=item, count=4,
+                                     ground_pickup=("cobblestone", 6))
                 world.take_error_details.update(failed_op=0, done=[], window=world.window_view(TARGET))
                 ex, state = world.session()
                 book = lease_book_for(state)
@@ -106,8 +166,9 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
                 self.assertEqual(world.sections["output"], [])
                 self.assertEqual(state.count(item), 4)
                 self.assertIsNone(book.get_lease(pos))
-                self.assertEqual([req for name, req in world.calls if name == "drop"],
-                                 [{"item": "diorite", "count": 6}])
+                self.assertEqual(world.retry_empty_slots, 2)
+                self.assertEqual(state.count("cobblestone"), 6)
+                self.assertEqual(state.inventory["empty_slots"], 0)
 
     def test_collect_recovers_message_only_replan_but_not_other_api_errors(self):
         for error in (Replan("背包已满（inventory_full）"), ApiError("bad_args", "invalid inventory_full flag")):
@@ -143,7 +204,7 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
         self.assertEqual(world.sections["fuel"][0]["count"], 2)
 
     def test_second_rejection_keeps_first_error_and_does_not_drop_again(self):
-        world = FurnaceWorld([("andesite", 1), ("diorite", 1)], reject_retry=True)
+        world = FurnaceWorld([("andesite", 1), ("diorite", 1), ("granite", 1)], reject_retry=True)
         ex, state = world.session()
 
         with self.assertRaises(Replan) as caught:
@@ -152,7 +213,7 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
         self.assertEqual(failure(caught.exception), ("inventory_full", {"take_attempt": 1}))
         self.assertEqual(world.takes, 2)
         self.assertEqual(world.sections["output"][0]["count"], 2)
-        self.assertEqual(sum(name == "drop" for name, _ in world.calls), 1)
+        self.assertEqual(sum(name == "drop" for name, _ in world.calls), 2)
 
     def test_refilled_slot_only_retries_when_output_can_merge(self):
         for ingots in (62, 63):
