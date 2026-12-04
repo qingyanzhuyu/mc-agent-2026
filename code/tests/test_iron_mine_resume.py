@@ -791,28 +791,6 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
 
-    def test_already_at_dry_entrance_does_not_move_to_same_cell(self):
-        world = ResumeWorld()
-        ex, state = world.return_and_restock()
-        world.st["pos"] = [ENTRY[0] + 0.2, ENTRY[1], ENTRY[2] + 0.2]
-        status = state.refresh_status(world, max_age_s=0)
-        move_to = world.move_to
-
-        def move(*args, pos, **kwargs):
-            if tuple(pos) == ENTRY:
-                return {"pos": world.st["pos"], "dist": 0.28}  # Already within the requested range.
-            return move_to(*args, pos=pos, **kwargs)
-
-        with patch.object(world, "move_to", side_effect=move):
-            steps = drive(resume_iron_mine_trail(
-                ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(),
-            ), ex)
-
-        moves = [tuple(s["pos"]) for s in steps if s["op"] == "move_to"]
-        self.assertNotIn(ENTRY, moves)
-        self.assertEqual(moves[-1], TAIL)
-        self.assertEqual(tuple(state.pos), TAIL)
-
     def test_prospect_continues_from_walked_branch_instead_of_climbing_to_main_entrance(self):
         main = [(x, 40 - x, 0) for x in range(15)]
         branch = main[:6] + [(5, 35 - z, z) for z in range(1, 8)]

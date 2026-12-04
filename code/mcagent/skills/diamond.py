@@ -116,7 +116,6 @@ DIAMOND_MAX_ATTEMPT_S = _PROSPECT_BUDGET_S + _DEEP_EXTENSION_S
 _SCAN_RADIUS = 32
 _ORE_GUIDANCE_REACH = 24
 _LEVEL_ORE_REACH = 16
-_LEVEL_ORE_MAX_DY = 4
 _ORE_STEP_LIMIT = 6
 _ORE_REVISIT_LIMIT = 2
 _CAVE_APPROACH_DISTANCE = 9.0
@@ -2721,9 +2720,6 @@ class MineDiamond(Skill):
                                 card_hit("C-765", "中层下探不为触手不及的台账钻矿离开阶梯")
                                 continue
                         elif needs_move:
-                            if abs(ore[1] - origin[1]) > _LEVEL_ORE_MAX_DY:
-                                card_hit("C-1118", "跳过不在当前工作层的旧钻矿直达请求，继续安全下探")
-                                continue
                             move_failed = False
                             try:
                                 yield rec("move_to", _bounded_move_to(ex, list(ore), rng=2, timeout=30.0), pos=list(ore))
@@ -2944,7 +2940,7 @@ class MineDiamond(Skill):
                         ore_hint = retry_ore
                         distance = eye_to_block_dist(status, retry_ore)
                     if (ore_hint is not None and origin == path[-1]
-                            and abs(ore_hint[1] - origin[1]) <= _LEVEL_ORE_MAX_DY
+                            and abs(ore_hint[1] - origin[1]) <= 4
                             and distance <= (_NIGHT_ORE_REACH if night_work else _LEVEL_ORE_REACH)):
                         advance = yield from within_budget(step_toward_ore(origin, ore_hint), preserve_prospect=True)
                         if advance is not None:
@@ -2956,7 +2952,7 @@ class MineDiamond(Skill):
                                 stairs += 1
                             else:
                                 card_hit("C-654", "沿已探明钻矿方向确认安全水平近接落脚")
-                            if abs(ore_hint[1] - origin[1]) == _LEVEL_ORE_MAX_DY:
+                            if abs(ore_hint[1] - origin[1]) == 4:
                                 card_hit("C-808", "四格高差内的露钻方向已确认近接落脚")
                             if (eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
                                     and not _in_reach(ex, landed, ore_hint, reach=DIG_EYE_REACH)
