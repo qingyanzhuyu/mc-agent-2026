@@ -1509,11 +1509,14 @@ class GatherFood(Skill):
             previous = st
 
         inv = state.refresh_inventory(ex.client)
-        if (w := next((x for x in _WEAPONS if state.count(x) > 0), None)) and bare((inv.get("held") or {}).get("name")) != w:
+        held = bare((inv.get("held") or {}).get("name"))
+        weapon = next((x for x in _WEAPONS if state.count(x) > 0), held)
+        if weapon != held:
             if monotonic() >= deadline:
                 return False, stalls
             check_preempted(ex, state, epoch)
-            yield rec("equip", ex.equip(w, "hand"), item=w, slot="hand")
+            yield rec("equip", ex.equip(weapon, "hand"), item=weapon, slot="hand")
+        remaining_swings = 6 if weapon.endswith("_sword") else 10
         hops = 0
         ever_hit = False
         # Rabbits get one short coordinate approach, never the multi-step live chase.
@@ -1563,9 +1566,11 @@ class GatherFood(Skill):
                     chase = yield from control_chase_and_strike(
                         ex, state, eid, target_name=bare(fresh["name"]), radius=FOOD_SOURCE_SCAN_RADIUS,
                         abort_on_hostile=True, max_chase_dist=_HUNT_CONTROL_RANGE, deadline=deadline,
+                        max_swings=remaining_swings,
                         fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
                         strike_feet_dist=_HUNT_MELEE_RANGE,
                     )
+                    remaining_swings -= chase.swings
                     sidestep_used |= chase.sidestep_used
                     ever_hit |= chase.hits > 0
                     yield rec("food_hunt_control", entity_id=eid, reason=chase.reason, **chase.trace(deadline))
@@ -1597,6 +1602,9 @@ class GatherFood(Skill):
                     if chase.reason != "out_of_range" and not blocked_hop:
                         if chase.reason in ("blocked", "sidestep_failed"):
                             _cool_hunt_prey(state, eid, chase.reason)
+                        elif chase.reason in ("budget", "max_swings", "unconfirmed_damage"):
+                            _cool_hunt_prey(state, eid, chase.reason)
+                            card_hit("C-1233", f"追击耗尽预算或未确认伤害，冷却当前猎物：{chase.reason}")
                         if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
                             stalls = self._hunt_stalls(stalls, before, st)
                         elif chase.reason == "missed" and chase.hits <= 0:

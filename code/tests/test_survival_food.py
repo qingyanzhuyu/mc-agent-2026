@@ -596,6 +596,62 @@ class TestStaticHunting(unittest.TestCase):
 
 
 class TestControlHunting(unittest.TestCase):
+    def test_stationary_unhurt_prey_stops_at_six_swings_and_is_skipped_next_run(self):
+        for weapon in ("iron_sword", None):
+            with self.subTest(weapon=weapon):
+                world = FoodWorld(
+                    items={weapon: 1} if weapon else {}, entities=[_animal("cow", 1, (1.0, 64, 0.5))],
+                )
+                ex, state = world.session()
+                strikes = []
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    eid = 2 if request["yaw"] == 0 else 1  # Pig is north; cow is east.
+                    strikes.append(eid)
+                    if eid == 2:
+                        world.attack(eid, chase=False)
+                    return {"hits": [{"entity": {"id": eid}}], "moved": 0}
+
+                args = {"target_restore": 4, "cook": False}
+                with (patch.object(world, "control", create=True, side_effect=strike),
+                      patch("mcagent.skills.combat_control.swing_cooldown_s", return_value=0)):
+                    with self.assertRaisesRegex(EnvBlocked, "附近未找到可获取"):
+                        drive(make("gather_food", args), ex, state)
+                    self.assertEqual(strikes, [1] * 6)
+                    self.assertEqual(world.entities[0]["health"], 10)
+                    world.entities.append(_animal("pig", 2, (0.5, 64, -0.5)))
+                    steps = drive(make("gather_food", args), ex, state)
+
+                self.assertEqual([step["entity_id"] for step in steps if step["op"] == "control"], [2])
+                self.assertEqual(state.count("porkchop"), 2)
+
+    def test_damage_progress_respects_weapon_budget_and_final_swing_can_kill(self):
+        for weapon, limit, damage, reason in (
+            ("iron_sword", 6, 0.25, "max_swings"),
+            ("stone_axe", 10, 0.25, "max_swings"),
+            (None, 10, 1, "dead"),
+        ):
+            with self.subTest(weapon=weapon, reason=reason):
+                world = FoodWorld(
+                    items={weapon: 1} if weapon else {}, entities=[_animal("cow", 1, (1.0, 64, 0.5))],
+                )
+                ex, state = world.session()
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    world.entities[0]["health"] -= damage
+                    return {"hits": [{"entity": {"id": 1}}], "moved": 0}
+
+                with (patch.object(world, "control", create=True, side_effect=strike) as control,
+                      patch("mcagent.skills.combat_control.swing_cooldown_s", return_value=0)):
+                    steps = drive(GatherFood(cook=False)._hunt_single_animal(
+                        ex, state, 1, 0, time.monotonic() + 10,
+                    ), ex)
+
+                self.assertEqual(control.call_count, limit)
+                self.assertEqual(steps[-1]["reason"], reason)
+
     def test_timed_out_coordinate_hop_only_retries_if_it_closed_the_gap(self):
         for landed_x, caught in ((26.5, True), (3.0, False)):
             with self.subTest(landed_x=landed_x):
@@ -683,7 +739,7 @@ class TestControlHunting(unittest.TestCase):
                 raise ApiError("path_not_found", "blocked fallback hop")
 
         for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0), ("blocked", 1),
-                                   ("sidestep_failed", 0), ("out_of_range", 1)):
+                                   ("sidestep_failed", 0), ("out_of_range", 1), ("budget", 0)):
             with self.subTest(reason=reason, move_steps=move_steps):
                 world = BlockedHopWorld(entities=[_animal("cow", 1)])
                 ex, state = world.session()
