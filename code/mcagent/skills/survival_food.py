@@ -72,6 +72,7 @@ RAW_MEAT_TO_COOKED: dict[str, str] = {
 }
 _COOKED_TARGET_DROPS = COOKED_FOODS | RAW_MEAT_TO_COOKED.keys() | {"kelp"}
 PASSIVE_FOOD_MOBS: tuple[str, ...] = ("cow", "pig", "sheep", "chicken", "rabbit")
+_EMERGENCY_DROP_FOODS = ("rotten_flesh",)
 _WEAPONS = (
     "netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "wooden_sword",
     "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "wooden_axe",
@@ -683,6 +684,7 @@ class GatherFood(Skill):
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
+        self._emergency_food_collected = False
         self._rabbit_deadline: float | None = None
 
     @classmethod
@@ -804,7 +806,7 @@ class GatherFood(Skill):
         return ""
 
     def _made_progress(self, state) -> bool:
-        if wool_total(state) > self._before_wool:
+        if self._emergency_food_collected or wool_total(state) > self._before_wool:
             return True
         if (self.args["hunt"] or self.args["hay_only"]) and _hay_restore(state) > self._before_hay_restore:
             return True
@@ -1854,6 +1856,7 @@ class GatherFood(Skill):
         before_direct_food = _direct_food_restore(state) if self.args["cook"] and self.args["hunt"] else 0
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._planted_wheat = False
+        self._emergency_food_collected = False
         self._cook_block_reason = ""
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
@@ -1916,8 +1919,20 @@ class GatherFood(Skill):
                 epoch = ex._preempt_epoch
                 before_forage = state.refresh_status(ex.client, max_age_s=0)
                 static_deadline = min(hunt_deadline, monotonic() + _STATIC_FOOD_BUDGET_S)
-                yield from collect_visible_drops(ex, state, drops, deadline=static_deadline,
-                                                 radius=_STATIC_FOOD_RADIUS, max_targets=1)
+                emergency_drops = (
+                    _EMERGENCY_DROP_FOODS if not portion_target and before_forage.get("is_day") is True
+                    and state.hp <= 10 and float(before_forage.get("food", 20)) < 18
+                    and not self._before_restore and not state.count("rotten_flesh")
+                    and not any(state.count(item) for item in EDIBLE_FOODS)
+                    and not is_underground_in_mine(ex, state) else ()
+                )
+                if (yield from collect_visible_drops(
+                    ex, state, drops, deadline=static_deadline, radius=_STATIC_FOOD_RADIUS, max_targets=1,
+                    local_fallback_targets=emergency_drops,
+                )):
+                    self._emergency_food_collected = True
+                    card_hit("C-1022", "残血无粮，确认近场腐肉入包，交回调度进食")
+                    return
                 if not self._target_reached(state):
                     yield from self._gather_hay_and_berries(ex, state, static_deadline)
                     yield from self._craft_hay(ex, state, hunt_deadline)

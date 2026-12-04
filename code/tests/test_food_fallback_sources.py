@@ -79,6 +79,52 @@ class FoodFallbackTests(unittest.TestCase):
         reset_all_world_memos()
         self.addCleanup(reset_all_world_memos)
 
+    def test_low_health_picks_up_nearby_rotten_flesh_when_no_food(self):
+        for wide in (False, True):
+            with self.subTest(wide=wide):
+                # Same offset as the drop observed beside the snow spawn after reconnecting.
+                world = FoodWorld(
+                    health=8, food=5, items={"iron_sword": 1},
+                    entities=[{"id": 1, "name": "item", "type": "item",
+                               "item": "rotten_fleshx2", "pos": [1.6, 65, 2.5]}],
+                )
+                # The drop is one step up; provide a dry landing under it.
+                world.blocks[(1, 64, 2)] = "stone"
+                ex, state = world.session()
+                gather = GatherFood.for_wide_search() if wide else make("gather_food", {})
+                drive(gather, ex, state)
+                self.assertEqual(gather.verify_done(state), "")
+                self.assertEqual(state.count("rotten_flesh"), 2)
+                self.assertEqual(best_food(state), "rotten_flesh")
+                self.assertNotIn("attack", ex.acts)
+
+    def test_low_health_prefers_normal_food_drops(self):
+        world = FoodWorld(
+            health=8, food=5,
+            entities=[
+                {"id": 1, "name": "item", "type": "item", "item": "rotten_fleshx2", "pos": [0.5, 64, 2.5]},
+                {"id": 2, "name": "item", "type": "item", "item": "breadx2", "pos": [-4.5, 64, 0.5]},
+            ],
+        )
+        ex, state = world.session()
+        drive(make("gather_food", {"target_restore": 8}), ex, state)
+        self.assertEqual(state.count("bread"), 2)
+        self.assertEqual(state.count("rotten_flesh"), 0)
+
+    def test_rotten_flesh_is_not_routine_stock_or_a_reason_to_leave_dry_ground(self):
+        for hp, blocks in ((18, {}), (8, {(5, 64, 0): "water"})):
+            with self.subTest(hp=hp):
+                world = FoodWorld(
+                    health=hp, food=5, blocks=blocks,
+                    entities=[{"id": 1, "name": "item", "type": "item",
+                               "item": "rotten_fleshx2", "pos": [5.5, 64, 0.5]}],
+                )
+                ex, state = world.session()
+                with self.assertRaises(FoodSourceBlocked):
+                    drive(GatherFood.for_wide_search(), ex, state)
+                self.assertEqual(state.count("rotten_flesh"), 0)
+                self.assertNotIn("move_to", ex.acts)
+
     def test_starts_wheat_after_advancement_and_returns_to_harvest(self):
         plots = ((1, 63, 0), (0, 63, 1), (-1, 63, 0))
         world = ProvisionWorld(

@@ -159,20 +159,30 @@ def _nearby_pickup_stance(ex, st, drop, cell, deadline):
     return next((pos for pos in candidates if monotonic() < deadline and _standable_cell(ex, pos, names=names)), None)
 
 
-def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None):
-    """有界拾取；自定义 approach(pos) 验证站位，允许在该站位等拾取时返回 True。"""
+def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None,
+                          local_fallback_targets=()):
+    """优先拾取常规目标；仅在近场备选确认入包时返回 True。"""
     if monotonic() >= deadline:
         return
     scan = scan_entities(ex, state, "item", radius=radius)
     if not scan["ready"]:
         raise Replan("世界实体加载尚未就绪（not_ready），暂无法扫描食物掉落物")
     attempted = set()
-    for entity in scan["entities"]:
+    entities = scan["entities"]
+    if local_fallback_targets:
+        entities = sorted(entities, key=lambda entity: _drop_name(entity) in local_fallback_targets)
+    for entity in entities:
         if len(attempted) >= max_targets or monotonic() >= deadline:
             break
         pos = entity["pos"]
         item = _drop_name(entity)
-        if item not in targets:
+        local_fallback = item in local_fallback_targets
+        if local_fallback:
+            st = state.snapshot()
+            if (st.get("on_ground") is not True or not dry_combat_stance(st) or hostile_near(st)
+                    or math.dist(feet_pos(st), pos) > LOCAL_FOOD_RADIUS):
+                continue
+        elif item not in targets:
             continue
         cell = block_cell(pos)
         if cell in attempted:
@@ -193,11 +203,12 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
             timeout = min(4.0, deadline - monotonic())
             if timeout <= 0:
                 break
-            if fallback:
+            if fallback or local_fallback:
                 check_preempted(ex, state, epoch)
+            if fallback:
                 card_hit("C-642", "掉落格不可站，改从已复核的低一级或相邻干地拾取")
             moved = yield from forage_move(ex, dest, rng=0.5, timeout=timeout, reason="food_pickup",
-                                           stop_on=("hurt", "death") if fallback else None)
+                                           stop_on=("hurt", "death") if fallback or local_fallback else None)
         attempted.add(cell)
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
@@ -210,6 +221,8 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
             check_preempted(ex, state, epoch)
             state.invalidate_inventory()
             state.refresh_inventory(ex.client)
+        if local_fallback and state.count(item) > before:
+            return True
 
 
 def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, None]:
