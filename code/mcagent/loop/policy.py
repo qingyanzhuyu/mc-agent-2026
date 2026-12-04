@@ -3998,9 +3998,9 @@ class RulePlanner:
         return None
 
     def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
+        if self._environment_blocks:
+            self.refresh_environment_blocks(state)
         if info.get("kind") != MINE_SHELTER:
-            if self._environment_blocks:
-                self.refresh_environment_blocks(state)
             if not self.target_goal and (sleep := choose_sleep_priority(
                 self, state, state.snapshot(), first_iron=self.first_iron_rush(state),
                 sealed_stance=not info.get("opening"),
@@ -4052,8 +4052,11 @@ class RulePlanner:
                     card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
-                card_hit("C-967", "封口矿道暂不可作业，仅短驻复核而不启动等天亮技能")
-                return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，下一轮复核")
+                if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
+                                           ignore_environment=True)) is not None:
+                    return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
+                return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",
+                                    idle_wake_on="day")
             if (wait := self._try_make(NightShelter.name, {}, state)) is not None:
                 if pause := shelter_mining_safety_pause(state, info):
                     card_hit("C-249", "派发封口等待，采石须重新确认安全")

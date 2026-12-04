@@ -3103,6 +3103,14 @@ class NightShelter(Skill):
         raise self._route_blocked("避难所出口", failed)
 
     def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
+        if info.get("kind") == "mine":
+            from .mine_shelter import check_mine_seals
+
+            if not check_mine_seals(ex, state, info) or self.work_ready is None:
+                return False
+            refresh_inventory(ex, state)
+            return self.work_ready(state, info, now) is not None
+
         from .registry import make
         from .shelter_work import (
             clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
@@ -3181,6 +3189,7 @@ class NightShelter(Skill):
         return isinstance(rows, list) and not rows
 
     def _wait_inside(self, ex: "Executor", state: "State"):
+        from .mine_shelter import mine_shelter_hazard
         from .shelter_work import next_shelter_lease_check, shelter_meal_ready
 
         now = time.monotonic()
@@ -3208,6 +3217,9 @@ class NightShelter(Skill):
                 raise Replan("未确认角色仍在避难站位")
             if shelter_hazard(state, st):
                 return "emergency"
+            mine = info.get("kind") == "mine"
+            if mine and (info.get("opening") or mine_shelter_hazard(state, st, info)):
+                return "emergency"
             dawn = not state.in_safe_mode and _dawn_reached(st)
             if self._mining_safe_sample and (
                 dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
@@ -3216,7 +3228,7 @@ class NightShelter(Skill):
                 self._mining_safe_sample = None
             wake_deadline = deadline
             if dawn:
-                if not _dawn_should_wait(ex, st):
+                if mine or not _dawn_should_wait(ex, st):
                     return "exit"
                 now = time.monotonic()
                 if dawn_deadline is None:
@@ -3242,12 +3254,20 @@ class NightShelter(Skill):
                 lease_woke_early = lease_due < next_work_check
                 next_work_check = now + _WORK_POLL_S
                 if self._wake_for_work(ex, state, st, info, now):
-                    if lease_woke_early:
+                    if mine:
+                        card_hit("C-967", "矿道封口仍完好，作业条件恢复后结束等待")
+                    elif lease_woke_early:
                         card_hit("C-243", "本洞炉批到期早于例行拍，提前复核唤醒")
                     return "stay"
+                if mine:
+                    info = shelter_at_stance(state, st)
+                    if info is None:
+                        continue
+                    if info.get("opening"):
+                        return "emergency"
                 now = time.monotonic()
             lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
-            if hungry and not dawn:
+            if hungry and not dawn and not mine:
                 if hungry_until is None:
                     hungry_until = now + _HUNGRY_PIT_WAIT_S
                 if now >= hungry_until:
@@ -4885,11 +4905,21 @@ class NightShelter(Skill):
 
         retreat = retreat or bool(info.get("building") or info.get("retreat"))
         if not (retreat or info.get("opening") or (not state.in_safe_mode and _dawn_reached(st))):
-            if check_mine_seals(ex, state, info):
-                card_hit("C-967", "矿道封口复核后立即交还工作调度，不进入洞内等待")
-                self._completed_safely = True
-                return
-            retreat = True
+            if not check_mine_seals(ex, state, info):
+                retreat = True
+            else:
+                if self.work_ready is not None and (ready := self.work_ready(state, info, time.monotonic())) is not None:
+                    card_hit("C-967", f"矿道封口复核后已有 {ready} 可派，直接交还调度")
+                    self._completed_safely = True
+                    return
+                outcome = "stay" if self.args["max_wait_s"] == 0 else (yield from self._wait_inside(ex, state))
+                if outcome == "dead":
+                    state.set_sealed_shelter(None)
+                    return
+                if outcome == "stay":
+                    self._completed_safely = True
+                    return
+                retreat = outcome == "emergency"
 
         info = shelter_at_stance(state, state_snap(state))
         if info is None or info.get("kind") != "mine":

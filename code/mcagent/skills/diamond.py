@@ -1289,6 +1289,9 @@ class MineDiamond(Skill):
             if deep_spine and (state.hp <= 8.0 or state.last_hurt_at > deep_hurt_at):
                 card_hit("C-968", "深层续挖遇残血或新受伤，保留井底断点并停工")
                 raise Replan("井底支道受伤或血量不足，停止采钻并保留主井")
+            if (shelter is None and is_night_shelter_window(status)
+                    and mine_shelter_at_stance(state, status) is not None):
+                raise _SealAtNightfall("入夜已在封口矿道，切入封闭矿段作业")
             if shelter is not None:
                 _require_diamond_shelter_seal(ex, state, shelter, status)
             elif not is_night_shelter_window(status):
@@ -1296,8 +1299,6 @@ class MineDiamond(Skill):
                     night_work = False
                     card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
                 return
-            if shelter is None and mine_shelter_at_stance(state, status) is not None:
-                raise _SealAtNightfall("入夜已在封口矿道，切入封闭矿段作业")
             min_hp = 10.0 if covered_work and not self.start_from_shelter else 14.0
             if not night_work and can_seal_mine(state, status):
                 pos = status["pos"]
@@ -1364,6 +1365,8 @@ class MineDiamond(Skill):
                 raise DiamondStanceUnconfirmed("夜间或封口避难坑采钻前未确认稳定站位，不换位")
 
         status = _settled_status(ex, state, None)
+        if is_night_shelter_window(status) and mine_shelter_at_stance(state, status) is not None:
+            raise _SealAtNightfall("黄昏复核已在封口矿道，不拆封续挖")
         if not is_night_shelter_window(status) and (pit := shelter_at_stance(state, status)) is not None:
             scope, epoch = state.world_scope(), ex._preempt_epoch
             with closing(_leave_diamond_shelter(ex, state, pit)) as exit_flow:

@@ -1,5 +1,6 @@
 import unittest
 from math import floor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
@@ -83,6 +84,23 @@ class NightMineWorkTests(unittest.TestCase):
         writes = actions(world)
         self.assertLess(writes.index(('place', start)), writes.index(('dig', ore)))
 
+    def test_fresh_dusk_status_keeps_an_existing_mine_sealed(self):
+        world = MineWorld(y=-40, pick='iron_pickaxe')
+        ore = (0, -39, -1)
+        world.blocks[ore] = 'deepslate_diamond_ore'
+        ex, state, _ = self.seal(world)
+        plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
+        state.set_status({**world.status(), 'is_day': True, 'time_of_day': 12599})
+        world.st.update(is_day=False, time_of_day=12600, health=10, food=18)
+
+        skill = MineDiamond(count=1)
+        skill.covered_mining = True
+        drive(skill, ex, state)
+
+        self.assertEqual(state.count('diamond'), 1)
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertFalse(set(plugs) & {pos for op, pos in actions(world) if op == 'dig'})
+
     def test_eats_available_food_before_working(self):
         world = MineWorld(y=-40, pick='iron_pickaxe')
         _, state, planner = self.seal(world)
@@ -109,9 +127,69 @@ class NightMineWorkTests(unittest.TestCase):
                 self.assertEqual(actions(world), writes)
                 self.assertFalse(safe_for_night_work(state, state.st, clear_dist=12))
                 hold = CampaignPlanner().select(state, [])
-                self.assertIsNone(hold.skill)
-                self.assertIsNone(hold.idle_wake_on)
+                self.assertIsInstance(hold.skill, NightShelter)
                 self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_waits_with_seals_intact_until_safe_work_recovers(self):
+        world = MineWorld(y=-40, pick='iron_pickaxe')
+        ex, state, planner = self.seal(world)
+        world.st.update(health=10, food=18, nearest_hostile={'name': 'zombie', 'dist': 2})
+        state.set_status(world.status())
+        hold = planner.choose(state)
+        self.assertIsInstance(hold.skill, NightShelter)
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            if now >= 12:
+                world.st['nearest_hostile'] = None
+
+        with patch('mcagent.skills.night_shelter.time', SimpleNamespace(monotonic=lambda: now, sleep=sleep)):
+            records = drive(hold.skill, ex, state, max_steps=20)
+
+        self.assertTrue(any(record['op'] == 'shelter_wait' for record in records))
+        self.assertEqual(actions(world), [])
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertIsInstance(planner.choose(state).skill, MineDiamond)
+
+    def test_unready_mine_waits_until_dawn_then_opens(self):
+        for y, food in ((68, 18), (18, 12)):
+            with self.subTest(y=y, food=food):
+                world = MineWorld(y=y, pick='iron_pickaxe')
+                ex, state, planner = self.seal(world)
+                plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
+                world.st.update(health=12, food=food)
+                state.set_status(world.status())
+                hold = planner.choose(state)
+                self.assertIsInstance(hold.skill, NightShelter)
+                now = 0.0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+                    self.assertEqual(actions(world), [])
+                    self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
+                    if now >= 30:
+                        world.st.update(is_day=True, time_of_day=23500)
+                        state.set_status(world.status())
+
+                with patch('mcagent.skills.night_shelter.time', SimpleNamespace(monotonic=lambda: now, sleep=sleep)):
+                    records = drive(hold.skill, ex, state, max_steps=30)
+
+                self.assertTrue(any(record['op'] == 'shelter_wait' for record in records))
+                self.assertEqual(set(actions(world)), {('dig', p) for p in plugs})
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_mine_wait_fallback_sets_dawn_wakeup(self):
+        world = MineWorld(y=-40, pick='iron_pickaxe')
+        _, state, planner = self.seal(world)
+        world.st.update(health=10, food=13)
+        state.set_status(world.status())
+        with patch.object(NightShelter, 'can_start', return_value=False):
+            hold = planner.choose(state)
+        self.assertIsNone(hold.skill)
+        self.assertEqual(hold.idle_wake_on, 'day')
 
     def test_night_stair_keeps_plugs_and_tracks_route_back(self):
         world = MineWorld(y=-40, pick='iron_pickaxe')
