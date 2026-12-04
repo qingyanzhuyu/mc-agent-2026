@@ -19,7 +19,6 @@ from .voxel_cache import get_cached_blocks, voxel_cache_for
 from .world_memo import memo_for
 
 VILLAGE_HANDOFF = 32
-VILLAGE_APPROACH_RADIUS = 96
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DISTANCE, _LEG, _HOP = 288, 48, 12
 _MIN_SURFACE_Y = 58
@@ -45,11 +44,6 @@ def village_lead(state, st, memo=None):
     return min((pos for pos in memo.landmarks("village")
                 if eye_to_block_dist(st, pos) <= 128 and not memo.is_blocked(pos)),
                key=lambda pos: eye_to_block_dist(st, pos), default=None)
-
-
-def village_lead_distance(state, st, memo=None):
-    village = village_lead(state, st, memo)
-    return eye_to_block_dist(st, village) if village is not None else None
 
 
 def _day_and_food(state, st):
@@ -176,22 +170,19 @@ def _discover(ex, state, pos, memo, known, *, scan):
 @register
 class OverworldExpedition(Skill):
     name, goal = "overworld_expedition", "explore:overworld:{destination}"
-    description = "沿未访方位远征，或安全接近已知村庄"
+    description = "沿未访方位远征，安全渡水，发现群系或地标即交权"
     params = {"destination": Param(str, "远征意图", default="frontier", choices=("frontier", "village"))}
     cooldown_s = 90.0
 
     @classmethod
-    def blocked(cls, state, *, destination=None):
+    def blocked(cls, state):
         st = state.snapshot()
         if not _safe(state, st) or not st.get("pos") or not _dry_stance(state, st):
             return "远征需站在主世界安全干燥地表"
-        if not any(state.count(pick) for pick in _PICKS):
-            if not any(state.count(armor) for armor in _ARMOR):
-                return "远征需铁级镐或铁级护甲"
-            if destination != "village" and not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
-                # The unbound menu check must admit a village-only loadout, not frontier travel.
-                if destination is not None or (village_lead_distance(state, st) or 0) <= VILLAGE_HANDOFF:
-                    return "沿未访方位远征需铁级镐，或铁级护甲及石级镐"
+        if not any(state.count(pick) for pick in _PICKS) and not (
+            any(state.count(armor) for armor in _ARMOR) and any(state.count(pick) for pick in STONE_OR_BETTER_PICKS)
+        ):
+            return "远征需铁级镐，或已有铁级护甲及石级镐"
         if not _day_and_food(state, st):
             return "远征需安全白昼及充足的随身口粮"
         if _known_bad_support(state, st):
@@ -200,18 +191,17 @@ class OverworldExpedition(Skill):
         return ""
 
     def can_start(self, state):
-        destination = self.args["destination"]
-        if self.blocked(state, destination=destination):
+        if self.blocked(state):
             return False
-        if destination == "village":
-            return (village_lead_distance(state, state.snapshot()) or 0) > VILLAGE_HANDOFF
+        if self.args["destination"] == "village":
+            st = state.snapshot()
+            return (village := village_lead(state, st)) is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF
         return True
 
     def run(self, ex, state):
         state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
-        destination = self.args["destination"]
-        if reason := self.blocked(state, destination=destination):
+        if reason := self.blocked(state):
             raise Replan(reason)
         scope, st = state.world_scope(), state.snapshot()
         start = pos = feet_pos(st)
@@ -224,15 +214,9 @@ class OverworldExpedition(Skill):
         seen = memo.biomes() | {bare(st.get("biome")).strip().lower()}
         known = {kind: memo.landmarks(kind) for kind in _STRUCTURES}
         used = {block_cell(pos)}
-        village = village_lead(state, st, memo) if destination == "village" else None
-        short_approach = False
-        if destination == "village":
-            if village is None:
-                raise Replan("村庄远征缺少可用地标")
-            distance = eye_to_block_dist(st, village)
-            if distance <= VILLAGE_HANDOFF:
-                return
-            short_approach = distance <= VILLAGE_APPROACH_RADIUS
+        village = village_lead(state, st, memo) if self.args["destination"] == "village" else None
+        if self.args["destination"] == "village" and village is None:
+            raise Replan("村庄远征缺少可用地标")
 
         def record_biome(st, point):
             memo.mark_grid_visited(point)
@@ -242,8 +226,6 @@ class OverworldExpedition(Skill):
         def survey(st, point, *, scan):
             record_biome(st, point)
             discovered = _discover(ex, state, point, memo, known, scan=scan)
-            if short_approach:
-                return False  # Record other discoveries, but finish the known-village escort first.
             if found_biomes := memo.biomes() - seen:
                 card_hit("C-258", f"远征到访新群系 {', '.join(sorted(found_biomes))} 并交权")
                 return True
@@ -343,8 +325,6 @@ class OverworldExpedition(Skill):
             if shift < .5 or landed in used:
                 return finish_at_blockage(after, "远征未能推进到新的落脚点", "已验证的短程落脚")
             if not traveled:
-                if short_approach:
-                    card_hit("C-978", "短程赴村护送沿核验路线开始推进")
                 card_hit("C-258", "远征沿雷达线索推进" if hint or village else "远征沿未访罗盘方位推进")
             traveled += shift
             used.add(landed)

@@ -23,7 +23,7 @@ from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
-from ..skills.expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead_distance
+from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
@@ -965,8 +965,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="trade_villager",
-        prereq_items=("@trade_village_nearby",),
-        gather_fallbacks=(("@trade_village_nearby", OverworldExpedition.name, (("destination", "village"),)),),
         done_advancements=("minecraft:adventure/trade",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -2381,10 +2379,6 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
             return True, need, need, f"已有弓或弩 ({need}/{need})"
         lhs = lhs.removeprefix("@ranged_weapon_or:")
 
-    if lhs == "@trade_village_nearby":
-        # Without a usable lead, preserve the existing local merchant search.
-        cur = int((village_lead_distance(state, state.st) or 0) <= VILLAGE_HANDOFF)
-        return cur >= need, cur, need, f"村庄交易近场 ({cur}/{need})"
     if lhs == "@bed_wool_source":
         cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
         return cur >= need, cur, need, f"床或羊毛来源 ({cur}/{need})"
@@ -2565,7 +2559,7 @@ def goal_opportunity_available(
         card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
         return True
     if goal.id == "adventuring_time":
-        return not OverworldExpedition.blocked(state, destination="frontier")
+        return not OverworldExpedition.blocked(state)
     if goal.id == "prep_spyglass":
         return SpyglassObserve.preparation_opportunity(state, memo)
     if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
@@ -2594,11 +2588,10 @@ def goal_opportunity_available(
             card_hit("C-760", "弩无可用弹药且近场未见可猎取箭的骷髅，暂缓扣下悬刀")
             return False
     if goal.id == "trade":
-        distance = village_lead_distance(state, state.st, memo)
-        if distance is not None and distance > VILLAGE_HANDOFF:
-            if distance > VILLAGE_APPROACH_RADIUS or OverworldExpedition.blocked(state, destination="village"):
-                return False  # 长程绕行仍由原有远征调度负责，不让交易技能跨未知地形。
-            card_hit("C-978", "安全白昼开放短程赴村的交易目标")
+        st = state.st or {}
+        village = village_lead(state, st, memo)
+        if village is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF:
+            return False  # 渡水或长程绕行由远征负责，不令交易技能直接跨未知地形。
     if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
             and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
             and not iron_pick_count(state)):
@@ -3721,8 +3714,9 @@ def rank_actionable_goals(
         )
         village_prio = 0
         if not target_ids and g.id == chain[0].id == "trade" and _resolve_is_day(state, is_day) is True:
-            distance = village_lead_distance(state, state.st, resolved_memo)
-            village_prio = int(distance is not None and distance <= VILLAGE_HANDOFF)
+            st = state.st or {}
+            village = village_lead(state, st, resolved_memo)
+            village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
         prio = (
             not env_retry,
             1 if g.id in target_ids else 0,

@@ -5,14 +5,10 @@ import math
 import unittest
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available
-from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
-from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF
 from mcagent.skills.expedition_water import cross_water
-from mcagent.skills.sightline import block_cell, eye_to_block_dist
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
 
 
 class WaterWorld(GridWorld):
@@ -291,68 +287,6 @@ class ExpeditionWaterTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(records[-1]["op"], "attack")
         self.assertEqual(state.count("oak_boat"), 0)
-
-
-class VillageApproachTests(unittest.TestCase):
-    class Road(GridWorld):
-        def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
-            return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items()
-                               if name in types and math.dist(pos, self.st["pos"]) <= radius][:limit]}
-
-    def _road(self, distance=70, *, gear="iron_pickaxe", bread=4, **status):
-        floor = {(x, 63, 0): "grass_block" for x in range(distance + 1)}
-        floor[(distance, 64, 0)] = "hay_block"
-        floor[(3, 64, 2)] = "crying_obsidian"  # Unrelated discovery must not end a short village escort.
-        world = self.Road(blocks=floor, items={gear: 1, "bread": bread})
-        world.st.update(dimension="overworld", biome="plains", is_day=True, time_of_day=2000)
-        world.st.update(status)
-        ex, state = world.session()
-        village = (distance, 64, 0)
-        memo_for(state).record_landmark("village", village)
-        return ex, state, village
-
-    def test_trade_goal_escorts_to_handoff_before_dispatching_trade(self):
-        ex, state, village = self._road()
-        trade = GOAL_MAP["trade"]
-        planner = RulePlanner(ledger=(trade,), target_goal="trade", recon_interval_s=0)
-        self.assertTrue(goal_opportunity_available(trade, state))
-        self.assertTrue(OverworldExpedition(destination="village").can_start(state))
-
-        skill, why = planner.expand_objective_skill(state)
-        self.assertIsInstance(skill, OverworldExpedition, why)
-        self.assertEqual(skill.args["destination"], "village")
-        drive(skill, ex, state)
-        self.assertLessEqual(eye_to_block_dist(state.st, village), VILLAGE_HANDOFF)
-        self.assertGreater(eye_to_block_dist(state.st, village), VILLAGE_HANDOFF - 12)
-        self.assertTrue(memo_for(state).has_landmark("ruined_portal"))
-
-        skill, why = planner.expand_objective_skill(state)
-        self.assertIsNotNone(skill, why)
-        self.assertEqual(skill.name, "trade_villager")
-
-    def test_unsafe_approach_does_not_open_trade_or_start_an_expedition(self):
-        for status in (
-            {"is_day": False, "time_of_day": 14000},
-            {"nearest_hostile": {"name": "zombie", "dist": 6}},
-            {"in_water": True},
-            {"bread": 0},
-            {"gear": "stone_pickaxe"},
-        ):
-            with self.subTest(status=status):
-                _, state, _ = self._road(**status)
-                self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
-                self.assertFalse(OverworldExpedition(destination="village").can_start(state))
-
-    def test_iron_armor_without_pick_allows_village_but_not_frontier(self):
-        _, state, _ = self._road(gear="iron_chestplate")
-        self.assertTrue(goal_opportunity_available(GOAL_MAP["trade"], state))
-        self.assertTrue(OverworldExpedition(destination="village").can_start(state))
-        self.assertFalse(OverworldExpedition(destination="frontier").can_start(state))
-
-    def test_radar_lead_beyond_short_approach_keeps_existing_expedition_only(self):
-        _, state, _ = self._road(127)
-        self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
-        self.assertTrue(OverworldExpedition(destination="village").can_start(state))
 
 
 if __name__ == "__main__":
