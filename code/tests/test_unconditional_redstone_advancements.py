@@ -3,8 +3,9 @@ from collections import Counter
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, survival_readiness_multiplier
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.lodestone import AttuneLodestone
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.t4_quick_exploits import CrafterChain
@@ -33,6 +34,8 @@ _RECIPES = {
 _CRAFTER_ADV = "minecraft:adventure/crafters_crafting_crafters"
 _LODESTONE_ADV = "minecraft:adventure/use_lodestone"
 _GRID = ["iron_ingot"] * 4 + ["crafting_table", "iron_ingot", "redstone", "dropper", "redstone"]
+_RAW_CRAFTER_MATERIALS = {"iron_ingot": 15, "redstone": 6, "cobblestone": 15, "oak_log": 6, "iron_pickaxe": 1}
+_ASSEMBLY_MATERIALS = dict(Counter(_GRID), crafter=1, hopper=1, lever=1, iron_pickaxe=1)
 
 
 class RedstoneWorld(WaveAWorld):
@@ -40,12 +43,25 @@ class RedstoneWorld(WaveAWorld):
         super().__init__(items=items, blocks={**_flat(-4, 4, -4, 4, y=63), **(blocks or {})})
         self.power_works = power_works
         self.grid = []
+        self.hopper_pending = []
+        self.hopper_empty_on_view = 1
+        self.hopper_views = 0
         self.furnace_slots = Counter()
         self.bound = None
         self.on_craft = self.craft_recipe
         self.on_window_act = self.apply_window
         self.on_window_view = self.view_window
         self.on_interact = self.activate
+        self.on_dig = self.release_machine_contents
+
+    def release_machine_contents(self, world, pos, collect):
+        kind = self.blocks.get(tuple(pos))
+        if kind in ("hopper", "crafter"):
+            contents = self.hopper_pending if kind == "hopper" else self.grid
+            if collect:
+                for item in contents:
+                    self.items[item] = self.items.get(item, 0) + 1
+            contents.clear()
 
     def craft_recipe(self, world, *, item, count):
         if RECIPES[item].requires_table:
@@ -59,6 +75,10 @@ class RedstoneWorld(WaveAWorld):
 
     def inventory(self, timeout=10):
         result = super().inventory(timeout=timeout)
+        stacks = [{"name": name, "count": min(64, count - start)}
+                  for name, count in self.items.items() for start in range(0, count, 64)]
+        result["items"] = [{**stack, "slot": slot} for slot, stack in enumerate(stacks)]
+        result["empty_slots"] = max(0, 36 - len(stacks))
         if self.bound:
             for row in [*result["items"], result.get("held") or {}]:
                 if row.get("name") == "compass":
@@ -67,10 +87,19 @@ class RedstoneWorld(WaveAWorld):
                     }}
         return result
 
+    def hopper_window(self):
+        return {"window": "hopper", "sections": {"container": [
+            {"name": item, "count": qty} for item, qty in Counter(self.hopper_pending).items()
+        ]}}
+
     def view_window(self, world, target):
         kind = self.blocks[tuple(target["pos"])]
         if kind == "hopper":
-            return {"window": "hopper", "sections": {"container": []}}
+            self.hopper_views += 1
+            if self.hopper_empty_on_view is not None and self.hopper_views >= self.hopper_empty_on_view:
+                self.grid.extend(self.hopper_pending)
+                self.hopper_pending.clear()
+            return self.hopper_window()
         if kind == "stonecutter":
             return {"window": "stonecutter", "sections": {"input": [], "output": []}}
         assert kind == "furnace"
@@ -97,7 +126,9 @@ class RedstoneWorld(WaveAWorld):
                 section = op["to"]
                 if kind == "hopper":
                     assert self.blocks[pos[0], pos[1] - 1, pos[2]] == "crafter"
-                    self.grid.extend([item] * qty)
+                    assert not self.hopper_pending, "上一批投料仍在漏斗"
+                    self.hopper_pending.extend([item] * qty)
+                    self.hopper_views = 0
                 elif kind == "furnace":
                     self.furnace_slots[section] += qty
                 else:
@@ -113,7 +144,7 @@ class RedstoneWorld(WaveAWorld):
                     self.furnace_slots[section] -= qty
                 self.items[item] = self.items.get(item, 0) + qty
                 done.append({"op": "take", "took": {item: qty}, "from": section})
-        return {"done": done, "window": self.view_window(self, target)}
+        return {"done": done, "window": self.hopper_window() if kind == "hopper" else self.view_window(self, target)}
 
     def activate(self, world, pos, entity_id, item):
         kind = self.blocks[tuple(pos)]
@@ -161,7 +192,7 @@ class UnconditionalRedstoneAdvancements(unittest.TestCase):
                     self.assertEqual(world.blocks[-2, 64, 0], "furnace")
 
     def test_crafter_from_raw_materials_without_a_world_table(self):
-        world = RedstoneWorld({"iron_ingot": 15, "redstone": 6, "cobblestone": 15, "oak_log": 6, "iron_pickaxe": 1})
+        world = RedstoneWorld(_RAW_CRAFTER_MATERIALS)
         ex, state = world.session()
         self.assertEqual(CrafterChain.blocked(state), "")
         self.assertIn(("iron_ingot", 15, "consume"), CrafterChain.material_plan({}, state))
@@ -170,6 +201,104 @@ class UnconditionalRedstoneAdvancements(unittest.TestCase):
         self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
         self.assertEqual({k: world.items[k] for k in ("iron_ingot", "redstone", "cobblestone", "crafter", "hopper", "lever")},
                          {"iron_ingot": 0, "redstone": 0, "cobblestone": 0, "crafter": 2, "hopper": 1, "lever": 1})
+
+    def test_crafter_frees_full_bag_before_spending_materials(self):
+        world = RedstoneWorld({**_RAW_CRAFTER_MATERIALS, "cobblestone": 143, "dirt": 320, "diamond": 24 * 64})
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        with patch("time.sleep"):
+            drive(CrafterChain(), ex, state)
+        actions = [(op, req["item"], req["count"]) for op, req in world.calls if op in ("drop", "craft")]
+        drops = [row for row in actions[:2] if row[0] == "drop"]
+        self.assertCountEqual(drops, [("drop", "dirt", 304), ("drop", "cobblestone", 79)])
+        self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
+
+    def test_crafter_blocks_until_inventory_changes_if_all_slots_are_needed(self):
+        world = RedstoneWorld({**_RAW_CRAFTER_MATERIALS, "diamond": 31 * 64})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as ctx:
+            drive(CrafterChain(), ex, state)
+        self.assertEqual((ctx.exception.missing_predicate, ctx.exception.wake_on),
+                         ("crafter_bag_space", "inventory_changed"))
+        self.assertFalse(any(op in ("craft", "place") for op, _ in world.calls))
+
+    def test_crafter_waits_for_slow_hopper_batches(self):
+        for empty_on in (6, 7):
+            with self.subTest(empty_on=empty_on):
+                world = RedstoneWorld(_ASSEMBLY_MATERIALS)
+                world.hopper_empty_on_view = empty_on
+                ex, state = world.session()
+                with patch("time.sleep"):
+                    drive(CrafterChain(), ex, state)
+                self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
+
+    def test_crafter_hopper_timeout_recovers_assembly_only_at_original_site(self):
+        for changed in (None, "pos", "dimension"):
+            with self.subTest(changed=changed):
+                world = RedstoneWorld(_ASSEMBLY_MATERIALS)
+                world.hopper_empty_on_view = None
+
+                def stuck_window(w, target):
+                    if changed == "pos":
+                        w.st["pos"] = [1.5, 64.0, 0.5]  # Still close enough to dig.
+                    if changed == "dimension":
+                        w.st["dimension"] = "the_nether"
+                    return w.view_window(w, target)
+
+                world.on_window_view = stuck_window
+                ex, state = world.session()
+                with patch("time.sleep"), self.assertRaisesRegex(Replan, "漏斗.*超时"):
+                    drive(CrafterChain(), ex, state)
+                placed = [tuple(req["pos"]) for op, req in world.calls if op == "place"]
+                dug = [tuple(req["pos"]) for op, req in world.calls if op == "dig"]
+                self.assertFalse(any(op == "interact" for op, _ in world.calls))
+                if changed is None:
+                    self.assertEqual(dug, placed[::-1])
+                    self.assertEqual(world.items, _ASSEMBLY_MATERIALS)
+                else:
+                    self.assertEqual(dug, [])
+
+    def test_crafter_recovers_after_failed_window_action(self):
+        world = RedstoneWorld(_ASSEMBLY_MATERIALS)
+
+        def fail_view(w, target):
+            raise ApiError("no_window", "漏斗窗口未打开")
+
+        world.on_window_view = fail_view
+        ex, state = world.session()
+        with patch("time.sleep"), self.assertRaisesRegex(Replan, "no_window"):
+            drive(CrafterChain(), ex, state)
+        self.assertEqual(world.items, _ASSEMBLY_MATERIALS)
+        self.assertTrue({"crafter", "hopper"}.isdisjoint(world.blocks.values()))
+
+    def test_crafter_picks_up_late_output_even_if_advancement_is_already_visible(self):
+        world = RedstoneWorld(_ASSEMBLY_MATERIALS)
+        drop = {"id": 20, "type": "item", "name": "item", "item": "crafter", "pos": [2.5, 64.0, 2.5]}
+        output_scans = 0
+
+        def power(w, pos, entity_id, item):
+            receipt = w.activate(w, pos, entity_id, item)
+            w.items["crafter"] -= 1  # Output is still an entity, not in the bag.
+            return receipt
+
+        def get_entities(radius=32, types=None):
+            nonlocal output_scans
+            if types == ["item"]:
+                output_scans += 1
+            return {"entities": [drop] if types == ["item"] and output_scans >= 5 else []}
+
+        def pick_up(w, *, entity_id, **_):
+            if entity_id == drop["id"]:
+                w.items["crafter"] += 1
+                w.st["pos"] = drop["pos"]
+                return {"pos": drop["pos"]}
+
+        world.on_interact = power
+        world.on_move_to = pick_up
+        ex, state = world.session()
+        with patch("time.sleep"), patch.object(world, "get_entities", side_effect=get_entities):
+            drive(CrafterChain(), ex, state)
+        self.assertEqual(world.items["crafter"], 2)
 
     def test_crafter_discounts_partial_inputs_and_does_not_count_manual_craft_as_advancement(self):
         for power_works in (True, False):
@@ -186,6 +315,8 @@ class UnconditionalRedstoneAdvancements(unittest.TestCase):
                         with self.assertRaises(Replan):
                             drive(skill, ex, state)
                         self.assertTrue(skill.verify_done(state, {"crafter": 0}))
+                        self.assertNotIn("crafter", world.blocks.values())
+                        self.assertEqual(world.items["crafter"], 1)
                 self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_button", "crafter"])
                 self.assertEqual(world.items["chest"], 1)
 
