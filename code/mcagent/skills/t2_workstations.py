@@ -484,6 +484,13 @@ class TradeVillager(Skill):
                 status, current = landed
                 start_visit(status, origin)
                 village = _is_villager(current) and bare(status.get("dimension")) == "overworld"
+                if run is None and wide and village and safe_village_run(state, status):
+                    # start_visit already used the remembered origin if it covered the landing.
+                    visit_origin = point3(current["pos"])
+                    memo_for(state).record_landmark("village", visit_origin)
+                    run = VillageRun(ex, state, visit_origin)
+                    run.witnessed = True
+                    card_hit("C-1122", "宽扫抵达村民处，启用完整村庄清单")
                 local_visit = run
                 if run is None and village and safe_village_work(state, status):
                     if visit is None:
