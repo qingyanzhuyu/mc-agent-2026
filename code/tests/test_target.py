@@ -6,11 +6,12 @@ from unittest.mock import patch
 
 from mcagent.loop.goals import GOAL_MAP, effective_goal_cost, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
+from mcagent.loop.starter_skills import CraftGear
 from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.target import HitBullseye
+from mcagent.skills.target import HitBullseye, bullseye_kit_ready, bullseye_preparation_ready
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -59,6 +60,41 @@ class BullseyeOpportunityTests(unittest.TestCase):
         menu, _ = collect_objective_candidates(state, focus_goals=("bullseye",))
         return {candidate.goal_id for candidate in menu}
 
+    def test_preparation_accepts_known_redstone_without_claiming_a_runnable_kit(self):
+        kit = {"bow": 1, "flint": 1, "feather": 1, "stick": 2, "wheat": 9, "iron_pickaxe": 1}
+        _, state = TargetWorld(items=kit, target=None).session()
+        memo = memo_for(state)
+        self.assertFalse(bullseye_preparation_ready(state, state.snapshot(), memo))
+        memo.record_seen("redstone_ore", "redstone_ore", (4, 64, 0))
+        self.assertTrue(bullseye_preparation_ready(state, state.snapshot(), memo))
+        self.assertFalse(bullseye_kit_ready(state, state.snapshot(), memo))
+        self.assertIn("缺标靶", HitBullseye.blocked(state))
+
+    def test_preparation_requires_confirmed_weapon_and_complete_arrow_and_hay_inputs(self):
+        kit = {"bow": 1, "flint": 1, "feather": 1, "stick": 2, "wheat": 9, "redstone": 4}
+        for change in (
+            {"bow": 0, "string": 3, "stick": 4},
+            {"bow": 0, "crossbow": 1, "firework_rocket": 1},
+            {"flint": 0},
+            {"feather": 0},
+            {"stick": 0},
+            {"wheat": 8},
+        ):
+            with self.subTest(change=change):
+                _, state = TargetWorld(items={**kit, **change}, target=None).session()
+                self.assertFalse(bullseye_preparation_ready(state, state.snapshot(), memo_for(state)))
+        _, state = TargetWorld(items=kit, target=None).session()
+        memo = memo_for(state)
+        self.assertTrue(bullseye_kit_ready(state, state.snapshot(), memo))
+        self.assertTrue(bullseye_preparation_ready(state, state.snapshot(), memo))
+        goal = GOAL_MAP["bullseye"]
+        self.assertEqual(self.offered(state), {"bullseye"})
+        ranked, = rank_actionable_goals(state, (goal,))
+        self.assertEqual(ranked.step_goal.id, "bullseye")
+        self.assertEqual(effective_goal_cost(goal, {goal.id: {"episodes": 4, "hits": 0}}, state=state), 45.0)
+        state.invalidate_inventory()
+        self.assertFalse(bullseye_preparation_ready(state, state.snapshot(), memo))
+
     def test_ready_stock_opens_bullseye_without_shoot_arrow(self):
         ready = {"iron_pickaxe": 1, "bow": 1, "arrow": 1}
         for stock in (
@@ -79,7 +115,6 @@ class BullseyeOpportunityTests(unittest.TestCase):
         ready = {"iron_pickaxe": 1, "bow": 1, "arrow": 1}
         _, prepared = TargetWorld(items={**ready, "target": 1}).session()
         for stock in (
-            {"target": 1, "bow": 1, "arrow": 1},
             {**ready, "redstone": 3, "hay_block": 1},
             {**ready, "redstone": 4, "wheat": 8},
             {"iron_pickaxe": 1, "target": 1, "bow": 1},
@@ -91,8 +126,7 @@ class BullseyeOpportunityTests(unittest.TestCase):
                 _, state = TargetWorld(items=stock, target=None).session()
                 self.assertEqual(self.offered(state), set())
                 self.assertEqual(rank_actionable_goals(state, (goal,)), [])
-                if "iron_pickaxe" in stock:
-                    self.assertGreater(effective_goal_cost(goal, state=state), effective_goal_cost(goal, state=prepared))
+                self.assertGreater(effective_goal_cost(goal, state=state), effective_goal_cost(goal, state=prepared))
 
     def test_one_missing_stick_can_trigger_bounded_wood_prep(self):
         base = {"iron_pickaxe": 1, "target": 1, "string": 3}
@@ -169,6 +203,31 @@ class BullseyeOpportunityTests(unittest.TestCase):
 
 
 class TargetTests(unittest.TestCase):
+    def test_craft_gear_turns_nine_wheat_into_hay(self):
+        skill = CraftGear(item="hay_block")
+        world = TargetWorld(items={"wheat": 8}, target=None)
+        world.blocks[_TABLE] = "crafting_table"
+        ex, state = world.session()
+        self.assertFalse(skill.can_start(state))
+        world.items["wheat"] = 9
+        state.set_inventory(world.inventory())
+        self.assertTrue(skill.can_start(state))
+        self.assertEqual(skill.material_plan(skill.args, state), (("wheat", 9, "consume"),))
+
+        def craft(world, item, count, **_):
+            self.assertEqual((item, count), ("hay_block", 1))
+            world.items["wheat"] -= 9
+            world.items[item] = 1
+            return {"crafted": item}
+
+        world.queue("find_blocks", _find(("crafting_table", _TABLE)))
+        world.queue("craft", craft)
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual((state.count("wheat"), state.count("hay_block")), (0, 1))
+        self.assertFalse(skill.can_start(state))
+        world.assert_exhausted()
+
     def test_blocks_before_scanning_when_no_target_or_materials_are_known(self):
         world = TargetWorld(items={"bow": 1, "arrow": 1}, target=None)
         world.queue("advancements", _progress())
@@ -235,6 +294,7 @@ class TargetTests(unittest.TestCase):
     @patch("mcagent.skills.target.time.sleep")
     def test_crafts_missing_weapon_ammo_and_target_from_one_kit(self, _sleep):
         for weapon, stock, products in (
+            ("bow", {"bow": 1, "stick": 2, "wheat": 9}, ("arrow", "hay_block", "target")),
             ("bow", {"string": 3, "crossbow": 1, "firework_rocket": 1, "oak_planks": 2, "wheat": 9},
              ("stick", "bow", "arrow", "hay_block", "target")),
             ("crossbow", {"string": 2, "iron_ingot": 2, "stick": 3, "oak_planks": 3, "hay_block": 1},

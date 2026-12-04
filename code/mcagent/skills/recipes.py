@@ -39,6 +39,7 @@ _LOG_WOODS = (
 _STEM_WOODS = ("crimson", "warped")
 _WOODS = (*_LOG_WOODS, *_STEM_WOODS, "bamboo")
 WOODEN_SLAB_PLANKS = {f"{wood}_slab": f"{wood}_planks" for wood in _WOODS}
+SIGN_PLANKS = {f"{wood}_sign": f"{wood}_planks" for wood in _WOODS}
 _BED_COLORS = (
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
     "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
@@ -73,6 +74,7 @@ RECIPES: dict[str, Recipe] = {
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
     **{slab: Recipe(((planks, 3),), output=6) for slab, planks in WOODEN_SLAB_PLANKS.items()},
+    **{sign: Recipe(((planks, 6), ("stick", 1)), output=3) for sign, planks in SIGN_PLANKS.items()},
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
     **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
@@ -86,6 +88,7 @@ RECIPES: dict[str, Recipe] = {
     "copper_block": Recipe((("copper_ingot", 9),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
+    "wooden_axe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "wooden_sword": Recipe((("#planks", 2), ("stick", 1))),
     "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
@@ -253,7 +256,7 @@ def _craft_needs_empty_slot(item: str, inv: dict) -> bool:
     if recipe is None:
         return True
     variants = _recipe_variants(item, recipe)
-    stack_limit = 16 if item == "bucket" else (
+    stack_limit = 16 if item == "bucket" or item in SIGN_PLANKS else (
         64 if item in _STACKABLE_CRAFT_OUTPUTS or item.endswith("_planks") else 0
     )
     max_output = max(variant.output for variant in variants)
@@ -1113,4 +1116,6 @@ def craft_recipe(
         current = after
         slot_clear_rounds = 0
 
+    if gained > 0 and item in SIGN_PLANKS:
+        card_hit("C-1374", "同种木板与木棍在工作台合成告示牌")
     return {"item": item, "before": before, "after": current, "gained": gained, "consumed": consumed}

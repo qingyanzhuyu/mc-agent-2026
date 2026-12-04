@@ -4,20 +4,129 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.diamond_push import tactical_fishing_opportunity_reason
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.objective_opportunities import _natural_opportunity_ready
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import t2_overworld
 from mcagent.skills.field import DropPickupUnconfirmed
 from mcagent.skills.landmark_nav import LandmarkTravelPaused, goto_known_landmark_or_biome
+from mcagent.skills.recipes import RECIPES, SIGN_PLANKS, craft_recipe, has_craft_materials
 from mcagent.skills.t2_overworld import (
-    CatchAquaticMob, HarvestHoneyAndWax, _ensure_campfire_under_nest, _smelt_copper_ingots,
+    CatchAquaticMob, GatherGlowInk, HarvestHoneyAndWax, _ensure_campfire_under_nest, _smelt_copper_ingots,
 )
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld, FURNACE
 from test_stage2_overworld import OverworldTestWorld, _flat_floor
+
+
+class SignCraftTests(unittest.TestCase):
+    def test_sign_recipes_require_six_matching_planks_and_one_stick_at_a_table(self):
+        woods = (
+            "oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
+            "pale_oak", "mangrove", "cherry", "crimson", "warped", "bamboo",
+        )
+        self.assertEqual(SIGN_PLANKS, {f"{wood}_sign": f"{wood}_planks" for wood in woods})
+        for sign, planks in SIGN_PLANKS.items():
+            with self.subTest(sign=sign):
+                other_planks = "birch_planks" if planks == "oak_planks" else "oak_planks"
+                self.assertEqual(RECIPES[sign].ingredients, ((planks, 6), ("stick", 1)))
+                self.assertEqual(RECIPES[sign].output, 3)
+                self.assertTrue(RECIPES[sign].requires_table)
+                self.assertTrue(has_craft_materials(sign, {planks: 6, "stick": 1}))
+                self.assertFalse(has_craft_materials(sign, {planks: 5, other_planks: 1, "stick": 1}))
+                self.assertFalse(has_craft_materials(sign, {planks: 6}))
+
+    def test_sign_recipe_consumes_materials_at_a_confirmed_table(self):
+        table = (-2, 64, 0)
+        world = OverworldTestWorld(
+            blocks=_flat_floor() | {table: "crafting_table"},
+            items={"oak_log": 2, "stick": 1, "glow_ink_sac": 1},
+        )
+        ex, state = world.session()
+        drive(craft_recipe(ex, state, "oak_planks", goal_qty=6), ex)
+        drive(craft_recipe(ex, state, "oak_sign", table_pos=table), ex)
+
+        self.assertEqual(ex.acts, ["craft", "craft", "craft"])
+        self.assertEqual({item: state.count(item) for item in ("oak_log", "oak_planks", "stick", "oak_sign", "glow_ink_sac")},
+                         {"oak_log": 0, "oak_planks": 2, "stick": 0, "oak_sign": 3, "glow_ink_sac": 1})
+
+
+class GlowSquidTests(unittest.TestCase):
+    def test_only_live_nearby_glow_squid_enable_the_ink_supply(self):
+        squid = {"id": 42, "name": "glow_squid", "pos": [2.5, 64, 0.5], "health": 10}
+        for sighting, hostile, allowed in (
+            (squid, None, True),
+            ({**squid, "health": 0}, None, False),
+            ({**squid, "pos": [25.5, 64, 0.5]}, None, False),
+            ({**squid, "name": "squid"}, None, False),
+            (squid, {"name": "drowned", "dist": 18}, False),
+        ):
+            with self.subTest(sighting=sighting, hostile=hostile):
+                world = OverworldTestWorld(blocks=_flat_floor(), entities=[sighting])
+                world.st["nearest_hostile"] = hostile
+                _, state = world.session()
+                memo_for(state).record_objective_entities(state.world_scope(), [sighting])
+                self.assertEqual(GatherGlowInk().can_start(state), allowed)
+
+    def test_shore_attack_and_pickup_confirm_ink(self):
+        squid = {"id": 42, "name": "glow_squid", "pos": [2.5, 64, 0.5], "health": 10}
+        drop = {"id": 100, "name": "item", "item": "glow_ink_sac", "pos": [2.5, 64, 1.5]}
+
+        class InkWorld(OverworldTestWorld):
+            def attack(self, entity_id, timeout, *, max_hits=None, interval_ms=None, chase=None, stop_on=None):
+                self.calls.append(("attack", {"entity_id": entity_id, "chase": chase}))
+                self.entities = [drop]
+                return {"killed": True}
+
+            def move_to(self, *args, **kwargs):
+                receipt = super().move_to(*args, **kwargs)
+                if self.st["pos"] == drop["pos"] and drop in self.entities:
+                    self.entities.remove(drop)
+                    self.items["glow_ink_sac"] = 1
+                return receipt
+
+        world = InkWorld(blocks=_flat_floor() | {(2, 64, 0): "water"}, entities=[squid])
+        ex, state = world.session()
+        memo_for(state).record_objective_entities(state.world_scope(), [squid])
+
+        drive(GatherGlowInk(), ex, state)
+
+        self.assertEqual(ex.acts, ["attack", "move_to"])
+        self.assertIn(("attack", {"entity_id": 42, "chase": False}), world.calls)
+        self.assertEqual(state.count("glow_ink_sac"), 1)
+
+
+class SafeHoneySupplyTests(unittest.TestCase):
+    def test_safe_honey_uses_three_glass_and_walks_to_a_known_full_nest(self):
+        nest, fire, table = (40, 65, 0), (40, 64, 0), (-2, 64, 0)
+        world = OverworldTestWorld(
+            blocks=_flat_floor(x1=45) | {nest: "bee_nest", table: "crafting_table"},
+            items={"glass": 3, "campfire": 1}, honey_levels={nest: 5},
+        )
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("bee_nest", nest)
+        memo.ingest_find_blocks(world.find_blocks(types=["crafting_table"]))
+        goal = GOAL_MAP["safely_harvest_honey"]
+        skill = HarvestHoneyAndWax(**goal.args_dict)
+        self.assertTrue(_natural_opportunity_ready(goal.id, state, state.st, memo))
+        self.assertTrue(skill.can_start(state))
+
+        drive(skill, ex, state)
+
+        self.assertIn("move_to", ex.acts)
+        self.assertEqual(
+            [(op, args["item"], args.get("pos")) for op, args in world.calls if op in ("craft", "place", "interact")],
+            [("craft", "glass_bottle", None), ("place", "campfire", list(fire)), ("interact", "glass_bottle", list(nest))],
+        )
+        self.assertEqual(world.get_block(fire), {"name": "campfire", "properties": {"lit": True}})
+        self.assertEqual((state.count("glass"), state.count("glass_bottle"), state.count("honey_bottle")), (0, 2, 1))
+        self.assertEqual(skill.verify_done(state), "")
 
 
 class HoneycombPickupTests(unittest.TestCase):
@@ -85,6 +194,44 @@ class WaxOnSupplyTests(unittest.TestCase):
                 if reserve_book:
                     bind_reservation_book(state, ReservationBook())
                 self.assertEqual(HarvestHoneyAndWax.wax_on_supplied(state), ready)
+
+    def test_wax_on_crafts_a_wooden_axe_and_scrapes_the_same_copper_in_one_run(self):
+        table_pos = (-2, 64, 0)
+        for portable_table in (False, True):
+            with self.subTest(portable_table=portable_table):
+                blocks = _flat_floor()
+                items = {"honeycomb": 1, "copper_block": 1, "oak_planks": 3, "stick": 2}
+                if portable_table:
+                    items["crafting_table"] = 1
+                else:
+                    blocks[table_pos] = "crafting_table"
+                world = OverworldTestWorld(blocks=blocks, items=items)
+                ex, state = world.session()
+                memo_for(state).ingest_find_blocks(world.find_blocks(types=["crafting_table"]))
+                skill = HarvestHoneyAndWax(mode="wax_on")
+                self.assertTrue(skill.can_start(state))
+
+                drive(skill, ex, state)
+
+                copper, = [tuple(args["pos"]) for op, args in world.calls
+                           if op == "place" and args["item"] == "copper_block"]
+                ops = [(op, args["item"]) for op, args in world.calls if op in ("craft", "place", "interact")]
+                self.assertEqual([item for op, item in ops if op == "craft"], ["wooden_axe"])
+                axe_craft = ops.index(("craft", "wooden_axe"))
+                self.assertLess(ops.index(("interact", "honeycomb")), axe_craft)
+                if portable_table:
+                    self.assertLess(ops.index(("place", "crafting_table")), axe_craft)
+                self.assertLess(axe_craft, ops.index(("interact", "wooden_axe")))
+                self.assertEqual(
+                    [(args["item"], tuple(args["pos"])) for op, args in world.calls if op == "interact"],
+                    [("honeycomb", copper), ("wooden_axe", copper)],
+                )
+                self.assertEqual(world.get_block(copper)["name"], "copper_block")
+                self.assertEqual(
+                    {item: state.count(item) for item in ("honeycomb", "copper_block", "oak_planks", "stick", "wooden_axe")},
+                    {"honeycomb": 0, "copper_block": 0, "oak_planks": 0, "stick": 0, "wooden_axe": 1},
+                )
+                self.assertEqual(skill.verify_done(state), "")
 
     def test_wax_on_resumes_trial_chambers_route_only_without_local_copper(self):
         nearby, distant = (2, 64, 0), (92, 64, 0)

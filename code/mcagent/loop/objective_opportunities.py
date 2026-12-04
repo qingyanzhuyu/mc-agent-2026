@@ -39,9 +39,11 @@ from ..skills.survival_farm import (
     BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
-    _can_craft_campfire, _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target,
+    HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, HarvestHoneyAndWax,
+    MakeSignGlow, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks,
+    _count_logs, _count_planks, _has_campfire, observed_taming_target, waxed_copper_nearby,
 )
+from ..skills.t3_biomes import tadpole_source_ready
 from ..skills.target import bullseye_kit_ready
 from ..skills.t4_quick_exploits import CrafterChain
 from ..skills.voxel_cache import voxel_cache_for
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "frog", "glow_squid", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
@@ -256,30 +258,27 @@ def _natural_opportunity_ready(goal_id, state, status, memo):
             or (state.count("copper_ingot") >= 9 and _local_table_supply(state, memo, origin))
         ))
     if goal_id == "safely_harvest_honey":
-        if not state.count("glass_bottle") or not _can_craft_campfire(state):
+        if not _can_craft_glass_bottle(state) or not _can_craft_campfire(state):
+            return False
+        has_bottle = bool(state.count("glass_bottle"))
+        if not has_bottle and not _local_table_supply(state, memo, origin):
             return False
         has_fire = _has_campfire(state)
-        return any(
-            abs(pos[1] - origin[1]) <= 8 and math.dist(origin, center := block_center(pos)) <= 32
-            and not memo.is_blocked(pos, dimension=dim)
-            and not memo.is_region_blocked(f"nest_campfire:{dim}", pos)
-            # The skill crafts the campfire at the nest, not before approaching it.
-            and (has_fire or _local_table_supply(state, memo, center, reserve_logs=3, sticks=3))
-            for pos in memo.landmarks("bee_nest", dimension=dim)
-        )
-    if not (state.count("water_bucket") or state.count("bucket")):
-        return False
-    for row in memo.recent_objective_entities(scope, max_age_s=12):
-        hp = row.get("health")
-        if (
-            bare(row.get("name")) == "tadpole" and row.get("alive") is not False
-            # §3.5 entity samples can omit health; reject any reported dead entity.
-            and (hp is None or (type(hp) in (int, float) and hp > 0))
-            and math.dist(origin, row["pos"]) <= 24
-            and not memo.is_blocked(row["pos"], dimension=dim)
-        ):
+        for pos in memo.landmarks("bee_nest", dimension=dim):
+            center = block_center(pos)
+            height = abs(pos[1] - origin[1])
+            distance = math.dist(origin, center)
+            if (height > 12 or distance > HIVE_OPPORTUNITY_RADIUS or memo.is_blocked(pos, dimension=dim)
+                    or memo.is_region_blocked(f"nest_campfire:{dim}", pos)):
+                continue
+            # A new campfire needs a table at the nest; bottles are crafted before the approach.
+            if not (has_fire or _local_table_supply(state, memo, center, reserve_logs=3, sticks=3)):
+                continue
+            if not has_bottle or height > 8 or distance > 32:
+                card_hit("C-1374", "允许用玻璃备瓶，或放行 48 格及高差 12 格内的蜂巢")
             return True
-    return False
+        return False
+    return bool(state.count("water_bucket") or state.count("bucket")) and tadpole_source_ready(state, status, memo)
 
 
 _XP_ORES = ("coal_ore", "lapis_ore", "redstone_ore", "diamond_ore", "emerald_ore", "quartz_ore")
@@ -453,6 +452,10 @@ def immediate_opportunity_ready(
             return lodestone_inputs_ready(state, status, memo)
         if goal_id == "crafters_crafting_crafters":
             return not CrafterChain.blocked(state)
+        if goal_id == "make_sign_glow":
+            return bool(state.count("glow_ink_sac")) and not MakeSignGlow.blocked(state)
+        if goal_id == "wax_off":
+            return HarvestHoneyAndWax._can_wax_off(state) and waxed_copper_nearby(state, status, memo)
         return enchant_inputs_ready(state, status)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(

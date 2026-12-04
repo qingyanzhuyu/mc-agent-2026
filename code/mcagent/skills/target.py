@@ -19,6 +19,7 @@ from .field import _cell, _observed_block, _standable_cell, move_local, scan_blo
 from .items import AIR, bare
 from .observations import refresh_inventory
 from .registry import register
+from .side_materials import GatherRedstone
 from .sightline import STATION_EYE_REACH, eye_pos, eye_to_block_dist, feet_pos, ray_clear_to_point
 from .voxel_cache import voxel_cache_for
 from .windows import is_storage_window, take_container_item, window_amount, window_view
@@ -113,6 +114,19 @@ def _reusable_target(state, status, memo):
 def bullseye_kit_ready(state, status, memo) -> bool:
     return (not state.inventory_dirty and _shooting_plan(state) is not None
             and (state.count(_TARGET) > 0 or not _target_plan(state).missing or _reusable_target(state, status, memo)))
+
+
+def bullseye_preparation_ready(state, status, memo) -> bool:
+    """A held weapon and local inputs cover the shot, possibly after mining redstone."""
+    if state.inventory_dirty or not (
+        state.count("bow") or (state.count("crossbow") and not _crossbow_has_rockets(state, "crossbow"))
+    ):
+        return False
+    if not any(state.count(arrow) for arrow in ARROWS) and not craftable_arrow_ready(state):
+        return False
+    missing = _target_plan(state).missing
+    return (not missing or _reusable_target(state, status, memo)
+            or (len(missing) == 1 and missing[0][0] == "redstone" and not GatherRedstone.blocked(state)))
 
 
 def _missing_weapon(state):
@@ -385,16 +399,13 @@ class HitBullseye(Skill):
     verified = "live"
 
     @staticmethod
-    def assisted_shot_missing(state, memo):
+    def assisted_shot_plan(state, memo):
         include_target = not _reusable_target(state, state.st, memo)
         plans = _shooting_plans(state, include_target=include_target, allow_stick_supply=True)
         _, preferred = next(plans)
-        if not preferred.missing or any(not plan.missing for _, plan in plans):
-            return ()
-        if craftable_arrow_ready(state) and any(item == "arrow" for item, _ in preferred.steps):
-            # The joint recipe expands arrows into ingredients, hiding a separately executable batch.
-            return (*preferred.missing, ("arrow", 1))
-        return preferred.missing
+        if not preferred.missing:
+            return preferred
+        return next((plan for _, plan in plans if not plan.missing), preferred)
 
     @classmethod
     def blocked(cls, state):
@@ -440,6 +451,8 @@ class HitBullseye(Skill):
             card_hit("C-1227", "按完整靶心配方就地补木、合弩或改用新合的弓")
         if place:
             yield from target.run(ex, state)
+            if ("hay_block", 1) in target.steps:
+                card_hit("C-1374", "用随身九份小麦合成干草块后制作标靶")
         if shooting.steps or (place and target.steps):
             pos, route, place = _prepare_lane(ex, state, allow_place=bool(state.count(_TARGET)))
         if place:

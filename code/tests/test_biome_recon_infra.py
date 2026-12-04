@@ -20,7 +20,7 @@ from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, reset_
 from mcagent.loop.context import MAX_CONTEXT_CHARS, build_decision_context, format_world_landmarks
 from mcagent.loop.goals import GOAL_MAP, GOALS, goal_landmarks_satisfied, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import State
+from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import REGISTRY, Skill, base as skill_base, registry as skill_registry
 from mcagent.skills.base import rec
 from mcagent.skills.survey import SurveyIsland
@@ -108,6 +108,12 @@ class _RemoteAnchorGridWorld(GridWorld):
         self.st.update(ready=True, alive=True, health=20, food=20, is_day=True, dimension="overworld")
         self.entities = list(entities)
         self.move_calls: list[list[float]] = []
+
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
+        hits = ({"name": name, "pos": list(pos)}
+                for pos, name in self.blocks.items() if (not types or name in types)
+                and math.dist(self.st["pos"], tuple(axis + 0.5 for axis in pos)) <= radius)
+        return {"blocks": list(hits)[:limit]}
 
     def get_entities(self, radius=32, types=None):
         px, py, pz = self.st["pos"]
@@ -356,7 +362,7 @@ class BiomeReconInfraTests(unittest.TestCase):
             memo.advance_spiral_cursor(dimension="overworld", sectors_per_ring=8)
         self.assertIsNone(rp.choose_proactive_survival(state))
 
-    def test_t2_and_t3_skills_use_biome_anchors_only_when_wide_scan_misses(self) -> None:
+    def test_biome_anchor_travel_does_not_send_tadpole_skill_to_remote_swamp(self) -> None:
         # 1) T2 BiomeQuickAction(brush_armadillo): 玩家在 (0, 64, 0)，犰狳在远处 savanna 锚点 (100, 64, 0)
         blocks = {(x, 63, z): "grass_block" for x in range(-4, 108) for z in range(-4, 5)}
         w1 = _RemoteAnchorGridWorld(
@@ -380,9 +386,11 @@ class BiomeReconInfraTests(unittest.TestCase):
         )
         ex2, st2 = w2.session()
         memo_for(st2).record_biome("swamp", pos=[90, 64, 0], dimension="overworld")
-        drive(CatchTadpole(radius=24), ex2, st2)
-        self.assertGreaterEqual(st2.count("tadpole_bucket"), 1)
-        self.assertTrue(any(p[0] >= 80.0 for p in w2.move_calls))
+        with self.assertRaises(EnvBlocked) as miss:
+            drive(CatchTadpole(radius=24), ex2, st2)
+        self.assertEqual(miss.exception.missing_predicate, "tadpole_source")
+        self.assertEqual(w2.move_calls, [])
+        self.assertEqual(st2.count("water_bucket"), 1)
 
         # 3) T3 SpyglassObserve(parrot): 玩家在 (0, 64, 0)，鹦鹉在远处 jungle 锚点 (85, 64, 0)
         w3 = _RemoteAnchorGridWorld(

@@ -418,6 +418,9 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
             ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, None, 1, None),
             ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, None, 0, None),
             ("enchant_item", {"enchanting_table": 1, "lapis_lazuli": 1}, "lapis_lazuli", 1, None),
+            ("make_sign_glow", {"glow_ink_sac": 1}, None, 1, None),
+            ("make_sign_glow", {"glow_ink_sac": 1}, "glow_ink_sac", 1, None),
+            ("make_sign_glow", {"glow_ink_sac": 1}, None, 1, {"dist": 5}),
         ):
             with self.subTest(goal=goal_id, stock=stock, missing=missing, xp=xp, hostile=hostile):
                 state = self._empty_state()
@@ -427,6 +430,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     {"name": name, "count": count, **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
                     for name, count in {**base, **stock}.items() if name != missing
                 ]})
+                if goal_id == "make_sign_glow":
+                    memo_for(state).record_seen("sign", "oak_sign", (2, 64, 0))
                 planner = RulePlanner(target_goal=core)
                 planner.completed_advancements.update(completed)
                 skill, why = planner.expand_objective_skill(state)

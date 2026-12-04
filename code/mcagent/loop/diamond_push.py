@@ -31,10 +31,11 @@ from ..skills.survival_farm import breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, BiomeQuickAction, CatchAquaticMob, SummonIronGolem,
-    fishing_bucket_ready, fishing_stance_safe, fishing_water_anchor_seen, live_fish, observed_taming_target,
+    HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS,
+    BiomeQuickAction, CatchAquaticMob, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe,
+    fishing_water_anchor_seen, live_fish, observed_taming_target, waxed_copper_nearby,
 )
-from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest
+from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest, tadpole_source_ready
 from ..skills.world_memo import memo_for
 from .subgoals import tool_ready
 
@@ -72,7 +73,9 @@ _FUNDED_BOOTS_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
 QUICK_OPPORTUNITY_PRIORITY = _FUNDED_BOOTS_PRIORITY + 1
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
-READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
+READY_SCORE_OPPORTUNITY_GOALS = frozenset({
+    "use_lodestone", "crafters_crafting_crafters", "enchant_item", "make_sign_glow", "wax_off",
+})
 LAVA_FOLLOWUP_GOALS = frozenset({"form_obsidian", "enter_the_nether"})
 QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | LAVA_FOLLOWUP_GOALS | {
     "tactical_fishing", "breed_an_animal", "lava_bucket",
@@ -81,14 +84,15 @@ QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GO
 IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "tame_an_animal"}
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
-    "tadpole_in_a_bucket": ("tadpole",),
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
     "tame_an_animal": TAMING_ENTITY_TYPES,
     "breed_an_animal": tuple(FEEDS),
 }
-EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "axolotl_in_a_bucket", "kill_axolotl_target", "heart_transplanter"))
+EXACT_SIDE_TARGET_GOALS = frozenset((
+    *_ANIMAL_TARGETS, "tadpole_in_a_bucket", "axolotl_in_a_bucket", "kill_axolotl_target", "heart_transplanter",
+))
 _SURFACE_GOALS = frozenset(_ANIMAL_TARGETS) | HIVE_GOALS | {
     "heart_transplanter", "plant_seed",
 }
@@ -374,10 +378,11 @@ def hive_opportunity_reason(goal, state, status, memo):
         return "未观测到可用蜂巢（不在可前往蜂巢的地表，或身处地下矿道/封口洞）"
     if goal.id == "wax_on" and state.count("honeycomb"):
         return ""
-    if any(_near_unblocked(memo, dim, origin, pos, 48, height=10, block=True)
+    height = 12 if goal.id == "safely_harvest_honey" else 10
+    if any(_near_unblocked(memo, dim, origin, pos, HIVE_OPPORTUNITY_RADIUS, height=height, block=True)
            for pos in memo.landmarks("bee_nest", dimension=dim)):
         return ""
-    return "未观测到可用蜂巢（需水平 48 格、高差 10 格内且未处于不可达冷却）"
+    return f"未观测到可用蜂巢（需水平 48 格、高差 {height} 格内且未处于不可达冷却）"
 
 
 def _fishing_opportunity_reason(state, status, memo):
@@ -405,6 +410,10 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         return ""
     if gid in HIVE_GOALS:
         return hive_opportunity_reason(goal, state, status, memo)
+    if gid == "tadpole_in_a_bucket":
+        return "" if tadpole_source_ready(state, status, memo) else "无近场蝌蚪、蛙卵或可用粘液球繁殖线索"
+    if gid == "wax_off" and waxed_copper_nearby(state, status, memo):
+        return ""
     if gid == "fishy_business":
         return _fishing_opportunity_reason(state, status, memo)
     if gid == "kill_axolotl_target":

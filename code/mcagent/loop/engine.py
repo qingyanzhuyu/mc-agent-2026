@@ -60,6 +60,7 @@ from ..skills.surface_return import (
     confirmed_surface, is_underground, observe_surface_return, reset_pending_return, surface_return_hold,
 )
 from ..skills.survival_food import GatherFood
+from ..skills.t3_biomes import survey_pending_frogspawn
 from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
@@ -1594,6 +1595,7 @@ class MainLoop:
                 payload = self._read_roadside_blocks(find_blocks, list(SIGN_BLOCKS), radius, limit)
                 if payload is not None:
                     memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
+            survey_pending_frogspawn(self.executor, self.state)
 
         get_entities = getattr(self.client, "get_entities", None)
         if callable(get_entities):

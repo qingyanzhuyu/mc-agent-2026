@@ -33,6 +33,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "gather_redstone": "C-1254 仅离线验证；需验收近场干路和红石掉落。",
     "gather_coal": "C-1254 仅离线验证；需验收近场干路和煤炭掉落。",
     "gather_raw_copper": "C-1254 仅离线验证；需验收近场干路和粗铜掉落。",
+    "gather_glow_ink": "C-1374 仅离线验证；待确认真机干岸触达、站桩击杀及拾取荧光墨囊。",
 }
 
 

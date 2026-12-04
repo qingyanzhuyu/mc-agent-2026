@@ -55,9 +55,12 @@ from ..skills.survival_camp import (
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
 from ..skills.surface_return import is_underground
-from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
-from ..skills.t3_biomes import SpyglassObserve
-from ..skills.target import bullseye_kit_ready
+from ..skills.t2_overworld import (
+    HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, GatherGlowInk, HarvestHoneyAndWax,
+    fishing_bucket_ready, waxed_copper_nearby,
+)
+from ..skills.t3_biomes import SpyglassObserve, tadpole_source_ready
+from ..skills.target import bullseye_kit_ready, bullseye_preparation_ready
 from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_hunt import bed_shears_funded
 from ..skills.water_source import remembered_water
@@ -221,6 +224,8 @@ class GoalSpec:
             return ()
         if self.id == "lava_bucket" and not state.inventory_dirty and state.count("bucket"):
             return tuple(pid for pid in self.prereq_goals if pid not in ("smelt_iron", "iron_tools"))
+        if self.id == "wax_off" and waxed_copper_nearby(state, state.st, memo_for(state)):
+            return ()  # An observed waxed block does not require waxing a second one.
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
             return ()  # Chest loot can unlock the advancement without a diamond pick.
         if self.id == "enter_the_nether":
@@ -1042,6 +1047,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="hit_bullseye",
         prereq_items=("@bullseye_ready",),
+        gather_when_blocked=True,
         done_advancements=("minecraft:adventure/bullseye",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -1370,6 +1376,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="make_sign_glow",
         prereq_items=("glow_ink_sac>=1",),
+        gather_fallbacks=(("glow_ink_sac>=1", GatherGlowInk.name, ()),),
         done_advancements=("minecraft:husbandry/make_a_sign_glow",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1437,7 +1444,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="harvest_honey_wax",
-        skill_args=(("mode", "honey"),),
+        skill_args=(("mode", "honey"), ("radius", HIVE_OPPORTUNITY_RADIUS)),
         prereq_items=("@honey_bottle", "@honey_fire"),
         done_advancements=("minecraft:husbandry/safely_harvest_honey",),
         budget_s=240.0,
@@ -1473,23 +1480,11 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=5,
         skill="harvest_honey_wax",
-        skill_args=(("mode", "wax_off"),),
+        skill_args=(("mode", "wax_off"), ("radius", HIVE_OPPORTUNITY_RADIUS)),
         prereq_goals=("wax_on",),
-        prereq_items=(
-            "wooden_axe|stone_axe|copper_axe|iron_axe|golden_axe|diamond_axe|netherite_axe|"
-            "oak_log|birch_log|spruce_log|jungle_log|acacia_log|dark_oak_log|cherry_log|mangrove_log|pale_oak_log|"
-            "oak_planks|birch_planks|spruce_planks|jungle_planks|acacia_planks|dark_oak_planks|cherry_planks|mangrove_planks|pale_oak_planks>=1",
-        ),
+        prereq_items=("@wax_off_ready",),
         done_advancements=("minecraft:husbandry/wax_off",),
-        gather_fallbacks=(
-            (
-                "wooden_axe|stone_axe|copper_axe|iron_axe|golden_axe|diamond_axe|netherite_axe|"
-                "oak_log|birch_log|spruce_log|jungle_log|acacia_log|dark_oak_log|cherry_log|mangrove_log|pale_oak_log|"
-                "oak_planks|birch_planks|spruce_planks|jungle_planks|acacia_planks|dark_oak_planks|cherry_planks|mangrove_planks|pale_oak_planks>=1",
-                "gather_wood",
-                (("count", 2),),
-            ),
-        ),
+        gather_fallbacks=(("@wax_off_ready", "gather_wood", (("count", 2),)),),
         budget_s=180.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1874,7 +1869,6 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=220.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
-        requires_landmarks=("swamp|mangrove_swamp",),
     ),
     GoalSpec(
         id="prep_spyglass",
@@ -2768,11 +2762,20 @@ def goal_opportunity_available(
             if goal_landmarks_satisfied(goal, known, state=state):
                 card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
             return False
+    if goal.id == "tadpole_in_a_bucket":
+        st = state.snapshot()
+        available = tadpole_source_ready(state, st, memo if memo is not None else memo_for(state))
+        if not available and bare(st.get("biome")) in ("swamp", "mangrove_swamp") and state.count("slime_ball") < 2:
+            card_hit("C-1374", "仅到访沼泽且粘液球不足，没有实见捕捞来源，跳过蝌蚪目标")
+        return available
     if goal.id == "bullseye":
         known = memo_for(state) if memo is None else memo
-        if not bullseye_opportunity_ready(state, state.snapshot(), known):
-            return (not state.inventory_dirty and bool(iron_pick_count(state))
-                    and bool(dynamic_supplies(goal.id, state, known)))
+        st = state.snapshot()
+        if not bullseye_opportunity_ready(state, st, known):
+            return bullseye_preparation_ready(state, st, known) or (
+                not state.inventory_dirty and bool(iron_pick_count(state))
+                and bool(dynamic_supplies(goal.id, state, known))
+            )
         if "minecraft:adventure/shoot_arrow" not in completed_advs:
             card_hit("C-812", "铁阶与标靶射击物资齐备，未完成 shoot_arrow 也放行靶心")
         return True
@@ -3006,6 +3009,8 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         return ()
     if memo is None:
         return tuple(goal.requires_landmarks)
+    if goal.id == "wax_off" and state is not None and waxed_copper_nearby(state, state.st, memo):
+        return ()
     unmet = tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
         requires_biome_visit=goal.requires_biome_visit,
@@ -3291,11 +3296,21 @@ def effective_goal_cost(
         if lodestone_redstone_available(state, state.st, memo):
             card_hit("C-1345", "磁石只缺指南针的一份红石，依可采台账估算补料及绑定")
             return 55.0
+    if goal.id in ("wax_off", "make_sign_glow") and state is not None and immediate_opportunity_ready(
+        goal.id, state, state.st, memo_for(state),
+    ):
+        card_hit("C-1374", f"{goal.id} 有近场方块及所需物资，按 15 秒估值")
+        return 15.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     prep_cost = side_prep_cost(goal, state, check_item_expr) if state is not None else 0
     if goal.id == "bullseye":
-        if state is None or not bullseye_kit_ready(state, state.snapshot(), memo_for(state)):
+        if state is not None:
+            st, memo = state.snapshot(), memo_for(state)
+            if bullseye_preparation_ready(state, st, memo):
+                card_hit("C-1374", "靶心持弓弩且有箭及标靶补料来源，按 45 秒估值")
+                return 45.0
+        if state is None or not bullseye_kit_ready(state, st, memo):
             # A previous shot doesn't estimate the time to source missing materials.
             return estimate + prep_cost if prep_cost else goal.est_cost_without_items_s or estimate
     elif not funded and goal.est_cost_without_items_s is not None:

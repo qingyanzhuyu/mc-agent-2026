@@ -71,7 +71,9 @@ _LOG_TO_PLANK = {
 _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
 _SIGN_RADIUS = 8
+GLOW_SQUID_RADIUS = 24
 _CAMPFIRES = ("campfire", "soul_campfire")
+HIVE_OPPORTUNITY_RADIUS = 48
 _NEST_SMOKE_DEPTH = 5
 _NEST_SURFACE_COVER = frozenset({
     "dirt", "grass_block", "podzol", "coarse_dirt", "moss_block", "mud", "sand", "gravel",
@@ -172,6 +174,18 @@ def _can_craft_campfire(state) -> bool:
 
 def _can_craft_glass_bottle(state) -> bool:
     return state.count("glass_bottle") >= 1 or state.count("glass") >= 3
+
+
+def waxed_copper_nearby(state, status, memo) -> bool:
+    if not status.get("pos"):
+        return False
+    dim = state.world_scope()[0]
+    origin = feet_pos(status)
+    return any(
+        math.dist(origin, block_center(pos)) <= HIVE_OPPORTUNITY_RADIUS
+        and not memo.is_blocked(pos, dimension=dim)
+        for pos in memo.landmarks("waxed_copper", dimension=dim)
+    )
 
 
 def _can_craft_wooden_axe(state) -> bool:
@@ -436,11 +450,17 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         return nearby()
 
 
-def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
+def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0, local_only: bool = False):
     st = state.refresh_status(ex.client, max_age_s=0)
     scan = scan_blocks(ex, state, "crafting_table", radius=16, limit=5)
     if not scan["blocks"]:
-        tpos = yield from ensure_crafting_table_ready(ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True)
+        table_stock = 4 + reserve_planks
+        if (local_only and not state.count("crafting_table")
+                and _count_planks(state) < table_stock <= _count_planks(state) + 4 * _count_logs(state)):
+            yield from _ensure_planks(ex, state, table_stock)
+        tpos = yield from ensure_crafting_table_ready(
+            ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True, local_only=local_only,
+        )
         if tpos is not None:
             return tpos
     else:
@@ -469,10 +489,11 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
     raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
 
 
-def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True,
+                      reserve_planks: int = 0, local_only: bool = False):
     table_pos = None
     if require_table:
-        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
+        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks, local_only=local_only)
     if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
         raise Replan(err_msg)
 
@@ -1624,6 +1645,79 @@ class SniperDuel(_OverworldSkill):
         raise Replan(self._done_msg)
 
 
+def _safe_glow_squid_stance(state, status):
+    return (status.get("ready") is True and status.get("on_ground") is True
+            and not status.get("is_sleeping") and not status.get("in_water") and not status.get("submerged")
+            and not state.safety_intent and not state.active_escape_intent
+            and hostile_clear(status, GLOW_SQUID_RADIUS)
+            and safe_for_night_work(state, status, min_hp=12, clear_dist=GLOW_SQUID_RADIUS))
+
+
+def _live_glow_squid(entity):
+    return bare(entity.get("name")) == "glow_squid" and not entity_dead(entity)
+
+
+def glow_squid_opportunity(state, status, memo) -> bool:
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or state.inventory_dirty or state.count("glow_ink_sac")
+            or not _safe_glow_squid_stance(state, status) or not status.get("pos")):
+        return False
+    origin = feet_pos(status)
+    return any(
+        _live_glow_squid(row) and math.dist(origin, row["pos"]) <= GLOW_SQUID_RADIUS
+        and not memo.is_blocked(row["pos"], dimension=scope[0])
+        for row in memo.recent_objective_entities(scope, max_age_s=30)
+    )
+
+
+@register
+class GatherGlowInk(_OverworldSkill):
+    name, description, goal = "gather_glow_ink", "从安全岸边获取附近发光鱿鱼的荧光墨囊", "t2:glow_ink"
+    verified = "offline"
+    _done_msg = "未确认获得荧光墨囊"
+
+    @classmethod
+    def blocked(cls, state):
+        return "" if glow_squid_opportunity(state, state.st, memo_for(state)) else "未实见安全近场发光鱿鱼"
+
+    def _delta_done(self, state, before):
+        return state.count("glow_ink_sac") > before.get("glow_ink_sac", 0)
+
+    def run(self, ex, state):
+        self._begin(ex, state)
+        scope = state.world_scope()
+        scanned = scan_entities(ex, state, "glow_squid", radius=GLOW_SQUID_RADIUS)["entities"]
+        target = _select_entity(
+            ex, state.st, scanned, GLOW_SQUID_RADIUS, reach=ENTITY_EYE_REACH, filt=_live_glow_squid,
+            entity_passable=_WATER_PASSABLE, reposition_for_los=True,
+        )
+        if target is None:
+            raise _blocked("岸边未见可触达的发光鱿鱼", "visible_entity:glow_squid", "半径 24 格")
+        yield from _approach(
+            ex, state, target["pos"], reach=ENTITY_EYE_REACH, max_distance=GLOW_SQUID_RADIUS,
+            entity_passable=_WATER_PASSABLE,
+        )
+        current = scan_entities(ex, state, "glow_squid", radius=5)["entities"]
+        st = state.st
+        if (state.world_scope() != scope or not _safe_glow_squid_stance(state, st)
+                or not _grounded(ex, st, force=True)):
+            raise Replan("发光鱿鱼岸边站位已不安全")
+        if not any(row["id"] == target["id"] and _live_glow_squid(row)
+                   and _entity_in_reach(ex, st, row["pos"], ENTITY_EYE_REACH, _WATER_PASSABLE)
+                   for row in current):
+            raise Replan("发光鱿鱼已离开岸边可达范围")
+        card_hit("C-1374", "近场实见发光鱿鱼，从干燥岸边站桩获取墨囊")
+        yield rec("attack", ex.attack(target["id"], timeout_ms=4500, chase=False, stop_on=("hurt", "death")),
+                  entity_id=target["id"])
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or not _safe_glow_squid_stance(state, st):
+            raise Replan("拾取荧光墨囊前站位已不安全")
+        refresh_inventory(ex, state)
+        if not state.count("glow_ink_sac"):
+            yield from collect_drops(ex, state, "glow_ink_sac", radius=6, max_targets=1)
+        self._done = state.count("glow_ink_sac") > 0
+
+
 @register
 class MakeSignGlow(_OverworldSkill):
     name, description, goal = "make_sign_glow", "对附近已发现的告示牌使用荧光墨囊", "t2:glow_sign"
@@ -2375,6 +2469,13 @@ class HarvestHoneyAndWax(_OverworldSkill):
             return cpos
         raise _blocked("附近未找到可涂蜡的铜方块", "visible_block:copper_block", f"半径 {radius} 格")
 
+    def _craft_axe(self, ex, state, *, local_only=False):
+        yield from _ensure_sticks(ex, state, 2, reserve_planks=3)
+        yield from _ensure_planks(ex, state, 3)
+        yield from _craft_with_table(
+            ex, state, "wooden_axe", "合成木斧未增加数量", reserve_planks=3, local_only=local_only,
+        )
+
     def _scrape_wax(self, ex, state, pos, axe: str):
         yield from _use_check(
             ex, state, pos, axe,
@@ -2382,6 +2483,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
             or ev["receipt"].get("changed") is True,
             "刮蜡后未确认铜块脱蜡",
         )
+        memo_for(state).forget_landmarks(("waxed_copper",), {tuple(pos)}, dimension=_dim(state))
 
     def run(self, ex, state):
         self._begin(ex, state); mode, radius = self.args["mode"], self.args["radius"]
@@ -2410,12 +2512,17 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 card_hit("C-697", "用随身斧立即刮掉同一铜块的蜡")
             else:
                 memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
+                if _can_craft_wooden_axe(state):
+                    # Wax is already confirmed; a failed optional scrape leaves the anchor for wax_off.
+                    with suppress(Replan):
+                        yield from self._craft_axe(ex, state, local_only=True)
+                        yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+                        yield from self._scrape_wax(ex, state, cpos, "wooden_axe")
+                        card_hit("C-1374", "涂蜡后现做木斧并给同一铜件刮蜡")
         else:
             axe = _inv_item(state, lambda n: n.endswith("_axe"))
             if axe is None:
-                yield from _ensure_sticks(ex, state, 2, reserve_planks=3)
-                yield from _ensure_planks(ex, state, 3)
-                yield from _craft_with_table(ex, state, "wooden_axe", "合成木斧未增加数量", reserve_planks=3)
+                yield from self._craft_axe(ex, state)
                 axe = "wooden_axe"
             try:
                 hits = yield from _scan_req_or_landmark(

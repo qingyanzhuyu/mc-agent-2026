@@ -785,6 +785,7 @@ _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
     "stone_sword": (0, 1, 2), "furnace": (0, 0, 8),
     "crafting_table": (4, 0, 0),
 }
+_HAY_WHEAT = RECIPES["hay_block"].ingredients[0][1]
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
 NIGHT_LOCAL_FURNACE_WORKSITE = "station_ready:furnace"
 NIGHT_LOCAL_PICK_WORKSITE = "night_local_pick_worksite"
@@ -798,6 +799,10 @@ _TABLE_CRAFT_FAILURES: WeakKeyDictionary[State, dict[tuple[_TableWorld, _TableCe
 def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) -> bool:
     if item == "stick":
         return total_planks(state) + 4 * total_logs(state) >= 2 or state.count("bamboo") >= 2
+    if item == "hay_block":
+        return not state.inventory_dirty and state.count("wheat") >= _HAY_WHEAT and (
+            not assume_no_table or state.count("crafting_table") > 0 or can_afford_gear(state, "crafting_table")
+        )
     if item == "crafting_table":
         assume_no_table = False
     if item not in _GEAR_NEEDS:
@@ -4536,9 +4541,10 @@ class CraftGear(Skill):
     params = {
         "item": Param(
             str,
-            "stick 限不足两根且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood；arrow 限缺箭且有一批原料",
+            "stick 限不足两根且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood 补木；"
+            "arrow 限缺箭且有一批原料；hay_block 限缺干草块且有九份小麦",
             choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick",
-                     "crafting_table", "arrow"),
+                     "crafting_table", "arrow", "hay_block"),
             default="wooden_pickaxe",
         ),
     }
@@ -4632,6 +4638,14 @@ class CraftGear(Skill):
     def _item_blocker(cls, state: "State", target: str) -> str:
         if target == "arrow":
             return arrow_craft_blocker(state)
+        if target == "hay_block":
+            if state.count(target):
+                return cls._OWNED_REASON
+            if not can_afford_gear(state, target, assume_no_table=False):
+                return "需要确认背包中有九份小麦"
+            if gear_table_block(state, target) is not None:
+                return "当前站位无可达工作台，先补原木或安全换位找台"
+            return craft_window_backoff_reason(state, target)
         if target == "iron_pickaxe":
             if not permits_iron_pick_replacement(state):
                 return cls._OWNED_REASON
@@ -4672,6 +4686,10 @@ class CraftGear(Skill):
         if args["item"] == "arrow":
             plan = arrow_craft_plan(state)
             return plan[1] if plan is not None else ()
+        if args["item"] == "hay_block":
+            if state.count("hay_block") or not can_afford_gear(state, "hay_block", assume_no_table=False):
+                return ()
+            return (("wheat", _HAY_WHEAT, "consume"),)
         if args["item"] != "iron_pickaxe":
             return ()
         plan = (("iron_ingot", IRON_PICK_INGOTS, "consume"),)
@@ -4683,6 +4701,11 @@ class CraftGear(Skill):
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         if self.args["item"] == "arrow":
             yield from prepare_arrows(ex, state)
+            return
+        if self.args["item"] == "hay_block":
+            result = yield from craft_recipe(ex, state, "hay_block")
+            if result["gained"]:
+                card_hit("C-1374", "将随身九份小麦合成一块靶心备料")
             return
         if self._mining_pick_restock:
             pick = self.args["item"]

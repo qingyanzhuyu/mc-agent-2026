@@ -11,8 +11,8 @@ from ..skills.side_materials import GatherCoal, GatherLeather, GatherRawCopper, 
 from ..skills.sightline import eye_to_block_dist
 from ..skills.string_gather import string_source_observed
 from ..skills.t2_overworld import (
-    SniperDuel, SummonIronGolem, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks, _can_get_leather_boots,
-    _count_logs, _count_planks,
+    HarvestHoneyAndWax, SniperDuel, SummonIronGolem, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks,
+    _can_get_leather_boots, _count_logs, _count_planks,
 )
 from ..skills.t2_trials_oriented import ReadChiseledBookshelf, bookshelf_opening_stock, bookshelf_wood_ready
 from ..skills.t4_quick_exploits import CrafterChain, _crafter_plan
@@ -43,6 +43,7 @@ DYNAMIC_SUPPLY_SKILLS = {
 _READY = {
     "@honey_bottle": _can_craft_glass_bottle,
     "@honey_fire": _can_craft_campfire,
+    "@wax_off_ready": HarvestHoneyAndWax._can_wax_off,
     "@leather_boots": _can_get_leather_boots,
     "@bookshelf_ready": lambda state: not ReadChiseledBookshelf.blocked(state),
     "@bookshelf_wood": bookshelf_wood_ready,
@@ -163,16 +164,16 @@ def lodestone_redstone_available(state, status, memo):
 
 
 def _pending_ranged(goal_id, state, memo):
-    if not state.count("bow") and state.count("crossbow") and state.count("firework_rocket"):
+    if state.inventory_dirty or (not state.count("bow") and state.count("crossbow") and state.count("firework_rocket")):
         return ()
-    missing = (HitBullseye.assisted_shot_missing(state, memo) if goal_id == BULLSEYE
-               else SniperDuel.loadout_plan(state).missing)
-    shortages = dict(missing)
+    bullseye = goal_id == BULLSEYE
+    plan = HitBullseye.assisted_shot_plan(state, memo) if bullseye else SniperDuel.loadout_plan(state)
+    shortages = dict(plan.missing)
     status = state.st
     result = []
     ammo_parts = {"flint", "feather", "arrow"}
-    local_arrow = "arrow" in shortages and craftable_arrow_ready(state)
-    if ammo_parts.intersection(shortages):
+    local_arrow = ("arrow" in shortages or (bullseye and ("arrow", 1) in plan.steps)) and craftable_arrow_ready(state)
+    if local_arrow or ammo_parts.intersection(shortages):
         need = 4 if goal_id == SNIPER else 1
         requirement = f"{'|'.join(ARROWS)}>={need}"
         if local_arrow:
@@ -208,6 +209,9 @@ def _pending_ranged(goal_id, state, memo):
         del shortages["redstone"]
     if shortages:
         return ()
+    if bullseye and ("hay_block", 1) in plan.steps:
+        result.append(_step("hay_block>=1", "craft_gear", item="hay_block"))
+        card_hit("C-1374", "靶心备料用小麦合成干草块，先排可用箭矢和顺采红石")
     if local_arrow:
         card_hit("C-1345", f"{goal_id} 用随身燧石和羽毛合箭，不派骷髅补箭")
     return tuple(result)

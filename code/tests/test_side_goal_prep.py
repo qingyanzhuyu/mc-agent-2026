@@ -174,6 +174,35 @@ class SideGoalPrepTests(unittest.TestCase):
         self.stock(**kit, redstone=4)
         self.assertEqual(self.expand("bullseye").name, "hit_bullseye")
 
+    def test_bullseye_wheat_supply_orders_arrows_redstone_then_hay(self):
+        kit = dict(bow=1, flint=1, feather=1, stick=2, wheat=9, iron_pickaxe=1, crafting_table=1)
+        arrows = ("arrow|spectral_arrow|tipped_arrow>=1", "craft_gear", (("item", "arrow"),))
+        redstone = ("redstone>=4", "gather_redstone", (("count", 4),))
+        hay = ("hay_block>=1", "craft_gear", (("item", "hay_block"),))
+        self.stock(**kit)
+        self.assertEqual(dynamic_supplies("bullseye", self.state), ())
+        self.memo.record_seen("redstone_ore", "redstone_ore", (4, 64, 0))
+        self.assertEqual(dynamic_supplies("bullseye", self.state), (arrows, redstone, hay))
+        skill = self.expand("bullseye")
+        self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "arrow"))
+        self.stock(**{**kit, "flint": 0, "feather": 0, "stick": 1}, arrow=4)
+        self.assertEqual(dynamic_supplies("bullseye", self.state), (redstone, hay))
+        self.assertEqual(self.expand("bullseye").name, "gather_redstone")
+
+        self.stock(**kit, redstone=4)
+        self.assertEqual(dynamic_supplies("bullseye", self.state), (arrows, hay))
+        self.assertEqual(self.expand("bullseye").name, "hit_bullseye")
+        self.stock(**{**kit, "wheat": 0}, arrow=4, redstone=4, hay_block=1)
+        self.assertEqual(dynamic_supplies("bullseye", self.state), ())
+
+    def test_bullseye_does_not_schedule_partial_supplies_for_an_incomplete_recipe(self):
+        kit = dict(bow=1, flint=1, feather=1, stick=2, wheat=9, iron_pickaxe=1)
+        self.memo.record_seen("redstone_ore", "redstone_ore", (4, 64, 0))
+        for change in ({"wheat": 8}, {"feather": 0}, {"iron_pickaxe": 0}):
+            with self.subTest(change=change):
+                self.stock(**{**kit, **change})
+                self.assertEqual(dynamic_supplies("bullseye", self.state), ())
+
     def test_bookshelf_has_no_portal_chain_but_still_requires_a_comparator(self):
         self.assertEqual([goal.id for goal in resolve_active_goals(target_goal=BOOKSHELF)], [BOOKSHELF])
         kit = dict(oak_planks=12, book=1, crafting_table=1, diamond_pickaxe=1)

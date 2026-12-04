@@ -357,8 +357,6 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
         ]})
         if landmark:
             memo_for(state).record_landmark(landmark, (distance, y, 0), dimension=dimension)
-            if goal_id == "tadpole_in_a_bucket":
-                memo_for(state).record_landmark("tadpole", (distance, y, 0), dimension=dimension)
         # Use real requirements but a one-step competitor to expose the ordering, not a private multiplier.
         parents = tuple(GOAL_MAP[key] for key in goal.prereq_goals)
         advs = tuple(adv for parent in parents for adv in parent.done_advancements) if completed else ()
@@ -366,7 +364,7 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
         return [step.root_goal.id for step in steps]
 
     def test_ready_biome_and_structure_objectives_overtake_higher_base_roi(self):
-        for goal, landmark in (("wax_on", "bee_nest"), ("tadpole_in_a_bucket", "swamp"),
+        for goal, landmark in (("wax_on", "bee_nest"),
                                ("kill_axolotl_target", "lush_caves"), ("under_lock_and_key", "trial_chambers")):
             with self.subTest(goal=goal):
                 status = {"armor_points": 6} if landmark == "trial_chambers" else None

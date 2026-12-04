@@ -319,6 +319,8 @@ def _unavailable_opportunity_suspension(
     # These readiness checks run before the normal chain suspension pass.
     if goal.id in ("lava_bucket", "enchant_item", "use_lodestone"):
         return _local_opportunity_suspension(goal, goal, state, status, memo)
+    if goal.id == "tadpole_in_a_bucket":
+        return _side_target_suspension(goal, (goal,), state, status, memo, completed_advs=())
     return None
 
 
