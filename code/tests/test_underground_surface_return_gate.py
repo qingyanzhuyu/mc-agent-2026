@@ -809,6 +809,56 @@ class SurfaceReturnTest(unittest.TestCase):
                 self.assertEqual(world.blocks[cut], "dirt")
                 self.assertEqual(world.moves, [] if preempt else [START])
 
+    def test_unconfirmed_treads_stop_after_four_even_after_retreat_but_not_after_progress(self):
+        origin, first_cut = (0, 59, 0), (1, 60, 0)
+        for dy in (0, -1, 1):
+            with self.subTest(dy=dy):
+                next_origin = (0, origin[1] + dy, 1) if dy else origin
+                x, y, z = next_origin
+                next_pos = mine_exit_steps.center(next_origin)
+                second_cut, third_cut = (x - 1, y + 1, z), (x, y + 1, z + 1)
+                corrected_pos = (5.5, 71, 2.5)
+                terrain = {**FLOOR, (1, 59, 0): "stone", first_cut: "dirt",
+                           (x, y - 1, z): "stone", (x - 1, y, z): "stone", second_cut: "dirt",
+                           (x, y, z + 1): "stone", third_cut: "dirt"}
+                world = ExitWorld(terrain, route=(START, START, next_pos, next_pos, mine_exit_steps.center(third_cut)))
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                dig = world.dig
+                attempts = []
+
+                def dig_with_lost_confirmation(pos, **kwargs):
+                    attempts.append(tuple(pos))
+                    if len(attempts) <= 4:
+                        raise ApiError("dig_unconfirmed", "server did not confirm the cut")
+                    return dig(pos, **kwargs)
+
+                def pause(_):
+                    if dy <= 0 and len(attempts) == 4:
+                        world.st["pos"] = list(corrected_pos)
+
+                def cut(cell, target):
+                    step = mine_exit_steps.Step(target, cuts=(target,))
+                    return (yield from mine_exit_steps.execute_step(guard, cell, step, set()))
+
+                def climb():
+                    self.assertEqual((yield from cut(origin, first_cut)), (origin, "凿阶未确认"))
+                    if dy:
+                        self.assertEqual((yield from mine_exit_steps.execute_step(
+                            guard, origin, mine_exit_steps.Step(next_origin), set())), (next_origin, None))
+                    self.assertEqual((yield from cut(next_origin, second_cut)), (next_origin, "凿阶未确认"))
+                    yield from cut(next_origin, third_cut)
+
+                with patch.object(world, "dig", side_effect=dig_with_lost_confirmation), patch("time.sleep", pause):
+                    if dy <= 0:
+                        with self.assertRaisesRegex(Replan, "返表连续挖矿未确认，疑似服务端位置不同步"):
+                            drive(climb(), ex)
+                        self.assertEqual(attempts, [first_cut, first_cut, second_cut, second_cut])
+                        self.assertEqual(tuple(state.pos), corrected_pos)
+                    else:
+                        drive(climb(), ex)
+                        self.assertEqual(attempts, [first_cut, first_cut, second_cut, second_cut, third_cut])
+
     def test_failed_cut_recenter_does_not_blacklist_the_tread(self):
         cut, off_center = (1, 60, 0), (0.25, START[1], START[2])
 
