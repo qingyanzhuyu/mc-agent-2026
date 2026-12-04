@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 import math
@@ -21,7 +22,7 @@ from .nav import (
     is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
 )
 from .nav_control import available as control_available
-from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, is_night_shelter_window, safe_for_night_work
+from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .observations import observe_block, refresh_inventory
 from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
@@ -1479,6 +1480,11 @@ class BuildSpawnShelter(Skill):
 _REFUGE_KIND = "spawn_shelter"
 _REFUGE_RADIUS = 48.0
 _REFUGE_RETRY_S = 300.0
+_REFUGE_WOUNDED_RADIUS = 16.0
+_REFUGE_WOUNDED_HP = 10.0
+_REFUGE_CLEAR_DIST = 12.0
+_REFUGE_THREAT_RETRY_S = 120.0
+_REFUGE_HURT = "回营期间受伤"
 
 
 class _RefugeCheckFailed(Replan):
@@ -1492,6 +1498,15 @@ def _refuge_cooldowns(state: "State", world_scope: tuple[str, int, int]) -> dict
     return entry[1]
 
 
+def _record_refuge_threat(state: "State", scope: tuple[str, int, int], center: Cell, reason: str) -> None:
+    now = monotonic()
+    backoff = {key: until for key, until in getattr(state, "_refuge_threat_backoff", {}).items()
+               if key[0] == scope and until > now}
+    backoff[scope, center] = now + _REFUGE_THREAT_RETRY_S
+    state._refuge_threat_backoff = backoff
+    card_hit("C-946", f"{reason}，营地威胁冷却 120 秒")
+
+
 def _foot_center(cell: Cell) -> Point3:
     x, y, z = cell
     return x + 0.5, y, z + 0.5
@@ -1499,7 +1514,7 @@ def _foot_center(cell: Cell) -> Point3:
 
 def _camp_safe_to_approach(state: "State", st: Mapping[str, Any]) -> bool:
     return (_dry_grounded(st) and is_night_shelter_window(st) and state.get_in_wall() is None
-            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=4.0))
+            and safe_for_night_work(state, st, clear_dist=_REFUGE_CLEAR_DIST, min_hp=4.0))
 
 
 def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
@@ -1509,19 +1524,29 @@ def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
 
     if state.is_in_sealed_shelter() or is_underground(state):
         return None
-    if (camp := recorded_spawn_shelter(state)) is not None:
-        try:
-            center = block_cell(camp["pos"])
-            if math.dist(feet_pos(st), _foot_center(center)) <= _REFUGE_RADIUS:
-                cooldowns = _refuge_cooldowns(state, state.world_scope())
-                if (retry_at := cooldowns.get(center)) is not None:
-                    if monotonic() < retry_at:
-                        return None
-                    del cooldowns[center]
-                return camp
-        except Replan:
-            pass
-    return None
+    camp = recorded_spawn_shelter(state)
+    if camp is None:
+        return None
+    try:
+        center = block_cell(camp["pos"])
+        distance = math.dist(feet_pos(st), _foot_center(center))
+    except Replan:
+        return None
+    if distance > _REFUGE_RADIUS:
+        return None
+    if distance > _REFUGE_WOUNDED_RADIUS and st.get("health", 20.0) < _REFUGE_WOUNDED_HP:
+        card_hit("C-946", "夜间低血跳过 16 格外的营地")
+        return None
+    scope = state.world_scope()
+    cooldowns = _refuge_cooldowns(state, scope)
+    if (retry_at := cooldowns.get(center)) is not None:
+        if monotonic() < retry_at:
+            return None
+        del cooldowns[center]
+    backoff = getattr(state, "_refuge_threat_backoff", None)
+    if backoff and backoff.get((scope, center), 0.0) > monotonic():
+        return None
+    return camp
 
 
 def spawn_shelter_shell_cells(center: Cell) -> tuple[Cell, ...]:
@@ -1663,18 +1688,56 @@ class EnterSpawnShelter(Skill):
 
     def run(self, ex: "Executor", state: "State"):
         st = state.refresh_status(ex.client, max_age_s=0)
+        hurt_at = state.last_hurt_at
         camp = _nearby_refuge(state, st)
         if camp is None:
             raise Replan("不再满足夜间回营的安全条件")
-        scope, hp = _shelter_scope(state, st), state.hp
+        center = block_cell(camp["pos"])
+        scope, hp = _shelter_scope(state, st), st.get("health", 20.0)
+        threat = ""
+
+        def observed_threat(status) -> str:
+            health = status.get("health", hp)
+            if state.last_hurt_at > hurt_at or (isinstance(health, (int, float)) and health < hp):
+                return _REFUGE_HURT
+            if not hostile_clear(status, _REFUGE_CLEAR_DIST):
+                return "回营期间发现 12 格内敌怪"
+            return ""
 
         def check(status) -> bool:
+            nonlocal threat, hp
             _check_site_world(state, status, scope)
-            if not _camp_safe_to_approach(state, status) or state.hp < hp:
-                raise Replan("回营期间受伤或站位不安全")
+            if threat := observed_threat(status):
+                raise Replan(threat)
+            if not _camp_safe_to_approach(state, status):
+                raise Replan("回营期间站位不安全")
+            hp = status.get("health", hp)
             return False  # A safety check does not replace the destination check in move_segmented.
 
-        center = block_cell(camp["pos"])
+        try:
+            with closing(self._enter(ex, state, camp, center, check, scope)) as entry_steps:
+                for step in entry_steps:
+                    receipt = step["result"]
+                    if isinstance(receipt, dict) and receipt.get("interrupted_by") == "hurt":
+                        threat = _REFUGE_HURT
+                        yield step
+                        raise Replan(threat) from ApiError("interrupted", "hurt", {**receipt, "cause": "hurt"})
+                    yield step
+        except (Replan, ApiError, GeneratorExit) as exc:
+            # Safety can close the generator at a yield before the next route check.
+            if not threat:
+                _, detail = failure(exc)
+                if detail.get("cause") == "hurt" or detail.get("interrupted_by") == "hurt":
+                    threat = _REFUGE_HURT
+                else:
+                    status = state.snapshot()
+                    if _shelter_scope(state, status) == scope:
+                        threat = observed_threat(status)
+            if threat:
+                _record_refuge_threat(state, scope[0], center, threat)
+            raise
+
+    def _enter(self, ex: "Executor", state: "State", camp: dict, center: Cell, check, scope):
         try:
             passage, threshold, shell, door, existing_plug, plug = _refuge_entry(ex, state, center)
         except _RefugeCheckFailed as exc:

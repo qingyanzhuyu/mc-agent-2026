@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -635,7 +636,7 @@ class Tier1ResumeTests(unittest.TestCase):
         state.set_status(world.status())
         self.assertFalse(EnterSpawnShelter.blocked(state))
 
-    def test_danger_during_shell_check_does_not_cool_camp(self):
+    def test_danger_during_shell_check_uses_threat_cooldown_not_damage_cooldown(self):
         for changes in ({"health": 18}, {"nearest_hostile": {"name": "zombie", "dist": 5}}):
             with self.subTest(changes=changes):
                 world, ex, state = self._night_refuge()
@@ -647,9 +648,11 @@ class Tier1ResumeTests(unittest.TestCase):
                     return get_block(pos)
 
                 with (patch.object(world, "get_block", side_effect=danger_during_read),
-                      self.assertRaisesRegex(Replan, "回营期间受伤或站位不安全")):
+                      self.assertRaisesRegex(Replan, "回营期间(?:受伤|发现 12 格内敌怪)")):
                     drive(EnterSpawnShelter(), ex, state)
                 state.set_status(safe)
+                self.assertTrue(EnterSpawnShelter.blocked(state))
+                self.now += 120
                 self.assertFalse(EnterSpawnShelter.blocked(state))
 
     def test_incomplete_terrain_reads_do_not_cool_camp(self):
@@ -838,3 +841,124 @@ class Tier1ResumeTests(unittest.TestCase):
             drive(BuildSpawnShelter(), ex, state)
         self.assertEqual(moves, [_GATE, _POCKET])
         self.assertFalse(BuildSpawnShelter().can_start(state))
+
+
+class EnterSpawnShelterThreatTests(unittest.TestCase):
+    def _camp(self, *, distance=10, hp=8):
+        world = _ExitWorld()
+        center = (0, 64, 0)
+        bp = shelter_blueprint(*center, direction=(-1, 0))
+        world.blocks.update(dict.fromkeys((*bp["wall_cells"], *bp["roof_cells"]), "cobblestone"))
+        world.blocks.update({(x, 63, 0): "grass_block" for x in range(-48, -3)})
+        world.items = {"dirt": 2}
+        world.st.update(pos=[0.5 - distance, 64.0, 0.5], health=hp, is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        memo_for(state).set_camp(center, shelter_tier=1)
+        return world, ex, state
+
+    def test_night_radius_depends_on_health(self):
+        for hp, distance, allowed in ((8, 25, False), (8, 16.5, False), (8, 16, True), (8, 10, True),
+                                      (10, 40, True), (18, 40, True), (18, 49, False)):
+            with self.subTest(hp=hp, distance=distance):
+                _, ex, state = self._camp(distance=distance, hp=hp)
+                if allowed:
+                    skill = EnterSpawnShelter()
+                    self.assertFalse(skill.blocked(state))
+                    drive(skill, ex, state)
+                    self.assertEqual(skill.verify_done(state), "")
+                else:
+                    self.assertTrue(EnterSpawnShelter.blocked(state))
+                    with self.assertRaises(Replan):
+                        drive(EnterSpawnShelter(), ex, state)
+                    self.assertEqual(ex.acts, [])
+
+    def test_hostile_along_route_or_at_door_cools_the_same_camp_after_reconnect(self):
+        for where in ("first_hop", "door"):
+            with self.subTest(where=where):
+                world, ex, state = self._camp(distance=25, hp=18)
+                departure = world.status()
+                move, started = world.move_to, monotonic()
+
+                def move_with_hostile(*args, **kwargs):
+                    result = move(*args, **kwargs)
+                    if where == "first_hop" or block_cell(result["pos"]) == (-3, 64, 0):
+                        world.st["nearest_hostile"] = {"name": "skeleton", "dist": 11.9}
+                    return result
+
+                with (patch.object(world, "move_to", side_effect=move_with_hostile),
+                      patch.object(spawn_shelter, "monotonic", return_value=started) as clock):
+                    with self.assertRaises(Replan):
+                        drive(EnterSpawnShelter(), ex, state)
+                    self.assertEqual(len(world.walks), 1 if where == "first_hop" else 3)
+                    self.assertFalse(state.is_in_sealed_shelter())
+                    state.set_status({**departure, "ready": False})
+                    world.st = departure
+                    state.set_status(world.status())
+                    clock.return_value = started + 119.99
+                    self.assertTrue(EnterSpawnShelter.blocked(state))
+                    with self.assertRaises(Replan):
+                        drive(EnterSpawnShelter(), ex, state)
+                    self.assertEqual(len(world.walks), 1 if where == "first_hop" else 3)
+                    clock.return_value = started + 120
+                    self.assertFalse(EnterSpawnShelter.blocked(state))
+
+    def test_hurt_error_partial_receipt_and_health_drop_cool_camp(self):
+        for evidence in ("error", "partial_receipt", "health_drop"):
+            with self.subTest(evidence=evidence):
+                world, ex, state = self._camp()
+                departure = world.status()
+                move = world.move_to
+
+                def hurt_on_hop(*args, **kwargs):
+                    if evidence == "error":
+                        raise ApiError("interrupted", extra={"cause": "hurt"})
+                    result = move(*args, **kwargs)
+                    if evidence == "partial_receipt":
+                        return {**result, "interrupted_by": "hurt"}
+                    world.st["health"] -= 1
+                    return result
+
+                with patch.object(world, "move_to", side_effect=hurt_on_hop):
+                    with self.assertRaises(Replan):
+                        drive(EnterSpawnShelter(), ex, state)
+                self.assertEqual(ex.acts, ["move_to"])
+                state.set_status(departure)
+                self.assertTrue(EnterSpawnShelter.blocked(state))
+
+    def test_abort_at_action_boundary_with_hostile_cools_only_that_camp_and_scope(self):
+        _, ex, state = self._camp()
+        departure = state.snapshot()
+        enter = EnterSpawnShelter()
+        self.assertFalse(enter.step(ex, state))
+        state.set_status({**state.snapshot(), "nearest_hostile": {"name": "skeleton", "dist": 5}})
+        enter.abort()
+        state.set_status(departure)
+        self.assertTrue(enter.blocked(state))
+
+        memo = memo_for(state)
+        memo.set_camp((-12, 64, 0), shelter_tier=1)
+        self.assertFalse(enter.blocked(state))
+        memo.set_camp((0, 64, 0), shelter_tier=1)
+        self.assertTrue(enter.blocked(state))
+        state.set_status({**departure, "dimension": "the_nether"})
+        state.set_status(departure)
+        self.assertFalse(enter.blocked(state))
+
+    def test_broken_shell_and_route_failure_keep_existing_cooldown_rules(self):
+        for fault in ("shell", "route"):
+            with self.subTest(fault=fault):
+                world, ex, state = self._camp()
+                started = monotonic()
+                with patch.object(spawn_shelter, "monotonic", return_value=started) as clock:
+                    if fault == "shell":
+                        del world.blocks[shelter_blueprint(0, 64, 0)["roof_cells"][0]]
+                        with self.assertRaises(Replan):
+                            drive(EnterSpawnShelter(), ex, state)
+                        clock.return_value = started + 120
+                        self.assertTrue(EnterSpawnShelter.blocked(state))
+                        clock.return_value = started + 300
+                    else:
+                        with (patch.object(world, "move_to", side_effect=ApiError("path_not_found")),
+                              self.assertRaises(Replan)):
+                            drive(EnterSpawnShelter(), ex, state)
+                    self.assertFalse(EnterSpawnShelter.blocked(state))
