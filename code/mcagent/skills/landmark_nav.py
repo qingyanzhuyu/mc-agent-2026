@@ -29,6 +29,7 @@ from .mine_return import is_in_known_mine, is_underground_in_mine
 from .mining import dry_footing
 from .night_shelter import covered_landmark_mine, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .reach_check import move_or_fallback
+from .safety_escape import EmergencyEscape
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .surface_departure import recover_surface_departure
 from .world_memo import WorldResourceMemo, memo_for
@@ -358,14 +359,23 @@ def landmark_travel_ready(
             and (night or st.get("health", 20.0) > _MIN_DAY_HP))
 
 
+def _landmark_escape_pending(state: State) -> bool:
+    # Travel and worksite guards already apply their own hostile clearance and wading rules.
+    return bool(state.get_active_escape()) or EmergencyEscape._has_active_hazard(
+        state, state.st, include_precautionary=False,
+    )
+
+
 def _check_landmark_interruption(
     ex: Executor, state: State, scope: tuple[str, int, int], epoch: int,
     pause: Callable[[], Replan],
 ) -> None:
     if state.world_scope() != scope or not state.st.get("alive", True):
         raise Replan("地标分段导航被抢占或世界已变化")
-    if state.safety_intent or state.get_active_escape() or ex._preempt_epoch != epoch:
+    if ex._preempt_epoch != epoch or _landmark_escape_pending(state):
         raise pause()
+    if state.safety_intent:
+        card_hit("C-1351", "无实际险情或抢占，地标导航不被残留或非紧急意图拦住")
 
 
 def _check_landmark_damage(
@@ -594,7 +604,7 @@ def walk_to_landmark_anchor(
         repair_reason = ""
         return repaired
 
-    if saved is not None and (state.safety_intent or state.get_active_escape()):
+    if saved is not None and _landmark_escape_pending(state):
         raise EnvBlocked(
             "地标行程仍在等避险结束", missing_predicate="safe_landmark_travel",
             searched_volume="地标路线断点", wake_on="health_or_clear_area",
@@ -742,8 +752,7 @@ def walk_to_landmark_anchor(
                                      stop_on=("hurt", "death") if check_status is not None or buried is not None else ())
         except GeneratorExit:
             if (resume_key is not None and scope == state.world_scope() and state.st.get("alive", True)
-                    and (state.safety_intent or state.get_active_escape() or ex._preempt_epoch != epoch
-                         or state.get_in_wall() is not None or state.has_contact_fire())):
+                    and (ex._preempt_epoch != epoch or _landmark_escape_pending(state))):
                 pause()
             raise
         except Replan as err:

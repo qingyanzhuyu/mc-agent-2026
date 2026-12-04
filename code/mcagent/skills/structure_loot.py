@@ -21,6 +21,7 @@ from .mine_return import is_in_known_mine
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import observe_block, refresh_inventory
 from .registry import register
+from .safety_escape import EmergencyEscape
 from .structure_loot_golem import gather_golem_iron
 from .voxel_cache import get_cached_blocks
 from .windows import _receipt_inventory_full, is_storage_window, window_section, window_view
@@ -126,6 +127,12 @@ def _can_receive_loot(state):
     ) or bool(select_junk(state, aggressive=True))  # Preserve in-place room-making for chest treasure.
 
 
+def _loot_safety_pending(state, st, *, ruined_portal=False):
+    if ruined_portal:
+        return state.get_active_escape() or EmergencyEscape._has_active_hazard(state, st)
+    return state.safety_intent or state.get_active_escape() or state.get_in_wall() is not None
+
+
 def _safe(state, st, *, grounded=True, min_hp=14):
     day = st.get("is_day")
     if day is None and type(tick := st.get("time_of_day")) in (int, float) and math.isfinite(tick):
@@ -133,13 +140,13 @@ def _safe(state, st, *, grounded=True, min_hp=14):
     return (day is True and not is_night_shelter_window(st) and bare(st.get("dimension")) == "overworld"
             and st.get("ready") is True and st.get("alive") is True and st.get("pos")
             and st.get("health") is not None and (not grounded or st.get("on_ground") is True)
-            and not (state.safety_intent or state.active_escape_intent or state.get_in_wall()
-                     or state.has_contact_fire(st) or st.get("held_controls") or st.get("is_sleeping"))
+            and not (state.has_contact_fire(st) or st.get("held_controls") or st.get("is_sleeping"))
             and safe_for_night_work(state, st, clear_dist=16.0, min_hp=min_hp))
 
 
-def _surface(state, st):
-    return (_safe(state, st) and st["pos"][1] >= 58 and not state.is_in_sealed_shelter()
+def _surface(state, st, *, ruined_portal=False):
+    return (_safe(state, st) and not _loot_safety_pending(state, st, ruined_portal=ruined_portal)
+            and st["pos"][1] >= 58 and not state.is_in_sealed_shelter()
             and not is_in_known_mine(state, st["pos"]))
 
 
@@ -181,7 +188,7 @@ class _LootTrip:
         return (state.world_scope() == self.scope
                 and (state.connection_epoch, getattr(self.ex.client, "token", None)) == self.session
                 and self.ex._preempt_epoch == self.epoch
-                and not (state.safety_intent or state.active_escape_intent or state.get_in_wall()))
+                and not _loot_safety_pending(state, state.st, ruined_portal=self.site.kind == "ruined_portal"))
 
     def status(self, *, grounded=True, min_hp=14):
         st = self.state.refresh_status(self.ex.client, max_age_s=0)

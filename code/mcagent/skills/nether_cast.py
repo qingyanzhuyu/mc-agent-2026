@@ -19,9 +19,10 @@ from .nether_cast_access import lava_anchors
 from .mining_terrain import mining_block, mining_name
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
-    OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
+    OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _hazard, _near,
     _neighbors, _pos, _stable_block, _stance_clear, _standable, _step_head, _walk, portal_igniter,
 )
+from .reach import settle_dry_landing
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
 from .water_source import is_water_source
 from .world_memo import is_lava_bucket_source, memo_for
@@ -77,9 +78,20 @@ def _solid_block(block):
 
 def _guard(ex, state, stand, health):
     status = state.refresh_status(ex.client, max_age_s=0)
+    airborne = status.get("on_ground") is False
+    if (airborne and status.get("ready") is True and _dimension(status) == "overworld"
+            and status.get("health", 20) >= health and not _hazard(status)):
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        damage, hurt_at = state.damage_epoch, state.last_hurt_at
+        status = settle_dry_landing(ex, state)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.get_active_escape()
+                or state.damage_epoch != damage or state.last_hurt_at > hurt_at):
+            raise Replan("站位不稳：铸门等落地时受伤、世界变化或被抢占")
     if (_dimension(status) != "overworld" or _cell(_pos(status)) != stand
             or status.get("health", 20) < health or not _work_standing(ex, status, force=True)):
         raise Replan("站位不稳：铸门时未保持原干燥承重站位，或已受伤")
+    if airborne:
+        card_hit("C-1351", "铸门短等后确认原位干燥落地与承重")
     return status
 
 

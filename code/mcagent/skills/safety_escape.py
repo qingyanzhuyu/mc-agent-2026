@@ -334,19 +334,23 @@ class EmergencyEscape(Skill):
         ))
 
     @staticmethod
-    def _has_active_hazard(state: Any, st: dict[str, Any]) -> bool:
+    def _has_active_hazard(state: Any, st: dict[str, Any], *, include_precautionary: bool = True) -> bool:
         if callable(get_in_wall := getattr(state, "get_in_wall", None)) and get_in_wall() is not None:
             return True
         if isinstance(state, State) and state.has_contact_fire():
             return True
         kind = _active_safety_kind(state)
         if kind and kind != "surface":
+            intent = state.safety_intent
+            if kind not in ("eat", "heal") or (isinstance(intent, Mapping) and intent.get("severity") == "urgent"):
+                return True
+        if ((st.get("in_water") and (include_precautionary or kind == "surface"))
+                or st.get("submerged") or st.get("in_lava") or st.get("on_fire")):
             return True
-        if st.get("in_water") or st.get("submerged") or st.get("in_lava") or st.get("on_fire"):
-            return True
-        hostile = safety_proximity_hostile(state, st, filter_neutral=False)
-        if _is_number(dist := hostile.get("dist")) and dist <= 12.0:
-            return True
+        if include_precautionary:
+            hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+            if _is_number(dist := hostile.get("dist")) and dist <= 12.0:
+                return True
         if kind == "surface" or any(
             _is_number(val := st.get(key)) and val < 20.0 for key in ("oxygen", "air", "breath")
         ):

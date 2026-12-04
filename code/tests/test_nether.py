@@ -14,9 +14,9 @@ from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
-from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, LandmarkTravelPaused, goto_known_landmark_or_biome
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
-from mcagent.skills.nether_cast import _collect_lava, _cool, _source_routes
+from mcagent.skills.nether_cast import _collect_lava, _cool, _guard, _source_routes
 from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
@@ -604,6 +604,51 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(state.count("obsidian"), 1)
         self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
         world.assert_exhausted()
+
+    def test_ruined_portal_travels_on_dry_land_despite_inactive_safety_intent(self):
+        anchor = (24, 64, 0)
+        road = {(x, 63, z): "stone" for x in range(9, 26) for z in range(-2, 3)}
+        for kind in ("surface", "eat", "heal"):
+            with self.subTest(kind=kind):
+                world = NetherWorld(extra={**road, anchor: "crying_obsidian"})
+                world.st.update(is_day=True, health=16, food=6)
+                ex, state = world.session()
+                state.set_safety_intent({"kind": kind, "severity": "soft"})
+                memo_for(state).record_landmark("ruined_portal", anchor)
+
+                steps = drive(visit_ruined_portal(ex, state, need_chest=False, need_frame=True), ex)
+
+                self.assertIn("move_to", ex.acts)
+                self.assertLess(dist(world.st["pos"], anchor), 4)
+                self.assertNotIn("ruined_portal_route_blocked", [step["op"] for step in steps])
+
+    def test_ruined_portal_hands_off_real_danger_and_resumes_saved_anchor(self):
+        anchor, nearer_after_escape = (59, 64, 0), (3, 64, 4)
+        road = {(x, 63, z): "stone" for x in range(9, 61) for z in range(-2, 3)}
+        world = NetherWorld(extra={**road, anchor: "crying_obsidian", nearer_after_escape: "crying_obsidian"})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ruined_portal", anchor)
+
+        move = world.move_to
+
+        def interrupt(*args, **kwargs):
+            moved = move(*args, **kwargs)
+            world.st["in_lava"] = True
+            return moved
+
+        with patch.object(world, "move_to", side_effect=interrupt):
+            with self.assertRaises(LandmarkTravelPaused):
+                drive(visit_ruined_portal(ex, state, need_chest=False, need_frame=True), ex)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+
+        world.st.update(in_lava=False, pos=[0.5, 64, 0.5])
+        memo.record_landmark("ruined_portal", nearer_after_escape)
+        state.set_safety_intent({"kind": "surface", "severity": "urgent"})
+        drive(visit_ruined_portal(ex, state, need_chest=False, need_frame=True), ex)
+        self.assertLess(dist(world.st["pos"], anchor), 4)
 
     def test_ruined_portal_logs_unobserved_route_and_cools_without_marking_looted(self):
         anchor = (72, 64, 0)
@@ -2804,6 +2849,29 @@ class PoolPortalTests(unittest.TestCase):
 
         self.assertEqual(plan_pool_bottom(ex, state, start, (sill,), None),
                          [(sill, water, bank, bank, None, route)])
+
+    def test_cast_guard_rechecks_same_dry_stance_after_landing(self):
+        world = NetherWorld()
+        ex, state = world.session()
+        world.queue("status", {**world.st, "on_ground": False}, world.st)
+
+        status = _guard(ex, state, (0, 64, 0), 20)
+
+        self.assertTrue(status["on_ground"])
+        world.assert_exhausted()
+
+    def test_cast_guard_rejects_hurt_wet_displaced_or_unsupported_landings(self):
+        for change in ({"health": 19}, {"in_water": True}, {"pos": [1.5, 64, 0.5]}, {}):
+            with self.subTest(change=change):
+                world = NetherWorld()
+                if not change:
+                    del world.blocks[0, 63, 0]
+                ex, state = world.session()
+                world.queue("status", {**world.st, "on_ground": False}, {**world.st, **change})
+
+                with self.assertRaisesRegex(Replan, "站位不稳"):
+                    _guard(ex, state, (0, 64, 0), 20)
+                world.assert_exhausted()
 
     def test_casts_ten_block_frame_below_a_high_pool_bank(self):
         self._cast_high_bank_portal(64)
