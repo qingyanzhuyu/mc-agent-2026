@@ -484,12 +484,19 @@ def _recover_ore_drop(
         card_hit("C-792", "副矿掉落未入包且仍在安全原站位，等 0.5 秒鲜读背包")
     sleep(0.5)
     checked_stance(stand_cell)
-    inventory = _fresh_inventory(ex, state)
+    _fresh_inventory(ex, state)
     if state.count(item) > before:
         return True
 
     yield rec(f"{kind}_drop_pending", pos=list(pos), item=item, dimension="overworld")
-    if not allow_step or not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(inventory, item)):
+    if empty_slot_count(state) == 0 and not _ore_stack_room(state.inventory, item):
+        checked_stance(stand_cell)
+        card_hit("C-893", f"{label}掉落延迟复核仍满包，原地清出一格再判断能否拾取")
+        yield from drop_junk_in_place(ex, state, target_slots=1)
+        checked_stance(stand_cell)
+        if state.count(item) > before:
+            return True
+    if not allow_step or not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(state.inventory, item)):
         return False
     deadline = monotonic() + 4.0
 
@@ -2320,6 +2327,12 @@ class MineDiamond(Skill):
                     yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
                     stand = _safe_status(ex, state, "overworld")
                     check_worksite(stand)
+                    _fresh_inventory(ex, state)
+                    if empty_slot_count(state) == 0 and not _ore_stack_room(state.inventory, "diamond"):
+                        card_hit("C-893", "主钻挥镐前复核再次满包，重新清包后才挖")
+                        yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
+                        stand = _safe_status(ex, state, "overworld")
+                        check_worksite(stand)
                     if night_work and _terrain_pick_stock(state)[1] <= exit_reserve:
                         raise MiningToolUnavailable("采钻须保留原出口的镐耐久")
                     if (not _in_reach(ex, stand, ore, reach=5)

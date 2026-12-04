@@ -912,6 +912,77 @@ class DiamondTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["dig"])
                     self.assertEqual(state.count("diamond"), 2)
 
+    def test_main_diamond_frees_a_slot_to_recover_the_drop(self):
+        ore, landing = (-1, -53, 0), (-0.5, -54.0, 0.5)
+        world = PackedDiamondWorld(
+            free_slots=2, items={IRON: 1}, held=IRON, picks={IRON: 30},
+            blocks={ore: "diamond_ore", (-1, -55, 0): "deepslate"}, exposed=(ore,),
+        )
+
+        def dig_after_passive_pickup(world, *, pos, **kwargs):
+            world.items.update(leaf_litter=3, raw_iron=5)
+            return _dig()(world, pos=pos)
+
+        def walk(world, *, pos, **kwargs):
+            world.st["pos"] = list(pos)
+            if tuple(pos) == landing and world.inventory()["empty_slots"] > 0:
+                world.items["diamond"] = 1
+            return {"pos": pos}
+
+        world.queue("dig", dig_after_passive_pickup)
+        world.queue("get_entities", {"entities": [
+            {"id": 7, "name": "item", "item": "diamondx1", "pos": [-0.5, -53.8, 0.5]},
+        ]})
+        world.queue("move_to", walk, walk)
+        ex, state = world.session()
+        with patch("mcagent.skills.diamond.sleep"):
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts, ["dig", "drop", "move_to", "move_to"])
+        self.assertEqual((state.count("diamond"), state.count("leaf_litter"), state.count("raw_iron")), (1, 0, 5))
+        self.assertEqual(tuple(world.st["pos"]), START)
+        world.assert_exhausted()
+
+    def test_main_diamond_rechecks_slots_after_pre_dig_declutter(self):
+        class RefilledWorld(PackedDiamondWorld):
+            refilled = False
+
+            def status(self, timeout=10):
+                # Passive pickup while confirming the stance after both drops.
+                if not self.refilled and self.items.get("leaf_litter") == self.items.get("diorite") == 0:
+                    self.items.update(pickup)
+                    self.refilled = True
+                return super().status(timeout)
+
+        def equip_and_pick_up(world, **kwargs):
+            world.items.update(leaf_litter=3, diorite=10)
+            return _equip(world, **kwargs)
+
+        def dig(world, *, pos, **kwargs):
+            drop = "diamond" if world.inventory()["empty_slots"] > 0 else None
+            return _dig(drop)(world, pos=pos)
+
+        for clearable, pickup in ((True, {"tuff": 1, "calcite": 2}),
+                                  (False, {"leaf_litter": 3, "diorite": 10})):
+            with self.subTest(clearable=clearable):
+                world = RefilledWorld(
+                    free_slots=2, items={IRON: 1}, picks={IRON: 30},
+                    blocks={ORE: "deepslate_diamond_ore"}, exposed=(ORE,),
+                )
+                world.queue("equip", equip_and_pick_up)
+                ex, state = world.session()
+                if clearable:
+                    world.queue("dig", dig)
+                    with patch("mcagent.skills.diamond.sleep"):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(ex.acts, ["equip", "drop", "drop", "drop", "drop", "dig"])
+                    self.assertEqual(state.count("diamond"), 1)
+                else:
+                    with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertIn(ORE, world.blocks)
+                    self.assertEqual(ex.acts, ["equip", "drop", "drop"])
+                world.assert_exhausted()
+
     def test_mine_sweeps_only_goal_vein_through_already_mined_diamond(self):
         first, left, right, goal = (1, -52, 0), (1, -52, -1), (1, -52, 1), (2, -52, 0)
         # One extra extends the goal block; the other joins the vein only at `left`.
