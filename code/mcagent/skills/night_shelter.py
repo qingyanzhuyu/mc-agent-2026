@@ -3957,6 +3957,9 @@ class NightShelter(Skill):
         fx, fy, fz = info["entrance"]
         here = self._ground_cell(ex, state_snap(state)) or block_cell(state.pos)
         route = info["exit_cells"]
+        if info.get("walk_only_exit"):
+            yield from self._walk_damaged_stair(ex, state, info, prepare=prepare)
+            return
         if here == route[-1]:
             return
         mode = plan["mode"]
@@ -3991,7 +3994,9 @@ class NightShelter(Skill):
             return
 
         if here not in route:
-            yield from self._exit_first_stair(ex, state, plan, fx, fy, fz, route[0], dim=dim)
+            if not (yield from self._exit_first_stair(ex, state, plan, fx, fy, fz, route[0], dim=dim)):
+                yield from self._walk_damaged_stair(ex, state, info, prepare=prepare, rebuild=route)
+                return
         start = route.index(here) + 1 if here in route else 1
         for i in range(start, len(route)):
             x, y, z = route[i]
@@ -4023,12 +4028,82 @@ class NightShelter(Skill):
         if not _is_solid_stable(_terrain_cell(
             ex.client, (nx, stand_y, nz), dimension=dim, force=True, reason="登出坑第一阶前鲜读承重",
         )):
-            raise Replan("出坑第一阶未确认落脚支撑")
+            return False  # The seal is open; check whether the exposed lower treads still lead out.
         p1 = [nx + 0.5, float(step_y), nz + 0.5]
         if not (yield from self._try_shelter_move(ex, p1)) and not (
             yield from self._recover_first_stair(ex, state, (fx, stand_y, fz), p1)
         ):
             raise self._route_blocked("避难所第一阶", (first,))
+        return True
+
+    @staticmethod
+    def _damaged_stair_edge(snap, here: Cell, target: Cell) -> bool:
+        x, y, z = here
+        tx, ty, tz = target
+        return (
+            abs(tx - x) + abs(tz - z) == 1 and ty - y in (0, 1)
+            and _is_dry_landing(snap, here) and _is_dry_landing(snap, target)
+            and (ty == y or _has_dry_clearance(snap.get((x, y + 2, z)), snap.get((tx, ty + 2, tz))))
+        )
+
+    def _walk_damaged_stair(self, ex, state, info, *, prepare, rebuild=()):
+        dim = info["dim"]
+        scope = state.world_scope()
+
+        def grounded():
+            st = self._settle(ex, state)
+            if (st.get("ready") is False or state.world_scope() != scope or state_dim(state) != dim
+                    or st.get("in_vehicle") or shelter_hazard(state, st)
+                    or (cell := self._ground_cell(ex, st)) is None):
+                raise Replan("受损避难阶梯复核时站位或安全状态已变")
+            return cell
+
+        here = grounded()
+        route = info["exit_cells"]
+        if rebuild:
+            # Only reuse the old corridor and its original surface landing. No cuts or placements.
+            columns = tuple(((x, y, z), (x, y - 1, z)) for x, y, z in rebuild[:-1]) + ((rebuild[-1],),)
+            cells = (here, *chain.from_iterable(columns))
+            snap = _terrain(ex.client, ((x, y + dy, z) for x, y, z in cells for dy in (-1, 0, 1, 2)),
+                            dimension=dim, force=True, reason="首阶失去承重后重查原出口的低一格台阶")
+            path = []
+            current = here
+            for candidates in columns:
+                target = next((cell for cell in candidates if self._damaged_stair_edge(snap, current, cell)), None)
+                if target is None:
+                    card_hit("C-1201", "首阶失去承重且无核验可走路线，解除已打开避难所的优先派发")
+                    raise self._route_blocked("受损避难阶梯", candidates)
+                path.append(target)
+                current = target
+            route = tuple(path)
+            state.set_sealed_shelter({
+                **info, "exit_cells": route, "opening": True, "dawn_exit": prepare, "walk_only_exit": True,
+                "mud_treads": tuple(cell for cell in info.get("mud_treads", ()) if cell not in rebuild)
+                + _mud_treads(snap, route),
+            })
+            card_hit("C-1201", "首阶失去承重，改走鲜读验证的低阶路线")
+
+        start = route.index(here) + 1 if here in route else 0
+        for target in route[start:]:
+            if prepare and target == route[-1]:
+                yield from self._guard_surface_exit(ex, state, False)
+                if grounded() != here:
+                    raise Replan("受损避难阶梯起步位置已变")
+            snap = _terrain(
+                ex.client, (*_landing_cells(here), *_landing_cells(target),
+                            (here[0], here[1] + 2, here[2]), (target[0], target[1] + 2, target[2])),
+                dimension=dim, force=True, reason="走受损阶梯前复核双侧承重和起跳净空",
+            )
+            if not self._damaged_stair_edge(snap, here, target):
+                raise self._route_blocked("受损避难阶梯", (target,))
+            x, y, z = target
+            yield from self._try_shelter_move(
+                ex, [x + 0.5, float(y), z + 0.5], rng=0.25, timeout=4.0, stop_on=("hurt", "death"),
+                phase="damaged_shelter_stair",
+            )
+            if grounded() != target:
+                raise self._route_blocked("受损避难阶梯", (target,))
+            here = target
 
     @staticmethod
     def _shelter_info(plan, snap, fx, fy, fz, dim):
