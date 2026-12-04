@@ -3,10 +3,12 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_water import prepare_mine_water
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.testing import drive
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 _SOURCE = (0, 64, 2)
@@ -188,3 +190,145 @@ class PrepareMineWaterTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["interact"])
         marker.assert_not_called()
         world.assert_exhausted()
+
+
+class ExpeditionWorld(GridWorld):
+    def __init__(self, start, source, *, night=False, rock=True, **items):
+        super().__init__(pos=(start[0] + 0.5, start[1], start[2] + 0.5),
+                         blocks={source: "lava"}, items={"cobblestone": 16, **items})
+        self.source, self.rock, self.held = source, rock, None
+        self.st.update(dimension="overworld", is_day=not night, time_of_day=18000 if night else 6000, on_ground=True)
+        self.open_stance(start)
+        for dy in (1, 2, 3):
+            self.blocks[source[0], source[1] + dy, source[2]] = "air"
+
+    def open_stance(self, cell, *, headroom=2):
+        x, y, z = cell
+        self.blocks[x, y - 1, z] = "stone"
+        for dy in range(headroom):
+            self.blocks[x, y + dy, z] = "air"
+
+    def get_block(self, pos):
+        pos = tuple(pos)
+        name = self.blocks.get(pos, "stone" if self.rock else "air")
+        return {"name": name, "properties": {"level": 0} if name in ("lava", "water") else {},
+                "diggable": name not in ("lava", "water", "bedrock"), "harvest_tool_ok": True}
+
+    def find_blocks(self, types=None, **_):
+        return {"blocks": []}  # The target is known only from the memo, not from the initial scan.
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        inv["held"] = next((item for item in inv["items"] if item["name"] == self.held), None)
+        return inv
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        receipt = super().equip(item, slot, stop_on=stop_on)
+        self.held = item
+        return receipt
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        cell = tuple(pos)
+        name = self.get_block(cell)["name"]
+        self.assert_cut(cell, name)
+        self.blocks[cell] = name
+        receipt = super().dig(pos, collect, tool=tool, stop_on=stop_on)
+        self.blocks[cell] = "air"
+        return receipt
+
+    def assert_cut(self, cell, name):
+        assert name not in ("lava", "water", "bedrock"), cell
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        cx, cy, cz = block_cell(pos)
+        assert self.get_block((cx, cy - 1, cz))["name"] == "stone", pos
+        assert all(self.get_block((cx, cy + dy, cz))["name"] == "air" for dy in (0, 1)), pos
+        return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        cell = tuple(pos)
+        assert item == "bucket" and self.get_block(cell)["name"] == "lava", (cell, item)
+        self.calls.append(("interact", {"pos": pos, "item": item}))
+        self.items.update(bucket=0, lava_bucket=1)
+        self.blocks[cell] = "air"
+        return {"changed": True}
+
+    def advancements(self, **_):
+        return {"advancements": []}
+
+
+class LavaExpeditionTests(unittest.TestCase):
+    def test_long_route_uses_saved_shaft_then_cuts_at_the_lowest_tread(self):
+        start, source = (0, 46, 0), (70, -60, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        shaft = [(min(i, 70), 46 - i, max(0, i - 70)) for i in range(105)]
+        for tread in shaft:
+            world.open_stance(tread, headroom=3)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(start, lowest_pos=shaft[-1], route=shaft)
+        memo.record_seen("lava_source", "lava", source)
+
+        drive(FillLavaBucket(), ex, state, max_steps=700)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        first_dig = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        last_move = [q["pos"] for op, q in world.calls[:first_dig] if op == "move_to"][-1]
+        self.assertEqual(block_cell(last_move), shaft[-1])
+        self.assertTrue(all(q["pos"][1] in (-58, -57) for op, q in world.calls if op == "dig"))
+
+    def test_new_stair_reaches_y_plus_one_and_works_after_dark_below_ground(self):
+        start, source = (0, -47, 0), (34, -60, 0)
+        world = ExpeditionWorld(start, source, night=True, bucket=1, iron_pickaxe=1)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava", "lava", source)
+
+        drive(FillLavaBucket(), ex, state, max_steps=400)
+
+        heights = [block_cell(q["pos"])[1] for op, q in world.calls if op == "move_to"]
+        self.assertEqual(heights[:12], list(range(-48, -60, -1)))
+        self.assertTrue(all(y == -59 for y in heights[12:]))
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_does_not_set_off_from_surface_after_dark(self):
+        start, source = (0, 64, 0), (70, -60, 0)
+        world = ExpeditionWorld(start, source, night=True, rock=False, bucket=1, iron_pickaxe=1)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", source)
+
+        with self.assertRaises(Replan):
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_third_route_miss_cools_source_and_uses_second_candidate(self):
+        start, blocked, usable = (0, -59, 0), (4, -60, 0), (0, -60, 35)
+        world = ExpeditionWorld(start, usable, bucket=1, iron_pickaxe=1)
+        for x in range(1, 12):
+            for z in range(-10, 11):
+                world.blocks[x, -59, z] = world.blocks[x, -58, z] = "bedrock"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("lava_source", "lava", blocked)
+        memo.record_seen("lava", "lava", usable)
+
+        for _ in range(2):
+            with self.assertRaises(EnvBlocked):
+                drive(FillLavaBucket(), ex, state, max_steps=400)
+        drive(FillLavaBucket(), ex, state, max_steps=400)
+
+        entries = memo.query("lava_expedition", include_unreachable=True)
+        self.assertEqual([(e.pos, e.attempts, e.status) for e in entries], [(blocked, 3, "unreachable")])
+        self.assertTrue(memo.is_blocked(blocked, category="lava_expedition", unreachable_cooldown_s=600))
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_visible_surface_source_keeps_near_field_priority(self):
+        start, source, deep = (0, 64, 0), (2, 63, 0), (70, -60, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1, iron_pickaxe=1)
+        world.open_stance((1, 64, 0))
+        world.find_blocks = lambda **_: {"blocks": [{"name": "lava", "pos": source, "properties": {"level": 0}}]}
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", deep)
+
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertNotIn("dig", ex.acts)

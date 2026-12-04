@@ -126,6 +126,7 @@ def _join_path(ex, pos, goals, check_context):
 def walk_recorded_lava_route(
     ex: Executor, state: State, source: Sequence[float] | None, *,
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
+    approach_y: int | None = None, check_status: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, bool]:
     """Reach the closest usable recorded tread in the local work envelope.
 
@@ -133,6 +134,7 @@ def walk_recorded_lava_route(
     local work. A route miss returns False; unsafe displacement or interruption
     replans. The callback gets a fresh landing, and must leave us on that tread.
     With no source, reverse the shaft to its recorded entrance without digging.
+    With approach_y, prefer a tread closer to that depth even outside the short tunnel envelope.
     """
     scope, epoch = state.world_scope(), ex._preempt_epoch
     if scope[0] != "overworld" or not nav_control.available(ex):
@@ -149,12 +151,18 @@ def walk_recorded_lava_route(
     if source is None:
         endpoints = {entry: 0.0} if entry in component else {}
     else:
-        endpoints = {cell: eye_to_block_dist(_center(cell), source)
-                     for cell in component if lava_tunnel_range(cell, source)}
+        def work_endpoints(treads):
+            if approach_y is None:
+                return {cell: eye_to_block_dist(_center(cell), source)
+                        for cell in treads if lava_tunnel_range(cell, source)}
+            return {cell: (abs(cell[1] - approach_y), _steps_lower_bound(cell, source))
+                    for cell in treads if cell != entry
+                    and abs(cell[1] - approach_y) < abs(current[1] - approach_y)}
+
+        endpoints = work_endpoints(component)
         if not endpoints and current in graph and current not in component:
             component = _reachable(graph, current)
-            endpoints = {cell: eye_to_block_dist(_center(cell), source)
-                         for cell in component if lava_tunnel_range(cell, source)}
+            endpoints = work_endpoints(component)
     if not endpoints:
         return False
 
@@ -171,6 +179,8 @@ def walk_recorded_lava_route(
         check_context()
         if not iron_reentry_stance_safe(status):
             raise Replan("复走矿道未确认安全干燥落脚")
+        if check_status is not None:
+            check_status(status)
         return status, block_cell(feet_pos(status))
 
     def stop_on():
@@ -277,6 +287,8 @@ def walk_recorded_lava_route(
             here = step
             if source is not None and not hit:
                 card_hit("C-1077", "沿鲜查的主井及旧矿道踏格接近已记忆水源或岩浆")
+                if approach_y is not None:
+                    card_hit("C-1140", f"接上已登记矿道，先复走到较接近岩浆层的 {end}")
                 hit = True
             yield from waypoint(status, here)
         else:

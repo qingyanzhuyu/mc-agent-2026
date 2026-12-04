@@ -472,7 +472,7 @@ def _repair_shaft_entry(
 
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
-    alternate_entry: Cell | None = None, before_descent=None,
+    alternate_entry: Cell | None = None, before_descent=None, travel_guard=None,
 ) -> Generator[dict, None, dict[str, Any]]:
     """Reach the entrance, then follow recorded staircase cells, not a direct line to the bottom."""
     st, cur = _cur_cell(ex, state)
@@ -498,9 +498,17 @@ def navigate_to_shaft(
             status = settle_local_status(ex, state)
             if not _same_descent_context(ex, state, scope, epoch):
                 raise Replan("主井下探期间角色状态变化或安全抢占")
+        if travel_guard is not None:
+            travel_guard(status)
         return status
 
-    if saved:
+    def check_approach(status):
+        travel_guard(status)
+        return False
+
+    reached = check_approach if travel_guard is not None else None
+
+    if saved or travel_guard is not None:
         st = settled(st)
         if not st.get("pos"):
             raise Replan("主井下探未确认当前位置")
@@ -523,20 +531,21 @@ def navigate_to_shaft(
             rng = 1
             card_hit("C-809", "远处露天井口先用 range=1 接近")
         try:
-            st = yield from move_segmented(ex, state, route[0], rng=rng)
+            st = yield from move_segmented(ex, state, route[0], rng=rng, reached=reached)
             if rng == 1:
                 st = settled(st)
                 if not _grounded_dry(st):
                     raise NavRouteBlocked(f"矿井入口附近未确认干燥落脚: {entry}", waypoint=entry)
                 # A loose approach may stop in the next column; do not descend from there.
                 if block_cell(st["pos"]) != route[0]:
-                    st = yield from move_segmented(ex, state, route[0], rng=0, max_hops=1, shore_on_wet=False)
+                    st = yield from move_segmented(ex, state, route[0], rng=0, max_hops=1, shore_on_wet=False,
+                                                   reached=reached)
         except NavRouteBlocked:
             if _same_descent_context(ex, state, scope, epoch):
                 cool_shaft_entry(state, entry, dimension=dimension)
             card_hit("C-339", "井口未到达，向调用方报告入口路线失败而非井内交接")
             raise
-        if saved:
+        if saved or travel_guard is not None:
             st = settled(st)
         if ((not saved or iron_reentry_stance_safe(st)) and st.get("pos") and block_cell(st["pos"]) == route[0]
                 and _same_descent_context(ex, state, scope, epoch)):
@@ -551,6 +560,8 @@ def navigate_to_shaft(
     repair_attempted = False
     try:
         while idx + 1 < limit:
+            if travel_guard is not None:
+                travel_guard(st)
             start = route[idx]
             anchor = route[idx + 1]
             if saved and (not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != start):
@@ -595,7 +606,7 @@ def navigate_to_shaft(
                     idx, st = repaired
                     continue
             else:
-                st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0)
+                st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0, reached=reached)
             idx = end - 1
     except NavRouteBlocked as err:
         yield rec("shaft_nav_fallback", pos=list(anchor), error_code=failure(err)[0])
