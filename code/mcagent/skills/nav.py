@@ -1218,8 +1218,20 @@ def dig_with_recovery(
         try:
             result = ex.dig(pos, collect=collect, stop_on=stop_on)
         except Replan as retry_err:
-            if failure(retry_err)[0] == "dig_unconfirmed":
-                yield rec("dig", pos=pos, error_code="dig_unconfirmed")
+            retry_code, _ = failure(retry_err)
+            if retry_code == "dig_unconfirmed":
+                yield rec("dig", pos=pos, error_code=retry_code)
+            elif retry_code == "nothing_to_dig" and "抢占" not in str(retry_err):
+                yield rec("dig", pos=pos, error_code=retry_code)
+                guard_interrupt()
+                current = bare(observe_block(ex, pos, force=True).get("name"))
+                if current and (current in AIR or (original and current != original)):
+                    guard_interrupt()
+                    _invalidate_voxel(state, pos)
+                    refresh_inventory(ex, state)
+                    guard_interrupt()
+                    card_hit("C-1030", "补挖返回 nothing_to_dig 后鲜读证实原目标已消失")
+                    return {"dug": original, "remaining_block": current}
             raise
     _invalidate_voxel(state, pos)
     yield rec("dig", result, pos=pos, collect=collect)
