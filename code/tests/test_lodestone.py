@@ -194,13 +194,18 @@ class LodestoneTests(unittest.TestCase):
             ({"crafting_table": 1, "coal": 2}, ("coal", 2), False),
             ({"crafting_table": 1, "oak_log": 2}, ("oak_planks", 8), False),
             ({"oak_log": 3}, ("oak_planks", 8), False),
+            ({"stone": 8, "oak_log": 2}, ("oak_planks", 3), False),
             ({"coal": 2}, ("coal", 2), True),
         ):
             with self.subTest(items=items, reuse=reuse):
+                stone = items.get("stone", 0)
+                cobble_to_fire = 12 - stone
+                cobble_stock = cobble_to_fire + (0 if reuse else 8)
+                verify_advancement = items == {"crafting_table": 1, "coal": 2}
                 world = LodestoneFurnaceWorld(items={
                     "iron_ingot": 5, "redstone": 1, "stone_pickaxe": 1,
-                    "cobblestone": 12 if reuse else 20, **items,
-                }, placed=False)
+                    "cobblestone": cobble_stock, **items,
+                }, placed=False, expose_tracker=not verify_advancement)
                 if reuse:
                     world.blocks[_STONE] = "furnace"
                     world.blocks[_CHEST] = "crafting_table"
@@ -209,7 +214,7 @@ class LodestoneTests(unittest.TestCase):
                     self.assertEqual(world.blocks.get(tuple(target["pos"])), "furnace")
                     return {"window": "furnace", "sections": {
                         "input": [], "fuel": [],
-                        "output": [{"name": "stone", "count": 12}] if smelted else [],
+                        "output": [{"name": "stone", "count": cobble_to_fire}] if smelted else [],
                     }}
 
                 def put(world, *, target, ops, **_):
@@ -217,7 +222,7 @@ class LodestoneTests(unittest.TestCase):
                     furnace_view(world, target=target)
                     op, = ops
                     item, count = op["item"], op["count"]
-                    expected = (*fuel, "fuel") if loaded else ("cobblestone", 12, "input")
+                    expected = (*fuel, "fuel") if loaded else ("cobblestone", cobble_to_fire, "input")
                     self.assertEqual((item, count, op["to"]), expected)
                     self.assertGreaterEqual(world.items[item], count)
                     world.items[item] -= count
@@ -228,14 +233,17 @@ class LodestoneTests(unittest.TestCase):
                 def take(world, *, target, ops, **_):
                     nonlocal smelted
                     self.assertEqual(furnace_view(world, target=target)["sections"]["output"],
-                                     [{"name": "stone", "count": 12}])
-                    self.assertEqual(ops, [{"op": "take", "from": "output", "item": "stone", "count": 12}])
-                    world.items["stone"] = 12
+                                     [{"name": "stone", "count": cobble_to_fire}])
+                    self.assertEqual(ops, [{"op": "take", "from": "output", "item": "stone",
+                                           "count": cobble_to_fire}])
+                    world.items["stone"] = world.items.get("stone", 0) + cobble_to_fire
                     smelted = False
-                    return {"done": [{"op": "take", "from": "output", "took": {"stone": 12}}]}
+                    return {"done": [{"op": "take", "from": "output", "took": {"stone": cobble_to_fire}}]}
 
                 loaded, smelted = [], False
                 world.queue("advancements", _progress())
+                if verify_advancement:
+                    world.queue("advancements", lambda w, **_: _progress(w.blocks.get(w.binding) == "lodestone"))
                 world.queue("window_view", furnace_view, furnace_view, furnace_view)
                 world.queue("window_act", put, put, take)
                 world.queue("equip", *([_equip] if reuse else [_equip, _equip]))
@@ -247,10 +255,10 @@ class LodestoneTests(unittest.TestCase):
 
                 self.assertTrue(AttuneLodestone.materials_ready(state))
                 plan = AttuneLodestone.material_plan({}, state)
-                self.assertIn(("cobblestone", 12 if reuse else 20, "consume"), plan)
+                self.assertTrue(AttuneLodestone().can_start(state))
+                self.assertIn(("cobblestone", cobble_stock, "consume"), plan)
                 if "oak_log" in items:
-                    expected_logs = 2 if "crafting_table" in items else 3
-                    self.assertEqual(sum(n for item, n, _ in plan if item == "oak_log"), expected_logs)
+                    self.assertEqual(sum(n for item, n, _ in plan if item == "oak_log"), items["oak_log"])
                 with patch("mcagent.skills.lodestone.craft_recipe", wraps=craft_recipe) as craft_at:
                     steps = drive(AttuneLodestone(), ex, state)
 
@@ -263,7 +271,7 @@ class LodestoneTests(unittest.TestCase):
                 )
                 self.assertNotIn("move_to", ex.acts)
 
-                self.assertTrue(steps[-1]["variant_confirmed"])
+                self.assertTrue(steps[-1]["advancement_confirmed" if verify_advancement else "variant_confirmed"])
                 self.assertEqual(world.blocks[world.binding], "lodestone")
                 self.assertEqual(state.count("furnace"), 0 if reuse else 1)
                 self.assertEqual([pos for pos, name in world.blocks.items() if name == "furnace"],
