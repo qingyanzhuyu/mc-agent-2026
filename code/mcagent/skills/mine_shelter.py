@@ -8,11 +8,10 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan, is_mine_night_window
 from .base import rec
-from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
-from .mine_return import _stair_edge, is_in_known_mine, recorded_mine_waypoints
+from .mine_return import is_in_known_mine, recorded_mine_waypoints
 from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
@@ -39,19 +38,10 @@ _REFUGE_PICKS = frozenset(PICKAXE_ORDER)
 _IRON_DESCENT_START_Y = 24
 _DIAMOND_DESCENT_START_Y = -16
 _SEALED_DIAMOND_Y = -54
-_SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
 
 
 class MineSealUnavailable(Replan):
     """The full seal was rejected before placing any blocks."""
-
-
-class _UnsafeSideWall(MineSealUnavailable):
-    pass
-
-
-class _WideSideOpening(MineSealUnavailable):
-    pass
 
 
 def _up(cell, n=1):
@@ -75,26 +65,12 @@ def _air(block):
 
 def mine_night_site(state, st, *, shaft_only=False):
     """Return the uphill neighbor on an actual recorded route, not a depth-only hint."""
-    match = _mine_night_route(state, st, shaft_only=shaft_only)
-    if match is not None:
-        route, i = match
-        return block_cell(route[i - 1])
-    return None
-
-
-def _surface_blocks_seal(state, cell):
-    if confirmed_surface(state) == cell or has_surface_exemption(state, cell):
-        card_hit("C-1031", "已确认返表落点或其露天邻域，跳过矿道封口")
-        return True
-    return False
-
-
-def _mine_night_route(state, st, *, shaft_only=False):
     if (not isinstance(st, Mapping) or not is_mine_night_window(st) or st.get('on_ground') is not True
             or not st.get('pos') or state.world_scope()[0] != 'overworld'):
         return None
     here = block_cell(st['pos'])
-    if _surface_blocks_seal(state, here):
+    if confirmed_surface(state) == here or has_surface_exemption(state, here):
+        card_hit("C-1031", "已确认返表落点或其露天邻域，跳过矿道封口")
         return None
     if not is_in_known_mine(state, st['pos'], recorded_only=True):
         return None
@@ -103,10 +79,11 @@ def _mine_night_route(state, st, *, shaft_only=False):
         routes = chain((shaft,), routes)
     for route in routes:
         prev = None
-        for i, wp in enumerate(route):
+        for wp in route:
             cell = block_cell(wp)
-            if cell == here and prev is not None and _stair_edge(prev, here):
-                return route, i
+            if (cell == here and prev is not None and 0 <= prev[1] - here[1] <= 1
+                    and abs(prev[0] - here[0]) + abs(prev[2] - here[2]) == 1):
+                return prev
             prev = cell
     return None
 
@@ -288,15 +265,6 @@ def _building_seal(state, info, rear_plugs):
                 _mark_retreat(state, info)
 
 
-def _solid_side(block):
-    info = BLOCK_TABLE.get(bare(block.get('name')))
-    return info is not None and info.collision == 'block' and not info.transparent and _is_solid_stable(block)
-
-
-def _tread_center(cell):
-    return [cell[0] + 0.5, float(cell[1]), cell[2] + 0.5]
-
-
 def _seal_plan(ex, state, root, rear):
     """Validate the enclosure independently of the player's sub-block position."""
     x, y, z = root
@@ -305,9 +273,7 @@ def _seal_plan(ex, state, root, rear):
     sides = tuple((x + a, h, z + b) for a, b in CARDINALS for h in levels)
     column = tuple(_up(root, k) for k in (-1, 0, 1, 2, 3))
     exit_col = tuple(_up(rear, k) for k in (-1, 0, 1))
-    lateral = ((-dz, dx), (dz, -dx))
-    side_floors = tuple((x + a, y - 1, z + b) for a, b in lateral)
-    snap = _read(ex, (*column, *sides, *exit_col, *side_floors))
+    snap = _read(ex, (*column, *sides, *exit_col))
     height = 3 if _air(snap[column[3]]) else 2
     air = column[1:1 + height]
     if (not all(_air(snap[p]) for p in air) or not _is_solid_stable(snap[column[0]])
@@ -315,80 +281,33 @@ def _seal_plan(ex, state, root, rear):
             or not all(_air(snap[p]) for p in exit_col[1:])):
         raise MineSealUnavailable('矿道封口前未确认干燥地板、顶板及原路出口')
     walls = []
-    for a, b in ((dx, dz), (-dx, -dz), *lateral):
-        is_side = (a, b) in lateral
+    for a, b in ((dx, dz), (-dx, -dz), (-dz, dx), (dz, -dx)):
         holes = []
         for h in levels[:height]:
             cell = x + a, h, z + b
-            if (_solid_side if is_side else _is_solid_stable)(snap[cell]):
+            if _is_solid_stable(snap[cell]):
                 continue
-            if not _air(snap[cell]):
-                raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
+            if not _air(snap[cell]) or (a, b) not in ((dx, dz), (-dx, -dz)):
+                raise MineSealUnavailable('矿道横向存在未确认实体的侧壁或液体')
             holes.append(cell)
+        if len(holes) > 2:
+            raise MineSealUnavailable('矿道开口高于两格，不能安全封堵')
         walls.append(tuple(holes))
     rear_plugs, front_plugs = walls[:2]
-    side_plugs = walls[2] + walls[3]
-    if len(side_plugs) > 2:
-        raise _WideSideOpening(_SIDE_WALL_UNSAFE)
-    if len(rear_plugs) > 2 or len(front_plugs) > 2:
-        raise MineSealUnavailable('矿道开口高于两格，不能安全封堵')
-    for cell in side_plugs:  # From bottom to top; a lower plug can support the next one.
-        below = _up(cell, -1)
-        if below not in side_plugs and not _solid_side(snap[below]):
-            if not _air(snap[below]):
-                raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
-            raise MineSealUnavailable(_SIDE_WALL_UNSAFE)
-    plugs = front_plugs + side_plugs + rear_plugs
-    reserve = 4 if side_plugs else 0
-    if (not rear_plugs or state.count(_BUILDING_BLOCK) < len(plugs) + reserve or not _picks(state, len(plugs))
+    plugs = rear_plugs + front_plugs
+    if (not rear_plugs or state.count(_BUILDING_BLOCK) < len(plugs) or not _picks(state, len(plugs))
             or any(is_protected_cell(p) for p in plugs)):
         raise MineSealUnavailable('圆石、可拆出口耐久或可放置开口不足，保留原矿道')
-    return air, rear_plugs, front_plugs, side_plugs, lateral[0], snap
-
-
-def _dry_retreat_step(ex, origin, dest):
-    floor = _up(dest, -1)
-    clearance = (dest, _up(dest))
-    if dest[1] > origin[1]:
-        clearance += (_up(origin, 2),)
-    snap = _read(ex, (floor, *clearance))
-    return _solid_side(snap[floor]) and all(_air(snap[p]) for p in clearance)
-
-
-def _seal_retreat(ex, state, st, route, index):
-    """Probe at most two treads uphill on the same route before taking a step."""
-    path = []
-    origin = block_cell(route[index])
-    for i in range(index - 1, max(0, index - 3), -1):
-        dest, rear = block_cell(route[i]), block_cell(route[i - 1])
-        if _surface_blocks_seal(state, dest):
-            break
-        if not _stair_edge(dest, origin) or not _dry_retreat_step(ex, origin, dest):
-            break
-        path.append(dest)
-        origin = dest
-        if not _stair_edge(rear, dest):
-            break
-        try:
-            _, rear_plugs, front_plugs, side_plugs, _, snap = _seal_plan(ex, state, dest, rear)
-        except _UnsafeSideWall:
-            break
-        except MineSealUnavailable:
-            continue
-        centered = {**st, 'pos': _tread_center(dest)}
-        if all(_can_place_from(ex, centered, p, cache=snap) for p in (*front_plugs, *side_plugs, *rear_plugs)):
-            return path, rear
-    return (), None
+    return air, rear_plugs, front_plugs, (-dz, dx), snap
 
 
 def seal_mine(ex, state, st):
-    """Close a recorded mine tread while preserving a verified uphill exit."""
+    """Close only the two ends of the recorded route; prove all other faces solid."""
     state.refresh_inventory(ex.client)
-    if not can_seal_mine(state, st) or (match := _mine_night_route(state, st)) is None:
+    if not can_seal_mine(state, st):
         raise Replan('当前不满足就地封矿道条件')
-    route, index = match
-    rear = block_cell(route[index - 1])
-    root = start = block_cell(st['pos'])
+    rear = mine_night_site(state, st)
+    root = block_cell(st['pos'])
     scope, epoch = state.world_scope(), ex._preempt_epoch
 
     def live_stance():
@@ -405,35 +324,15 @@ def seal_mine(ex, state, st):
         _avoid_reseal(state, root)
         card_hit('C-646', '未证实矿道可封且可拆，保留原路撤离')
 
-    center = _tread_center(root)
+    center = [root[0] + 0.5, float(root[1]), root[2] + 0.5]
     recentered = False
     while True:
         try:
-            air, rear_plugs, front_plugs, side_plugs, heading, snap = _seal_plan(ex, state, root, rear)
-        except _WideSideOpening:
-            path, new_rear = _seal_retreat(ex, state, st, route, index) if root == start else ((), None)
-            if not path:
-                reject_plan()
-                raise
-            for dest in path:
-                live_stance()
-                if not _dry_retreat_step(ex, root, dest):
-                    raise Replan('回退落脚不再干燥可站')
-                center = _tread_center(dest)
-                result = ex.move_to(pos=center, rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
-                yield rec('move_to', result, pos=center, reason='mine_seal_backtrack')
-                if result.get('interrupted_by') or result.get('dimension_changed'):
-                    raise Replan('矿道封口回退受到安全中断')
-                root = dest
-                st = live_stance()
-            rear = new_rear
-            recentered = False
-            card_hit('C-976', '侧口超过两格，沿记录矿道回退到可封断面')
-            continue
+            air, rear_plugs, front_plugs, heading, snap = _seal_plan(ex, state, root, rear)
         except MineSealUnavailable:
             reject_plan()
             raise
-        plugs = front_plugs + side_plugs + rear_plugs
+        plugs = rear_plugs + front_plugs
         if all(_can_place_from(ex, st, p, cache=snap) for p in plugs):
             break
         if recentered or max(abs(st['pos'][i] - center[i]) for i in (0, 2)) <= 0.12:
@@ -457,22 +356,14 @@ def seal_mine(ex, state, st):
     # Keep the ascent free until the far wall is closed. Record partial construction before the first action.
     info = {'kind': KIND, 'scope': scope, 'dim': 'overworld', 'pos': root, 'cap': rear_plugs[-1],
             'mine_cells': {root: None}, 'work_air': air, 'exit_cells': (rear,),
-            'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': rear_plugs + front_plugs + side_plugs},
-            'breach_plugs': (),
+            'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': plugs}, 'breach_plugs': (),
             'heading': heading, 'entered_at': monotonic()}
     with _building_seal(state, info, rear_plugs):
-        for cell in plugs:
+        for cell in (*front_plugs, *rear_plugs):
             live = live_stance()
-            is_side = cell in side_plugs
-            below = _up(cell, -1)
-            blocks = _read(ex, (cell, below) if is_side else (cell,))
-            if not _air(blocks[cell]):
+            if not _air(_read(ex, (cell,))[cell]):
                 raise Replan('计划封堵的开口已变化')
-            if is_side and not _solid_side(blocks[below]):
-                raise Replan('侧向封口失去实心支撑')
             yield from _place(ex, state, live, cell)
-            if side_plugs and cell == side_plugs[-1]:
-                card_hit('C-976', '圆石补齐有支撑的一至两格纯空气侧口')
     state.refresh_inventory(ex.client)
     card_hit('C-646', '确认自家矿道前后封口，留在地下过夜')
 

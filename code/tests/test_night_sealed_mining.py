@@ -23,7 +23,7 @@ from mcagent.skills.mine_shaft import (
     navigate_to_shaft,
     plug_cave_breach,
 )
-from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, open_mine_shelter, seal_mine
+from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, seal_mine
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -32,7 +32,6 @@ from mcagent.skills.sightline import block_cell
 from mcagent.skills.surface_return import ReturnToSurface, confirmed_surface
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
-from test_underground_night import MineWorld, actions
 
 
 class _TunnelWorld(GridWorld):
@@ -145,79 +144,6 @@ def _make_night_state(
     if safe_mode:
         st.safe_mode_until = time.monotonic() + 60.0
     return st
-
-
-class MineSideSealTests(unittest.TestCase):
-    def test_one_supported_side_plug_leaves_reserve_and_reopens_at_dawn(self):
-        world = MineWorld(cobble=10)
-        side = (0, world.y + 1, -1)
-        del world.blocks[side]
-        ex, state = world.underground_session()
-        drive(seal_mine(ex, state, state.st), ex)
-
-        self.assertTrue(state.is_in_sealed_shelter())
-        self.assertEqual(world.blocks[side], 'cobblestone')
-        self.assertEqual(state.count('cobblestone'), 5)
-        self.assertEqual({kind for kind, _ in actions(world)}, {'place'})
-
-        world.st.update(is_day=True, time_of_day=0)
-        state.refresh_status(world, max_age_s=0)
-        drive(open_mine_shelter(ex, state, state.get_sealed_shelter()), ex)
-        self.assertNotIn(side, world.blocks)
-        self.assertIsNone(state.get_sealed_shelter())
-
-    def test_two_stacked_side_plugs_require_support_and_four_spare_blocks(self):
-        for cobble, floor, should_seal in ((10, 'stone', True), (9, 'stone', False),
-                                            (10, 'air', False)):
-            with self.subTest(cobble=cobble, floor=floor):
-                world = MineWorld(cobble=cobble)
-                side = (0, world.y, -1)
-                upper = (0, world.y + 1, -1)
-                del world.blocks[side], world.blocks[upper]
-                world.blocks[0, world.y - 1, -1] = floor
-                ex, state = world.underground_session()
-                if should_seal:
-                    drive(seal_mine(ex, state, state.st), ex)
-                    self.assertTrue(state.is_in_sealed_shelter())
-                    self.assertEqual(state.count('cobblestone'), 4)
-                    self.assertLess(actions(world).index(('place', side)), actions(world).index(('place', upper)))
-                else:
-                    with self.assertRaises(Replan):
-                        drive(seal_mine(ex, state, state.st), ex)
-                    self.assertEqual(actions(world), [])
-
-    def test_fluid_or_unconfirmed_lateral_cell_prevents_plugging_and_backtracking(self):
-        for hazard in ('water', 'lava', 'torch', 'occluded'):
-            with self.subTest(hazard=hazard):
-                world = MineWorld(cobble=16)
-                y = world.y
-                del world.blocks[0, y, -1], world.blocks[0, y + 1, -1], world.blocks[0, y, 1]
-                world.blocks[0, y + 1, 1] = hazard
-                ex, state = world.underground_session()
-                with self.assertRaisesRegex(Replan, '矿道横向存在未确认实体的侧壁或液体'):
-                    drive(seal_mine(ex, state, state.st), ex)
-                self.assertEqual(actions(world), [])
-                self.assertIsNone(state.get_sealed_shelter())
-
-    def test_three_side_holes_use_nearest_sealable_recorded_tread(self):
-        for steps in (1, 2):
-            with self.subTest(steps=steps):
-                world = MineWorld(cobble=16)
-                y = world.y
-                for x in range(1 - steps, 1):
-                    del world.blocks[x, y, -1], world.blocks[x, y + 1, -1], world.blocks[x, y, 1]
-                if steps == 2:
-                    # The next uphill stair is air at its feet and head.
-                    del world.blocks[-3, y + 1, 0], world.blocks[-3, y + 2, 0]
-                ex, state = world.underground_session()
-                drive(seal_mine(ex, state, state.st), ex)
-
-                self.assertTrue(state.is_in_sealed_shelter())
-                self.assertEqual(state.get_sealed_shelter()['pos'], (-steps, y, 0))
-                self.assertEqual(actions(world)[:steps],
-                                 [('move_to', (0.5 - step, float(y), 0.5)) for step in range(1, steps + 1)])
-                self.assertTrue(all(kind == 'place' and z == 0 for kind, (_, _, z) in actions(world)[steps:]))
-                self.assertNotIn((0, y, -1), world.blocks)
 
 
 class CaveAvoidanceAndPluggingTests(unittest.TestCase):
