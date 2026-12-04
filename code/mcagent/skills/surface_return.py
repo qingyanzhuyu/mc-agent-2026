@@ -22,7 +22,7 @@ from .brake_remedies import secure_footing
 from .combat_eval import _RELOG_THROUGH_COVER_MOBS
 from .escape import _ranged_threat_pos
 from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, total_placeable
-from .mine_shaft import saved_shaft_route
+from .mine_shaft import DEEP_SHAFT_MAX_Y, remember_returned_shaft, saved_shaft_route
 from .nether_gold import wearing_gold_armor
 from .ocean_surface import SEA_SURFACE_Y
 from .registry import register
@@ -1058,20 +1058,26 @@ def _follow_checkpoint(guard, mine, cell):
     return st, current
 
 
-def _follow_known(guard, mine, cell, *, resuming):
+def _follow_known(guard, mine, cell, *, resuming, ascent):
     if mine.approaches and next(mine_return.recorded_mine_waypoints(guard.state), None) is None:
         if (landing := (yield from _follow_checkpoint(guard, mine, cell))) is not None:
             return landing
     adapter = _KnownRoute(guard, resuming=resuming)
     try:
         with closing(guard.flow(mine_return.return_to_surface_from_mine(
-                adapter, guard.state, max_climb_steps=0))) as flow:
+                adapter, guard.state, max_climb_steps=0, walked_ascent=ascent))) as flow:
             for record in flow:
                 yield record
                 if (record.get("result") or {}).get("interrupted_by"):
                     continue  # Let guard.flow check the receipt; a partial move is not a verified waypoint.
                 current = guard.landing()[1]
-                if record.get("error_code") or current[1] <= cell[1]:
+                if record.get("error_code"):
+                    break
+                if current[1] <= cell[1]:
+                    # The helper closes here without resuming to record this hop.
+                    if (ascent and ascent[-1] == cell and record.get("reason") == "return_mine_trail"
+                            and current[1] == cell[1] and mine_return._stair_edge(current, cell)):
+                        ascent.append(current)
                     break
                 mine.approaches[current] = cell
                 mine.walked.add(current)
@@ -1186,6 +1192,7 @@ class ReturnToSurface(Skill):
         st, cell = guard.landing()
         start_cell = cell
         start_y = cell[1]
+        ascent = [cell] if start_y <= DEEP_SHAFT_MAX_Y else []
         state.refresh_inventory(ex.client)
         _remember_route(state, mine)  # The legacy helper may prune return waypoints on failure.
         tried_known = False
@@ -1229,7 +1236,7 @@ class ReturnToSurface(Skill):
                         raise Replan("临时台尚未确认拆回")
                 st, current = guard.landing()
                 if obstruction is not None and current == cell:
-                    st, current = yield from _follow_known(guard, mine, cell, resuming=resuming)
+                    st, current = yield from _follow_known(guard, mine, cell, resuming=resuming, ascent=ascent)
                 if current != cell:
                     cell = current
                     count_treads(cell)
@@ -1254,6 +1261,7 @@ class ReturnToSurface(Skill):
                     count_treads(cell)
                     continue
                 _confirm(state, mine, cell, gravity=guard.landed_on_cap)
+                remember_returned_shaft(ex, state, ascent, cell, scope=guard.scope[0], epoch=guard.preempt)
                 yield rec("surface_confirmed", pos=list(cell))
                 return
             if not steps_left():
@@ -1269,7 +1277,10 @@ class ReturnToSurface(Skill):
                                                    surface_exit=exposed if sand_ledge else None)
             allow_batch = True
             if batched and len(route) <= steps_left():
-                st, cell = yield from steps.execute_run(guard, cell, route)
+                origin = cell
+                st, cell = yield from steps.execute_run(guard, origin, route)
+                if ascent and ascent[-1] == origin and cell == route[-1].dest:
+                    ascent.extend(step.dest for step in route)
                 count_treads(cell, len(route))
                 # A failed batch is not evidence that the component treads fail.
                 # Replan one individual tread from the observed landing.
@@ -1385,6 +1396,8 @@ class ReturnToSurface(Skill):
                     raise
                 count_treads(actual)
                 if reason is None and actual == cell == step.dest:
+                    if ascent and ascent[-1] == origin:
+                        ascent.append(cell)
                     mine.walked.add(cell)
                     mine.approaches[cell] = origin
                     if step.cuts or step.pad:
