@@ -2665,6 +2665,18 @@ class RulePlanner:
         elif isinstance(inst, SleepInBed):
             inst.ready_materials_only = self.first_iron_rush(state)
 
+    def _camp_shelter_resume_only(
+        self, state: State, camp: Mapping | None, *, has_bed: bool | None = None, night: bool = False,
+    ) -> bool:
+        return (
+            camp is not None and int(camp.get("shelter_tier", 0)) >= 0
+            and (state.count("shield") > 0 or _armor_points_of(state) >= 6
+                 or any(state.count(piece) for piece in IRON_ARMOR))
+            and ("minecraft:adventure/sleep_in_bed" in self.completed_advancements
+                 or (night and state.is_in_sealed_shelter())
+                 or (has_existing_bed(state) if has_bed is None else has_bed))
+        )
+
     def _try_make(
         self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
         brake_remedy: bool = False,
@@ -2711,6 +2723,16 @@ class RulePlanner:
         elif _night_open_mine_blocked(inst, state):
             reason = "night_open_mine"
         else:
+            # 夜间驻留超时也走 _try_make，不能绕过营地新建限制。
+            if (isinstance(inst, BuildSpawnShelter) and is_night_shelter_window(state.st)
+                    and self._camp_shelter_resume_only(state, memo_for(state).get_camp(), night=True)):
+                if not near_complete_shelter_ready(state):
+                    card_hit("C-1319", "营地、防具与床或避险洞齐备，夜间跳过新建 5×5 避难所")
+                    if on_blocked is not None:
+                        on_blocked("blocked", "夜间营地仅续建近完工避难所")
+                    return None
+                inst.near_complete_only = True
+                card_hit("C-1319", "夜间仅允许续建近完工避难所，不得另选地基")
             self.configure_dispatch(inst, state)
             return inst
         if on_blocked is not None:
@@ -4092,7 +4114,7 @@ class RulePlanner:
 
         has_existing_or_held_bed = dim == "overworld" and has_existing_bed(state)
 
-        # 6.6 白天优先炼铁；黄昏无床时允许提前建避难所，已入夜维持原策略。
+        # 6.6 白天优先炼铁；黄昏无床时可提前建，条件齐备的营地昼夜都只续建近完工原址。
         shelter_tier = int(camp.get("shelter_tier", 0)) if isinstance(camp, Mapping) else 0
         daytime_build = day is True and not night
         yielding = daytime_build and self._day_shelter.active(state, self.completed_advancements)
@@ -4125,12 +4147,8 @@ class RulePlanner:
             if iron_rush:
                 card_hit("C-372", "首镐前推迟 5x5 避难所，保留夜间挖洞")
             else:
-                resume_only = (
-                    daytime_build and camp is not None and shelter_tier >= 0
-                    and (has_existing_or_held_bed
-                         or "minecraft:adventure/sleep_in_bed" in self.completed_advancements)
-                    and (state.count("shield") > 0 or _armor_points_of(state) >= 6
-                         or any(state.count(piece) for piece in IRON_ARMOR))
+                resume_only = daytime_build and self._camp_shelter_resume_only(
+                    state, camp, has_bed=has_existing_or_held_bed,
                 )
                 if resume_only and not resume_ready:
                     card_hit("C-881", "营地、床和防具齐备，白天跳过新建 5×5 避难所")

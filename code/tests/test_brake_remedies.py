@@ -466,16 +466,19 @@ class DispatchRemedyTests(unittest.TestCase):
     def test_build_with_no_flat_site_seals_pit_and_hands_off_before_dawn(self):
         blocks = _flat_terrain()
         blocks.update({(x, y, z): "dirt" for x in (1, 2, 3) for y in (64, 65, 66) for z in (-1, 0, 1)})
-        for miss, pause_reason in (
-            (ShelterTerrainBlocked((0, 64, 0)), "此区域未找到可用避难所地基，暂缓重扫"),
-            (EnvBlocked(_NO_SITE, missing_predicate="shelter_flat_site", searched_volume="出生点外缘",
-                        wake_on="chunk_moved"), "此接近区域的避难所地基选址暂挂"),
+        pause_reason = "本夜已安全挖洞避险，暂缓建造出生点避难所"
+        for miss in (
+            ShelterTerrainBlocked((0, 64, 0)),
+            EnvBlocked(_NO_SITE, missing_predicate="shelter_flat_site", searched_volume="出生点外缘",
+                       wake_on="chunk_moved"),
         ):
-            with self.subTest(miss=type(miss).__name__):
+            with (self.subTest(miss=type(miss).__name__),
+                  patch("mcagent.skills.spawn_shelter.monotonic", return_value=1000.0) as clock):
                 world = _ShelterGridWorld(
                     blocks=blocks, tod_seq=[18000],
                     items={"cobblestone": 64, "stone_pickaxe": 1, "raw_iron": 3, "furnace": 1, "coal": 1},
                 )
+                world.st["server"] = "original"
                 ex, state = world.session()
                 memo_for(state).set_spawn((20, 64, 20))
                 with (patch("mcagent.skills.spawn_shelter.select_shelter_site", side_effect=miss),
@@ -494,6 +497,20 @@ class DispatchRemedyTests(unittest.TestCase):
                 self.assertEqual(BuildSpawnShelter.blocked(state), pause_reason)
                 decision = RulePlanner(ledger=(), min_verified="live").choose(state)
                 self.assertEqual(getattr(decision.skill, "name", None), "smelt_shelter_iron", decision.reason)
+                # The local 60s pause has expired and the bot left its search area.
+                clock.return_value += 121.0
+                world.st["pos"] = [32.5, 64, 0.5]
+                state.set_status(world.status())
+                self.assertFalse(BuildSpawnShelter().can_start(state))
+                with patch("mcagent.skills.spawn_shelter.select_shelter_site",
+                           side_effect=AssertionError("same-night rescan")):
+                    with self.assertRaisesRegex(Replan, pause_reason):
+                        drive(BuildSpawnShelter(), ex, state)
+                state.set_status({**world.status(), "server": "other"})
+                self.assertTrue(BuildSpawnShelter().can_start(state))
+                world.set_dawn(23600)
+                state.set_status(world.status())
+                self.assertTrue(BuildSpawnShelter().can_start(state))
 
     def test_pit_fallback_does_not_dig_in_daylight(self):
         world = _ShelterGridWorld(blocks=_flat_terrain(), items={"dirt": 4}, tod_seq=[6000])
