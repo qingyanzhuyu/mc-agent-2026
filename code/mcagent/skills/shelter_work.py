@@ -15,7 +15,7 @@ from .mine_shelter import KIND as MINE_SHELTER, check_mine_seals, mine_work_safe
 from .night_furnace import local_iron_furnaces
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
-    _can_dig_cell, _is_solid_stable, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
+    _can_dig_cell, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
 )
 from .nav import overlaps_player_aabb
@@ -455,17 +455,15 @@ def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):
         raise Replan("避难所已开始打开出口，停止室内作业")
     if mining_site is not None and _mining_site(state, info) != mining_site:
         raise Replan("已离开原封口采石站位")
-    if should_open_shelter(state, st):
+    if should_open_shelter(state, st) or not is_night_shelter_window(st):
         if shelter_hazard(state, st):
             raise Replan("避难所出现需立即撤离的险情")
         raise Replan("避难所已到黎明出洞时段")
     if info.get("kind") == MINE_SHELTER:
-        if (mining_site is not None or excavating or not mine_work_safe(state, st, info)
-                or not check_mine_seals(ex, state, info)):
-            raise Replan("矿道的就地工位或封口未通过复核")
+        if (mining_site is not None or excavating or not deep_sealed_mine(state, st)
+                or not mine_work_safe(state, st, info) or not check_mine_seals(ex, state, info)):
+            raise Replan("深层矿道的就地工位或封口未通过复核")
         return st, info
-    if not is_night_shelter_window(st):
-        raise Replan("避难所已到黎明出洞时段")
     if mining_site is None:
         if not shelter_static_allowed(state, st, info):
             raise Replan("避难所不适合继续就地作业：状态不安全")
@@ -1079,7 +1077,7 @@ class SmeltShelterIron(Skill):
         st = state.snapshot()
         info = shelter_at_stance(state, st)
         if not info or not (
-            mine_work_safe(state, st, info)
+            (deep_sealed_mine(state, st) and mine_work_safe(state, st, info))
             if info.get("kind") == MINE_SHELTER else shelter_static_allowed(state, st, info)
         ):
             return "仅在安全的封闭避难所内冶炼"

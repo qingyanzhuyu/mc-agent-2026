@@ -1034,7 +1034,6 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               dig_resync_stances: set[Cell] | None = None,
               surface: bool = False,
               ground_cover: bool = False,
-              explicit_pick: bool = False,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -1052,14 +1051,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     Strict covered descent requires that hook and never repositions or collects during cutting.
     surface admits dry cover and full snow blocks only for a caller's surface entry treads.
     ground_cover admits dry, diggable low cover in cuts and above the top cut.
-    explicit_pick uses the prepared pick instead of gateway auto-selection for a guarded cut.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
     if strict and before_action is None:
         raise ValueError("strict mining requires a worksite guard")
-    if explicit_pick and not (strict or before_dig is not None):
-        raise ValueError("explicit mining pick requires a guarded cut")
     x, y, z = pos
     start = state.refresh_status(ex.client, max_age_s=0)
     if not surface and start.get("nearest_hostile"):
@@ -1385,10 +1381,6 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             card_hit("C-876", "薄雪不拾取，跳过预装备镐并由挖掘自动选工具")
         else:
             tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
-            if explicit_pick and tool is None:
-                if not receipt_pick:
-                    raise MiningToolUnavailable("专用开凿镐未确认")
-                tool = receipt_pick
         current = state.refresh_status(ex.client, max_age_s=0)
         if (not clear_snow_without_pick and spare_columns is not None
                 and not spare_attempted and recovery_status_ok(current)):

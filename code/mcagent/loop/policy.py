@@ -19,7 +19,7 @@ from ..planner.objective import Objective, campaign_tier_exclusions
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import (
     OXYGEN_FULL, EnvBlocked, Replan, Safety, State, _inv_fingerprint,
-    effective_hostile_flee_dist, has_equipped_armor, in_dusk_food_window, is_mine_night_window, safety_proximity_hostile,
+    effective_hostile_flee_dist, has_equipped_armor, safety_proximity_hostile,
 )
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
@@ -149,10 +149,9 @@ from .goals import (
     resolve_active_goals,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
-from .night_mine_work import mine_supply_candidates
 from .night_prep import (
     FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey,
-    critical_food_shortage, daytime_food_shortage, food_sensitive_departure,
+    critical_food_shortage, daytime_food_shortage, food_sensitive_departure, in_dusk_food_window,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -1245,7 +1244,6 @@ class RulePlanner:
             include_stages=self.include_stages,
             target_goal=self.target_goal,
         )
-        self._night_work_goals = self.active_goals
         self.completed_advancements: set[str] = set()
         self.ep_goal_fails: dict[str, int] = {}
         self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
@@ -1903,26 +1901,16 @@ class RulePlanner:
         if self._requires_surface_skill(skill.name, state) and is_underground(state):
             st = state.st
             if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
-                    and not choice.safety_escape and is_mine_night_window(st)
-                    and not self._mine_food_return_needed(state, st)
+                    and not choice.safety_escape and is_night_shelter_window(st)
                     and best_pickaxe(state) in STONE_OR_BETTER_PICKS
                     and (pos := st.get("pos")) and is_in_known_mine(state, pos)
                     and safe_for_night_work(state, st, clear_dist=12.0)):
                 self._last_selected_goal_id = None
-                if (shelter := shelter_at_stance(state, st)) is not None:
-                    gated = self._choose_shelter_work(state, st, shelter)
-                elif (seal := self._choose_dusk_mine_seal(state, st)) is not None:
-                    gated = seal
-                else:
-                    if is_night_shelter_window(st):
-                        card_hit("C-894", f"安全矿道夜间推迟 {skill.name} 返表至天亮")
-                    else:
-                        card_hit("C-986", "黄昏在地下不再返表")
-                    gated = PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill.name} 冒夜返表",
-                                         objective_deferred=True, idle_wake_on="day")
+                card_hit("C-894", f"安全矿道夜间推迟 {skill.name} 返表至天亮")
+                gated = PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill.name} 冒夜返表",
+                                     objective_deferred=True, idle_wake_on="day")
             else:
-                gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位",
-                                                    safety_return=self._mine_food_return_needed(state, st))
+                gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
         elif choice.source == "llm":
             # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
             gated = self._required_surface_return(state)
@@ -1951,7 +1939,7 @@ class RulePlanner:
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
             cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
-            goal_work_for=gated.goal_work_for, brake_safety_return=gated.brake_safety_return,
+            goal_work_for=None, brake_safety_return=gated.brake_safety_return,
         )
 
     def _hold_diamond_shaft(self, state: State) -> Optional[PlanDecision]:
@@ -2949,10 +2937,10 @@ class RulePlanner:
                     return recovery
             if mine_shelter_retreat(state, st):
                 return self._choose_surface_return(state, "矿道破口无法封住")
-            if is_mine_night_window(st) and self._mine_food_return_needed(state, st):
-                return self._choose_surface_return(state, "矿道无粮且饥饿见底或残血，先返表补给", safety_return=True)
-            if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
-                return seal
+            if can_seal_mine(state, st):
+                if (seal := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
+                                           ignore_environment=True)) is not None:
+                    return PlanDecision(seal, "rule", "天黑后就地封住已记录的矿道")
             if mine_night_site(state, st, shaft_only=True) is not None:
                 # Breadcrumb-only sites retain their existing night work and furnace pickup options.
                 card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
@@ -3503,8 +3491,6 @@ class RulePlanner:
         if dim == "overworld" and in_dusk_food_window(st):
             if (prep := choose_food_prep(self, state, st, dusk=True)) is not None:
                 return prep
-        if (entry := self._choose_dusk_mine_entry(state)) is not None:
-            return entry
         if dim == "overworld" and day is True and not night and safe_12 and not is_underground(state):
             if (hay := self._try_make("gather_food", {"hay_only": True, "hunt": False, "cook": False}, state)) is not None:
                 return PlanDecision(hay, "rule", "白天顺手收已观测的近场干草，不外出寻粮")
@@ -3748,7 +3734,6 @@ class RulePlanner:
         # Tactical target_goal narrows the ledger; it is not necessarily an explicit focus.
         tactical._autonomous_target = self._autonomous_target or not self.target_goal
         tactical._campaign_copper_targets = self.copper_target_goals
-        tactical._night_work_goals = self._night_work_goals
         tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical._first_iron_obtained = self._first_iron_obtained
         tactical._sleep_wait = self._sleep_wait
@@ -3954,8 +3939,10 @@ class RulePlanner:
         self, state: State, st: Mapping[str, Any], info: dict, *, now: Optional[float] = None,
     ) -> Optional[tuple[Skill, Optional[str]]]:
         if info.get("kind") == MINE_SHELTER:
-            choice = self._choose_night_mining_skill(state, covered=True, shelter=info)
-            return (choice.skill, choice.goal_work_for) if choice is not None else None
+            for name, args in mine_work_candidates(state, st, info):
+                if (skill := self._try_make(name, args, state)) is not None:
+                    return skill, None
+            return None
 
         upgrade = next_core_gear_upgrade(state, self.completed_advancements)
         protection = (upgrade[:2],) if is_protection_upgrade(upgrade) else ()
@@ -4046,13 +4033,6 @@ class RulePlanner:
                 elif getattr(skill, "covered_mining", False):
                     self._last_selected_goal_id = goal_id
                     card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
-                if skill.name in ("night_mine_branch", "night_mine_materials"):
-                    if goal_id is not None:
-                        card_hit("C-986", "封口矿道内按计分缺口派夜活")
-                    else:
-                        card_hit("C-986", "封口矿道内无计分缺口，开有界同层支道")
-                    return PlanDecision(skill, "rule", "封口矿道内就地补料或开凿同层支道",
-                                        objective_deferred=True, goal_work_for=goal_id)
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
                 card_hit("C-967", "封口矿道暂不可作业，仅短驻复核而不启动等天亮技能")
@@ -4082,8 +4062,6 @@ class RulePlanner:
         if (camp := self._try_make("enter_spawn_shelter", {}, state)) is not None:
             card_hit("C-472", "安全夜间站位优先返回附近 Tier 1+ 营地避难所")
             return PlanDecision(camp, "rule", f"回营地入室避险 ({reason})")
-        if (entry := self._choose_dusk_mine_entry(state)) is not None:
-            return entry
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         if (recovery := self._choose_stone_canopy_recovery(state)) is not None:
@@ -4186,33 +4164,6 @@ class RulePlanner:
             return PlanDecision(None, "idle", f"夜间封洞受阻，等待复核站位与险情 ({reason})", safety_escape=True)
         return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
 
-    @staticmethod
-    def _mine_food_return_needed(state: State, st: Mapping[str, Any]) -> bool:
-        food = st.get("food", 20)
-        return (food < 18 and critical_food_shortage(state)) or (food <= 0 and best_food(state) is None)
-
-    def _choose_dusk_mine_entry(self, state: State) -> Optional[PlanDecision]:
-        if (is_mine_night_window(state.st) and not is_underground(state)
-                and (skill := self._try_make("night_mine_entry", {}, state)) is not None):
-            return PlanDecision(skill, "rule", "黄昏优先沿旧井或新干燥斜梯下矿封口", objective_deferred=True)
-        return None
-
-    def _choose_dusk_mine_seal(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
-        if (not return_pending(state) and can_seal_mine(state, st)
-                and (skill := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
-                                             ignore_environment=True)) is not None):
-            if not is_night_shelter_window(st):
-                card_hit("C-986", "黄昏在地下不再返表")
-            return PlanDecision(skill, "rule", "黄昏/夜间就地封住已记录的矿道", objective_deferred=True)
-        return None
-
-    def _choose_mine_supply(self, state: State, shelter: Optional[dict]) -> Optional[PlanDecision]:
-        for goal, name, args in mine_supply_candidates(self, state, shelter):
-            if (skill := self._try_make(name, args, state)) is not None:
-                return PlanDecision(skill, "rule", "留在矿道就地补料或开凿同层支道",
-                                    objective_deferred=True, goal_work_for=goal)
-        return None
-
     def _choose_night_mine_pick(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
         if (not return_pending(state) and night_mine_pick_ready(state, st)
                 and (craft := self._ready_restricted_work(CraftGear.for_night_mine_pick(), state)) is not None):
@@ -4284,15 +4235,6 @@ class RulePlanner:
         covered: bool = False, shelter: Optional[dict] = None,
     ) -> Optional[PlanDecision]:
         """已通过夜间安全检查，优先推进已知矿道的当前钻石阶段。"""
-        if covered and shelter is not None and shelter.get("kind") == MINE_SHELTER:
-            diamond_goal = self.ledger_map.get("mine_diamond", GOAL_MAP["mine_diamond"])
-            needs_gear, shield_iron = self._night_iron_need(state)
-            for name, args in mine_work_candidates(state, state.st, shelter,
-                                                   diamond_count=diamond_goal.args_dict["count"],
-                                                   iron_count=8 if needs_gear else shield_iron):
-                if (skill := self._try_make(name, args, state)) is not None:
-                    return PlanDecision(skill, "rule", "封口矿道内采钻或补基础铁器")
-            return self._choose_mine_supply(state, shelter)
         if (not covered and _armor_points_of(state) < 6 and (
             choice := self._choose_ready_score_craft(state, local_table=False, night_mining=True, armor_only=True)
         ) is not None):
@@ -4331,13 +4273,19 @@ class RulePlanner:
         if pick in STONE_OR_BETTER_PICKS and not (
             covered and (has_active_iron_lease(state) or self.environment_block("covered:smelt_iron"))
         ):
-            needs_gear, shortfall = self._night_iron_need(state)
+            iron_ingots = state.count("iron_ingot")
+            needs_gear = not state.count("iron_pickaxe") or not has_equipped_armor(state)
+            missing_shield = not state.count("shield")
+            shield_cost = _IRON_RESERVE_COSTS["shield"]
             if needs_gear:
-                args = (self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]).args_dict
+                iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
+                args = iron_goal.args_dict
+            elif missing_shield and iron_ingots < shield_cost and total_planks(state) + 4 * total_logs(state) >= 6:
+                args = {"count": shield_cost - iron_ingots}
             else:
-                args = {"count": shortfall} if shortfall else None
-            if args is None and (state.count("iron_ingot") < 12 or not state.count("shield")):
-                card_hit("C-846", "已有铁镐和穿戴护甲，且无可合盾的铁料缺口，跳过夜间采铁兜底")
+                args = None
+                if iron_ingots < 12 or missing_shield:  # Only mark states the old fallback would send to iron.
+                    card_hit("C-846", "已有铁镐和穿戴护甲，且无可合盾的铁料缺口，跳过夜间采铁兜底")
             if args is not None and (iron := self._try_make("smelt_iron", args, state)) is not None:
                 if (work := self._night_iron_work(iron, state, st, covered=covered, shelter=shelter)) is not None:
                     if not needs_gear and work.skill is iron:
@@ -4363,13 +4311,6 @@ class RulePlanner:
             return PlanDecision(mine, "rule", "夜间无睡眠，转入矿道采石")
 
         return self._choose_stone_canopy_recovery(state)
-
-    @staticmethod
-    def _night_iron_need(state: State) -> tuple[bool, int]:
-        needs_gear = not state.count("iron_pickaxe") or not has_equipped_armor(state)
-        if not state.count("shield") and total_planks(state) + 4 * total_logs(state) >= 6:
-            return needs_gear, max(0, _IRON_RESERVE_COSTS["shield"] - state.count("iron_ingot"))
-        return needs_gear, 0
 
     def _choose_stone_canopy_recovery(self, state: State) -> Optional[PlanDecision]:
         block = self._environment_blocks.get(MineStone.goal)
@@ -4481,11 +4422,6 @@ class RulePlanner:
         if is_underground(state):
             prior = self.choose_urgent_survival_or_safe_mode(state) or self._wait_for_iron_before_surface(state)
             if prior is not None:
-                if prior.skill is not None and (
-                    prior.skill.name in ("night_mine_branch", "night_mine_materials")
-                    or prior.skill.name == NightShelter.name and not is_night_shelter_window(state.st)
-                ):
-                    card_hit("C-986", "地下无事时先地下活再返表")
                 return prior
             if not return_pending(state) and can_resume_primary_diamond_branch(state):
                 if self.target_goal:
@@ -4507,10 +4443,6 @@ class RulePlanner:
                 if retry is not None and (in_mine_retry_location(state) or is_underground(state, recorded_only=True)):
                     card_hit("C-817", f"{retry[0]} 仅战术短冷却，地下探索兜底改为等待")
                     return _mine_retry_decision(retry)
-            if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
-                if (work := self._choose_mine_supply(state, None)) is not None:
-                    card_hit("C-986", "地下无事时先地下活再返表")
-                    return work
             return self._choose_surface_return(state, "地下不能用地表探索兜底")
 
         st_snap = state.snapshot()

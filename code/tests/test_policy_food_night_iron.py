@@ -203,7 +203,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = self.ready_stone_world(shield=1, **stock)
                 world.st.update(is_day=False, time_of_day=12600)
                 _, state = world.session()
-                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_mine_entry")
+                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_shelter")
 
     def test_food_recovery_threshold_takes_priority_over_first_pick(self):
         for food, hp, name in (
