@@ -78,6 +78,9 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
         if req == "lava_source":
             # Confirmed sources are resource entries, not passive surface landmarks.
             found.extend(entry.pos for entry in memo.query(req, dimension=dimension))
+        if dimension == "overworld" and req in ("lava_source", "surface_lava"):
+            # Older memo files can contain low cells tagged as surface lava as well.
+            found = [cell for cell in found if cell[1] >= SURFACE_LAVA_MIN_Y]
         for cell in found:
             if cell not in seen:
                 seen.add(cell)

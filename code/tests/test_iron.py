@@ -4029,6 +4029,65 @@ class LavaFixture(ScriptedWorld):
 
 
 class FillLavaBucketTests(unittest.TestCase):
+    def test_deep_lava_bucket_from_four_blocks_without_moving(self):
+        from mcagent.skills.iron_lava import try_fill_mine_lava
+
+        source = (4, -55, 0)
+        for unsafe in ("", "bridge", "downhill", "low_hp", "unsealed_night", "no_blocks"):
+            with self.subTest(unsafe=unsafe):
+                world = LavaFixture(source=source, items={"bucket": 1, "cobblestone": int(unsafe != "no_blocks")})
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=15000 if unsafe == "unsealed_night" else 6000,
+                                health=11 if unsafe == "low_hp" else 20)
+                world.blocks.update({(x, y, 0): "stone" for x in range(-1, 5) for y in (-57, -56, -53)})
+                if unsafe == "bridge":
+                    world.blocks[(0, -57, 0)] = "lava"
+                if unsafe == "downhill":
+                    world.blocks.pop((2, -56, 0))
+                if not unsafe:
+                    self._expect_fill(world)
+                ex, state = world.session()
+                drive(try_fill_mine_lava(ex, state, state.st), ex)
+                self.assertEqual(ex.acts, [] if unsafe else ["interact"])
+                self.assertEqual(state.count("lava_bucket"), int(not unsafe))
+                if not unsafe:
+                    self.assertEqual([e.pos for e in memo_for(state).query("lava_source")], [source])
+
+    def test_surface_fill_does_not_follow_a_deep_source_from_memo(self):
+        world = LavaFixture(source=None)
+        ex, state = world.session()
+        source = (12, 48, 0)
+        memo_for(state).record_seen("lava_source", "lava", source)
+        with self.assertRaises(EnvBlocked):
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+
+    def test_deep_fill_reuses_only_a_connected_memo_source(self):
+        source = (12, -55, 0)
+        for wall in (False, True):
+            with self.subTest(wall=wall):
+                world = LavaFixture(source=source, scan=False, items={"bucket": 1, "cobblestone": 8})
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=6000)
+                world.blocks.update({(x, y, 0): "stone" for x in range(-1, 13) for y in (-57, -56, -53)})
+                world.queue("find_blocks", {"blocks": []})
+                if wall:
+                    world.blocks.update({(4, y, 0): "stone" for y in (-55, -54)})
+                else:
+                    self._expect_fill(world)
+                ex, state = world.session()
+                memo_for(state).record_seen("lava_source", "lava", source)
+                if wall:
+                    with self.assertRaises(EnvBlocked):
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts, [])
+                else:
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts[0], "move_to")
+                    self.assertEqual(ex.acts[-1], "interact")
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertLess(state.pos[0], source[0])
+                world.assert_exhausted()
+
     def test_registered_fills_observed_source_and_reads_separate_advancement(self):
         self.assertIs(REGISTRY["fill_lava_bucket"], FillLavaBucket)
         world = LavaFixture()

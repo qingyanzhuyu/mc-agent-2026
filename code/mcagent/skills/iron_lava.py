@@ -9,21 +9,24 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, State
 from .base import Skill, failure, rec
-from .field import LocalMoveMiss, move_local, scan_blocks
+from .camp_plan import empty_slot_count
+from .declutter import drop_junk_in_place
+from .field import LocalMoveMiss, _support_cells, move_local, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, total_placeable
 from .landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, landmark_travel_ready,
     walk_to_landmark_anchor,
 )
-from .mine_return import recorded_mine_waypoints
+from .mine_return import is_underground_in_mine, recorded_mine_waypoints
+from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
 from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
 from .mining_terrain import mining_block, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .registry import register
-from .sightline import STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos, voxel_line_cells
 from .surface_return import ReturnToSurface, is_underground
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .world_memo import is_lava_bucket_source, memo_for
@@ -35,6 +38,8 @@ _MEMO_MAX_VERTICAL_GAP = 12
 _LIMIT = 32
 _MAX_ROUTE = 8
 _ROUTE_COOLDOWN_S = 300.0
+_MINE_LAVA_RADIUS = 24
+_MINE_LAVA_RISE = 6
 _PLAYER_HALF_WIDTH = 0.3
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SOURCE_OFFSETS = tuple(
@@ -83,6 +88,10 @@ def _resolve_lava_sources(ex, blocks, *, limit_probe=16):
     if resolved:
         memo_for(ex.state).ingest_find_blocks({"blocks": resolved}, dimension=status["dimension"], origin=status)
     return sources
+
+
+def _observed_lava(block):
+    return bare(block.get("name")) == "lava" and _lava_source(block)
 
 
 def _stance_cells(cell):
@@ -197,11 +206,13 @@ def _horizontal_steps(start, end):
     return abs(start[0] - end[0]) + abs(start[2] - end[2])
 
 
-def _observed_route(ex, start, end, *, waypoints=None):
+def _observed_route(ex, start, end, *, waypoints=None, max_rise=None):
     """Verify a short cardinal path; bank callers also collect its step-by-step route."""
     if start == end:
         return True
-    if abs(start[1] - end[1]) > (2 if waypoints is not None else 1):
+    if max_rise is None:
+        max_rise = 2 if waypoints is not None else 1
+    if abs(start[1] - end[1]) > max_rise:
         return False
     low, high = sorted((start[1], end[1]))
     ys = range(low, high + 1)
@@ -287,9 +298,122 @@ def _choose_approach(ex, status, start, sources, *, rescan=False):
     return None
 
 
+def underground_lava_site(ex, state, status):
+    """Don't classify a surface bot as underground just because the anchor is low."""
+    return (bare(status.get("dimension")) == "overworld"
+            and status["pos"][1] < SURFACE_LAVA_MIN_Y + _MINE_LAVA_RISE
+            and (is_underground(state) or is_underground_in_mine(ex, state)
+                 or mine_shelter_at_stance(state, status) is not None))
+
+
+def _mine_source_near(start, source):
+    return (source[1] < SURFACE_LAVA_MIN_Y and abs(source[1] - start[1]) <= _MINE_LAVA_RISE
+            and math.hypot(source[0] - start[0], source[2] - start[2]) <= _MINE_LAVA_RADIUS)
+
+
+def nearby_mine_lava(state, status, sources):
+    """Merge current sightings and memo candidates; neither authorizes an action."""
+    start = block_cell(status["pos"])
+    memo = memo_for(state)
+    cells = {entry.pos for entry in memo.query("lava_source", dimension="overworld", origin=status)
+             if entry.block == "lava" and _mine_source_near(start, entry.pos)}
+    cells.update(cell for cell in sources if _mine_source_near(start, cell))
+    return sorted(cells, key=lambda cell: eye_to_block_dist(status, cell))[:12]
+
+
+def mine_lava_worksite(ex, state, status):
+    if (bare(status.get("dimension")) != "overworld" or status.get("ready") is not True
+            or status.get("alive") is False
+            or status.get("on_ground") is not True or status.get("health", 0) < 12
+            or state.safety_intent or not total_placeable(state)
+            or any(status.get(flag) for flag in ("in_lava", "in_water", "submerged", "on_fire", "in_vehicle"))
+            or not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0)):
+        return False
+    if is_night_shelter_window(status):
+        info = mine_shelter_at_stance(state, status)
+        if (not info or info.get("building") or info.get("opening") or info.get("retreat")
+                or not state.is_in_sealed_shelter() or not mine_seals_intact(ex, info)):
+            return False
+    _, y, _ = block_cell(status["pos"])
+    return all(_mine_bank(ex, (x, y, z)) for x, _, z in _support_cells(status["pos"]))
+
+
+def _mine_bank(ex, stance):
+    """The footing must not be a block hung over lava or an unobserved drop."""
+    if not _dry_stance(ex, stance, force=True):
+        return False
+    x, y, z = stance
+    below = (x, y - 2, z)
+    return _dry_support(mining_block(ex, below, force=True))
+
+
+def mine_lava_lane(ex, stance, source):
+    """No cut, descent, gap or lava between the dry stance and the source lip."""
+    x, y, z = stance
+    sx, sy, sz = source
+    if stance[::2] == source[::2] or not 0 <= y - sy <= 1:
+        return False
+    lane = voxel_line_cells(_foot_center((x, y, z)), _foot_center((sx, y, sz)))
+    between = [p for p in lane if p not in (stance, (sx, y, sz))]
+    back = [(x + dx, y, z + dz) for dx, dz in _CARDINALS if (x - sx) * dx + (z - sz) * dz > 0]
+    terrain = _stance_snapshot(ex, (*between, *back), force=True)
+    return (all(_dry_stance(ex, p, force=True, snapshot=terrain) for p in between)
+            and any(_mine_bank(ex, p) for p in back if _dry_stance(ex, p, force=True, snapshot=terrain)))
+
+
+def mine_lava_approaches(ex, status, source):
+    """Yield in-place or short, fully observed dry routes, never a walk to the lava itself."""
+    start = block_cell(status["pos"])
+    x, y, z = source
+    candidates = sorted({start, *((x + dx, sy, z + dz) for dx, dz in _SOURCE_OFFSETS for sy in (y, y + 1))},
+                        key=lambda cell: (math.dist(start, cell), cell))
+    for stance in candidates:
+        pose = status if stance == start else {**status, "pos": _foot_center(stance)}
+        if not _mine_source_in_reach(ex, pose, source) or not mine_lava_lane(ex, stance, source):
+            continue
+        route = []
+        if (_observed_route(ex, start, stance, waypoints=route, max_rise=_MINE_LAVA_RISE)
+                and all(_mine_bank(ex, step) for step in route)):
+            yield pose, route
+
+
+def walk_mine_lava_route(ex, state, status, route):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    here = block_cell(status["pos"])
+    health = status["health"]
+    for step in route:
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or status["health"] < health or block_cell(status["pos"]) != here
+                or not mine_lava_worksite(ex, state, status)
+                or not _step_clear(ex, here, step, None, force=True) or not _mine_bank(ex, step)):
+            raise _blocked("safe_lava_access")
+        status = yield from move_local(ex, state, _foot_center(step), rng=0, max_distance=_MAX_ROUTE,
+                                       require_move=True, retries=0, stop_on=("hurt", "death"))
+        if (block_cell(status["pos"]) != step or state.world_scope() != scope or ex._preempt_epoch != epoch
+                or status["health"] < health):
+            raise Replan("岩浆岸边移动被打断或站位变化")
+        here = step
+    return status
+
+
+def return_to_mine_lava_stance(ex, state, stance, *, scope, epoch):
+    status = state.st
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        raise Replan("采集黑曜石期间世界状态变化或安全抢占")
+    here = block_cell(status["pos"])
+    if here == stance:
+        return
+    route = []
+    if not _observed_route(ex, here, stance, waypoints=route):
+        raise Replan("拾取黑曜石后未确认回到原站位的干路")
+    yield from walk_mine_lava_route(ex, state, status, route)
+
+
 def _remembered_approach(ex, state, status, start):
     entries = memo_for(state).query("lava_source", dimension=status["dimension"], origin=status)
-    nearby = (entry.pos for entry in entries if eye_to_block_dist(status, entry.pos) <= _MAX_ROUTE)
+    nearby = (entry.pos for entry in entries if (bare(status["dimension"]) != "overworld"
+              or entry.pos[1] >= SURFACE_LAVA_MIN_Y) and eye_to_block_dist(status, entry.pos) <= _MAX_ROUTE)
     for source in islice(nearby, 12):
         # A remembered source may now be flowing or gone; never approach on memo evidence alone.
         if _lava_source(_observe(ex, source, force=True)):
@@ -379,6 +503,8 @@ def _rescan_landmark(ex, state, status, start, observed):
     last_blocked = None
     for anchor in sorted(available_landmark_anchors(memo, candidates, dimension=dimension),
                          key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell))):
+        if dimension == "overworld" and anchor[1] < SURFACE_LAVA_MIN_Y:
+            continue  # Underground sources only go through the dry mine corridor path.
         surface = _is_surface_anchor(anchor, surface_anchors)
         gap = abs(anchor[1] - start[1])
         if gap > _MEMO_MAX_VERTICAL_GAP and (underground or not surface):
@@ -447,55 +573,92 @@ def _blocked(missing):
     )
 
 
-def mine_lava_sources(ex, state, status):
-    """Fresh sources reachable from this stance; never require a step towards lava."""
+def mine_lava_sources(ex, state, status, *, radius=5, limit=12):
+    """Observe and record source blocks independently of whether we can work them."""
     start = block_cell(status["pos"])
-    scan = scan_blocks(ex, state, ("lava",), radius=5, limit=12, verify=False)
-    if not scan["ready"] or bare(scan["dimension"]) != "overworld" or not scan["origin"]:
-        return
-    if block_cell(scan["origin"]) != start:
-        return
-    for hit in scan["blocks"]:
-        source = tuple(hit["pos"])
-        dx, dz = start[0] - source[0], start[2] - source[2]
-        if start[1] - source[1] not in (0, 1) or abs(dx) + abs(dz) != 2 or (dx and dz):
-            continue
-        direction = dx // 2, dz // 2
-        if (_observed_mine_source(ex, source)
-                and _approach_safe(ex, source, start, direction, force=True)
-                and _mine_source_in_reach(ex, status, source)):
-            yield source, direction
+    scan = scan_blocks(ex, state, ("lava",), radius=radius, limit=limit, verify=False)
+    if (not scan["ready"] or bare(scan["dimension"]) != "overworld" or not scan["origin"]
+            or block_cell(scan["origin"]) != start):
+        return []
+    sources = _resolve_lava_sources(ex, scan["blocks"])
+    if any(pos[1] < SURFACE_LAVA_MIN_Y for pos in sources):
+        card_hit("C-982", "地下静止岩浆登记进台账")
+    return sources
 
 
 def _observed_mine_source(ex, source):
-    fresh = _observe(ex, source, force=True)
-    return bare(fresh.get("name")) == "lava" and _lava_source(fresh)
+    return _observed_lava(_observe(ex, source, force=True))
 
 
 def _mine_source_in_reach(ex, status, source):
-    return can_reach_block(ex, status, source, reach=STATION_EYE_REACH,
-                           passable=AIR, reject_waterlogged=True, face_fallback=False)
+    return can_reach_block(ex, status, source, reach=DIG_EYE_REACH, reject_waterlogged=True,
+                           read_block=lambda pos: _observe(ex, pos, force=True))
 
 
 def try_fill_mine_lava(ex, state, status, *, sources=None):
-    if (not state.count("bucket") or state.count("lava_bucket") or status.get("on_ground") is not True
-            or not safe_for_night_work(state, status, clear_dist=8.0)):
+    """Fill in place; return the source only if a bucket was newly acquired."""
+    if not state.count("bucket") or state.count("lava_bucket"):
         return
+    start = block_cell(status["pos"])
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    stance = block_cell(status["pos"])
-    choice = next(iter(mine_lava_sources(ex, state, status) if sources is None else sources), None)
-    if choice is None:
+    if sources is None:
+        sources = mine_lava_sources(ex, state, status)
+    if not sources:
         return
-    source, direction = choice
-    fresh = state.refresh_status(ex.client, max_age_s=0)
-    if (state.world_scope() != scope or ex._preempt_epoch != epoch or fresh.get("on_ground") is not True
-            or not safe_for_night_work(state, fresh, clear_dist=8.0)
-            or block_cell(fresh["pos"]) != stance
-            or not _observed_mine_source(ex, source)
-            or not _approach_safe(ex, source, stance, direction, force=True)
-            or not _mine_source_in_reach(ex, fresh, source)):
+    deep = any(cell[1] < SURFACE_LAVA_MIN_Y for cell in sources) and underground_lava_site(ex, state, status)
+    if not deep and (status.get("on_ground") is not True or not safe_for_night_work(state, status, clear_dist=8.0)):
         return
-    yield from _fill_source(ex, state, source, opportunistic=True)
+    for source in sources:
+        if source[1] < SURFACE_LAVA_MIN_Y and not deep:
+            continue
+        fresh = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or block_cell(fresh["pos"]) != start):
+            return
+        if source[1] < SURFACE_LAVA_MIN_Y:
+            if (eye_to_block_dist(fresh, source) > DIG_EYE_REACH or not mine_lava_worksite(ex, state, fresh)
+                    or not mine_lava_lane(ex, start, source)):
+                continue
+        else:
+            dx, dz = start[0] - source[0], start[2] - source[2]
+            if (fresh.get("on_ground") is not True or not safe_for_night_work(state, fresh, clear_dist=8.0)
+                    or start[1] - source[1] not in (0, 1) or abs(dx) + abs(dz) != 2 or (dx and dz)
+                    or not _approach_safe(ex, source, start, (dx // 2, dz // 2), force=True)):
+                continue
+        if not _observed_mine_source(ex, source) or not _mine_source_in_reach(ex, fresh, source):
+            continue
+        if deep and state.count("bucket") > 1 and empty_slot_count(state) == 0:
+            yield from drop_junk_in_place(ex, state, target_slots=1)
+            if empty_slot_count(state) == 0:
+                return
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            if (state.world_scope() != scope or ex._preempt_epoch != epoch or block_cell(fresh["pos"]) != start
+                    or not mine_lava_worksite(ex, state, fresh) or not mine_lava_lane(ex, start, source)
+                    or not _observed_mine_source(ex, source) or not _mine_source_in_reach(ex, fresh, source)):
+                return
+        yield from _fill_source(ex, state, source, opportunistic=True)
+        if source[1] < SURFACE_LAVA_MIN_Y:
+            after = state.refresh_status(ex.client, max_age_s=0)
+            if (state.world_scope() != scope or ex._preempt_epoch != epoch or block_cell(after["pos"]) != start
+                    or after["health"] < fresh["health"] or not mine_lava_worksite(ex, state, after)):
+                raise Replan("地下装桶后站位或安全状态变化")
+        return source if state.count("lava_bucket") else None
+
+
+def _fill_underground_lava(ex, state, status, sources):
+    if not mine_lava_worksite(ex, state, status):
+        return False
+    for source in nearby_mine_lava(state, status, sources):
+        if not _observed_mine_source(ex, source):
+            continue
+        approach = next(mine_lava_approaches(ex, status, source), None)
+        if approach is None:
+            continue
+        _, route = approach
+        status = yield from walk_mine_lava_route(ex, state, status, route)
+        yield from try_fill_mine_lava(ex, state, status, sources=(source,))
+        if state.count("lava_bucket"):
+            return True
+    return False
 
 
 def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=False):
@@ -507,7 +670,7 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
     if expanded_approach:
         card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
     try:
-        evidence = yield from use_item_on(ex, state, source, "bucket")
+        evidence = yield from use_item_on(ex, state, source, "bucket", stop_on=("hurt", "death"))
     except Replan as exc:
         if failure(exc)[0] == "cannot_interact":
             raise Replan("装岩浆桶被服务端拒绝（cannot_interact），请确认对着源格/炼药锅本身且视线无遮挡") from exc
@@ -517,6 +680,8 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
         raise Replan("装桶后背包未确认空桶转为岩浆桶")
     if opportunistic:
         card_hit("C-611", "采矿途中未离开已核验干燥站位，舀到静止岩浆源")
+        if source[1] < SURFACE_LAVA_MIN_Y:
+            card_hit("C-982", "核验同矿道干路与退路后从地下源格装桶")
     yield rec("lava_bucket_evidence", inventory_confirmed=True,
               advancement_confirmed="story/lava_bucket" in completed_advancements(ex))
 
@@ -580,6 +745,12 @@ class FillLavaBucket(Skill):
             blocks, status, start = _scan_lava(ex, state)
             dimension = status["dimension"]
             sources = _resolve_lava_sources(ex, blocks)
+            if (underground_lava_site(ex, state, status)
+                    and (yield from _fill_underground_lava(ex, state, status, sources))):
+                return
+            sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
+            status = state.st
+            start = _grounded_cell(ex, status)
             choice = _choose_approach(ex, status, start, sources)
             anchor = None
             if choice is None:
@@ -604,6 +775,7 @@ class FillLavaBucket(Skill):
                     if status["dimension"] != dimension:
                         raise Replan("接近岩浆地标时维度变化，应重新搜索")
                     sources = _resolve_lava_sources(ex, blocks)
+                    sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
                     choice = _choose_approach(ex, status, start, sources)
             if choice is None:
                 if anchor is not None:

@@ -13,7 +13,7 @@ from mcagent.skills import REGISTRY
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
-from mcagent.skills.nether_mining import _cast_site, _work_standing
+from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -400,7 +400,7 @@ class ObsidianTests(unittest.TestCase):
                 self.assertEqual(caught.exception.missing_predicate, "safe_obsidian_source")
                 self.assertEqual(ex.acts, [])
 
-    def script_cast(self, world, lava, *, water=None, converts=True, floods=False):
+    def script_cast(self, world, lava, *, water=None, converts=True, floods=False, side_flow=None):
         source = None
 
         def pour(w, *, pos, item, **kwargs):
@@ -419,6 +419,16 @@ class ObsidianTests(unittest.TestCase):
             if converts:
                 w.blocks[lava] = "obsidian"
                 del w.properties[lava]
+                if side_flow is not None:
+                    self.assertEqual(w.get_block(side_flow)["name"], "air")
+                    self.assertEqual(side_flow[1], source[1])
+                    self.assertEqual(abs(side_flow[0] - source[0]) + abs(side_flow[2] - source[2]), 1)
+                    self.assertIn(
+                        w.get_block((side_flow[0], side_flow[1] - 1, side_flow[2]))["name"],
+                        {"stone", "obsidian"},
+                    )
+                    w.blocks[side_flow] = "water"
+                    w.properties[side_flow] = {"level": 1}
             if floods:
                 w.st["in_water"] = True
             return {"target": pos, "changed": True}
@@ -427,10 +437,111 @@ class ObsidianTests(unittest.TestCase):
             self.assertEqual((tuple(pos), item), (source, "bucket"))
             self.assertEqual(w.get_block(source)["name"], "water")
             del w.blocks[source], w.properties[source]
+            if side_flow is not None and converts:
+                del w.blocks[side_flow], w.properties[side_flow]
             w.items.update(water_bucket=1, bucket=0)
             return {"target": pos, "changed": True}
 
         world.queue("interact", pour, *((scoop,) if not floods else ()))
+
+    def mine_cast_world(self, lava, *, scanned=True):
+        # A two-high, stone-backed underground bank with a one-cell lava opening.
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1, "cobblestone": 8},
+                            observed=(lava,) if scanned else ())
+        world.blocks = {
+            (x, y, z): "stone"
+            for x in range(-2, lava[0] + 3)
+            for z in range(-1, 2)
+            for y in (-57, -56, -53, -52)
+        }
+        world.blocks[lava] = "lava"
+        world.properties[lava] = {"level": 0}
+        world.st.update(pos=[0.5, -55, 0.5], on_ground=True, in_water=False, in_lava=False,
+                        is_day=True, time_of_day=6000)
+        return world
+
+    def test_casts_mine_lava_from_the_same_dry_stance(self):
+        lava, side_flow = (3, -56, 0), (3, -55, 0)
+        world = self.mine_cast_world(lava)
+        self.script_cast(world, lava, side_flow=side_flow)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        ex, state = world.session()
+        start = world.status()["pos"]
+
+        steps = drive(try_cast_mine_obsidian(ex, state, state.st, 1), ex)
+
+        self.assertTrue(any(op == "find_blocks" and "lava" in args["types"] for op, args in world.calls))
+        self.assertEqual(ex.acts, ["interact", "interact", "equip", "dig"])
+        self.assertEqual([step["item"] for step in steps if step["op"] == "interact"], ["water_bucket", "bucket"])
+        self.assertEqual(tuple(next(step["pos"] for step in steps if step["op"] == "dig")), lava)
+        self.assertEqual(world.status()["pos"], start)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("bucket"), 0)
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(world.get_block(lava)["name"], "air")
+        self.assertEqual(world.get_block(side_flow)["name"], "air")
+        world.assert_exhausted()
+
+    def test_mine_cast_skips_a_lava_source_over_a_deeper_lava_cell(self):
+        lava, lower_lava = (3, -56, 0), (3, -57, 0)
+        world = self.mine_cast_world(lava)
+        world.blocks.update({lower_lava: "lava", (3, -58, 0): "stone"})
+        world.properties[lower_lava] = {"level": 0}
+        ex, state = world.session()
+
+        self.assertEqual(drive(try_cast_mine_obsidian(ex, state, state.st, 1), ex), [])
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block(lava)["name"], "lava")
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("obsidian"), 0)
+
+    def test_mine_cast_skips_a_thin_bridge_over_lava(self):
+        lava, bridge, underfoot = (3, -56, 0), (0, -56, 0), (0, -57, 0)
+        world = self.mine_cast_world(lava)
+        world.blocks.update({bridge: "cobblestone", underfoot: "lava", (0, -58, 0): "stone"})
+        world.properties[underfoot] = {"level": 0}
+        ex, state = world.session()
+
+        self.assertEqual(drive(try_cast_mine_obsidian(ex, state, state.st, 1), ex), [])
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block(lava)["name"], "lava")
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("obsidian"), 0)
+
+    def test_mine_obsidian_casts_a_remembered_source_after_a_dry_walk(self):
+        lava = (10, -56, 0)
+        world = self.mine_cast_world(lava, scanned=False)
+        self.script_cast(world, lava)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", lava)
+
+        steps = drive(MineObsidian(), ex, state)
+
+        self.assertEqual(steps[0]["op"], "move_to")
+        self.assertEqual(tuple(next(step["pos"] for step in steps if step["op"] == "dig")), lava)
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(world.get_block(lava)["name"], "air")
+        world.assert_exhausted()
+
+    def test_mine_obsidian_skips_a_remembered_source_behind_a_solid_wall(self):
+        lava = (10, -56, 0)
+        world = self.mine_cast_world(lava, scanned=False)
+        world.blocks.update({(4, y, z): "stone" for y in (-55, -54) for z in range(-1, 2)})
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", lava)
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "safe_obsidian_source")
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block(lava)["name"], "lava")
 
     def test_casts_shallow_lava_with_carried_or_fetched_water(self):
         lava, supply = (3, 63, 0), (0, 64, 2)

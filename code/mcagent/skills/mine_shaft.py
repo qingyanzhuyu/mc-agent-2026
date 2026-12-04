@@ -326,7 +326,7 @@ def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) ->
 
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
-    alternate_entry: Cell | None = None,
+    alternate_entry: Cell | None = None, before_descent=None,
 ) -> Generator[dict, None, dict[str, Any]]:
     """Reach the entrance, then follow recorded staircase cells, not a direct line to the bottom."""
     st, cur = _cur_cell(ex, state)
@@ -398,6 +398,9 @@ def navigate_to_shaft(
             memo.forget_seen(_ENTRY_CATEGORY, entry, dimension=dimension)
             memo.forget_seen(_LEGACY_ENTRY_CATEGORY, entry, dimension=dimension)
         idx = 0
+    if before_descent is not None and idx == 0 and limit > 1 and block_cell(st["pos"]) == route[0]:
+        yield from before_descent(ex, state, st)
+        st = settled(state.st)
     initial_idx = idx
     try:
         while idx + 1 < limit:

@@ -27,6 +27,7 @@ from .field import (
     DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, place_block, scan_blocks,
 )
 from .food_forage import collect_visible_drops, forage_move
+from .landmark_nav import SURFACE_LAVA_MIN_Y
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare,
@@ -46,6 +47,7 @@ from .mine_shaft import (
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
     sweep_descent_side_ores,
 )
+from .mine_water import prepare_mine_water
 from .mine_shelter import (
     KIND as MINE_SHELTER, can_seal_mine, mine_enclosed_branch, mine_shelter_at_stance,
     mine_work_ready, mine_work_scope, seal_mine,
@@ -57,6 +59,7 @@ from .mining import (
     try_craft_spare_iron_pick,
 )
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
+from .nether_mining import try_cast_mine_obsidian
 from .nav import NavRouteBlocked
 from .night_shelter import (
     DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD, DEEP_MINE_WORK_MIN_HP, NightShelter, deep_sealed_mine,
@@ -469,20 +472,19 @@ def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, 
     return True
 
 
-def _remember_lava(ex, state, memo, status, seen):
-    """Record dry-stance opportunities and return those available for this action."""
-    sources = list(mine_lava_sources(ex, state, status))
-    if memo is not None and sources:
-        start = _cell(status["pos"])
-        for source, _ in sources:
-            if source in seen:
-                continue
-            memo.record_seen("lava", "lava", source, dimension="overworld", status="reachable")
-            memo.record_landmark("lava", source, dimension="overworld",
-                                 meta={"source": "mine_diamond", "stance": list(start)})
-            seen.add(source)
-            card_hit("C-324", "记录干燥站位可装桶的岩浆源")
-    return sources
+def _use_prospect_lava(ex, state, status, sources):
+    completed = {bare(adv) for adv in state.completed_advancements}
+    if "story/lava_bucket" not in completed:
+        collected = yield from try_fill_mine_lava(ex, state, status, sources=sources)
+        if collected is not None and collected[1] < SURFACE_LAVA_MIN_Y:
+            card_hit("C-982", "挖钻途中就地装岩浆桶")
+    if "story/form_obsidian" not in completed and not state.count("obsidian"):
+        wanted = 1
+    elif "story/enchant_item" not in completed and not state.count("enchanting_table"):
+        wanted = 4
+    else:
+        return
+    yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
 
 
 def _nearby_loot(ex, state, goals: dict[str, int], status):
@@ -1173,6 +1175,10 @@ class MineDiamond(Skill):
     def _mine_sealed(self, ex, state, shelter):
         self._mine_scope = mine_work_scope(self.goal, shelter)
         if state.count("diamond") < self.args["count"]:
+            if state.count("bucket") or state.count("water_bucket"):
+                status = _safe_status(ex, state, "overworld")
+                if sources := mine_lava_sources(ex, state, status):
+                    yield from _use_prospect_lava(ex, state, status, sources)
             yield from mine_enclosed_branch(ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS))
 
     def is_cooling(self, state=None) -> bool:
@@ -1422,9 +1428,11 @@ class MineDiamond(Skill):
             check_worksite(start)
             if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
                 raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
-            yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
             _, wear = _terrain_pick_stock(state)
             local_only = wear < _PROSPECT_PICK_USES and _can_work_local_diamonds(state, start, "overworld", wear)
+            if not local_only:
+                yield from within_budget(prepare_mine_water(ex, state, start), preserve_prospect=True)
+            yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
             memo = _world_memo(state)
             existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
             primary_route = saved_shaft_route(existing_shaft)
@@ -1542,6 +1550,7 @@ class MineDiamond(Skill):
                     yield from within_budget(navigate_to_shaft(
                         ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld",
                         max_dist=DIAMOND_SHAFT_RETURN_RADIUS, alternate_entry=camp_entry,
+                        before_descent=prepare_mine_water,
                     ), preserve_prospect=True)
                 except NavRouteBlocked:
                     failed_entry = camp_entry
@@ -1563,6 +1572,7 @@ class MineDiamond(Skill):
                     try:
                         approached_shaft = yield from within_budget(navigate_to_shaft(
                             ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=approach_radius,
+                            before_descent=prepare_mine_water,
                         ))
                     except NavRouteBlocked:
                         bypass_shaft, failed_entry = True, entry_pos
@@ -1616,7 +1626,6 @@ class MineDiamond(Skill):
         mark_diamond_branch = resume_workings or night_work
         branch_hits = []
         reported_branch_hits: set[tuple[Cell, Cell]] = set()
-        seen_lava = set()
         lava_stance = None
         lava_sources = ()
         visited_columns = {(path[0][0], path[0][2])}
@@ -1726,7 +1735,7 @@ class MineDiamond(Skill):
             nonlocal lava_stance, lava_sources
             cell = _cell(status["pos"])
             if changed or cell != lava_stance:
-                lava_sources = _remember_lava(ex, state, memo, status, seen_lava)
+                lava_sources = mine_lava_sources(ex, state, status)
                 lava_stance = cell
             return lava_sources
 
@@ -1735,8 +1744,8 @@ class MineDiamond(Skill):
                 status = _safe_status(ex, state, "overworld")
                 check_worksite(status)
             sources = prospect_lava(status)
-            if sources and shelter is None:
-                yield from try_fill_mine_lava(ex, state, status, sources=sources)
+            if sources and check_budget(optional=True):
+                yield from _use_prospect_lava(ex, state, status, sources)
 
         def record_advance(pos, *, hollow_detour=False):
             nonlocal existing_shaft, heading, track_primary, lowest_y

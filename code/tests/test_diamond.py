@@ -3612,7 +3612,7 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 1)
         self.assertEqual(world.blocks[feet], "leaf_litter")
 
-    def test_surface_descent_reaches_deep_diamond_and_records_only_safe_lava(self):
+    def test_surface_descent_reaches_deep_diamond_and_records_only_static_lava_sources(self):
         for start_y, spare in ((40, False), (64, False), (43, True)):
             with self.subTest(start_y=start_y, spare=spare):
                 # A single pick can reuse a pre-cut section; two can cut the entire path.
@@ -3643,8 +3643,34 @@ class DiamondTests(unittest.TestCase):
                 if spare:
                     self.assertEqual(world.picks[IRON], 177 + 250 - (3 * depth + 1))
                 memo = memo_for(state)
-                self.assertEqual([(entry.pos, entry.status) for entry in memo.query("lava")], [(source, "reachable")])
-                self.assertEqual(memo.landmarks("lava"), [source])
+                self.assertCountEqual([entry.pos for entry in memo.query("lava_source")], [source, blocked])
+                self.assertFalse(set(memo.landmarks("surface_lava")) & {source, blocked, flowing})
+
+    def test_mine_diamond_fills_reachable_lava_then_keeps_mining(self):
+        stance, source, ore = (0, -55, 0), (0, -55, 4), (-2, -54, 0)
+        blocks = {(0, y, z): "deepslate" for z in range(-1, 5) for y in (-57, -56, -53)}
+        blocks.update({(0, -54, 0): "air", source: "lava", ore: "deepslate_diamond_ore"})
+        world = ProspectWorld(start=(0.5, -55, 0.5), blocks=blocks, exposures={})
+        world.exposed.extend((ore, source))
+        world.items.update(bucket=1, cobblestone=8)
+        world.st.update(time_of_day=6000)
+
+        def scoop(w, *, pos, item, **_):
+            self.assertEqual((tuple(pos), item), (source, "bucket"))
+            w.blocks.pop(source)
+            w.items.update(bucket=0, lava_bucket=1)
+            return {"changed": True}
+
+        world.queue("interact", scoop)
+        world.queue("advancements", {"ready": True, "advancements": []})
+        ex, state = world.session()
+
+        drive(MineDiamond(count=1), ex, state)
+
+        self.assertLess(ex.acts.index("interact"), ex.acts.index("dig"))
+        self.assertEqual((state.count("lava_bucket"), state.count("diamond")), (1, 1))
+        self.assertEqual(tuple(map(floor, state.pos)), stance)
+        world.assert_exhausted()
 
     def test_deep_prospect_keeps_cutting_after_two_branch_passes(self):
         stance, ore, source = (6, -54, 3), (6, -53, 5), (8, -55, 3)
@@ -3659,7 +3685,7 @@ class DiamondTests(unittest.TestCase):
         ex, state = world.session()
         drive(MineDiamond(count=1), ex, state, max_steps=350)
         self.assertEqual(state.count("diamond"), 1)
-        self.assertEqual(memo_for(state).landmarks("lava"), [source])
+        self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [source])
 
     def test_empty_deep_rib_advances_three_blocks_to_parallel_rib_and_collects_four(self):
         y = -54

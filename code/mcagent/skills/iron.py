@@ -49,6 +49,7 @@ from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, best_pickaxe, stack_remaining_durability,
 )
+from .mine_water import prepare_mine_water
 from .mine_return import (
     IronMineRouteMiss, MineTrailResume, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
     continuing_dry_descent, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine,
@@ -2644,6 +2645,8 @@ class SmeltIron(Skill):
         entry = yield from self._prepare_trip_entry(ex, state, local_iron=excluded, target=target)
         if entry is None:
             return False
+        yield from prepare_mine_water(ex, state, entry)
+        entry = state.st
         self._begin_trip(ex, state, entry, target=target)
         error = None
         try:
