@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import mcagent.loop  # noqa: F401  触发 starter_skills 注册
@@ -880,6 +882,41 @@ class TestEngineDeathPersistence(unittest.TestCase):
             memo.should_attempt_corpse_recovery([0.5, 64.0, 0.5], dimension="overworld"),
             (True, "eligible"),
         )
+
+    def test_cross_dimension_respawn_keeps_death_and_walked_route_in_original_dimension(self) -> None:
+        from mcagent.skills.mine_return import record_mine_trail
+
+        route = [(i + 0.5, 64 - i, 0.5) for i in range(12)]
+        client = _MockRespawnClient(
+            status_payload={
+                "ready": True, "alive": True, "dimension": "overworld", "pos": [0.5, 64.0, 0.5],
+                "health": 20, "food": 20, "last_death": {"pos": route[-1]},
+            },
+            inventory_items=[],
+        )
+        state = State()
+        state.set_status({"ready": True, "alive": True, "dimension": "the_nether", "pos": route[-1]})
+        executor = Executor(client, state)
+        planner = CampaignPlanner(mode="campaign", min_verified="offline")
+        loop = MainLoop(client, state, executor, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        loop._remember_session_origin()
+        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        died_at = time.monotonic() - 30
+        state._record_death(mono_ts=died_at)
+        state.set_status(client.status())  # First observed frame can already be the respawn.
+
+        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"iron_pickaxe": 1}))
+        memo = memo_for(state)
+        self.assertIsNone(memo.get_last_death(dimension="overworld"))
+        death = memo.get_last_death(dimension="the_nether")
+        self.assertEqual(death["recorded_at"], died_at)
+        self.assertEqual(death["mine_route"], [[i, 64 - i, 0] for i in range(12)])
+        restored = type(memo)()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            memo.save_checkpoint(path)
+            self.assertTrue(restored.load_checkpoint(path))
+        self.assertEqual(restored.get_last_death(dimension="the_nether"), death)
 
 
 class TestContextAndStrategyIntegration(unittest.TestCase):

@@ -35,7 +35,7 @@ from ..skills.combat_eval import (
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
-from ..skills.mine_return import _natural_mine_roof, is_in_known_mine, observe_mine_exit_recovery
+from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
 from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
 from ..skills.night_shelter import (
@@ -1684,11 +1684,13 @@ class MainLoop:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
     def _remember_session_origin(self) -> None:
+        if len(self.state.deaths) > self._seen_deaths_len:
+            return  # An already-respawned status is not the previous life's dimension.
         st = self.state.st
         pos = st.get("pos")
         # A loading placeholder can transiently claim ready without usable coordinates.
-        if (st.get("ready") and not st.get("dimension_changing") and isinstance(pos, (list, tuple))
-                and len(pos) >= 3 and (pos[0] or pos[1] or pos[2])):
+        if (st.get("ready") and st.get("alive") is not False and not st.get("dimension_changing")
+                and isinstance(pos, (list, tuple)) and len(pos) >= 3 and (pos[0] or pos[1] or pos[2])):
             self._last_ready_session_status = st
 
     def _recover_session_or_respawn(
@@ -1852,12 +1854,15 @@ class MainLoop:
             if int(v) > int(after_fp.get(k, 0))
         }
         if isinstance(death_pos, (list, tuple)) and len(death_pos) >= 3:
+            death_dim = bare((before_st or last_st).get("dimension")) or "overworld"
             try:
                 memo_for(self.state).record_death(
                     death_pos,
                     cause=cause,
                     lost_items=lost_items,
-                    dimension=str(self.state.st.get("dimension") or "overworld"),
+                    dimension=death_dim,
+                    now=self.state.deaths[-1] if self.state.deaths else None,
+                    mine_route=death_mine_route(self.state, death_pos, death_dim),
                 )
             except Exception:
                 pass

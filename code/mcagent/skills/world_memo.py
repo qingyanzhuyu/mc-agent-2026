@@ -194,7 +194,9 @@ _EDIBLE_RECOVERY_FOODS: frozenset[str] = frozenset({
     "cod", "salmon",
 })
 _UNRECOVERABLE_DEATH_CAUSE_KEYWORDS: tuple[str, ...] = (
-    "lava", "void", "out_of_world", "fell_out_of_world", "in_fire", "on_fire", "magma",
+    "lava", "void", "out_of_world", "out of the world", "in_fire", "on_fire", "magma",
+    "burned to death", "burnt to death", "in flames", "into a fire", "into fire", "on fire",
+    "burned to a crisp", "burnt to a crisp",
 )
 _CORPSE_VALUABLE_ITEMS: frozenset[str] = frozenset({
     "obsidian", "shield", "flint_and_steel", "lava_bucket", "water_bucket",
@@ -365,12 +367,15 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _copy_death(death: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    copied = {
         "pos": list(death["pos"]),
         "cause": str(death["cause"]),
         "lost_items": dict(death.get("lost_items", {})),
         "recorded_at": float(death["recorded_at"]),
     }
+    if route := death.get("mine_route"):
+        copied["mine_route"] = [list(cell) for cell in route]
+    return copied
 
 
 _CARDINAL_HEADINGS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -2136,6 +2141,7 @@ class WorldResourceMemo:
         lost_items: Optional[Mapping[str, int]] = None,
         dimension: str = "overworld",
         now: Optional[float] = None,
+        mine_route: Sequence[Cell] = (),
     ) -> dict[str, Any]:
         """记录指定维度的最近一次死亡位置、死因、掉落物品与时间戳，返回防御性副本。"""
         dim = _norm_dim(dimension)
@@ -2153,6 +2159,8 @@ class WorldResourceMemo:
                 "lost_items": items,
                 "recorded_at": recorded_at,
             }
+            if mine_route:
+                death["mine_route"] = tuple(mine_route)
             self._last_deaths[dim] = death
             return _copy_death(death)
 
@@ -2175,7 +2183,7 @@ class WorldResourceMemo:
         *,
         dimension: str = "overworld",
         now: Optional[float] = None,
-        max_dist: float = 80.0,
+        max_dist: float = 160.0,
         max_age_s: float = 240.0,
     ) -> tuple[bool, str]:
         """判断是否应当尝试可控捡尸：校验记录存在、非岩浆/虚空/火焰死因、时效、距离与铁级以上高价值掉落。"""
@@ -2191,11 +2199,11 @@ class WorldResourceMemo:
             cur_time = _finite_float(raw_time)
             if cur_time is None:
                 raise ValueError(f"非法时间戳: {raw_time!r}")
-            if (cur_time - float(death["recorded_at"])) > float(max_age_s):
+            if not 0 <= cur_time - float(death["recorded_at"]) < float(max_age_s):
                 return (False, "expired")
             cur_pt = point3(cur_pos)
             death_pt = tuple(float(v) for v in death["pos"])
-            if math.dist(cur_pt, death_pt) >= float(max_dist):
+            if math.dist(cur_pt, death_pt) > float(max_dist):
                 return (False, "too_far")
             has_valuables = any(
                 count > 0 and _is_valuable_lost_item(name)
@@ -2791,6 +2799,14 @@ class WorldResourceMemo:
                         "lost_items": lost_items,
                         "recorded_at": recorded_at,
                     }
+                    if "mine_route" in death_raw:
+                        raw_route = death_raw["mine_route"]
+                        if not isinstance(raw_route, list) or not raw_route:
+                            return False
+                        route = _parse_shaft_route(raw_route, _parse_cell(raw_route[0]))
+                        if route is None or route[-1] != pos_cell:
+                            return False
+                        new_last_deaths[dim]["mine_route"] = route
 
             new_mine_shafts: dict[str, dict[str, Any]] = {}
             if "primary_mine_shafts" in data:

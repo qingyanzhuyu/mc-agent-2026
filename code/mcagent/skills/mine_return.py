@@ -397,6 +397,29 @@ def recorded_mine_waypoints(state: State, *, shelter: bool = False) -> Iterator[
                 yield trail.waypoints
 
 
+def death_mine_route(state: State, pos: Sequence[float], dim: str) -> tuple[Cell, ...]:
+    """Snapshot a walked entrance-to-death route before the old life is retired."""
+    log = MINE_TRAILS.get(state)
+    current_dim, death_epoch, dimension_epoch = state.world_scope()
+    if (log is None or log.scope[0] != dim or death_epoch - log.scope[1] not in (0, 1)
+            or dimension_epoch - log.scope[2] != int(current_dim != dim)):
+        return ()
+    here = block_cell(pos)
+    shaft = memo_for(state).get_mine_shaft(dimension=dim)
+    entry = block_cell(shaft["entry"]) if shaft else None
+    for trail in reversed(log.trails):
+        if trail.shelter or trail.return_end != -1:
+            continue
+        cells = tuple(map(block_cell, trail.waypoints))
+        if not trail.dry_reentry and cells[0] != entry:
+            continue
+        if here in cells[1:]:
+            route = cells[:cells.index(here) + 1]
+            if len(set(route)) == len(route) and all(_stair_edge(a, b) for a, b in zip(route, route[1:])):
+                return route
+    return ()
+
+
 def recorded_workings(state: State, pos: Sequence[float]) -> Sequence[Cell]:
     """Return the recorded shaft containing this tread, not a nearby or deeper guess."""
     here = block_cell(pos)

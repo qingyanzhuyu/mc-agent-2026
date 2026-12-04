@@ -2900,6 +2900,11 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
+        if not urgent and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state)):
+            if (not any(state.count(s) for s in _SURVIVAL_SWORDS)
+                    or (not cooked_food_count(state) and inventory_food_restore(state) < 4)):
+                card_hit("C-987", "死后不要求随身剑粮即去捡尸")
+            return PlanDecision(corpse, "rule", "优先回收本次死亡掉落的装备")
         if not underground and night_respawn_eligible(state):
             return self._choose_respawn_refuge(state)
         if underground:
@@ -3316,20 +3321,6 @@ class RulePlanner:
         day = is_daytime(state)
         memo = memo_for(state)
 
-        # 6. Respawn Step 2: Armed Controlled Corpse Recovery (严禁空手无食裸装捡尸)
-        restore = inventory_food_restore(state)
-        has_sword = any(state.count(s) >= 1 for s in _SURVIVAL_SWORDS)
-        has_recovery_food = cooked_food_count(state) >= 1 or restore >= 4
-        if not state.in_safe_mode and hp >= 14.0 and safe_10 and st.get("pos") is not None and has_sword and has_recovery_food:
-            try:
-                should_recover = bool(memo.should_attempt_corpse_recovery(st.get("pos"), dimension=dim)[0])
-            except Exception:
-                should_recover = False
-            if should_recover:
-                rec_sk = self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state)
-                if rec_sk is not None:
-                    return PlanDecision(rec_sk, "rule", "已武装受控捡尸回收铁器以上物资")
-
         if (bed_work := choose_bed_priority(
             self, state, st, collect_food_first=lease_hp_ok, first_iron=iron_rush,
         )) is not None:
@@ -3503,6 +3494,7 @@ class RulePlanner:
                 return self._goal_decision(village_trade, "兑现近场村庄物资、床位与交易机会")
         if day is True and not night and (prep := choose_food_prep(self, state, st, dusk=False, stable_only=True)) is not None:
             return prep
+        has_sword = any(state.count(s) for s in _SURVIVAL_SWORDS)
         if (
             near_surface_for_camp and day is True and not night and safe_12
             and (_needs_surface_food(food, hp) or (
@@ -3613,7 +3605,7 @@ class RulePlanner:
             and day is True
             and safe_gt_12
             and hp >= 16.0
-            and restore >= 14
+            and inventory_food_restore(state) >= 14
             and has_sword
             and (has_equipped_armor(state) or state.count("shield") >= 1)
             and not state.in_safe_mode
