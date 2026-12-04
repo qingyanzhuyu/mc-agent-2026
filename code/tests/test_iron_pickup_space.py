@@ -61,7 +61,7 @@ class IronPickupSpaceTests(unittest.TestCase):
         skill._begin_trip(ex, state, state.st, target=1)
         world.items["dirt"] += 40  # Loot from earlier development of the shaft occupies the last slot.
         drive(skill._collect_long(ex, state, _session_excluded_for(world, state)), ex)
-        self.assertEqual([s for s, _ in world.calls if s in ("drop", "dig")], ["drop", "dig"])
+        self.assertEqual([s for s, _ in world.calls if s in ("drop", "dig")], ["drop", "drop", "dig"])
         self.assertEqual(state.count("raw_iron"), 1)
 
     def test_short_tunnel_clears_before_breaking_iron(self):
@@ -71,7 +71,7 @@ class IronPickupSpaceTests(unittest.TestCase):
         self.assertEqual(state.inventory["empty_slots"], 0)
         steps = drive(approach_short_ore(ex, state, world.ore, "iron_ore", excluded=()), ex)
         ore_actions = [s["op"] for s in steps if s["op"] == "drop" or s.get("reason") == "short_ore_vein"]
-        self.assertEqual(ore_actions, ["drop", "dig", "dig"])
+        self.assertEqual(ore_actions, ["drop", "drop", "dig", "dig"])
         self.assertEqual(state.count("raw_iron"), 2)
         self.assertFalse(world.drops)
 

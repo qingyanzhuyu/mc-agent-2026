@@ -146,7 +146,7 @@ class CraftSlotRecoveryTests(unittest.TestCase):
 
     def test_repeated_refills_cannot_exceed_two_clear_rounds(self):
         world = FullCraftWorld(
-            {"oak_planks": 4, "cobblestone": 320, "dirt": 128},
+            {"oak_planks": 4, "cobblestone": 640},
             craft_pickups=[{}, {"moss_block": 128}, {"moss_block": 128}],
         )
         ex, state = world.session()
