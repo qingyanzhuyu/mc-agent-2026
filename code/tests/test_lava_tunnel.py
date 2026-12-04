@@ -6,7 +6,7 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.lava_tunnel import underground_lava_sources
+from mcagent.skills.lava_tunnel import LavaTunnel, underground_lava_sources
 from mcagent.skills.nether import MineObsidian
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
@@ -321,6 +321,45 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertTrue(memo.lava_cooling(source))
         self.assertEqual(memo.query("lava_source"), [])
         self.assertEqual([cell for pool in memo.lava_pools() for cell in pool.sources], [source])
+
+    def test_nothing_to_dig_only_advances_after_confirming_air(self):
+        here, step, source = (0, -30, 0), (1, -30, 0), (8, -30, 0)
+        cut = (1, -29, 0)
+        for actual in ("air", "stone", "water"):
+            with self.subTest(actual=actual):
+                world = Cave({(0, -31, 0): "stone", (1, -31, 0): "stone", cut: "stone"},
+                             source, iron_pickaxe=1)
+
+                def late_break(world, *, pos, **_):
+                    self.assertEqual(tuple(pos), cut)
+                    world.blocks[cut] = actual
+                    raise ApiError("nothing_to_dig", "block is air")
+
+                world.queue("dig", late_break)
+                ex, state = world.session()
+                drive(LavaTunnel(ex, state, state.st)._step(here, step, source), ex)
+
+                self.assertEqual(ex.acts, ["dig", "move_to"] if actual == "air" else ["dig"])
+                self.assertEqual(block_cell(state.pos), step if actual == "air" else here)
+                world.assert_exhausted()
+
+    def test_nothing_to_dig_does_not_resume_a_preempted_step(self):
+        here, step, source = (0, -30, 0), (1, -30, 0), (8, -30, 0)
+        cut = (1, -29, 0)
+        world = Cave({(0, -31, 0): "stone", (1, -31, 0): "stone", cut: "stone"},
+                     source, iron_pickaxe=1)
+        ex, state = world.session()
+
+        def preempted_break(world, *, pos, **_):
+            del world.blocks[tuple(pos)]
+            ex._preempt_epoch += 1
+            raise ApiError("nothing_to_dig", "block is air")
+
+        world.queue("dig", preempted_break)
+        with self.assertRaisesRegex(Replan, "抢占"):
+            drive(LavaTunnel(ex, state, state.st)._step(here, step, source), ex)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(block_cell(state.pos), here)
 
     def test_budget_never_digs_a_twenty_fifth_block(self):
         source = (22, -30, 0)

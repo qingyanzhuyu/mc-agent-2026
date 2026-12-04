@@ -198,11 +198,16 @@ class LavaTunnel:
                 with track_local_mutation(ex, state, pos, dimension=self.dimension):
                     receipt = ex.dig(list(pos), collect=False, retries=0, stop_on=_STOP_ON)
             except Replan as err:
-                code, _ = failure(err)
-                if code not in _ROUTE_ERRORS:
+                code, detail = failure(err)
+                if (ex._preempt_epoch != self.epoch or "抢占" in str(err)
+                        or detail.get("interrupted_by") or detail.get("dimension_changed") or detail.get("cause") == "stop"
+                        or (code != "nothing_to_dig" and code not in _ROUTE_ERRORS)):
                     raise
                 yield rec("lava_tunnel", pos=pos, source=source, error_code=code)
                 self._standing(here)
+                if code == "nothing_to_dig" and bare(mining_block(ex, pos, force=True).get("name")) in _AIR:
+                    card_hit("C-1349", "巷道挖掘报 nothing_to_dig，鲜读为空气后继续复核巷道")
+                    continue
                 return False
             card_hit("C-991", "地下岩浆挖短巷道接近")
             yield rec("lava_tunnel", receipt, pos=pos, source=source, landing=step)

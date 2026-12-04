@@ -2,10 +2,11 @@ from math import dist
 import unittest
 from unittest.mock import patch
 
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import lava_expedition, lava_mine_route
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.nether import MineObsidian
+from mcagent.skills.nether_mining import _fetch_water, _require_cast_water
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -305,13 +306,13 @@ class ObsidianExpeditionTests(unittest.TestCase):
 
 
 class WaterBankWorld(ScriptedWorld):
-    def __init__(self, water):
+    def __init__(self, water, *interactions):
         blocks = {(x, 63, z): "stone" for x in range(-2, 33) for z in (-1, 0, 1)}
         blocks.update(dict.fromkeys(water, "water"))
         super().__init__(blocks=blocks, items={"bucket": 1})
         self.water = water
         self.st.update(dimension="overworld", is_day=True, time_of_day=6000)
-        self.queue("interact", self.scoop)
+        self.queue("interact", *(interactions or (self.scoop,)))
 
     def get_block(self, pos):
         block = super().get_block(pos)
@@ -374,3 +375,104 @@ class ObsidianWaterLedgerTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual([e.pos for e in memo.query("water")], [refill])
         world.assert_exhausted()
+
+    def test_stacked_buckets_make_room_using_emergency_stone_quota(self):
+        source = (1, 63, 0)
+
+        class FullBagBank(WaterBankWorld):
+            def inventory(self, timeout=10):
+                slots = [{"name": name, "count": min(64, qty - offset), "slot": slot}
+                         for slot, (name, qty, offset) in enumerate(
+                             (name, qty, offset) for name, qty in self.items.items()
+                             for offset in range(0, qty, 64))]
+                return {"items": slots, "empty_slots": 36 - len(slots)}
+
+            def drop(self, item, count, *, stop_on=None):
+                self.calls.append(("drop", {"item": item, "count": count}))
+                self.items[item] -= count
+                return {"inventory": self.inventory()}
+
+        def scoop(world, *, pos, item, **kwargs):
+            self.assertEqual(world.inventory()["empty_slots"], 1)
+            WaterBankWorld.scoop(world, pos=pos, item=item, **kwargs)
+            world.items["bucket"] = 1  # Only one of the two stacked buckets is filled.
+            return {"target": pos, "changed": True}
+
+        world = FullBagBank({source: 0}, scoop)
+        world.items.update(bucket=2, cobblestone=128, diamond=33 * 64)
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        drive(_require_cast_water(ex, state), ex)
+
+        self.assertEqual(ex.acts, ["drop", "interact"])
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("diamond"), 33 * 64)
+        self.assertEqual((state.count("bucket"), state.count("water_bucket")), (1, 1))
+
+    def test_unchanged_scoop_cools_only_that_cell_and_tries_its_neighbor(self):
+        first, second = (1, 63, 0), (2, 63, 0)
+        world = WaterBankWorld({first: 0, second: 0}, {"changed": False}, WaterBankWorld.scoop)
+        ex, state = world.session()
+
+        with patch("mcagent.skills.nether_mining.time.sleep"):
+            drive(_fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True), ex)
+            self.assertEqual(state.count("water_bucket"), 1)
+
+            # A later trip with another empty bucket must not immediately re-try the failed cell.
+            world.items.update(bucket=1, water_bucket=0)
+            world.blocks[second] = "water"
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            world.queue("interact", WaterBankWorld.scoop)
+            drive(_fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True), ex)
+
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"],
+                         [first, second, second])
+        world.assert_exhausted()
+
+    def test_memo_scoop_miss_does_not_cool_the_neighboring_water_bank(self):
+        first, second = (1, 63, 0), (2, 63, 0)
+        world = WaterBankWorld({first: 0, second: 0}, {"changed": False}, WaterBankWorld.scoop)
+        ex, state = world.session()
+        memo_for(state).confirm_water_source(first, access="surface")
+
+        with patch("mcagent.skills.nether_mining.time.sleep"):
+            drive(_require_cast_water(ex, state), ex)
+
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [first, second])
+        world.assert_exhausted()
+
+    def test_late_inventory_confirmation_does_not_send_a_second_scoop(self):
+        first, second = (1, 63, 0), (2, 63, 0)
+        world = WaterBankWorld({first: 0, second: 0}, {"changed": False})
+        ex, state = world.session()
+
+        def settle(_):
+            del world.blocks[first]
+            world.items.update(bucket=0, water_bucket=1)
+
+        with patch("mcagent.skills.nether_mining.time.sleep", side_effect=settle):
+            drive(_fetch_water(ex, state, "overworld", approach=True), ex)
+
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual([entry.pos for entry in memo_for(state).query("water")], [first])
+
+    def test_unconfirmed_scoops_only_replan_after_exhausting_candidates(self):
+        first, second = (1, 63, 0), (2, 63, 0)
+        for allow_no_gain in (False, True):
+            with self.subTest(allow_no_gain=allow_no_gain):
+                world = WaterBankWorld({first: 0, second: 0}, *({"changed": False},) * 2)
+                ex, state = world.session()
+                flow = _fetch_water(ex, state, "overworld", allow_no_gain=allow_no_gain)
+                with patch("mcagent.skills.nether_mining.time.sleep"):
+                    if allow_no_gain:
+                        drive(flow, ex)
+                    else:
+                        with self.assertRaisesRegex(Replan, "舀水后未确认"):
+                            drive(flow, ex)
+                self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [first, second])
+                self.assertEqual((state.count("bucket"), state.count("water_bucket")), (1, 0))
