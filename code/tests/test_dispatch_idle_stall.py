@@ -4,15 +4,19 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from math import hypot
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.night_prep import FOOD_RECHECK_WAKE, choose_critical_food, choose_food_scout
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
-from mcagent.runtime import EnvBlocked, RuntimeConfig, State
-from mcagent.skills import Skill, rec
-from mcagent.skills.testing import CountingExecutor
+from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
+from mcagent.skills import Skill, make, rec
+from mcagent.skills.survival_food import FoodSourceBlocked
+from mcagent.skills.testing import CountingExecutor, drive
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -163,3 +167,112 @@ class DispatchIdleTests(unittest.TestCase):
 
         self._run(planner, max_seconds=140, sleep=sleep)
         self.assertEqual(self._incidents(), [])
+
+
+class CriticalFoodDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _Clock()
+        self.world = RichGridWorld(pos=(15.5, 64.0, 0.5), items={"iron_pickaxe": 1})
+        self.world.st.update(health=8, food=12, dimension="overworld", time_of_day=400, is_day=True)
+        self.ex, self.state = self.world.session()
+        self.planner = CampaignPlanner(ledger=(GOAL_MAP["shiny_gear"],), clock=self.clock)
+        self.rules = self.planner.rules
+        self.planner.record_environment_block(
+            make("gather_food", {}), FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False), self.state,
+        )
+
+    def _scout(self):
+        return choose_food_scout(self.rules, self.state, self.state.snapshot())
+
+    def test_food_scout_backoff_survives_chunk_and_world_scope_changes(self):
+        # The strategy creates a fresh tactical planner for every objective expansion.
+        def scout_from_objective():
+            return choose_food_scout(self.rules.for_objective("shiny_gear"), self.state, self.state.snapshot())
+
+        self.assertEqual(scout_from_objective().args["radius"], 12)
+        self.world.st["pos"][0] = 16.5
+        # A dimension round trip changes State.world_scope's epoch even though a chunk crossing alone doesn't.
+        self.state.set_status({**self.world.status(), "dimension": "the_nether"})
+        self.state.set_status(self.world.status())
+        self.clock.advance(59)
+        self.assertIsNone(scout_from_objective())
+        self.clock.advance(1)
+        self.assertEqual(scout_from_objective().args["radius"], 12)
+        self.clock.advance(179)
+        self.assertIsNone(self._scout())
+        self.clock.advance(1)
+        self.assertEqual(scout_from_objective().args["radius"], 12)
+
+    def test_observed_food_supply_resets_the_failed_scout_streak(self):
+        self.assertIsNotNone(self._scout())
+        self.clock.advance(60)
+        self.assertIsNotNone(self._scout())
+        self.world.items["bread"] = 1
+        self.state.set_inventory(self.world.inventory())
+        self.rules.choose(self.state)
+        del self.world.items["bread"]
+        self.state.set_inventory(self.world.inventory())
+        self.assertIsNotNone(self._scout())
+        self.clock.advance(59)
+        self.assertIsNone(self._scout())
+        self.clock.advance(1)
+        self.assertIsNotNone(self._scout())
+
+    def test_food_survey_is_dispatched_once_across_both_entry_points_and_moves_32_blocks(self):
+        self.assertIsNotNone(self._scout())
+        for x in range(-40, 70):
+            for z in range(-2, 3):
+                self.world.blocks[x, 63, z] = "grass_block"
+        # Shortage caused this replacement, so the outer campaign gate must not replace it again.
+        departure = PlanDecision(make("mine_diamond", {}), "rule", "开始采钻")
+        with patch.object(self.planner, "_select_skill",
+                          side_effect=lambda *_: self.rules.for_objective("shiny_gear")._gate_surface_dispatch(
+                              self.state, departure,
+                          )):
+            decision = self.planner.select(self.state, [])
+        self.assertEqual(decision.skill.name, "survey_island")
+        self.assertTrue(decision.environment_recovery)
+        self.assertTrue(decision.objective_deferred)
+        self.assertIsNone(self.planner.make_relocate_skill(self.state))
+        start = self.state.pos
+        drive(decision.skill, self.ex, self.state)
+        self.assertGreaterEqual(hypot(self.state.pos[0] - start[0], self.state.pos[2] - start[2]), 32)
+
+    def test_area_banned_short_scout_allows_bounded_food_survey(self):
+        with patch("mcagent.loop.brake_ledger.area_banned", side_effect=lambda name, *_a, **_k: name == "scout_island"):
+            survey = self.rules.make_relocate_skill(self.state, minimum_distance=24)
+            self.assertEqual(survey.name, "survey_island")
+            self.assertEqual(survey.minimum_distance, 32)
+            self.clock.advance(179)
+            self.assertIsNone(choose_critical_food(self.rules, self.state).skill)
+            self.clock.advance(1)
+            self.assertEqual(choose_critical_food(self.rules, self.state).skill.name, "survey_island")
+
+    def test_no_food_survey_at_night_or_on_unsafe_footing(self):
+        for status in ({"is_day": False, "time_of_day": 16000}, {"on_ground": False}, {"in_water": True}):
+            with self.subTest(status=status):
+                self.state.set_status({**self.world.status(), **status})
+                decision = choose_critical_food(self.rules, self.state)
+                self.assertNotIn(getattr(decision.skill, "name", None), ("scout_island", "survey_island"))
+                self.assertIsNone(self.planner.make_relocate_skill(self.state))
+
+    def test_survey_scan_without_displacement_does_not_count_as_food_relocation(self):
+        self.assertIsNotNone(self._scout())
+        skill = choose_critical_food(self.rules, self.state).skill
+        with self.assertRaisesRegex(Replan, "至少 32 格"):
+            drive(skill, self.ex, self.state)
+        self.assertEqual(self.ex.acts, [])
+
+    def test_daytime_tier3_food_stall_replans_without_abandoning_a_ledger_goal(self):
+        self.assertIsNotNone(self._scout())
+        loop = MainLoop(self.world, self.state, self.ex, self.planner, clock=self.clock, log=lambda *_: None)
+        idle = PlanDecision(None, "idle", "残血短迁受阻", env_stalled=True,
+                            blocked_goal_id="gather_food", idle_wake_on=FOOD_RECHECK_WAKE)
+        with patch.object(self.planner, "abandon_goal", wraps=self.planner.abandon_goal) as abandon:
+            self.assertTrue(loop._try_abandon_tier3_goal("gather_food", tuple(self.state.pos), "环境挂起",
+                                                       env_stalled=True))
+            relocated = loop._retry_tier3_relocation(idle)
+            abandon.assert_not_called()
+        self.assertEqual(relocated.skill.name, "survey_island")
+        self.assertTrue(relocated.environment_recovery)
+        self.assertIs(loop._retry_tier3_relocation(idle), idle)

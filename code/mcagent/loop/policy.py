@@ -142,8 +142,8 @@ from .goals import (
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_prep import (
-    choose_critical_food, choose_food_prep, choose_food_scout, critical_food_shortage, food_sensitive_departure,
-    in_dusk_food_window,
+    FoodSearchBudget, choose_critical_food, choose_food_prep, choose_food_scout, choose_food_survey,
+    critical_food_shortage, food_sensitive_departure, in_dusk_food_window,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -1263,7 +1263,7 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
-        self._food_scout_retry: Optional[tuple[tuple[str, int, int], float]] = None
+        self._food_search = FoodSearchBudget()
         self._sleep_wait = SleepWait(clock)
         self._day_shelter = DayShelterYield(clock)
         self._read_block = read_block
@@ -1545,6 +1545,7 @@ class RulePlanner:
         """Refresh owned block records; a probe never prunes world evidence or changes hub state."""
         if not probe:
             self._observed_state = state
+            self._food_search.observe(state)
             if self._first_ready_at is None and state.ready:
                 self._first_ready_at = self._clock()
         self._extract_pos(state)
@@ -1964,8 +1965,9 @@ class RulePlanner:
                 "dimension": state.world_scope()[0], "sectors": 2, "radius": sc_radius,
             }, state)
         blocked = self.environment_block(ScoutIsland.goal)
-        if (blocked is not None and blocked.missing_predicate == "safe_scout_route"
-                and blocked.wake_on == "pit_exit_or_inventory_changed"):
+        pit_blocked = (blocked is not None and blocked.missing_predicate == "safe_scout_route"
+                       and blocked.wake_on == "pit_exit_or_inventory_changed")
+        if pit_blocked:
             if (recovery := self._choose_idle_unstick(state, None, pit_block=blocked)) is not None:
                 return recovery.skill
             st = state.snapshot()
@@ -1976,6 +1978,10 @@ class RulePlanner:
                     survey.require_relocation = True
                     card_hit("C-630", "同坑探路挂起且无敌怪，改派必须确认位移的扇区换向")
                     return survey
+        if food_search and (survey := choose_food_survey(self, state, state.snapshot())) is not None:
+            card_hit("C-931", "外迁工厂在寻粮短探不可用时放行扇区外迁")
+            return survey
+        if pit_blocked:
             card_hit("C-631", "同坑探路仍挂起且无新的近场外迁，不用逃敌技能填补 Tier 2/3")
             return None
         if safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
@@ -3665,6 +3671,7 @@ class RulePlanner:
         tactical._first_iron_obtained = self._first_iron_obtained
         tactical._sleep_wait = self._sleep_wait
         tactical._floating_surface = self._floating_surface
+        tactical._food_search = self._food_search
         tactical.hub_goal_ids = self.hub_goal_ids
         tactical.completed_advancements = self.completed_advancements
         tactical.ep_goal_fails, tactical.ep_goal_elapsed = self.ep_goal_fails, self.ep_goal_elapsed

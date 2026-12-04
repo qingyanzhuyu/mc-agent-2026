@@ -7,7 +7,7 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import best_food
 from mcagent.runtime import Replan, Safety
-from mcagent.skills import make
+from mcagent.skills import REGISTRY, make
 from mcagent.skills.food_forage import harvest_oak_apples
 from mcagent.skills.survival_food import FoodSourceBlocked
 from mcagent.skills.testing import drive
@@ -231,10 +231,11 @@ class FoodFallbackTests(unittest.TestCase):
                 self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
                 self.assertTrue(decision.objective_deferred)
 
-    def test_food_scout_backoff_leaves_a_short_recoverable_environment_wait(self):
+    def test_food_scout_backoff_waits_when_survey_is_unavailable(self):
         _, state = FoodWorld(health=10, food=12, items={"iron_pickaxe": 1}).session()
         now = [1000.0]
-        planner = CampaignPlanner(clock=lambda: now[0])
+        planner = CampaignPlanner(clock=lambda: now[0],
+                                  registry={name: cls for name, cls in REGISTRY.items() if name != "survey_island"})
         block_local_food(planner, state)
         choice = PlanDecision(make("scout_island", {"radius": 32}), "rule", "远探")
         with patch.object(planner, "_select_skill", return_value=choice):

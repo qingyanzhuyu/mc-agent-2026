@@ -650,14 +650,15 @@ class MainLoop:
         backoff = FOOD_RECHECK_S if food_recheck else _TIER3_ESCAPE_BACKOFF_S
         if (
             self._failure_tier < 2
-            or now - self._tier3_env_idle_since < _TIER3_ESCAPE_IDLE_S
+            or (not (food_recheck and self.failure_tier_state == "food_relocate")
+                and now - self._tier3_env_idle_since < _TIER3_ESCAPE_IDLE_S)
             or now - self._tier3_last_escape_at < backoff
         ):
             return decision
 
         self._tier3_last_escape_at = now  # No available skill also consumes this attempt.
         if food_recheck:
-            card_hit("C-701", "残血补给受阻进入环境恢复，复核短程外迁")
+            card_hit("C-701", "残血补给受阻进入环境恢复，复核寻粮外迁")
         reason = f"Tier {self._failure_tier} 白天长停滞外迁"
         card_hit("C-471", f"{reason}：复核外迁候选，停滞 {now - self._tier3_env_idle_since:.1f} 秒")
         make_relocate = getattr(self.planner, "make_relocate_skill", None)
@@ -666,7 +667,8 @@ class MainLoop:
         self.log(f"[loop] {reason}: {skill if skill is not None else '仍无可用外迁'}")
         if skill is None:
             return decision
-        return PlanDecision(skill, "rule", f"{reason}: {decision.reason}")
+        return PlanDecision(skill, "rule", f"{reason}: {decision.reason}",
+                            objective_deferred=food_recheck, environment_recovery=food_recheck)
 
     def _blocked_goal_environment(self, goal_id: Optional[str]) -> Optional[EnvBlocked]:
         blocked_targets = getattr(self.planner, "blocked_targets", None)
@@ -677,6 +679,14 @@ class MainLoop:
     def _try_abandon_tier3_goal(
         self, goal_id: Optional[str], pos: Optional[_Pos], idle_kind: str, *, env_stalled: bool,
     ) -> bool:
+        if goal_id == "gather_food" and not (self.state.in_safe_mode or is_night_shelter_window(self.state.st)):
+            # Tactical survival is not a ledger goal. Replan via the timed relocation factory
+            # without clearing its food-scout or survey cooldowns.
+            self._failure_tier = 2
+            self.failure_tier_state = "food_relocate"
+            card_hit("C-931", "Tier 3 寻粮挂起不走台账止损，转入定时外迁重规划")
+            self.log(f"[loop] {idle_kind} -> 寻粮外迁重规划: target={goal_id}")
+            return True
         if goal_id in self._tier3_abandoned_goals or len(self._tier3_abandoned_goals) >= _TIER3_MAX_ABANDONED_GOALS:
             return False
 
@@ -2186,6 +2196,7 @@ class MainLoop:
                     if not target_gid and self._tier3_rejected_night_goals:
                         target_gid = getattr(getattr(self.planner, "current_objective", None), "goal_id", None)
                     night = is_night_shelter_window(self.state.st)
+                    food_recheck = target_gid == "gather_food" and not night and decision.idle_wake_on == FOOD_RECHECK_WAKE
                     night_shelter_stall = night and target_gid == NightShelter.goal
                     night_hold = target_gid in self._tier3_rejected_night_goals and night
                     wake = decision.idle_wake_on
@@ -2251,8 +2262,10 @@ class MainLoop:
                                         reloc_skill,
                                         "rule",
                                         f"{idle_kind} Tier 2 外迁脱困: {decision.reason}",
+                                        objective_deferred=food_recheck,
+                                        environment_recovery=food_recheck,
                                     )
-                            if decision.skill is None:
+                            if decision.skill is None and not (food_recheck and self.failure_tier_state == "food_relocate"):
                                 self._failure_tier = 3
                                 self.failure_tier_state = "goal_abandoned"
                                 self._idle_spin_count = 0

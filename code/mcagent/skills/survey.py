@@ -778,8 +778,9 @@ class SurveyIsland(Skill):
         "radius": Param(int, "扫描半径", default=48, min=16, max=64),
     }
 
-    def __init__(self, **args: Any) -> None:
+    def __init__(self, *, minimum_distance: int = 0, **args: Any) -> None:
         super().__init__(**args)
+        self.minimum_distance = minimum_distance  # Internal food-recovery dispatch, not a model argument.
         self._completed_batch: bool = False
 
     @classmethod
@@ -804,20 +805,26 @@ class SurveyIsland(Skill):
         return cur["ring"] < len(SPIRAL_RING_RADII) - 1 or cur["sector"] < 8
 
     @staticmethod
-    def _relocated(state, start, scope) -> bool:
+    def _relocated(state, start, scope, distance: int) -> bool:
         st = state.st
         if not _on_ground(st) or state.world_scope() != scope:
             return False
         x, _, z = feet_pos(st)
-        return math.hypot(x - start[0], z - start[2]) >= 2.0
+        return math.hypot(x - start[0], z - start[2]) >= distance
 
     def run(self, ex, state):
         st, dim = _require_ready_dim(ex, state, self.args["dimension"])
-        if self.require_relocation:
+        distance = self.minimum_distance or (2 if self.require_relocation else 0)
+        if self.minimum_distance and (not _on_ground(st) or _has_active_threat(state, st)):
+            raise Replan("寻粮外迁需干地落脚且无近身威胁")
+        if distance:
             start, scope = feet_pos(st), state.world_scope()
         sectors, radius, memo = self.args["sectors"], self.args["radius"], memo_for(state)
-        spawn = memo.get_spawn(dimension=dim)
-        anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
+        if self.minimum_distance:
+            anchor = start  # Seek new terrain from here rather than pointing back toward spawn.
+        else:
+            spawn = memo.get_spawn(dimension=dim)
+            anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
         missing = [i for i in range(sectors) if i not in memo.done_sectors(dimension=dim)]
         if missing:
             for offset, idx in enumerate(missing):
@@ -827,7 +834,7 @@ class SurveyIsland(Skill):
                 )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
-                if self.require_relocation and self._relocated(state, start, scope):
+                if distance and self._relocated(state, start, scope, distance):
                     break
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
                 memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=1)
@@ -850,7 +857,7 @@ class SurveyIsland(Skill):
                     memo.clear_survey_spiral_block(dimension=dim)
                 cur = memo.advance_spiral_cursor(dimension=dim, steps=1 if any_progress else offset + 1)
                 any_progress = True
-                if self.require_relocation and self._relocated(state, start, scope):
+                if distance and self._relocated(state, start, scope, distance):
                     break
             if not any_progress:
                 latest = state.st or st
@@ -868,11 +875,14 @@ class SurveyIsland(Skill):
                     searched_volume=f"{dim} 外扩 {sectors} 个扇区（配置半径 {radius} 格）",
                     wake_on="survey_spiral_ready",
                 )
-        if self.require_relocation:
+        if distance:
             state.refresh_status(ex.client, max_age_s=0)
-            if not self._relocated(state, start, scope):
-                card_hit("C-630", "扇区换向未确认干地水平位移，不能记为外迁完成")
-                raise Replan("扇区外迁未完成：未确认干地水平位移至少 2 格")
+            if not self._relocated(state, start, scope, distance):
+                if not self.minimum_distance:
+                    card_hit("C-630", "扇区换向未确认干地水平位移，不能记为外迁完成")
+                raise Replan(f"扇区外迁未完成：未确认干地水平位移至少 {distance} 格")
+            if self.minimum_distance:
+                card_hit("C-931", "扇区寻粮已确认同维度干地水平位移至少 32 格")
         self._completed_batch = True
 
     def verify_done(self, state, before_counts=None) -> str:

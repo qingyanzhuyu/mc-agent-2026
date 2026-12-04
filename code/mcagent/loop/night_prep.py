@@ -1,5 +1,5 @@
 """Discretionary dusk and mine-departure food work, based on carried supplies."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import dist, inf, isfinite
 
 from ..cardhit import card_hit
@@ -26,6 +26,8 @@ _TRAVEL_SKILLS = frozenset({
 })
 _KNOWN_FOOD_LANDMARKS = (*PASSIVE_FOOD_MOBS, "sheep_flock")
 _FOOD_SCOUT_BACKOFF_S = 60.0
+_FOOD_SCOUT_REPEAT_BACKOFF_S = 180.0
+_FOOD_SURVEY_BACKOFF_S = 180.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
 
@@ -36,6 +38,8 @@ def in_dusk_food_window(st) -> bool:
 
 
 def food_sensitive_departure(skill, state, *, critical=False) -> bool:
+    if skill.name == "survey_island" and getattr(skill, "minimum_distance", 0):
+        return False  # This departure is already the food recovery, not a competing objective.
     if skill.name == "smelt_iron":
         from ..skills.iron import SmeltIron
 
@@ -50,24 +54,64 @@ def critical_food_shortage(state) -> bool:
     return state.hp <= 10 and not any(state.count(item) for item in _CARRIED_FOODS)
 
 
-def choose_food_scout(rules, state, st):
+@dataclass(slots=True)
+class FoodSearchBudget:
+    """Shared by the campaign and its per-objective tactical planners."""
+
+    scout_retry: tuple[str, float] | None = None
+    scout_attempts: int = 0
+    survey_retry: tuple[str, float] | None = None
+
+    def observe(self, state):
+        if (self.scout_attempts and not state.inventory_dirty
+                and any(state.count(item) for item in _CARRIED_FOODS)):
+            self.scout_attempts = 0
+            self.scout_retry = None
+
+
+def _can_search_for_food(state, st, dim):
     from .policy import _is_urgent_escape_hazard
 
-    scope = state.world_scope()
-    if (scope[0] != "overworld" or is_daytime(state) is not True or is_night_shelter_window(st)
-            or state.is_in_sealed_shelter() or is_underground(state) or state.active_escape_intent
-            or not food_hunt_stance_ready(st) or state.get_in_wall() is not None
-            or not safe_for_night_work(state, st, clear_dist=12, min_hp=0)
-            or _is_urgent_escape_hazard(state)):
+    return (dim == "overworld" and is_daytime(state) is True and not is_night_shelter_window(st)
+            and not st.get("is_sleeping") and not state.is_in_sealed_shelter() and not is_underground(state)
+            and not state.active_escape_intent and food_hunt_stance_ready(st) and state.get_in_wall() is None
+            and safe_for_night_work(state, st, clear_dist=12, min_hp=0) and not _is_urgent_escape_hazard(state))
+
+
+def choose_food_scout(rules, state, st):
+    dim = state.world_scope()[0]
+    if not _can_search_for_food(state, st, dim):
         return None
     now = rules._clock()
-    if (last := rules._food_scout_retry) is not None and scope == last[0] and now < last[1]:
+    budget = rules._food_search
+    if (last := budget.scout_retry) is not None and dim == last[0] and now < last[1]:
+        card_hit("C-931", "同维度寻粮短探仍冷却，换脚格也不重派")
         return None
     scout = rules._try_make("scout_island", {"radius": 12}, state)
     if scout is not None:
-        rules._food_scout_retry = scope, now + _FOOD_SCOUT_BACKOFF_S
+        budget.scout_attempts += 1
+        backoff = _FOOD_SCOUT_BACKOFF_S
+        if budget.scout_attempts >= 2:
+            backoff = _FOOD_SCOUT_REPEAT_BACKOFF_S
+            card_hit("C-931", "连续短探无粮，寻粮退避升至 180 秒")
+        budget.scout_retry = dim, now + backoff
         card_hit("C-701", "残血无近场食源，白天派发 12 格寻粮短探")
     return scout
+
+
+def choose_food_survey(rules, state, st):
+    dim = state.world_scope()[0]
+    if not _can_search_for_food(state, st, dim):
+        return None
+    now = rules._clock()
+    budget = rules._food_search
+    if (last := budget.survey_retry) is not None and dim == last[0] and now < last[1]:
+        return None
+    survey = rules._try_make("survey_island", {"minimum_distance": 32}, state)
+    if survey is not None:
+        budget.survey_retry = dim, now + _FOOD_SURVEY_BACKOFF_S
+        card_hit("C-931", "寻粮短探不可用，派发 32 格扇区外迁")
+    return survey
 
 
 def choose_critical_food(rules, state):
@@ -85,7 +129,10 @@ def choose_critical_food(rules, state):
     if (scout := choose_food_scout(rules, state, st)) is not None:
         return PlanDecision(scout, "rule", "残血无近场食源，短程外迁寻粮",
                             objective_deferred=True, environment_recovery=True)
-    return PlanDecision(None, "idle", "残血且本地补给或短迁受阻，短期复核",
+    if (survey := choose_food_survey(rules, state, st)) is not None:
+        return PlanDecision(survey, "rule", "残血短探不可用，扇区外迁寻粮",
+                            objective_deferred=True, environment_recovery=True)
+    return PlanDecision(None, "idle", "残血且本地补给和外迁受阻，短期复核",
                         objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
                         blocked_goal_id="gather_food", cooldown_remaining_s=FOOD_RECHECK_S)
 
