@@ -5195,6 +5195,7 @@ class SmeltIron(Skill):
         dim = _station_dimension(st)
         scope = state.world_scope()
         epoch = ex._preempt_epoch
+        connection_epoch = state.connection_epoch
         book = lease_book_for(state)
         vc = voxel_cache_for(state)
 
@@ -5211,6 +5212,7 @@ class SmeltIron(Skill):
         stance = st if st.get("pos") is not None else feet
         origin = block_cell(feet)
         room = active_home(state, st)
+        # active_home only checks horizontal proximity. Keep deep mine work out of the home approach.
         inside_home = room is not None and room.contains(feet)
         use_home = room is not None and (inside_home or (origin == room.anchor and _dry_furnace_stance(st)))
         if room is not None and not use_home:
@@ -5224,14 +5226,23 @@ class SmeltIron(Skill):
                 if sheltered or mode == "in_place":
                     pos = (cell if in_reach and mining_name(ex, cell, dimension=dim, force=True, strict=True) == "furnace"
                            else None)
-                elif in_reach or (not _furnace_cell_blocked(state, "move_to", cell)
-                                  and not book.iron_approach_deferred(cell, dimension=dim, origin=origin)):
+                elif not in_reach and book.iron_approach_deferred(cell, dimension=dim, origin=origin):
+                    pos = None
+                    use_home = False
+                    card_hit("C-1308", "固定炉路线仍在退避，改走现场选炉")
+                elif in_reach or not _furnace_cell_blocked(state, "move_to", cell):
                     try:
                         pos = yield from ensure_home_fixture(
                             ex, state, room, "furnace", existing_only=book.get_lease(cell, dimension=dim) is not None,
                         )
-                    except HomeWorkUnavailable as exc:
+                    except (HomeWorkUnavailable, NavRouteBlocked) as exc:
+                        _check_ore_context(ex, state, epoch, scope)
+                        if state.connection_epoch != connection_epoch:
+                            raise
                         allow_home_work_fallback(ex, state, room, exc)
+                        if isinstance(exc, NavRouteBlocked):
+                            book.record_iron_approach_failure(cell, dimension=dim, origin=origin)
+                            card_hit("C-1308", "固定炉路线受阻，记录退避并改走现场选炉")
                         pos = None
                         use_home = False
                 else:
@@ -5353,18 +5364,38 @@ class SmeltIron(Skill):
                 wake_on="cooldown", retry_after_s=self.cooldown_s,
             )
         station_item = next((kind for kind in valid_stations if state.count(kind) >= 1), None)
-        if station_item is None and search_for_craft and state.count("cobblestone") >= 8 and is_underground_in_mine(ex, state):
-            yield from self._craft_mine_furnace(ex, state, _furnace_stance(ex, state, dim), epoch, scope)
-            if state.count("furnace"):
-                station_item = "furnace"
-                card_hit("C-930", "无可用熔炉时在矿道就地合成一座熔炉")
+        craft_local = (station_item is None and search_for_craft and state.count("cobblestone") >= 8
+                       and is_underground_in_mine(ex, state))
         if station_item is None:
             if "furnace" not in valid_stations or state.count("cobblestone") < 8:
                 raise _missing_iron_furnace(nearby_radius=nearby_radius, mine_local=mine_local is True)
             station_item = "furnace"
         st = _furnace_stance(ex, state, dim)
-        origin = block_cell(st["pos"])
         hp, hurt_at = state.hp, state.last_hurt_at
+        if st.get("on_ground") is not True:
+            _check_ore_context(ex, state, epoch, scope)
+            require_temp_station_clear(st)
+            x, y, z = block_cell(st["pos"])
+            if (state.in_safe_mode or any(st.get(flag) for flag in
+                    ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+                    or not any(dry_footing(ex, (x, level, z), SOLID_SUPPORT, allow_cover=True, surface=True)
+                               for level in (y, y - 1))):
+                raise SmeltSafetyInterrupted("临时熔炉未确认可干燥落地")
+            from .reach import settle_dry_landing
+
+            st = settle_dry_landing(ex, state)
+            _check_ore_context(ex, state, epoch, scope)
+            if (state.connection_epoch != connection_epoch or _station_dimension(st) != dim
+                    or not st.get("pos") or st.get("ready") is False or st.get("alive") is False
+                    or not _dry_furnace_stance(st) or not _grounded(ex, st)
+                    or state.in_safe_mode or state.hp < hp or state.last_hurt_at > hurt_at):
+                raise SmeltSafetyInterrupted("临时熔炉未确认安全干地落地")
+            card_hit("C-1308", "就地冶炼先确认干燥落地，再确定临时炉站位")
+        if craft_local:
+            st = yield from self._craft_mine_furnace(ex, state, st, epoch, scope)
+            if state.count("furnace"):
+                card_hit("C-930", "无可用熔炉时在矿道就地合成一座熔炉")
+        origin = block_cell(st["pos"])
 
         def check_stance(status=None):
             current = _furnace_stance(ex, state, dim) if status is None else status

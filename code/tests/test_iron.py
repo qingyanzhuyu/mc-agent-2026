@@ -2968,6 +2968,88 @@ class SmeltIronTests(unittest.TestCase):
         world.blocks = {**room, (0, 39, 0): "stone", (0, 40, 0): "air", (0, 41, 0): "air", **blocks}
         return world
 
+    def test_temporary_furnace_waits_for_dry_landing_before_smelting(self):
+        for hazard in (None, "in_water", "in_lava", "unsupported", "hurt"):
+            with self.subTest(hazard=hazard):
+                world = self.mine_furnace_world({(1, 41, 0): "air"})
+                ex, state = world.session()
+                world.st.update(pos=[0.5, 41.2, 0.5], on_ground=False)
+                if hazard in ("in_water", "in_lava"):
+                    world.st[hazard] = True
+                if hazard == "unsupported":
+                    world.blocks[(0, 39, 0)] = "lava"
+                waits = []
+
+                def land(delay):
+                    waits.append(delay)
+                    world.st.update(pos=[0.5, 40.0, 0.5], on_ground=True)
+                    if hazard == "hurt":
+                        world.st["health"] -= 1
+
+                with patch.object(reach, "settle_dry_landing",
+                                  partial(reach.settle_dry_landing, sleep_fn=land)):
+                    if hazard is None:
+                        drive(SmeltIron(count=1, async_lease=False), ex, state)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+                self.assertEqual(bool(waits), hazard in (None, "hurt"))
+                self.assertEqual(state.count("iron_ingot"), int(hazard is None))
+                if hazard is None:
+                    placed, = [args["pos"] for op, args in world.calls if op == "place"]
+                    self.assertLessEqual(abs(placed[1] - 40), 1)
+                else:
+                    self.assertEqual(ex.acts, [])
+
+    def test_deep_mine_smelts_locally_with_a_home_furnace_above(self):
+        from mcagent.skills.home_room import HomeRoom
+
+        room = HomeRoom((0, 58, -2), (0, 57, 0), (0, 1))
+        world = self.mine_furnace_world({(1, 41, 0): "air"})
+        world.blocks = {(x, y - 25, z): name for (x, y, z), name in world.blocks.items()}
+        world.blocks[room.furnace] = "furnace"
+        world.st["pos"][1] = 15.0
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_home_room(room.entry, room.door, room.forward)
+        memo.record_station("furnace", room.furnace)
+        record_mine_trail(state, [(0.5, 16.0, 0.5), state.pos], scope=state.world_scope())
+
+        drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+        placed, = [tuple(args["pos"]) for op, args in world.calls if op == "place"]
+        self.assertLessEqual(abs(placed[1] - 15), 1)
+        self.assertEqual(world.blocks[room.furnace], "furnace")
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_blocked_home_furnace_route_defers_approach_and_smelts_locally(self):
+        from mcagent.skills.home_room import HomeRoom
+
+        room = HomeRoom((0, 65, -2), (0, 64, 0), (0, 1))
+        for already_deferred in (False, True):
+            with self.subTest(already_deferred=already_deferred):
+                world = IronWorld(items={"raw_iron": 1, "coal": 1, "furnace": 1},
+                                  blocks={room.furnace: "furnace"}, views=[view(), view(output=1), view()])
+                world.st.update(pos=[0.5, 64.0, -0.5], dimension="overworld")
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_home_room(room.entry, room.door, room.forward)
+                origin = block_cell(state.pos)
+                book = lease_book_for(state)
+                if already_deferred:
+                    book.record_iron_approach_failure(room.furnace, dimension="overworld", origin=origin)
+                with patch("mcagent.skills.home_room.ensure_home_fixture",
+                           side_effect=NavRouteBlocked("没有已核验的进门路线")) as home:
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+                self.assertEqual(home.call_count, int(not already_deferred))
+                self.assertTrue(book.iron_approach_deferred(room.furnace, dimension="overworld", origin=origin))
+                self.assertIn("place", ex.acts)
+                self.assertNotIn("move_to", ex.acts)
+                self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_temporary_furnace_clears_cover_or_one_recess_then_smelts_and_reclaims(self):
         cell = (1, 41, 0)
         for block in ("leaf_litter", "stone"):
@@ -4403,6 +4485,40 @@ class LavaFixture(ScriptedWorld):
 
 
 class FillLavaBucketTests(unittest.TestCase):
+    def test_missing_ground_flag_waits_only_over_a_confirmed_dry_landing(self):
+        from mcagent.skills import iron_lava
+
+        for hazard in (None, "in_lava", "unsupported"):
+            with self.subTest(hazard=hazard):
+                world = LavaFixture(scan=hazard is None)
+                if hazard is None:
+                    self._expect_fill(world)
+                ex, state = world.session()
+                world.st.pop("on_ground")
+                world.st["pos"] = [0.5, 65.2, 0.5]
+                if hazard == "in_lava":
+                    world.st["in_lava"] = True
+                if hazard == "unsupported":
+                    world.blocks[(0, 63, 0)] = "lava"
+                waits = []
+
+                def land(delay):
+                    waits.append(delay)
+                    world.st.update(pos=[0.5, 64.0, 0.5], on_ground=True)
+
+                with patch.object(iron_lava, "settle_dry_landing",
+                                  partial(reach.settle_dry_landing, sleep_fn=land)):
+                    if hazard is None:
+                        drive(FillLavaBucket(), ex, state)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(FillLavaBucket(), ex, state)
+
+                self.assertEqual(bool(waits), hazard is None)
+                self.assertEqual(ex.acts, ["interact"] if hazard is None else [])
+                self.assertEqual(state.count("lava_bucket"), int(hazard is None))
+                world.assert_exhausted()
+
     def test_deep_lava_bucket_checks_current_footing_not_the_approach_lane(self):
         from mcagent.skills.iron_lava import try_fill_mine_lava
 
