@@ -162,10 +162,6 @@ def side_landmark_travel(goal, state, status, memo):
             ARCHAEOLOGY_LANDMARKS, dimension=dim,
         )
         needs_breath = archaeology and not _water_breathing_ready(status)
-        wet_cells = (
-            {pos for pos in memo.biome_or_landmark_positions("warm_ocean_ruins", dimension=dim)
-             if pos[1] < _OCEAN_SURFACE_Y} if needs_breath else ()
-        )
         for tag in tags:
             if (arch_cooling and tag in ("archaeology", "warm_ocean_ruins", "warm_ocean")
                     or tag == "warm_ocean" and known_ruins
@@ -179,14 +175,24 @@ def side_landmark_travel(goal, state, status, memo):
                     continue
                 distance = math.dist(origin, block_center(pos))
                 if distance < nearest:
-                    wet = tag == "warm_ocean" or (tag in ("archaeology", "warm_ocean_ruins") and pos in wet_cells)
-                    nearest, best = distance, (pos, buried, wet)
+                    nearest, best = distance, (pos, buried, tag)
         if best is None:
             return None
-        pos, buried, wet = best
+        pos, buried, tag = best
         # Do not price a dry fallback when the brush skill would head to the nearer wet anchor.
-        if needs_breath and wet:
-            return None
+        if needs_breath:
+            if tag == "warm_ocean":
+                return None
+            if tag in ("archaeology", "warm_ocean_ruins"):
+                warm_ruins = memo.biome_or_landmark_positions("warm_ocean_ruins", dimension=dim)
+                wet_cells = {
+                    cell for cell in chain(warm_ruins, memo.biome_or_landmark_positions("archaeology", dimension=dim))
+                    if cell[1] < _OCEAN_SURFACE_Y
+                }
+                if pos in wet_cells:
+                    if pos not in warm_ruins:
+                        card_hit("C-1176", "无水下呼吸，挂起仅以考古标签登记的水下锚点路线")
+                    return None
         surface = not buried or not underground
         needs_surface |= surface
         if buried and underground:

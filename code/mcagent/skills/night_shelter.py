@@ -70,6 +70,9 @@ _WORK_WAIT_MIN_S = 0.2
 _HUNGRY_PIT_WAIT_S = 120.0
 _HUNGRY_PIT_EXIT_S = 600.0  # Retain the handoff through the remaining night and into daylight.
 _hungry_pit_exits: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
+_SHELTER_FOOD_RETRY_S = 45.0
+_ShelterFoodKey = tuple[tuple[str, int, int], Cell, str]
+_shelter_food_cooldowns: WeakKeyDictionary[State, dict[_ShelterFoodKey, float]] = WeakKeyDictionary()
 _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 DEEP_MINE_WORK_MAX_Y = 40
@@ -421,6 +424,60 @@ def _pick_edible_food(state: "State", *, emergency: bool = False) -> Optional[st
     if emergency:
         return next((food for food in LAST_RESORT_FOODS if state.count(food)), None)
     return None
+
+
+def _eat_shelter_food(ex, state, st, item, *, hungry, site, cooldowns, stop_on):
+    scope = state.world_scope()
+    key = scope, site, item
+    previous = cooldowns.get(key)
+    if previous is not None and time.monotonic() < previous:
+        return False
+
+    epoch, hp, hurt_at = ex._preempt_epoch, state.hp, state.last_hurt_at
+
+    def interrupted():
+        return (ex._preempt_epoch != epoch or state.world_scope() != scope
+                or state.last_hurt_at > hurt_at or state.hp < hp
+                or st.get("dimension_changing") or state.st.get("dimension_changing"))
+
+    yaw, pitch = st.get("yaw"), st.get("pitch")
+    if (callable(look := getattr(ex, "look", None)) and _is_finite_num(yaw)
+            and (not _is_finite_num(pitch) or abs(pitch) < 0.7)):
+        # §4.17 uses Mineflayer radians: positive pitch looks up.
+        try:
+            turn = look(yaw=yaw, pitch=1.2)
+        except ApiError as err:
+            if err.code != "unsupported_api":
+                raise
+        else:
+            card_hit("C-1182", "避难进食前上仰，避开正前方家具")
+            yield rec("look", turn, yaw=yaw, pitch=1.2)
+    if interrupted():
+        raise Replan("避难进食被安全抢占或切维中断")
+
+    if hungry:
+        card_hit("C-969", "避难期间残血饥饿，立即吃随身食物（包括应急食物）")
+    try:
+        result = ex.use_item(item, stop_on=stop_on)
+    except Replan as err:
+        code, extra = failure(err)
+        if (code != "timeout" or "抢占" in str(err) or interrupted()
+                or extra.get("cause") not in (None, "stop")
+                or extra.get("interrupted_by") not in (None, "stop")
+                or extra.get("dimension_changed") or extra.get("dimension_changing")):
+            raise
+        if hungry and previous is None:
+            # Signal the first critical failure, but remember it across redispatch.
+            cooldowns[key] = time.monotonic()
+            raise
+        cooldowns[key] = time.monotonic() + _SHELTER_FOOD_RETRY_S
+        card_hit("C-1182", "室内进食超时；同处同食物冷却 45 秒并继续守夜")
+        yield rec("use_item", error_code=code, item=item)
+    else:
+        cooldowns.pop(key, None)
+        yield rec("use_item", result, item=item)
+        state.refresh_inventory(ex.client)
+    return True
 
 
 def _hostile_dist(hostile: Mapping[str, Any], player_pos: Any) -> Optional[float]:
@@ -2621,7 +2678,7 @@ class NightShelter(Skill):
         "max_wait_s": Param(float, "洞内最大等待秒数，0 表示不等待", default=600, min=0, max=900),
         "poll_interval_s": Param(float, "洞内等待轮询间隔秒", default=2.0, min=0.0, max=10.0),
         "mine_refuge_only": Param(bool, "只沿已知的干燥矿井入口避险，不开挖", default=False, internal=True),
-        "emergency_bury": Param(bool, "仅本夜确认死亡且无甲无可用镐时速埋", default=False),
+        "emergency_bury": Param(bool, "仅本夜确认死亡且无甲无可用镐时速埋", default=False, internal=True),
     }
     goal = "safety:night_shelter"
     verified = "live"
@@ -3677,6 +3734,7 @@ class NightShelter(Skill):
         interval = self.args["poll_interval_s"]
         dawn_deadline: Optional[float] = None
         hungry_until = None
+        cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         self._mining_safe_sample = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
@@ -3718,11 +3776,11 @@ class NightShelter(Skill):
             if (not hungry and self.work_ready is not None and shelter_static_allowed(state, st, info)
                     and shelter_meal_ready(state, st) and self.work_ready(state, info, time.monotonic()) == "eat_food"):
                 return "stay"
-            if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state, emergency=hungry)):
-                if hungry:
-                    card_hit("C-969", "残血饥饿留在封口内立即进食，包括应急食物")
-                yield rec("use_item", ex.use_item(item, stop_on=("hurt", "death") if hungry else ("death",)), item=item)
-                state.refresh_inventory(ex.client)
+            item = _pick_edible_food(state, emergency=hungry) if (food < 18 or (hp < 18 and food < 20)) else None
+            if item and (yield from _eat_shelter_food(
+                ex, state, st, item, hungry=hungry, site=block_cell(info["pos"]), cooldowns=cooldowns,
+                stop_on=("hurt", "death") if hungry else ("death",),
+            )):
                 continue
 
             now = time.monotonic()
@@ -3749,7 +3807,7 @@ class NightShelter(Skill):
                     hungry_until = now + _HUNGRY_PIT_WAIT_S
                 if now >= hungry_until:
                     state.refresh_inventory(ex.client)
-                    if _pick_edible_food(state, emergency=True):
+                    if (new_item := _pick_edible_food(state, emergency=True)) and new_item != item:
                         continue
                     if self._night_food_exit_clear(ex, state, st, info):
                         card_hit("C-969", "残血饥饿等满 120 秒，浅坑出口无敌后出坑短搜")
@@ -4955,6 +5013,7 @@ class NightShelter(Skill):
         hungry_until = None
         scope = state.world_scope()
         landing = sealed["pos"] if sealed else self._ground_cell(ex, state_snap(state))
+        cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         while True:
             st = state.refresh_status(ex.client, max_age_s=0)
             unsafe = (state.world_scope() != scope or not st.get("ready") or not st.get("alive")
@@ -4982,11 +5041,11 @@ class NightShelter(Skill):
             hp, food = state.hp, float(st.get("food", 20))
             hungry = shelter_hunger_critical(st)
             if (food < 18 or (hp < 18 and food < 20)) and (item := _pick_edible_food(state, emergency=hungry)):
-                if hungry:
-                    card_hit("C-969", "矿道避险中残血饥饿立即吃随身食物")
-                yield rec("use_item", ex.use_item(item, stop_on=("hurt", "death")), item=item)
-                state.refresh_inventory(ex.client)
-                continue
+                if (yield from _eat_shelter_food(
+                    ex, state, st, item, hungry=hungry, site=block_cell(landing), cooldowns=cooldowns,
+                    stop_on=("hurt", "death"),
+                )):
+                    continue
             now = time.monotonic()
             if hungry:
                 if hungry_until is None:

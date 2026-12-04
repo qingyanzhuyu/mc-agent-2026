@@ -481,6 +481,92 @@ class NightShelterMineRefugeTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
 
 
+class NightShelterMealTests(unittest.TestCase):
+    def _shelter(self, mine, **status):
+        blocks = ({(0, 58, 0): "stone", (0, 61, 0): "stone"} if mine
+                  else shelter_fixtures._flat_terrain())
+        world = shelter_fixtures._ShelterGridWorld(
+            blocks=blocks, pos=(0.5, 59 if mine else 64, 0.5),
+            items={"cooked_mutton": 1}, tod_seq=[18000],
+        )
+        ex, state = world.session()
+        if not mine:
+            drive(NightShelter(max_wait_s=0), ex, state)
+        world.st.update(food=17, yaw=0.5, **status)
+        now = 100.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        self.enterContext(patch("mcagent.skills.night_shelter.time",
+                                SimpleNamespace(monotonic=lambda: now, sleep=sleep)))
+
+        def wait(seconds):
+            skill = NightShelter(max_wait_s=seconds, poll_interval_s=5)
+            flow = skill._wait_mine_refuge(ex, state) if mine else skill
+            return drive(flow, ex, state)
+
+        return world, ex, wait, lambda: now
+
+    def test_optional_meal_timeout_keeps_waiting_and_cools_across_dispatches(self):
+        for mine in (False, True):
+            with self.subTest(mine=mine):
+                world, ex, wait, now = self._shelter(mine)
+                actions = []
+
+                def look(*, yaw, pitch):
+                    actions.append(("look", now()))
+                    self.assertEqual(yaw, 0.5)
+                    self.assertGreater(pitch, 0.7)  # Mineflayer: positive pitch points up.
+                    world.st["pitch"] = pitch
+                    return {"yaw": yaw, "pitch": pitch}
+
+                def eat(item, *, stop_on):
+                    self.assertEqual(item, "cooked_mutton")
+                    self.assertEqual(stop_on, ("hurt", "death") if mine else ("death",))
+                    actions.append(("eat", now()))
+                    if now() == 100:
+                        raise Replan("could not finish using cooked_mutton") from ApiError("timeout")
+                    world.st["food"] = 20
+                    ex.state.set_status(world.status())
+                    return {"used": item, "food": 20}
+
+                with patch.object(ex, "look", side_effect=look), patch.object(ex, "use_item", side_effect=eat):
+                    self.assertTrue(any(step["op"] == "shelter_wait" for step in wait(10)))
+                    self.assertEqual(actions, [("look", 100), ("eat", 100)])
+                    self.assertTrue(any(step["op"] == "shelter_wait" for step in wait(40)))
+                    self.assertEqual(actions, [("look", 100), ("eat", 100), ("eat", 145)])
+
+    def test_meal_safety_interrupts_propagate(self):
+        for mine, interruption in product((False, True), ("hurt", "death", "抢占", "dimension_changing")):
+            with self.subTest(mine=mine, interruption=interruption):
+                world, ex, wait, _ = self._shelter(mine, pitch=1.2)
+
+                def interrupt(*args, **kwargs):
+                    if interruption == "dimension_changing":
+                        ex.state.set_status({**world.status(), "dimension_changing": True})
+                    cause = {"cause": interruption} if interruption in ("hurt", "death") else {}
+                    raise Replan(interruption) from ApiError("timeout", extra=cause)
+
+                with patch.object(ex, "use_item", side_effect=interrupt) as eat:
+                    with self.assertRaisesRegex(Replan, interruption):
+                        wait(5)
+                    eat.assert_called_once()
+
+    def test_critical_meal_first_timeout_propagates_then_repeat_waits(self):
+        _, ex, wait, _ = self._shelter(False, health=8, pitch=1.2)
+
+        def timeout(*args, **kwargs):
+            raise Replan("could not finish using cooked_mutton") from ApiError("timeout")
+
+        with patch.object(ex, "use_item", side_effect=timeout) as eat:
+            with self.assertRaisesRegex(Replan, "could not finish"):
+                wait(10)
+            self.assertTrue(any(step["op"] == "shelter_wait" for step in wait(10)))
+            self.assertEqual(eat.call_count, 2)
+
+
 class NightShelterDescentTests(unittest.TestCase):
     def test_canopy_uses_leaf_steps_when_direct_landing_exceeds_hp_drop_limit(self):
         x, _, z = _ORIGIN

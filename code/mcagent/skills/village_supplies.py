@@ -132,16 +132,27 @@ class VillageSupplies:
         finally:
             flow.close()
 
-    def _reach(self, pos, reach, *, clear=None, max_step=None, radius=None):
-        if self.expired():
-            return False
-        ex, state, status = self.ex, self.state, self._status(radius=radius)
+    def _reach(self, pos, reach, *, clear=None, max_step=None, radius=None, retry_stands=0):
+        ex, state = self.ex, self.state
         area = self.radius if radius is None else radius
         step_limit = (self.max_step if radius is None else radius) if max_step is None else max_step
-        stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=clear, max_distance=step_limit)
-        if stand is None or math.dist(self.origin, stand) > area + DIG_EYE_REACH or self.expired():
-            return False
-        if stand != tuple(status["pos"]):
+        missed = None
+
+        def eligible(stance):
+            return block_cell(stance) not in missed and (clear is None or clear(stance))
+
+        for attempt in range(retry_stands + 1):
+            if self.expired():
+                return False
+            status = self._status(radius=radius)
+            stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=eligible if missed else clear,
+                               max_distance=step_limit)
+            if stand is None or math.dist(self.origin, stand) > area + DIG_EYE_REACH or self.expired():
+                return False
+            if missed:
+                card_hit("C-1122", "村箱寻路落空，改用另一个干燥交互站位")
+            if stand == tuple(status["pos"]):
+                break
             move_limit = int(approach_move_limit(step_limit, reach=DIG_EYE_REACH))
 
             def check_start(start):
@@ -157,7 +168,13 @@ class VillageSupplies:
                 if info.get("interrupted_by") or info.get("dimension_changed") or info.get("cause") in ("hurt", "death", "stop"):
                     raise
                 self._status(radius=radius)
-                return False
+                if attempt == retry_stands:
+                    return False
+                if missed is None:
+                    missed = set()
+                missed.add(block_cell(stand))
+                continue
+            break
         status = self._status(radius=radius)
         return (not self.expired() and _grounded(ex, status) and (clear is None or clear(status["pos"]))
                 and can_reach_block(ex, status, pos, reach=reach, passable=_PASSABLE, reject_waterlogged=True))
@@ -167,10 +184,10 @@ class VillageSupplies:
             self._hay = deque(self._cells("hay_block", 2 * _HAY_LIMIT))
         return self._hay
 
-    def _safe_hay(self, pos):
-        hay = observe_block(self.ex, pos, force=True)
-        if (bare(hay.get("name")) != "hay_block" or hay.get("diggable") is False
-                or (hay.get("properties") or {}).get("waterlogged") in (True, "true")):
+    def _safe_supply_block(self, pos, expected):
+        block = observe_block(self.ex, pos, force=True)
+        if (bare(block.get("name")) != expected or block.get("diggable") is False
+                or (block.get("properties") or {}).get("waterlogged") in (True, "true")):
             return False
         for cell, forbidden in ((_above(pos), _UNSAFE_ROOF_BLOCKS), *((s, _HAZARDOUS_FLUIDS) for s in _neighbors(pos))):
             block = observe_block(self.ex, cell, force=True)
@@ -194,7 +211,7 @@ class VillageSupplies:
             pos = candidates.popleft()
             if monotonic() >= self.deadline:
                 break
-            if not self._safe_hay(pos):
+            if not self._safe_supply_block(pos, "hay_block"):
                 continue
 
             def keeps_floor(stance):
@@ -202,8 +219,8 @@ class VillageSupplies:
 
             if not (yield from self._reach(pos, DIG_EYE_REACH, clear=keeps_floor, radius=radius)):
                 continue
-            if (not self._safe_hay(pos) or not _grounded(ex, self._status(radius=radius), force=True)
-                    or monotonic() >= self.deadline):
+            if (not self._safe_supply_block(pos, "hay_block")
+                    or not _grounded(ex, self._status(radius=radius), force=True) or self.expired()):
                 continue
             before = state.count("hay_block")
             self._hay_attempts += 1

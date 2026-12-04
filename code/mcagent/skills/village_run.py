@@ -6,15 +6,18 @@ import math
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .camp_plan import is_protected_cell
+from .camp_plan import empty_slot_count, full_without_pickup_stack, is_protected_cell, record_protected_cell
+from .declutter import drop_junk_in_place
 from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead, village_lead_distance
-from .field import _grounded, scan_entities
+from .field import _grounded, _has_silk_touch, _slot_item, _support_cells, scan_entities
 from .items import bare
 from .landmark_nav import goto_known_landmark_or_biome
 from .night_shelter import is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .sightline import STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .sightline import (
+    DIG_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos,
+)
 from .surface_return import is_underground
 from .survival import _neighbors
 from .survival_camp import BED_DUSK_TICK, _can_sleep_now, _is_camp_bed, _village_bed_pair, _village_bed_rows, bed_day_tick
@@ -27,9 +30,26 @@ _GUIDES = ("bell", "lectern")
 _STATIC_VILLAGE = (*_GUIDES, "hay_block")
 _RELAY_LIMIT = 64
 _STOP = ("hurt", "death")
-_CHEST_ITEMS = ("obsidian", "diamond", "iron_ingot", "bread", "book")
+_CHEST_PRIORITY = ("obsidian", "diamond", "emerald", "book", "flint_and_steel")
+_CHEST_ITEMS = (
+    *_CHEST_PRIORITY, "iron_ingot", "gold_ingot", "bucket", "saddle", "enchanted_book", "lapis_lazuli",
+    *(f"{material}_{kind}" for material in ("diamond", "iron") for kind in
+      ("pickaxe", "sword", "helmet", "chestplate", "leggings", "boots", "axe", "shovel")),
+    "bread", "apple", "wheat", "carrot", "potato", "cooked_beef",
+)
+_NEW_CHEST_ITEMS = frozenset(_CHEST_ITEMS) - {"obsidian", "diamond", "iron_ingot", "bread", "book"}
 _WINDOW_MISSES = {"no_window", "window_timeout", "window_closed", "cannot_interact", "out_of_reach",
                   "protected_region", "missing_item", "inventory_full"}
+_SHELF_MISSES = {"protected_region", "nothing_to_dig", "out_of_reach", "dig_unconfirmed"}
+
+
+def _chest_counts(view):
+    counts = {}
+    for row in window_section(view, "container"):
+        item, count = bare(row.get("name")), row.get("count")
+        if type(count) is int and count > 0:
+            counts[item] = counts.get(item, 0) + count
+    return counts
 
 
 def safe_village_run(state, st):
@@ -155,9 +175,56 @@ class VillageRun(VillageSupplies):
         return (bare(block.get("name")) == "chest" and
                 (not owned.intersection(_neighbors(pos)) or (block.get("properties") or {}).get("type") == "single"))
 
+    def _can_open_chest(self, pos):
+        if self.expired() or not self._village_chest(pos):
+            return False
+        st = self._status()
+        return (_grounded(self.ex, st, force=True)
+                and can_reach_block(self.ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True))
+
+    def _view_chest(self, pos, target):
+        if not self._can_open_chest(pos):
+            return None
+        try:
+            view = self.ex.window_view(target, stop_on=_STOP, retries=0)
+        except Replan as exc:
+            if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
+                raise
+            yield rec("window_view", target=target, error_code=code)
+            return None
+        yield rec("window_view", view, target=target)
+        if view.get("interrupted_by") or view.get("dimension_changed"):
+            raise Replan("村庄箱子观察被中断")
+        return view if is_storage_window(view, "chest") else None
+
+    def _take_chest(self, pos, target, view):
+        counts = _chest_counts(view)
+        ops = [{"op": "take", "from": "container", "item": item, "count": counts[item]}
+               for item in _CHEST_ITEMS if item in counts]
+        if not ops or not self._can_open_chest(pos):
+            return {}
+        ex, state = self.ex, self.state
+        refresh_inventory(ex, state)
+        before = {op["item"]: state.count(op["item"]) for op in ops}
+        try:
+            receipt = ex.window_act(target, ops, stop_on=_STOP, retries=0)
+        except Replan as exc:
+            if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
+                raise
+            # §4.9: a batch can commit a prefix. Reconcile, never replay it.
+            _, info = failure(exc)
+            receipt = {**info, "error_code": code, "inventory_full": code == "inventory_full"}
+        yield rec("window_act", receipt, target=target)
+        self._after(receipt)
+        if "obsidian" in before and state.count("obsidian") > before["obsidian"]:
+            card_hit("C-988", "村庄箱子拿到黑曜石")
+        gained = [item for item, qty in before.items() if item in _NEW_CHEST_ITEMS and state.count(item) > qty]
+        if gained:
+            card_hit("C-1122", f"村箱实收扩充清单物资：{', '.join(gained)}")
+        return receipt
+
     def _loot_chests(self, opened):
         ex, state = self.ex, self.state
-        reach = STATION_EYE_REACH
         # A memo pin or a dirt path alone is not evidence for taking supplies here.
         if not self.witnessed:
             self.witnessed = any(bare(observe_block(ex, pos, force=True).get("name")) == "hay_block"
@@ -169,51 +236,75 @@ class VillageRun(VillageSupplies):
             if not self._village_chest(pos):
                 continue
             found = True
-            if pos in opened or not (yield from self._reach(pos, reach)):
+            if pos in opened or not (yield from self._reach(pos, STATION_EYE_REACH, retry_stands=2)):
                 continue
             opened.add(pos)
             target = {"pos": list(pos)}
-            try:
-                view = ex.window_view(target, stop_on=_STOP, retries=0)
-            except Replan as exc:
-                if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
-                    raise
-                yield rec("window_view", target=target, error_code=code)
+            view = yield from self._view_chest(pos, target)
+            if view is None:
                 continue
-            yield rec("window_view", view, target=target)
-            if view.get("interrupted_by") or view.get("dimension_changed"):
-                raise Replan("村庄箱子观察被中断")
-            if not is_storage_window(view, "chest"):
+            receipt = yield from self._take_chest(pos, target, view)
+            if self._cleared_chest_space or self.expired() or not _receipt_inventory_full(receipt):
                 continue
-            counts = dict.fromkeys(_CHEST_ITEMS, 0)
-            for row in window_section(view, "container"):
-                item, count = bare(row.get("name")), row.get("count")
-                if item in counts and type(count) is int and count > 0:
-                    counts[item] += count
-            ops = [{"op": "take", "from": "container", "item": item, "count": n} for item, n in counts.items() if n]
-            if not ops:
+            remaining = receipt.get("window")
+            if not isinstance(remaining, dict) or not is_storage_window(remaining, "chest"):
+                remaining = yield from self._view_chest(pos, target)
+            remaining_counts = _chest_counts(remaining) if remaining else {}
+            if not any(item in remaining_counts for item in _CHEST_PRIORITY):
                 continue
-            refresh_inventory(ex, state)
-            before = state.count("obsidian")
-            st = self._status()
-            if (not self._village_chest(pos) or not _grounded(ex, st, force=True)
-                    or not can_reach_block(ex, st, pos, reach=reach, reject_waterlogged=True) or self.expired()):
-                continue
-            try:
-                receipt = ex.window_act(target, ops, stop_on=_STOP, retries=0)
-            except Replan as exc:
-                if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
-                    raise
-                # §4.9: a batch can commit a prefix. Reconcile, never replay it.
-                _, info = failure(exc)
-                receipt = {**info, "error_code": code, "inventory_full": code == "inventory_full"}
-            yield rec("window_act", receipt, target=target)
-            self._after(receipt)
-            if state.count("obsidian") > before:
-                card_hit("C-988", "村庄箱子拿到黑曜石")
-            if _receipt_inventory_full(receipt):
-                break
+            self._cleared_chest_space = True
+            card_hit("C-1122", "满包但村箱仍有关键物资，尝试腾一格")
+            yield from drop_junk_in_place(ex, state, target_slots=1, aggressive=True, stop_on=_STOP)
+            if empty_slot_count(state) and (view := (yield from self._view_chest(pos, target))) is not None:
+                yield from self._take_chest(pos, target, view)
         return found
+
+    def _collect_bookshelves(self):
+        ex, state = self.ex, self.state
+
+        def can_collect():
+            inv = refresh_inventory(ex, state)
+            return (state.count("book") < 4 and not _has_silk_touch(_slot_item(inv, "hand"))
+                    and not full_without_pickup_stack(state, ("book",)))
+
+        if not can_collect():
+            return
+        attempts = 0
+        for pos in self._cells("bookshelf", 32)[:4]:
+            if not self._safe_supply_block(pos, "bookshelf"):
+                continue
+
+            def keeps_floor(stance):
+                return pos not in _support_cells(stance) and pos[1] <= math.floor(stance[1]) + 1
+
+            if not (yield from self._reach(pos, DIG_EYE_REACH, clear=keeps_floor)):
+                continue
+            if not can_collect():
+                return
+            st = self._status()
+            if (not keeps_floor(st["pos"]) or not _grounded(ex, st, force=True)
+                    or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, reject_waterlogged=True)
+                    or not self._safe_supply_block(pos, "bookshelf") or self.expired()):
+                continue
+            before = state.count("book")
+            attempts += 1
+            # §4.2: keep the confirmed non-Silk Touch hand, rather than auto-selecting a tool.
+            try:
+                receipt = ex.dig(list(pos), tool="hand", collect=True, retries=0, stop_on=_STOP)
+            except Replan as exc:
+                if (code := _known_miss(exc, _SHELF_MISSES)) is None:
+                    raise
+                if code == "protected_region":
+                    record_protected_cell(pos, self.memo, "overworld")
+                yield rec("dig", pos=list(pos), error_code=code)
+                receipt = {}
+            else:
+                yield rec("dig", receipt, pos=list(pos))
+            self._after(receipt)
+            if state.count("book") > before:
+                card_hit("C-1122", "村庄书架采收后确认书本入包")
+            if attempts >= 2 or state.count("book") >= 4:
+                return
 
     def _stock_hay(self):
         self._hay = None  # Rescan from the current stance without resetting the shared dig cap.
@@ -319,6 +410,7 @@ class VillageRun(VillageSupplies):
         self._status()
         self._reset_budget()
         opened = set()
+        self._cleared_chest_space = False  # One attempt across both local and relayed chest scans.
         has_chest = yield from self.within_budget(self._loot_chests(opened))
         self._status()
         self._reset_budget()
@@ -327,6 +419,8 @@ class VillageRun(VillageSupplies):
         st = self._check_relay(self.state.refresh_status(self.ex.client, max_age_s=0))
         if not self.witnessed or not self.contains(st):
             return False
+        self._reset_budget()
+        yield from self.within_budget(self._collect_bookshelves())
         self._reset_budget()
         yield from self.within_budget(self._bind_day_bed())
         self._status()

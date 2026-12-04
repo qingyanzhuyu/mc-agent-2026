@@ -10,6 +10,7 @@ from requests import ReadTimeout
 
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
+from mcagent.loop.diamond_push import side_landmark_travel, side_trip_estimate
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
 from mcagent.loop.objective_opportunities import local_opportunity_reason
 from mcagent.loop.policy import RulePlanner
@@ -51,6 +52,20 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         for goal in WOLF_ARMOR:
             with self.subTest(goal=goal.id):
                 self.assertEqual(goal_landmarks_satisfied(goal, self.memo, state=self.state), eligible)
+
+    def test_underwater_archaeology_without_ruin_tag_requires_water_breathing(self):
+        self.state.set_status({**self.state.st, "pos": [10130.5, 64, -25717.5]})
+        self.memo.record_landmark("archaeology", (10142, 52, -25718))
+        goal = GOAL_MAP["obtain_sniffer_egg"]
+
+        self.assertIsNone(side_landmark_travel(goal, self.state, self.state.st, self.memo))
+        suspension = side_trip_estimate(
+            goal, (goal,), self.state, self.state.st, self.memo, telemetry=None, failed=False, timed_out=False,
+        )
+        self.assertIn("水下呼吸未就绪", suspension)
+
+        self.state.set_status({**self.state.st, "effects": [{"name": "water_breathing", "duration_s": 180}]})
+        self.assertIsNotNone(side_landmark_travel(goal, self.state, self.state.st, self.memo))
 
     def test_brush_armadillo_stays_out_of_planners_with_only_a_visited_badlands_record(self):
         goal = GOAL_MAP["brush_armadillo"]

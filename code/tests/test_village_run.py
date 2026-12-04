@@ -1,5 +1,6 @@
 """Known-village dispatch, observed trade, supplies and daytime respawn binding."""
 from copy import deepcopy
+from math import ceil
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -34,6 +35,33 @@ class ChecklistWorld(VillageWorld):
         self.chests = {CAMP_CHEST: {"obsidian": 32}, CAMP_HALF: {"obsidian": 32},
                        LOOT_CHEST: {"bread": 2, "obsidian": 4}}
         self.fail_chest = False
+        self.capacity = None
+        self.held = None
+
+    def inventory(self):
+        inventory = super().inventory()
+        if self.capacity is not None:
+            inventory["empty_slots"] = self.capacity - sum(ceil(n / 64) for n in self.items.values())
+        inventory["held"] = self.held
+        return inventory
+
+    def drop(self, item, count, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self._take(item, count)
+        return {"dropped": count}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if self.blocks.get(tuple(pos)) != "bookshelf":
+            return super().dig(pos, collect, tool=tool, stop_on=stop_on)
+        self.invalidate_block_cache(pos)
+        self.calls.append(("dig", {"pos": list(pos)}))
+        del self.blocks[tuple(pos)]
+        silk = bool(self.held and self.held.get("enchantments"))
+        loot = {"bookshelf": 1} if silk or tool != "hand" else {"book": 3}
+        if collect:
+            for item, count in loot.items():
+                self.items[item] = self.items.get(item, 0) + count
+        return {"dug": "bookshelf", "gained": loot if collect else {}}
 
     def get_block(self, pos):
         block = super().get_block(pos)
@@ -55,6 +83,9 @@ class ChecklistWorld(VillageWorld):
         self.calls.append(("chest_view", {"pos": pos}))
         if self.fail_chest:
             raise ApiError("no_window", "chest obstructed")
+        return self._chest_window(pos)
+
+    def _chest_window(self, pos):
         return {"window": "generic_9x3", "sections": {"container": [
             {"name": item, "count": count} for item, count in self.chests[pos].items()
         ]}}
@@ -62,12 +93,26 @@ class ChecklistWorld(VillageWorld):
     def window_act(self, target, ops, *, stop_on=None):
         if "entity_id" in target:
             return super().window_act(target, ops, stop_on=stop_on)
-        self.calls.append(("chest_take", {"ops": deepcopy(ops)}))
+        pos = tuple(target["pos"])
+        chest = self.chests[pos]
+        self.calls.append(("chest_take", {"pos": pos, "ops": deepcopy(ops)}))
+        done = []
         for op in ops:
             assert op["op"] == "take" and op["from"] == "container"
-            item = op["item"]
-            self.items[item] = self.items.get(item, 0) + self.chests[tuple(target["pos"])].pop(item)
-        return {"done": ops}
+            item, count = op["item"], op["count"]
+            assert count <= chest.get(item, 0), "take must use the current chest counts"
+            in_bag = self.items.get(item, 0)
+            slots = self.inventory().get("empty_slots")
+            take = count if slots is None else min(count, (-in_bag % 64) + slots * 64)
+            if not take:
+                raise ApiError("inventory_full", "no room", {"done": done, "window": self._chest_window(pos)})
+            self.items[item] = in_bag + take
+            if chest[item] == take:
+                del chest[item]
+            else:
+                chest[item] -= take
+            done.append({"op": "take", "from": "container", "took": {item: take}, "inventory_full": take < count})
+        return {"done": done, "window": self._chest_window(pos)}
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
         self.calls.append(("interact", {"pos": tuple(pos)}))
@@ -107,6 +152,91 @@ class RelayWorld(ChecklistWorld):
 
 
 class VillageRunTests(unittest.TestCase):
+    def test_wide_scan_trades_then_loots_arrival_village(self):
+        world = ChecklistWorld()
+        world.st["pos"] = [35.5, 64, 0.5]
+        world.villagers[0]["pos"] = [92.5, 64, 0.5]
+        chest = (91, 64, 2)
+        world.blocks[chest] = "chest"
+        world.chests[chest] = {"emerald": 2, "iron_pickaxe": 1, "wooden_pickaxe": 1}
+        ex, state = world.session()
+        memo_for(state).record_landmark("village", (40, 64, 0))
+
+        trade = TradeVillager()
+        with patch.object(ChecklistWorld, "get_entities", VillageWorld.get_entities):
+            drive(trade, ex, state)
+
+        self.assertEqual(trade.verify_done(state), "")
+        self.assertEqual((state.count("emerald"), state.count("iron_pickaxe")), (5, 1))
+        self.assertEqual(world.chests[chest], {"wooden_pickaxe": 1})
+
+    def test_full_bag_reopens_chest_and_takes_only_remaining_obsidian(self):
+        for initial in (0, 63):
+            with self.subTest(initial=initial):
+                world = ChecklistWorld()
+                world.st["pos"] = [150.5, 64, 0.5]
+                world.items = {"poppy": 1, "diamond": 64}
+                if initial:
+                    world.items["obsidian"] = initial
+                world.capacity = len(world.items)
+                world.chests[LOOT_CHEST] = {"obsidian": 4}
+                ex, state, _ = world.start()
+                run = VillageRun(ex, state, VILLAGE)
+                run.witnessed = True
+
+                drive(run.finish_checklist(), ex)
+
+                self.assertEqual(state.count("obsidian"), initial + 4)
+                self.assertEqual(state.count("diamond"), 64)
+                self.assertEqual(world.chests[LOOT_CHEST], {})
+                chest_actions = [op for op, _ in world.calls if op.startswith("chest_") or op == "drop"]
+                self.assertEqual(chest_actions, ["chest_view", "chest_take", "drop", "chest_view", "chest_take"])
+
+    def test_chest_with_no_path_tries_another_stand_or_moves_on(self):
+        for all_stands_blocked in (False, True):
+            with self.subTest(all_stands_blocked=all_stands_blocked):
+                world = ChecklistWorld()
+                world.st["pos"] = [86.5, 64, 0.5]
+                world.items.clear()
+                first, second = (92, 64, 0), (78, 64, 0)
+                world.blocks.update({first: "chest", second: "chest"})
+                world.chests.update({first: {"obsidian": 2}, second: {"emerald": 1}})
+                ex, state = world.session()
+                run = VillageRun(ex, state, (86.5, 64, 0.5))
+                run.witnessed = True
+                move, refused = world.move_to, []
+
+                def move_with_blocked_stands(*args, **kwargs):
+                    x = kwargs["pos"][0]
+                    if x > 90 and (all_stands_blocked or not refused):
+                        refused.append(tuple(kwargs["pos"]))
+                        raise ApiError("path_not_found", "blocked chest stand")
+                    return move(*args, **kwargs)
+
+                with patch.object(world, "move_to", move_with_blocked_stands):
+                    drive(run.finish_checklist(), ex)
+
+                self.assertEqual(state.count("obsidian"), 0 if all_stands_blocked else 2)
+                self.assertEqual(state.count("emerald"), 1)
+                if all_stands_blocked:
+                    self.assertGreater(len(set(refused)), 1)
+
+    def test_library_harvest_picks_up_books_but_does_not_use_silk_touch(self):
+        for initial, silk, expected in ((0, False, 3), (0, True, 0), (4, False, 4)):
+            with self.subTest(initial=initial, silk=silk):
+                world = ChecklistWorld()
+                shelf = (151, 64, 2)
+                world.blocks[shelf] = "bookshelf"
+                world.items["book"] = initial
+                if silk:
+                    world.held = {"name": "iron_pickaxe", "enchantments": [{"name": "silk_touch", "level": 1}]}
+                ex, state, _ = world.start()
+
+                drive(TradeVillager(), ex, state)
+
+                self.assertEqual(state.count("book"), expected)
+                self.assertEqual(world.get_block(shelf)["name"], "air" if expected == 3 else "bookshelf")
+
     def test_wheat_quote_uses_near_hay_then_walks_out_to_finish_and_returns_to_merchant(self):
         for far_x, known_village in ((22, True), (29, False)):
             with self.subTest(distance=far_x, known_village=known_village):

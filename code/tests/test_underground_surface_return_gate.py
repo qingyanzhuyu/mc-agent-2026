@@ -6,13 +6,16 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
 from mcagent.loop import brake_ledger
+from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base, diamond_site, mine_exit_steps, mine_exit_supply, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.t4_quick_exploits import DecoratedPotSherds
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.voxel_cache import get_cached_blocks
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock, _patch_clock
 from tests.test_loop_soak import RichGridWorld
@@ -445,6 +448,71 @@ class SurfaceReturnTest(unittest.TestCase):
         mine_return.record_mine_trail(state, trail or (ENTRY, START), scope=state.world_scope())
         return ex, state
 
+    def test_surface_goals_return_from_a_mine_before_dispatch(self):
+        for name in ("brush_archaeology", "overworld_expedition", "catch_aquatic_mob"):
+            with self.subTest(skill=name):
+                # The expedition already rejects Y<58, so use a higher mine stance.
+                y = 59 if name == "overworld_expedition" else 40
+                world = ExitWorld({(0, y - 1, 0): "stone"}, {
+                    "iron_pickaxe": 1, "brush": 1, "water_bucket": 1, "bread": 8,
+                }, start=(0.5, y, 0.5))
+                _, state = world.session()
+                goal = GoalSpec(name, name, "T2", 15, name, stage="graduated")
+                surface_return.remember_underground(state)
+                self.assertTrue(surface_return.is_underground(state))
+
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsInstance(decision.skill, ReturnToSurface, decision.reason)
+                self.assertIn(name, decision.reason)
+
+                world.st["pos"] = [0.5, 64, 0.5]
+                state.set_status(world.status())
+                surface_return._confirm(state, surface_return._mine(state), (0, 64, 0))
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.name, name)
+
+    def test_pot_goal_returns_only_when_it_needs_surface_archaeology(self):
+        goal = GoalSpec("pot_sherds", "饰纹陶罐", "T4", 30, DecoratedPotSherds.name, stage="graduated")
+        for sherds, trial, expected in (
+            (3, None, ReturnToSurface),
+            (3, (150, 12, 0), ReturnToSurface),
+            (3, (20, 12, 0), DecoratedPotSherds),
+            (4, None, DecoratedPotSherds),
+        ):
+            with self.subTest(sherds=sherds, trial=trial):
+                world = ExitWorld({(0, 19, 0): "stone", (0, 22, 0): "stone"}, {
+                    "iron_pickaxe": 1, "brush": 1, "angler_pottery_sherd": sherds,
+                }, start=(0.5, 20, 0.5))
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("archaeology", (20, 62, 0))
+                if trial:
+                    memo.record_landmark("trial_chambers", trial)
+                surface_return.remember_underground(state)
+
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsInstance(decision.skill, expected, decision.reason)
+
+    def test_pot_goal_digs_a_visible_underground_pot_before_brushing(self):
+        pot = (1, 41, 0)
+        world = ExitWorld({(0, 39, 0): "stone", (0, 42, 0): "stone", pot: "decorated_pot"}, {
+            "iron_pickaxe": 1, "brush": 1, "angler_pottery_sherd": 3,
+        }, start=(0.5, 40, 0.5))
+        ex, state = world.session()
+        get_cached_blocks(ex, ((0, 41, 0), pot), state=state)
+        memo_for(state).record_landmark("archaeology", (20, 62, 0))
+        surface_return.remember_underground(state)
+        goal = GoalSpec("pot_sherds", "饰纹陶罐", "T4", 30, DecoratedPotSherds.name, stage="graduated")
+        decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+        self.assertIsInstance(decision.skill, DecoratedPotSherds, decision.reason)
+        self.addCleanup(decision.skill.abort)
+        for _ in range(2):  # At most equip and dig before the first pot is cut.
+            self.assertFalse(decision.skill.step(ex, state))
+            if world.cuts:
+                break
+        self.assertEqual(world.cuts, [pot])
+
     def test_pillars_out_of_dry_pit_without_digging_or_confirming_the_bottom(self):
         for covered in (False, True):
             with self.subTest(covered=covered):
@@ -808,6 +876,56 @@ class SurfaceReturnTest(unittest.TestCase):
                 self.assertEqual(dig.call_count, 1 if preempt else 2)
                 self.assertEqual(world.blocks[cut], "dirt")
                 self.assertEqual(world.moves, [] if preempt else [START])
+
+    def test_unconfirmed_treads_stop_after_four_even_after_retreat_but_not_after_progress(self):
+        origin, first_cut = (0, 59, 0), (1, 60, 0)
+        for dy in (0, -1, 1):
+            with self.subTest(dy=dy):
+                next_origin = (0, origin[1] + dy, 1) if dy else origin
+                x, y, z = next_origin
+                next_pos = mine_exit_steps.center(next_origin)
+                second_cut, third_cut = (x - 1, y + 1, z), (x, y + 1, z + 1)
+                corrected_pos = (5.5, 71, 2.5)
+                terrain = {**FLOOR, (1, 59, 0): "stone", first_cut: "dirt",
+                           (x, y - 1, z): "stone", (x - 1, y, z): "stone", second_cut: "dirt",
+                           (x, y, z + 1): "stone", third_cut: "dirt"}
+                world = ExitWorld(terrain, route=(START, START, next_pos, next_pos, mine_exit_steps.center(third_cut)))
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                dig = world.dig
+                attempts = []
+
+                def dig_with_lost_confirmation(pos, **kwargs):
+                    attempts.append(tuple(pos))
+                    if len(attempts) <= 4:
+                        raise ApiError("dig_unconfirmed", "server did not confirm the cut")
+                    return dig(pos, **kwargs)
+
+                def pause(_):
+                    if dy <= 0 and len(attempts) == 4:
+                        world.st["pos"] = list(corrected_pos)
+
+                def cut(cell, target):
+                    step = mine_exit_steps.Step(target, cuts=(target,))
+                    return (yield from mine_exit_steps.execute_step(guard, cell, step, set()))
+
+                def climb():
+                    self.assertEqual((yield from cut(origin, first_cut)), (origin, "凿阶未确认"))
+                    if dy:
+                        self.assertEqual((yield from mine_exit_steps.execute_step(
+                            guard, origin, mine_exit_steps.Step(next_origin), set())), (next_origin, None))
+                    self.assertEqual((yield from cut(next_origin, second_cut)), (next_origin, "凿阶未确认"))
+                    yield from cut(next_origin, third_cut)
+
+                with patch.object(world, "dig", side_effect=dig_with_lost_confirmation), patch("time.sleep", pause):
+                    if dy <= 0:
+                        with self.assertRaisesRegex(Replan, "返表连续挖矿未确认，疑似服务端位置不同步"):
+                            drive(climb(), ex)
+                        self.assertEqual(attempts, [first_cut, first_cut, second_cut, second_cut])
+                        self.assertEqual(tuple(state.pos), corrected_pos)
+                    else:
+                        drive(climb(), ex)
+                        self.assertEqual(attempts, [first_cut, first_cut, second_cut, second_cut, third_cut])
 
     def test_failed_cut_recenter_does_not_blacklist_the_tread(self):
         cut, off_center = (1, 60, 0), (0.25, START[1], START[2])

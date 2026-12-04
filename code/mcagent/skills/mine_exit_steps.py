@@ -1403,6 +1403,7 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
         if has_mining_view(ex):
             # A section sampled before the late confirmation may still contain the cut.
             ex.client.invalidate_block_cache(p)
+        guard.unconfirmed_tread_digs = 0
         card_hit("C-516", "凿阶未确认后复查已净空，继续登阶")
         return True
     raise Replan("返表凿阶未确认，目标或支撑已变化，重新观察")

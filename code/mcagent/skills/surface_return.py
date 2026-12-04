@@ -827,6 +827,8 @@ class _Guard:
         self.low_y: int | None = None
         self.high_y: int | None = None
         self.cut_tread = False
+        self.unconfirmed_tread_digs = 0
+        self._high_landings: set[Cell] = set()
         self.mine = mine
         self.start_cell = _rest_cell(state.st) if mine is not None else None
         self.breach_rims = {} if mine is None else mine.breach_rims
@@ -835,9 +837,9 @@ class _Guard:
     def sky_open(self, air):
         return _open_cap_sky(self.ex, air)
 
-    def check(self, *, interrupted_by_hurt=False):
+    def check(self, *, interrupted_by_hurt=False, force_network=False):
         state = self.state
-        st = state.refresh_status(self.ex.client, max_age_s=0)
+        st = state.refresh_status(self.ex.client, max_age_s=0, force_network=force_network)
         hp = float(st.get("health", 20))
         loss = self.hp - hp
         hurt_seq = state.last_hurt_seq
@@ -903,6 +905,11 @@ class _Guard:
                 self.low_y = cell[1]
             if self.high_y is None or cell[1] > self.high_y:
                 self.high_y = cell[1]
+                self._high_landings.clear()
+            # Same-cell recentering and retracing lower treads are not ascent progress.
+            if cell[1] == self.high_y and cell not in self._high_landings:
+                self._high_landings.add(cell)
+                self.unconfirmed_tread_digs = 0
             return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
 
@@ -950,8 +957,9 @@ class _Guard:
                     record = next(flow)
                 except StopIteration as done:
                     return done.value
-                if (not self.cut_tread and record.get("op") == "dig"
-                        and record.get("reason") in ("mine_surface_tread", "mine_exit_last_link")
+                tread_dig = (record.get("op") == "dig"
+                             and record.get("reason") in ("mine_surface_tread", "mine_exit_last_link"))
+                if (tread_dig and not self.cut_tread
                         and (dug := bare((record.get("result") or {}).get("dug"))) and dug not in AIR):
                     self.cut_tread = True
                 yield record
@@ -959,6 +967,15 @@ class _Guard:
                 if cause and cause != "hurt":
                     raise Replan("返表动作被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
                 self.check(interrupted_by_hurt=cause == "hurt")
+                if tread_dig:
+                    self.unconfirmed_tread_digs = (self.unconfirmed_tread_digs + 1
+                                                  if record.get("error_code") == "dig_unconfirmed" else 0)
+                    if self.unconfirmed_tread_digs >= 4:
+                        card_hit("C-1181", "返表连续四次挖掘未确认，停止凿阶并复核位置")
+                        # Give a pending server correction time to arrive before re-reading §3.1.
+                        time.sleep(0.3)
+                        self.check(force_network=True)
+                        raise Replan("返表连续挖矿未确认，疑似服务端位置不同步")
 
 
 def pack_mine_table(ex, state, table):

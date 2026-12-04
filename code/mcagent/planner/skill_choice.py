@@ -175,6 +175,8 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
                 if param.internal:
                     if (name, param_name) == ("smelt_iron", "collect_only"):
                         card_hit("C-820", f"战术菜单隐藏 {name}.{param_name} 内部参数")
+                    elif (name, param_name) == ("night_shelter", "emergency_bury"):
+                        card_hit("C-1177", "战术菜单隐藏 night_shelter.emergency_bury 内部参数")
                     elif (name, param_name) in {
                         ("smelt_copper", "local_pickup_only"),
                         ("gather_food", "shelter_only"),
