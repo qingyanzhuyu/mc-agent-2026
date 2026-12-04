@@ -118,6 +118,8 @@ _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _RELOG_PHANTOM_BACKOFF_S = 300.0
 _RELOG_SPAWN_BACKOFF_S = 600.0
+_RELOG_DEADLOCK_RETRY_S = 120.0
+_RELOG_RETURN_IDLE_S = 45.0
 _RECONNECT_RESET_HORIZONTAL = 12.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
@@ -317,13 +319,14 @@ class MainLoop:
         self._radar_needs_panorama = True
         self._radar_retry: tuple[_RadarCell, float] | None = None
         self._unreleased_busy_streak: int = 0
-        self._relog_after = -math.inf
+        self._relog_cooldown_since = -math.inf
         self._relog_scan: tuple[float, tuple, float, float] | None = None
         self._relog_teleports_to_spawn = False
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
         self._relog_phantom_after: dict[tuple[str, int, int], float] = {}
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
         self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
+        self._relog_return_idle: tuple[tuple[tuple[str, int, int], int], float] | None = None
 
     def _recover_stuck_busy_session(self) -> bool:
         """连续多次 /stop 仍未释放服务端 busy 锁时，执行 /disconnect + 重连自愈，防整场僵死。"""
@@ -409,7 +412,12 @@ class MainLoop:
             )
             if not escape_failed:
                 self._relog_escape_failure = None
-        if now < self._relog_after or not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
+        if not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
+            return False
+        spawn_backoff = self._relog_teleports_to_spawn
+        elapsed = now - self._relog_cooldown_since
+        in_backoff = elapsed < (_RELOG_SPAWN_BACKOFF_S if spawn_backoff else _RELOG_COOLDOWN_S)
+        if in_backoff and (not spawn_backoff or elapsed < _RELOG_DEADLOCK_RETRY_S):
             return False
         if self.state.has_contact_fire(st) or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
             return False  # Physical hazards need in-world escape.
@@ -428,10 +436,19 @@ class MainLoop:
         # A newly exhausted flee budget warrants a fresh scan, even with unchanged enemy and position.
         physical_hazard = _requires_physical_escape(st)
         oscillating_flee = not physical_hazard and flee_oscillation_active(self.state)
+        return_stalled = False
+        if not physical_hazard and active_skill is None and self._relog_return_idle is not None:
+            scope, since = self._relog_return_idle
+            return_stalled = (
+                now - since >= _RELOG_RETURN_IDLE_S and scope == flee_retry_scope(self.state)
+                and brake_ledger.area_banned("return_to_surface", self.state, now=now)
+            )
+        if in_backoff and (physical_hazard or not (escape_failed or oscillating_flee or return_stalled)):
+            return False
         stalled_flee = not (physical_hazard or oscillating_flee) and flee_stall_active(self.state)
         key = (hostile_id, pos[0], round(pos[1], 1), pos[2], st.get("on_ground"),
                self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch,
-               stalled_flee, oscillating_flee)
+               stalled_flee, oscillating_flee, return_stalled)
         hp = self.state.hp
         if self._relog_scan is not None and active_skill is None and not escape_failed and type(hostile_id) is int:
             last_at, last_key, last_dist, last_hp = self._relog_scan
@@ -448,7 +465,7 @@ class MainLoop:
         try:
             trigger = should_relog_clear_hostiles(
                 self.executor, self.state, goal, target_mob=target_mob,
-                escape_failed=escape_failed or oscillating_flee,
+                escape_failed=escape_failed or oscillating_flee or return_stalled,
                 stalled_flee=stalled_flee,
             )
             if trigger is None:
@@ -481,6 +498,10 @@ class MainLoop:
                 self.observer.on_skill_end(active_skill, "safety_preempted", self.state)
         if oscillating_flee and not escape_failed and trigger.reason == "escape_failed":
             card_hit("C-764", "区域逃生退避期间复核敌情与落脚后启动清怪重连")
+        if return_stalled and not (escape_failed or oscillating_flee) and trigger.reason == "escape_failed":
+            card_hit("C-848", "返表区域禁用且连续 45 秒未派发，启动清怪重连")
+        elif in_backoff:
+            card_hit("C-848", f"逃生死锁提前结束出生点退避：{trigger.reason}")
         self._relog_clear_hostiles(trigger, chunk)
         return True
 
@@ -513,8 +534,7 @@ class MainLoop:
         self._failure_tier_scope = None
         self._fast_fail_streak = None
         self._canopy_recovery.reset()
-        cooldown_s = _RELOG_SPAWN_BACKOFF_S if self._relog_teleports_to_spawn else _RELOG_COOLDOWN_S
-        self._relog_after = self._clock() + cooldown_s
+        self._relog_cooldown_since = self._clock()
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
         remaining = None
         backoff_s = 0.0
@@ -558,8 +578,11 @@ class MainLoop:
                         and (spawn := memo_for(self.state).get_spawn(dimension=chunk[0])) is not None
                         and math.hypot(after[0] - spawn[0], after[2] - spawn[2]) <= 8.0):
                     teleported_to_spawn = self._relog_teleports_to_spawn = True
-                    self._relog_after = ready_at + _RELOG_SPAWN_BACKOFF_S
+                    self._relog_cooldown_since = ready_at
                     card_hit("C-391", "重连返回出生点，清怪重连全局退避 600 秒")
+                elif self._relog_teleports_to_spawn:
+                    self._relog_teleports_to_spawn = False
+                    card_hit("C-848", "活着重连且未回出生点，恢复常规清怪冷却")
                 if trigger.threat == "phantom" and (landed_chunk := self._relog_chunk()) is not None:
                     # An empty scan after reconnect does not mean insomnia has reset.
                     self._relog_phantom_after = {
@@ -1976,8 +1999,22 @@ class MainLoop:
                 triggered_death_loop=triggered_death_loop,
             )
 
+    def _track_relog_return_idle(self) -> None:
+        if (self._relog_teleports_to_spawn
+                and brake_ledger.area_banned("return_to_surface", self.state, now=(now := self._clock()))):
+            scope = flee_retry_scope(self.state)
+            if self._relog_return_idle is None or self._relog_return_idle[0] != scope:
+                self._relog_return_idle = (scope, now)
+        else:
+            self._relog_return_idle = None
+
     def _end_dispatch_idle(self, reason: str) -> None:
         self._tier3_env_idle_since = None
+        if reason == "safety_escape":
+            # Telemetry excludes safety waits, but they still have no dispatched skill.
+            self._track_relog_return_idle()
+        else:
+            self._relog_return_idle = None
         if (finish := getattr(self.observer, "end_dispatch_idle", None)) is not None:
             finish(self.state, reason)
 
@@ -2348,6 +2385,7 @@ class MainLoop:
                         else:
                             decision = self.planner._choose_idle_filler(self.state, decision) or decision
                     if decision.skill is None:
+                        self._track_relog_return_idle()
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
@@ -2389,6 +2427,7 @@ class MainLoop:
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
+                self._relog_return_idle = None
                 filler_site = idle_filler_site(self.state, active_skill) if decision.filler else None
                 if active_skill.shaft_redirect:
                     brake_ledger.start_redirect(self.state, active_skill)
