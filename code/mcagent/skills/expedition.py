@@ -20,6 +20,8 @@ from .world_memo import memo_for
 
 VILLAGE_HANDOFF = 32
 VILLAGE_APPROACH_RADIUS = 96
+_VILLAGE_RADAR_RADIUS = 128
+_VILLAGE_CENTER_BLOCKS = frozenset({"bell", "lectern", "hay_block"})
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DISTANCE, _LEG, _HOP = 288, 48, 12
 _MIN_SURFACE_Y = 58
@@ -37,14 +39,27 @@ def _horizontal(a, b):
     return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
-def village_lead(state, st, memo=None):
-    """Closest usable overworld lead in radar range, not proof of a land route."""
+def village_lead(state, st, memo=None, *, max_distance=_VILLAGE_RADAR_RADIUS,
+                 block_category=None, include_blocked=False):
+    """Prefer a usable fixed village fingerprint in radar range, not proof of a land route."""
     if bare(st.get("dimension")) != "overworld" or not st.get("pos"):
         return None
     memo = memo_for(state) if memo is None else memo
-    return min((pos for pos in memo.landmarks("village")
-                if eye_to_block_dist(st, pos) <= 128 and not memo.is_blocked(pos)),
-               key=lambda pos: eye_to_block_dist(st, pos), default=None)
+    nearest = center = None
+    nearest_dist = center_dist = math.inf
+    for cell, block in memo.landmarks_with_block("village"):
+        distance = eye_to_block_dist(st, cell)
+        if distance > max_distance or (not include_blocked and memo.is_blocked(cell, category=block_category)):
+            continue
+        if distance < nearest_dist:
+            nearest, nearest_dist = cell, distance
+        if (not include_blocked and distance <= _VILLAGE_RADAR_RADIUS and distance < center_dist
+                and block in _VILLAGE_CENTER_BLOCKS):
+            center, center_dist = cell, distance
+    if center is not None and center != nearest:
+        card_hit("C-1101", "越过更近的村庄线索，优先锚定固定村心方块")
+        return center
+    return nearest
 
 
 def village_lead_distance(state, st, memo=None):

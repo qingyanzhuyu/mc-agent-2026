@@ -8,10 +8,11 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
-from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF
+from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF, village_lead
 from mcagent.skills.expedition_water import cross_water
 from mcagent.skills.sightline import block_cell, eye_to_block_dist
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.village_run import village_run_anchor
 from mcagent.skills.world_memo import memo_for
 
 
@@ -299,16 +300,16 @@ class VillageApproachTests(unittest.TestCase):
             return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items()
                                if name in types and math.dist(pos, self.st["pos"]) <= radius][:limit]}
 
-    def _road(self, distance=70, *, gear="iron_pickaxe", bread=4, **status):
+    def _road(self, distance=70, *, gear="iron_pickaxe", bread=4, village_block="hay_block", **status):
         floor = {(x, 63, 0): "grass_block" for x in range(distance + 1)}
-        floor[(distance, 64, 0)] = "hay_block"
+        floor[(distance, 64, 0)] = village_block
         floor[(3, 64, 2)] = "crying_obsidian"  # Unrelated discovery must not end a short village escort.
         world = self.Road(blocks=floor, items={gear: 1, "bread": bread})
         world.st.update(dimension="overworld", biome="plains", is_day=True, time_of_day=2000)
         world.st.update(status)
         ex, state = world.session()
         village = (distance, 64, 0)
-        memo_for(state).record_landmark("village", village)
+        memo_for(state).record_landmark("village", village, meta={"block": village_block})
         return ex, state, village
 
     def test_trade_goal_escorts_to_handoff_before_dispatching_trade(self):
@@ -329,6 +330,44 @@ class VillageApproachTests(unittest.TestCase):
         skill, why = planner.expand_objective_skill(state)
         self.assertIsNotNone(skill, why)
         self.assertEqual(skill.name, "trade_villager")
+
+    def test_short_escort_passes_the_edge_villager_before_handing_off_at_bell(self):
+        ex, state, bell = self._road(90, village_block="bell")
+        edge = (70, 64, 0)
+        memo_for(state).record_landmark("village", edge, meta={"entity": "villager"})
+        self.assertEqual(village_lead(state, state.st), bell)
+        self.assertEqual(village_run_anchor(state, state.st), bell)
+
+        trade = GOAL_MAP["trade"]
+        planner = RulePlanner(ledger=(trade,), target_goal="trade", recon_interval_s=0)
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, OverworldExpedition, why)
+        self.assertEqual(skill.args["destination"], "village")
+        drive(skill, ex, state)
+        self.assertLessEqual(eye_to_block_dist(state.st, bell), VILLAGE_HANDOFF)
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, why)
+        self.assertEqual(skill.name, "trade_villager")
+
+    def test_anchor_preference_is_limited_to_usable_fixed_blocks_in_radar_range(self):
+        world = self.Road()
+        world.st["dimension"] = "overworld"
+        _, state = world.session()
+        memo = memo_for(state)
+        edge, other = (20, 64, 0), (34, 64, 0)
+        bell, lectern, hay = (45, 64, 0), (65, 64, 0), (85, 64, 0)
+        far_bell = (140, 64, 0)
+        for pos, meta in (
+            (edge, {"entity": "villager"}), (other, {"entity": "villager"}),
+            (bell, {"block": "bell"}), (lectern, {"block": "lectern"}),
+            (hay, {"block": "hay_block"}), (far_bell, {"block": "bell"}),
+        ):
+            memo.record_landmark("village", pos, meta=meta)
+        for pos, expected in ((bell, bell), (lectern, lectern), (hay, hay), (edge, edge)):
+            with self.subTest(anchor=expected):
+                self.assertEqual(village_lead(state, state.st), expected)
+                self.assertEqual(village_run_anchor(state, state.st), expected)
+                memo.mark_unreachable(pos, category="landmark", cooldown_s=120)
 
     def test_unsafe_approach_does_not_open_trade_or_start_an_expedition(self):
         for status in (
