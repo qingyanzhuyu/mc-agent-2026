@@ -8,7 +8,9 @@ from ..cardhit import card_hit
 from ..planner.skill_choice import meets_verification
 from ..skills.camp_plan import empty_slot_count
 from ..skills.furnace_lease import best_fuel_for
-from ..skills.idle_work import IdleCook, IdleGear, IdleOre, IdleSeeds, IdleWood, idle_surface_threat_clear
+from ..skills.idle_work import (
+    IdleCook, IdleGear, IdleOre, IdleSeeds, IdleWood, idle_spare_pick_worksite_ready, idle_surface_threat_clear,
+)
 from ..skills.items import bare, best_pickaxe, stack_remaining_durability
 from ..skills.mine_return import mine_exit_recovery_active
 from ..skills.night_shelter import (hostile_clear, is_night_shelter_window, pending_shelter_entry,
@@ -166,11 +168,14 @@ def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
     if night_hold or not hostile_clear(st, 12):
         return None
     if is_underground(state):
-        if can_add and needs_pick and (skill := gear("stone_pickaxe")) is not None:
-            card_hit("C-795", "无可派技能时地下补低耐久石镐")
-            return skill
-        if (can_add and best_pickaxe(state) and (ore := _internal(rules, state, IdleOre())) is not None
-                and ore.can_start(state)):
+        can_carve = can_add and bool(best_pickaxe(state))
+        if can_add and needs_pick:
+            if not idle_spare_pick_worksite_ready(state, st, rules.station_client, can_carve=can_carve):
+                card_hit("C-890", "无可达工作台且不能就地备台，跳过填充补镐")
+            elif (skill := gear("stone_pickaxe")) is not None:
+                card_hit("C-795", "无可派技能时地下补低耐久石镐")
+                return skill
+        if can_carve and (ore := _internal(rules, state, IdleOre())) is not None and ore.can_start(state):
             return ore
         return None
 
