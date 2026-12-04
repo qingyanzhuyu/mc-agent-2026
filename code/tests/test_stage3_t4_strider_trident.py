@@ -12,6 +12,7 @@ from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.t4_strider_and_trident import RideStriderBoost
 from mcagent.skills.testing import drive
 from mcagent.skills.workstations import TempStationUnavailable
+from mcagent.skills.world_memo import memo_for
 from test_stage3_wave_d import WaveDWorld, _flat
 
 _ADV = "minecraft:nether/ride_strider"
@@ -67,7 +68,7 @@ class StriderSupplyWorld(WaveDWorld):
             world._consume_item(item)
             strider["saddled"] = True
             return {"used": {item: 1}}
-        if not strider["saddled"]:
+        if not strider.get("saddled"):
             raise ApiError("cannot_interact", "strider is not saddled")
         world.st.update(in_vehicle={"name": "strider", "id": entity_id}, pos=list(strider["pos"]))
         return {"mounted": True}
@@ -117,6 +118,20 @@ class RideStriderSupplyTests(unittest.TestCase):
         self.assertIn(_ADV, world.completed_advs)
         self.assertNotIn("in_vehicle", world.st)
         self.assertEqual(state.count("crafting_table"), 1)
+
+    def test_stale_saddled_landmark_does_not_prevent_self_supplied_saddle(self):
+        for remembered, metadata in (((24, 64, 0), {}), ((2, 64, 0), {"saddled": False})):
+            with self.subTest(remembered=remembered, metadata=metadata):
+                blocks = {**_flat(-2, 4, -2, 2), (1, 64, 0): "crafting_table"}
+                world = StriderSupplyWorld(items={**_MATERIALS, "warped_fungus": 1}, blocks=blocks)
+                world.entities[0].pop("saddled")
+                world.entities[0].update(metadata)
+                ex, state = world.session()
+                memo_for(state).record_landmark("saddled_strider", remembered, dimension="the_nether")
+                drive(RideStriderBoost(), ex, state)
+                self.assertIn(_ADV, world.completed_advs)
+                self.assertEqual([req["item"] for op, req in world.calls if op == "interact"], ["saddle", None])
+                self.assertEqual(state.count("leather"), 0)
 
     def test_approaches_dry_fungus_and_makes_rod_from_wood(self):
         blocks = _flat(-1, 10, -1, 2, block="netherrack")
