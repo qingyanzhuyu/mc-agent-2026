@@ -66,6 +66,7 @@ from ..skills.nether_portal import (
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
+from ..skills.night_mine_branch import NEARBY_BRANCH_ORE
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
@@ -263,7 +264,7 @@ _STANCE_ENV_PREDICATES = frozenset({
     "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
     "covered_station:furnace", "station_ready:furnace",
     COVERED_MINING_STAIR, NIGHT_LOCAL_PICK_WORKSITE,
-    SOLID_SURFACE_STANCE,
+    SOLID_SURFACE_STANCE, NEARBY_BRANCH_ORE,
     _camp_plan.CAMP_CHEST_ACCESS,
 })
 _ENV_WAKE_ITEMS = {

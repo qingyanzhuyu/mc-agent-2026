@@ -1,18 +1,21 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import Client, Config
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import PlanDecision, RulePlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY, make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.mine_shelter import can_seal_mine
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 from tests.test_night_mine_entry import _SurfaceWorld
 from tests.test_sprint1_camp_base import CampGridWorld
+from tests.test_terrain_view import _Gateway
 from tests.test_underground_night import MineWorld
 
 
@@ -129,9 +132,59 @@ class NightMiningTests(unittest.TestCase):
         choice = rules.choose(state)
         self.assertEqual(choice.skill and choice.skill.name, 'enter_spawn_shelter', choice.reason)
 
+    def observe_from_sections(self, world, state):
+        gateway = _Gateway()
+        gateway.position = state.pos
+        gateway.blocks = world.blocks
+        client = Client(Config('http://example.invalid', '', '', max_rps=100000))
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.status()
+        state.terrain_view = client.terrain_view
+
+    def test_daytime_stone_mine_skips_each_ore_request_and_returns_to_surface(self):
+        world, _, state, rules = self.session(
+            'enchant_item', 'crafters_crafting_crafters', 'use_lodestone', tick=6000, y=42,
+        )
+        self.observe_from_sections(world, state)
+        for item in ('lapis_lazuli', 'redstone', 'raw_iron'):
+            with self.subTest(item=item):
+                self.assertFalse(make('night_mine_branch', {'item': item}).can_start(state))
+        choice = rules._choose_explore_fallback(state, scout_radius=16, scout_reason='地表探图')
+        self.assertEqual(choice.skill and choice.skill.name, 'return_to_surface', choice.reason)
+
+    def test_daytime_stale_ore_lead_pauses_other_items_until_inventory_changes(self):
+        world, ex, state, rules = self.session(tick=6000, y=42)
+        ore = (0, world.y + 1, -1)
+        world.blocks[ore] = 'lapis_ore'
+        cache = voxel_cache_for(state)
+        cache.ingest_find_blocks(world.find_blocks(types=['lapis_ore'], radius=5))
+        skill = rules._try_make('night_mine_branch', {'item': 'lapis_lazuli'}, state)
+        self.assertIsNotNone(skill)
+        world.blocks[ore] = 'stone'  # Removed externally after dispatch: the observation is stale.
+        with self.assertRaises(EnvBlocked) as missing:
+            drive(skill, ex, state)
+        self.assertEqual(missing.exception.missing_predicate, 'nearby_branch_ore')
+        self.assertEqual(missing.exception.wake_on, 'cell_or_inventory_changed')
+        self.assertFalse(world.dug_with)
+        rules.record_environment_block(skill, missing.exception, state)
+
+        world.blocks[ore] = 'iron_ore'
+        cache.ingest_find_blocks(world.find_blocks(types=['iron_ore'], radius=5))
+        self.assertIsNone(rules._try_make('night_mine_branch', {'item': 'raw_iron'}, state))
+        world.items['bread'] += 1
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        rules.refresh_environment_blocks(state)
+        iron = rules._try_make('night_mine_branch', {'item': 'raw_iron'}, state)
+        self.assertIsNotNone(iron)
+        drive(iron, ex, state)
+        self.assertEqual(state.count('raw_iron'), 1)
+
     def test_daytime_underground_fallback_tries_local_work_before_ascent(self):
         world, ex, state, rules = self.session(tick=6000)
         world.blocks[0, world.y + 1, -1] = 'iron_ore'
+        self.observe_from_sections(world, state)
         choice = rules._choose_explore_fallback(state, scout_radius=16, scout_reason='地表探图')
         self.assertEqual(choice.skill and choice.skill.name, 'night_mine_branch', choice.reason)
         drive(choice.skill, ex, state)
