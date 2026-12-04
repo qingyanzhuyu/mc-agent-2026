@@ -9,6 +9,7 @@ from .base import failure, rec
 from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
 from .field import equip_item, scan_blocks
+from .gravel import _ROLLS, dig_gravel, gravel_face, has_ignition_material, recycle_gravel
 from .interaction import use_item_on
 from .iron_lava import (
     mine_lava_approaches, mine_lava_lane, mine_lava_sources, mine_lava_worksite, nearby_mine_lava,
@@ -19,11 +20,11 @@ from .landmark_nav import SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, goto_known_l
 from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
 from .nether_site import (
-    FLUID, GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _cell, _center, _dimension,
+    GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _cell, _center, _dimension,
     _flag, _ground, _grounded_status, _near, _neighbors, _pos, _stable_block, _stance_clear, _standing, _walk,
 )
 from .observations import observe_block
-from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, ray_clear_to_point, voxel_line_cells
+from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_to_block_dist, ray_clear_to_point, voxel_line_cells
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for
 
@@ -750,64 +751,74 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
                      wake_on="chunk_moved")
 
 
-def _has_silk_touch(entry) -> bool:
-    return any(
-        isinstance(ench, dict) and bare(ench.get("name")) == "silk_touch"
-        and type(ench.get("level")) is int and ench["level"] > 0
-        for ench in ((entry or {}).get("enchantments") or ())
-    )
+_GRAVEL_RADIUS = 32
+_GRAVEL_LIMIT = 16
+
+
+def _gravel_approach(ex, status, pos):
+    start = _cell(_pos(status))
+    if gravel_face(ex, status, pos):
+        return []
+    # Stay on observed dry ground, beside the column rather than underneath it.
+    stands = [
+        stand for stand in _neighbors((pos[0], start[1], pos[2]))
+        if _near(_center(stand), pos, radius=3.75)
+        and gravel_face(ex, {**status, "pos": _center(stand)}, pos)
+    ]
+    return _work_route_to(ex, start, stands, max_steps=2 * _GRAVEL_RADIUS)
 
 
 def _gather_flint(ex, state, dimension):
-    yield from _take_available(ex, state, "flint", 1, dimension)
-    if state.count("flint"):
+    rolls = yield from recycle_gravel(ex, state, dimension, remaining=_ROLLS)
+    if has_ignition_material(state):
         return
-    found = scan_blocks(ex, state, "gravel", radius=12, limit=5)
-    for block in found["blocks"]:
-        pos = tuple(block["pos"])
-        if not _at_work_site(ex, state, dimension, pos):
+    yield from _take_available(ex, state, "flint", 1, dimension)
+    if has_ignition_material(state):
+        return
+    found = scan_blocks(ex, state, "gravel", radius=_GRAVEL_RADIUS, limit=_GRAVEL_LIMIT, verify=False)
+    memo = memo_for(state)
+    st = state.st
+    candidates = {tuple(block["pos"]) for block in found["blocks"]}
+    for pos in candidates:
+        memo.record_seen("gravel", "gravel", pos, dimension=dimension)
+    candidates.update(entry.pos for entry in memo.query("gravel", dimension=dimension, origin=st["pos"])
+                      if eye_to_block_dist(st, entry.pos) <= _GRAVEL_RADIUS)
+    attempts = _GRAVEL_LIMIT
+    for pos in sorted(candidates, key=lambda p: (eye_to_block_dist(st, p), p))[:_GRAVEL_LIMIT]:
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if mining_name(ex, pos, force=True) in AIR:
+            memo.forget_seen("gravel", pos, dimension=dimension)
             continue
-        around = {*_neighbors(pos), _above(pos)}
-        floor = _ground(pos)
-        terrain = section_mining_blocks(ex, (*around, pos, floor))
-        names = [mining_name(ex, cell, snapshot=terrain) for cell in around]
-        if (mining_name(ex, pos, snapshot=terrain) != "gravel"
-                or not _stable_block(mining_block(ex, floor, snapshot=terrain))
-                or any(not name or name in FLUID | GRAVITY | _HAZARDS for name in names)):
+        route = _gravel_approach(ex, status, pos)
+        if route is None:
             continue
-        inv = state.refresh_inventory(ex.client)
-        if _has_silk_touch(inv.get("held")):
-            alt = next(
-                (bare(row.get("name")) for row in (inv.get("items") or ())
-                 if isinstance(row, dict) and row.get("count", 0) > 0 and not _has_silk_touch(row)),
-                None,
-            )
-            if alt is None:
-                raise Replan("手持工具带有 silk_touch（精准采集），挖砾石不会掉落燧石")
-            yield from equip_item(ex, state, alt)
-            if not _at_work_site(ex, state, dimension, pos) or mining_name(ex, pos) != "gravel":
-                continue
-        health = state.hp
-        try:
-            result = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
-        except Replan as exc:
-            code, extra = failure(exc)
-            state.refresh_inventory(ex.client)
-            if code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
-                if not _still_safe(ex, state, dimension, pos, health):
-                    raise Replan("挖砾石未确认且站位改变，停止继续挖掘") from exc
-                yield rec("dig", pos=list(pos), purpose="gather_flint", error_code=code, error=extra)
-                continue
-            raise
-        yield rec("dig", result, pos=list(pos), purpose="gather_flint")
-        state.refresh_inventory(ex.client)
-        if not _still_safe(ex, state, dimension, pos, health):
-            raise Replan("挖砾石后站位改变，停止继续挖掘")
-        if mining_name(ex, pos, force=True) not in AIR:
-            raise Replan("挖掘回执未确认砾石格已清空")
-        if state.count("flint"):
-            return
+        yield from _walk(ex, state, route, dimension)
+        while attempts:
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if not _work_standing(ex, status) or _dimension(status) != dimension:
+                raise Replan("未确认安全的砾石作业站位")
+            before = state.count("gravel")
+            if not (yield from dig_gravel(ex, state, status, pos, purpose="gather_flint")):
+                break
+            attempts -= 1
+            if state.count("flint"):
+                card_hit("C-983", "32格内找到砾石堆挖出燧石")
+                return
+            if state.count("gravel") > before and rolls:
+                rolls = yield from recycle_gravel(ex, state, dimension, remaining=rolls)
+                if has_ignition_material(state):
+                    return
+            # A falling block may refill the same opening; re-read it, don't demand air.
+            if mining_name(ex, pos, force=True) in AIR:
+                memo.forget_seen("gravel", pos, dimension=dimension)
+                break
+        if not attempts:
+            break
+    if not rolls and state.count("gravel"):
+        raise EnvBlocked("本轮已用完砾石刷燧石次数，下轮可继续",
+                         missing_predicate="flint_drop", searched_volume="本轮最多 30 次随身砾石循环",
+                         wake_on="cooldown", retry_after_s=15)
     raise EnvBlocked("有限范围内未见可安全取得的燧石",
                      missing_predicate="accessible_flint",
-                     searched_volume="8 格内最多 3 个容器，12 格内最多 5 处露面砾石",
-                     wake_on="chunk_moved")
+                     searched_volume="随身砾石，8 格内最多 3 个容器，32 格内最多 16 处露面或台账砾石",
+                     wake_on="cell_or_inventory_changed")

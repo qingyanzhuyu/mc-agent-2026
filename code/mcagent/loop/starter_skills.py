@@ -30,6 +30,7 @@ from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect
 from ..skills.declutter import drop_junk_in_place
 from ..skills.field import _drop_name, collect_drops, settle_local_status
 from ..skills.furnace_lease import has_active_furnace_lease
+from ..skills.gravel import GravelSweep
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
     is_safe_solid_floor, pick_placeable, total_placeable,
@@ -6312,6 +6313,7 @@ class MineStone(Skill):
         tried_approaches: set[tuple[int, int, int]] = set()
         scanned_ores_once = False
         copper_budget = COPPER_DIG_BUDGET
+        gravel = GravelSweep()
 
         def require_dry_stair_stance(status):
             nonlocal stair_origin
@@ -6357,6 +6359,7 @@ class MineStone(Skill):
             dim = _dim_of(st)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
+            yield from gravel.collect(ex, state, st, excluded=self._camp_shell)
             if not scanned_ores_once:
                 scanned_ores_once = True
                 ores_mined = yield from mine_reachable_ores_and_record(

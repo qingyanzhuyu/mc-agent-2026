@@ -27,6 +27,7 @@ from .field import (
     DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, place_block, scan_blocks,
 )
 from .food_forage import collect_visible_drops, forage_move
+from .gravel import GravelSweep
 from .landmark_nav import SURFACE_LAVA_MIN_Y
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
 from .items import (
@@ -1204,6 +1205,7 @@ class MineDiamond(Skill):
         deep_ores = set()
         deep_cut_cells = 0
         tried_spine_headings = set()
+        gravel = GravelSweep()
         deep_hurt_at = state.last_hurt_at
 
         def note_deep_ore(ore, y):
@@ -1319,6 +1321,7 @@ class MineDiamond(Skill):
                     pickup_in_progress = action.get("reason") in (
                         "ore_sweep_pickup", "ore_sweep_collect_drop", "ore_sweep_return",
                         "bonus_ore_pickup", "bonus_ore_pickup_return",
+                        "gravel_pickup",
                     )
                     yield action
 
@@ -2457,6 +2460,8 @@ class MineDiamond(Skill):
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
                 yield from fill_prospect_lava(status)
+                if shelter is None and not night_work:
+                    yield from within_budget(gravel.collect(ex, state, status), optional=True)
                 if origin[1] <= _DIAMOND_MAX_GEN_Y + _SCAN_RADIUS:
                     ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
                 else:

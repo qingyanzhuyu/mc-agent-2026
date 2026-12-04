@@ -4,6 +4,7 @@ from __future__ import annotations
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
+from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
@@ -79,7 +80,7 @@ class MineObsidian(Skill):
 @register
 class GatherFlint(Skill):
     name = "gather_flint"
-    description = "从附近容器或可安全挖掘的砂砾获取燧石制作打火石"
+    description = "循环挖随身砾石或就近采燧石，铁锭齐备就合打火石"
     goal = "acq:flint"
     verified = "live"
 
@@ -87,18 +88,18 @@ class GatherFlint(Skill):
     def blocked(cls, state) -> str:
         if not state.ready or _dimension(state.st) != "overworld":
             return "需先确认主世界站位，才能采燧石"
-        if not (state.count("flint") or state.count("iron_ingot")):
+        if not (has_ignition_material(state) or state.count("gravel") or state.count("iron_ingot")):
             return "先备好制作打火石所需的铁锭"
         return ""
 
     def run(self, ex, state):
         _inventory(ex, state)
-        if state.count("flint"):
-            return
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
-            raise Replan("未确认主世界的安全站位，无法采燧石")
-        yield from _gather_flint(ex, state, "overworld")
+        if not has_ignition_material(state):
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
+                raise Replan("未确认主世界的安全站位，无法采燧石")
+            yield from _gather_flint(ex, state, "overworld")
+        yield from craft_igniter(ex, state)
 
 
 @register
@@ -175,13 +176,17 @@ class BuildAndEnterPortal(Skill):
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 
     def _prepare_portal(self, ex, state, start):
-        plan = _choose_build_plan(ex, state, start)
         if not state.count("flint_and_steel"):
-            if self.args["allow_lava_ignition"]:
-                _ignite_with_lava(ex, state, plan.entry.foot)
-            if not state.count("flint"):
+            if not has_ignition_material(state):
                 yield from _gather_flint(ex, state, "overworld")
-            raise Replan('需要打火石，请用 craft_iron_gear(item="flint_and_steel")，配方需 1 铁锭与 1 燧石')
+            yield from craft_igniter(ex, state)
+            if not state.count("flint_and_steel"):
+                if self.args["allow_lava_ignition"]:
+                    plan = _choose_build_plan(ex, state, _cell(_pos(state.st)))
+                    _ignite_with_lava(ex, state, plan.entry.foot)
+                raise Replan("点火需要打火石，配方需 1 铁锭与 1 燧石")
+            start = _cell(_pos(state.st))
+        plan = _choose_build_plan(ex, state, start)
         yield from _walk(ex, state, plan.entry.route, "overworld")
         stand = plan.entry.route[-1] if plan.entry.route else start
         yield from build_pattern(ex, state, plan.frame, stand=stand)

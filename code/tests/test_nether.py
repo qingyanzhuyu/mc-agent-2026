@@ -35,6 +35,7 @@ class NetherWorld(ScriptedWorld):
         self.held = None
         self.unloaded = set()
         self.properties = {}
+        self.silk_touch = set()
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         self.calls.append(("find_blocks", {"types": types, "radius": radius}))
@@ -59,8 +60,15 @@ class NetherWorld(ScriptedWorld):
         for slot in inv["items"]:
             if slot["name"] in (_PICK, "netherite_pickaxe"):
                 slot["durability"] = [15, 100]
+            if slot["name"] in self.silk_touch:
+                slot["enchantments"] = [{"name": "minecraft:silk_touch", "level": 1}]
         inv["held"] = next((it for it in inv["items"] if it["name"] == self.held), None)
         return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is None:
+            return super().dig(pos, collect=collect, stop_on=stop_on)
+        return self._reply("dig", dict(pos=pos, collect=collect, tool=tool, stop_on=stop_on))
 
 
 def _departure_supplies(armor="iron_chestplate", **items):
@@ -100,6 +108,31 @@ def _activate(frame):
             world.blocks[cell] = "nether_portal"
         return {"changed": True}
     return respond
+
+
+def _gravel_drop(item, *, expected_pos=None):
+    def respond(world, *, pos, tool, **kwargs):
+        if expected_pos is not None and tuple(pos) != expected_pos:
+            raise AssertionError(f"挖到了 {pos}，预期 {expected_pos}")
+        if tool != "hand" or world.held in world.silk_touch:
+            raise AssertionError("没有锁定无精准采集的主手")
+        if world.blocks.pop(tuple(pos)) != "gravel":
+            raise AssertionError("没有挖到砾石")
+        if item:
+            world.items[item] = world.items.get(item, 0) + 1
+        return {"dug": "gravel"}
+    return respond
+
+
+def _craft_igniter(world, *, item, count, **kwargs):
+    if (item, count) != ("flint_and_steel", 1):
+        raise AssertionError("合成了错误的铁器")
+    for material in ("flint", "iron_ingot"):
+        if world.items.get(material, 0) < 1:
+            raise AssertionError(f"合成前缺少 {material}")
+        world.items[material] -= 1
+    world.items[item] = 1
+    return {"crafted": item, "gained": 1}
 
 
 def _arrive(*, narrow=False, on_fire=False):
@@ -1048,6 +1081,19 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(state.count("cobblestone"), 1)
         world.assert_exhausted()
 
+    def test_unlit_frame_uses_new_igniter_without_redispatch(self):
+        frame = {pos: "obsidian" for pos in _FRAME.ring}
+        world = NetherWorld(items={"flint": 1, "iron_ingot": 1}, extra=frame, observed=frame)
+        world.queue("craft", _craft_igniter)
+        world.queue("interact", _activate(_FRAME))
+        world.queue("move_to", _arrive())
+        world.queue("advancements", {"advancements": []})
+        steps, _, state = self.run_skill(world)
+        self.assertEqual(steps[0]["op"], "craft")
+        self.assertEqual(steps[-1]["op"], "portal_landing")
+        self.assertEqual(state.count("flint_and_steel"), 1)
+        world.assert_exhausted()
+
     def test_new_gate_needs_actual_ten_obsidian(self):
         world = NetherWorld(items={"obsidian": 9, "flint_and_steel": 1, "cobblestone": 1})
         with self.assertRaisesRegex(Replan, "缺普通黑曜石"):
@@ -1162,22 +1208,107 @@ class PortalTests(unittest.TestCase):
         self.assertNotIn("destination_block", [op for op, _ in world.calls])
         world.assert_exhausted()
 
-    def test_flint_preparation_reads_gravel_change_and_pickup(self):
-        pos = (2, 64, 1)
-        world = NetherWorld(items={"iron_ingot": 1}, extra={pos: "gravel"}, observed=(pos,))
-
-        def digs_flint(world, *, pos, **kwargs):
-            del world.blocks[tuple(pos)]
-            world.items["flint"] = 1
-            return {"dug": "gravel"}
-
-        world.queue("dig", digs_flint)
+    def test_flint_preparation_walks_to_remote_stack_and_crafts_igniter(self):
+        pos = (20, 64, 0)
+        world = NetherWorld(items={"iron_ingot": 1},
+                            extra={**{(x, 63, 0): "stone" for x in range(9, 22)},
+                                   pos: "gravel", (20, 65, 0): "gravel"}, observed=(pos,))
+        world.queue("dig", _gravel_drop("flint", expected_pos=pos))
+        world.queue("craft", _craft_igniter)
         ex, state = world.session()
         self.assertTrue(BuildAndEnterPortal.blocked(state))
         skill, _, _ = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertIsInstance(skill, GatherFlint)
         steps = drive(skill, ex, state)
-        self.assertEqual([step["purpose"] for step in steps], ["gather_flint"])
+        self.assertEqual([step["op"] for step in steps][-2:], ["dig", "craft"])
+        self.assertEqual(state.count("flint_and_steel"), 1)
+        world.assert_exhausted()
+
+    def test_pack_gravel_reuses_drops_until_flint_then_stops(self):
+        world = NetherWorld(items={"gravel": 5})
+        world.queue("place", _place, _place, _place)
+        world.queue("dig", _gravel_drop("gravel"), _gravel_drop("gravel"), _gravel_drop("flint"))
+        ex, state = world.session()
+        steps = drive(GatherFlint(), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["place", "dig"] * 3)
+        self.assertEqual(len({tuple(s["pos"]) for s in steps if s["op"] == "place"}), 1)
+        self.assertEqual(state.count("flint"), 1)
+        self.assertEqual(state.count("gravel"), 4)
+        world.assert_exhausted()
+
+    def test_missing_drop_switches_to_another_supported_cell(self):
+        world = NetherWorld(items={"gravel": 5})
+        world.queue("place", _place, _place, _place)
+        world.queue("dig", _gravel_drop(None), _gravel_drop(None), _gravel_drop("flint"))
+        ex, state = world.session()
+        steps = drive(GatherFlint(), ex, state)
+        self.assertEqual(len({tuple(s["pos"]) for s in steps if s["op"] == "place"}), 3)
+        self.assertEqual(state.count("flint"), 1)
+        self.assertEqual(state.count("gravel"), 2)
+        world.assert_exhausted()
+
+    def test_silk_touch_is_replaced_before_dig_and_auto_selection_is_locked_out(self):
+        world = NetherWorld(items={"gravel": 2, "iron_shovel": 1})
+        world.held = "iron_shovel"
+        world.silk_touch.add("iron_shovel")
+        world.queue("place", _place)
+        world.queue("equip", _equip)
+        world.queue("dig", _gravel_drop("flint"))
+        ex, state = world.session()
+        drive(GatherFlint(), ex, state)
+        self.assertEqual(world.held, "gravel")
+        self.assertEqual(state.count("flint"), 1)
+        world.assert_exhausted()
+
+    def test_diamond_trip_records_and_retains_close_gravel_below_cap(self):
+        near, far, diamond = (2, -53, 0), (4, -53, 0), (-1, -53, 0)
+        floor = {(x, -54, z): "deepslate" for x in range(-4, 6) for z in range(-4, 5)}
+        for held in (15, 16):
+            with self.subTest(held=held):
+                world = NetherWorld(items={_PICK: 1, "gravel": held},
+                                    extra={**floor, near: "gravel", far: "gravel", diamond: "deepslate_diamond_ore"},
+                                    observed=(near, far, diamond))
+                world.st["pos"] = [0.5, -53, 0.5]
+                world.held = _PICK
+
+                def dig_diamond(world, *, pos, **kwargs):
+                    self.assertEqual(tuple(pos), diamond)
+                    self.assertEqual(world.st["pos"], [0.5, -53, 0.5])
+                    del world.blocks[diamond]
+                    world.items["diamond"] = 1
+                    return {"dug": "deepslate_diamond_ore"}
+
+                if held < 16:
+                    drop = [2.5, -53, 0.5]
+
+                    def pick_up(world, **kwargs):
+                        moved = _move(world, **kwargs)
+                        if moved["pos"] == drop:
+                            world.items["gravel"] += 1
+                        return moved
+
+                    world.queue("dig", _gravel_drop(None, expected_pos=near))
+                    world.queue("equip", _equip, _equip)
+                    world.queue("get_entities", {"entities": [{"id": 1, "name": "item", "item": "gravelx1", "pos": drop}]})
+                    world.queue("move_to", pick_up, pick_up, pick_up, pick_up)
+                world.queue("dig", dig_diamond)
+                ex, state = world.session()
+                drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(state.count("diamond"), 1)
+                self.assertEqual(state.count("gravel"), 16)
+                self.assertEqual(world.blocks.get(near), "gravel" if held == 16 else None)
+                self.assertEqual(world.blocks.get(far), "gravel")
+                if held < 16:
+                    self.assertEqual([entry.pos for entry in memo_for(state).query("gravel")], [near])
+                world.assert_exhausted()
+
+    def test_flint_search_uses_observed_gravel_from_memo_without_new_scan_hit(self):
+        pos = (2, 64, 0)
+        world = NetherWorld(extra={pos: "gravel"})
+        world.queue("dig", _gravel_drop("flint", expected_pos=pos))
+        ex, state = world.session()
+        memo_for(state).record_seen("gravel", "gravel", pos)
+        drive(GatherFlint(), ex, state)
         self.assertEqual(state.count("flint"), 1)
         world.assert_exhausted()
 
@@ -1187,5 +1318,5 @@ class PortalTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as caught:
             drive(GatherFlint(), ex, state)
         self.assertEqual(caught.exception.missing_predicate, "accessible_flint")
-        self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertIn("5 处", caught.exception.searched_volume)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertIn("32 格内最多 16 处", caught.exception.searched_volume)

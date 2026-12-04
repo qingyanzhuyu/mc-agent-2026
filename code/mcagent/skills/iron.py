@@ -39,6 +39,7 @@ from .furnace_lease import (
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
     view_iron_lease, window_open_timeout,
 )
+from .gravel import GravelSweep
 from .iron_gear import next_early_iron_gear
 from .iron_lava import try_fill_mine_lava
 from .iron_trip import (
@@ -3560,6 +3561,8 @@ class SmeltIron(Skill):
         if initial_cell[1] <= _IRON_BRANCH_MAX_Y:
             in_reach_only = checked_wide_shallow = True
         long_trip = self._long_trip and not state.is_in_sealed_shelter()
+        if not hasattr(self, "_gravel_sweep"):
+            self._gravel_sweep = GravelSweep()
 
         def scan(*, radius=None, reach_only=False, status=None, max_dy=None):
             targets = {} if short_attempts is not None else None
@@ -4158,6 +4161,7 @@ class SmeltIron(Skill):
                             continue  # Rebuild the descent from any confirmed corridor landing.
                 if state.count("bucket") and (completed_steps or not surface_entry or y <= _IRON_BRANCH_MAX_Y):
                     yield from fill_prospect_lava()
+                yield from self._gravel_sweep.collect(ex, state, state.st, excluded=excluded.points)
                 if y <= SHALLOW_IRON_Y or (completed_steps == 0 and y <= _IRON_BRANCH_MAX_Y):
                     if (observed := (yield from observe_step(state.st))) is not None:
                         return observed
@@ -5623,6 +5627,7 @@ class SmeltIron(Skill):
                 raise Replan("封口矿段暂无可安全开凿的支线")
             return
         self._copper_budget = COPPER_DIG_BUDGET
+        self._gravel_sweep = GravelSweep()
         self._phase_lease: FurnaceLease | None = None
         self._picked_up_bucket = False
         self._trip_smelted = 0

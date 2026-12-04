@@ -795,10 +795,10 @@ GOALS: tuple[GoalSpec, ...] = (
         done_advancements=("minecraft:story/enter_the_nether",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("obsidian>=10", "mine_obsidian", (("count", 10),)),
             ("flint|flint_and_steel>=1", "gather_flint", ()),
             ("iron_ingot|flint_and_steel>=1", "smelt_iron", (("count", 1),)),
             ("flint_and_steel>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
+            ("obsidian>=10", "mine_obsidian", (("count", 10),)),
         ),
         budget_s=240.0,
         est_cost_s=95.0,
