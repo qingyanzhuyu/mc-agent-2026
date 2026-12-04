@@ -16,7 +16,6 @@ from .declutter import drop_junk_in_place
 from .field import LocalMoveMiss, _support_cells, move_local, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, total_placeable
-from .pick_budget import iron_pick_count
 from .landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor,
 )
@@ -737,12 +736,9 @@ def _plug_incoming_lava(ex, state, status, source, valid):
     return True
 
 
-def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=False):
+def try_fill_mine_lava(ex, state, status, *, sources=None):
     """Fill in place from a visible source; do not require an escape lane."""
     if not state.count("bucket") or state.count("lava_bucket"):
-        return
-    if reserve_for_water and state.count("bucket") == 1 and not state.count("water_bucket") and iron_pick_count(state):
-        card_hit("C-1084", "顺路取浆让出唯一空桶，先留给装水")
         return
     start = block_cell(status["pos"])
     scope, epoch, health = state.world_scope(), ex._preempt_epoch, status.get("health", 20)

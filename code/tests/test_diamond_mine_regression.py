@@ -133,9 +133,9 @@ class ConservationDigTests(unittest.TestCase):
                                  [(STONE, 1), (IRON, 0), (IRON, 0)] if guarded else
                                  [(STONE, 1), (STONE, 2), (STONE, 2)])
 
-    def test_stone_then_copper_priority_with_fallback_without_eligible_low_pick(self):
+    def test_copper_priority_and_fallback_without_eligible_low_pick(self):
         pos = (1, 64, 0)
-        for stock, expected in (([], None), ([(COPPER, 2)], COPPER), ([(STONE, 100), (COPPER, 2)], STONE)):
+        for stock, expected in (([], None), ([(STONE, 100), (COPPER, 2)], COPPER)):
             with self.subTest(stock=stock):
                 world = MiningWorld({pos: "stone", (1, 63, 0): "stone"}, tools=[(IRON, 15), *stock])
                 cut(world, staircase=False)

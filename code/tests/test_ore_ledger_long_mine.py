@@ -572,7 +572,7 @@ class LongIronTripTests(unittest.TestCase):
 
     def test_settles_then_mines_during_smelting_and_reharvests_with_iron_pick(self):
         world = TripWorld(items={'stone_pickaxe': 1, 'raw_iron': 7, 'coal': 2, 'stick': 2, 'furnace': 1,
-                                'shield': 1, 'bucket': 2, 'iron_helmet': 1},
+                                'shield': 1, 'bucket': 1, 'iron_helmet': 1},
                           views=[view(), view(output=7), view(), view(output=5), view()])
         world.air_reads = 3
         world.st['health'] = 8.0

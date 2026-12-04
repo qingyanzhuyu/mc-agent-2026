@@ -25,7 +25,7 @@ from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
 from .observations import observe_block
-from .pick_budget import IRON_PICK_INGOTS, iron_pick_entries, permits_iron_pick_replacement
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import (
     RECIPES, _craft_needs_empty_slot, _ingredient_items, clear_craft_slot_before_request, craft_bag_counts, craft_once,
     craft_recipe, craft_table_cooling, craft_window_backoff_reason, has_craft_materials,
@@ -50,7 +50,7 @@ _CLEAR_WITH_GROUND_COVER = _CLEAR_AIR | _GROUND_COVER
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
-CONSERVATION_PICKS = ("stone_pickaxe", "copper_pickaxe")
+CONSERVATION_PICKS = ("copper_pickaxe", "stone_pickaxe")
 # Only name a cheaper tool when the observed block is safe to harvest at stone tier.
 CONSERVATION_BLOCKS = frozenset({
     "stone", "deepslate", "cobblestone", "cobbled_deepslate", "tuff", "granite", "diorite", "andesite",
@@ -281,8 +281,6 @@ def select_conservation_pick(
         # §4.2 retains the matching hand, even if another slot of that name lasts longer.
         left = held_left if pick == held_name and held_left > 0 else best.get(pick, 0)
         if left >= minimum and not (reserve and reserve <= left < reserve + minimum):
-            if pick == "stone_pickaxe" and "copper_pickaxe" in allowed_picks and best.get("copper_pickaxe", 0) >= minimum:
-                card_hit("C-1084", "常规开凿优先用石镐")
             return pick
     return None
 
@@ -586,8 +584,7 @@ def _try_craft_spare_pick(
     if not iron and not (preemptive or replace_worn) and before != int(surface_spare):
         return False
     if iron:
-        if (state.count("iron_ingot") < IRON_PICK_INGOTS or not permits_iron_pick_replacement(state)
-                or not (replace_worn or is_underground_in_mine(ex, state))):
+        if state.count("iron_ingot") < IRON_PICK_INGOTS or not (replace_worn or is_underground_in_mine(ex, state)):
             return False
     elif sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) < 3:
         return False

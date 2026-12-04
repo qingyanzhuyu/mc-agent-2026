@@ -763,7 +763,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         ex, state = world.session()
         remember_underground(state)
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", *[table] * 6)
+        world.queue("find_blocks", *[table] * 5)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
@@ -778,29 +778,31 @@ class FoodAndNightIronTests(unittest.TestCase):
         planks = craft("oak_planks", {"oak_log": 1}, 4)
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
-                    craft("bucket", {"iron_ingot": 3}),
-                    craft("bucket", {"iron_ingot": 3}),
                     planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
+                    craft("bucket", {"iron_ingot": 3}),
                     craft("iron_helmet", {"iron_ingot": 5}),
                     craft("iron_chestplate", {"iron_ingot": 8}))
-        loadout = ("iron_pickaxe", "bucket", "bucket", "shield", "iron_helmet", "iron_chestplate")
-        for index, item in enumerate(loadout):
+        for index, item in enumerate(("iron_pickaxe", "shield", "bucket", "iron_helmet", "iron_chestplate")):
             if index == 1:
-                world.items["iron_ingot"] += 23  # next furnace output
+                world.items["iron_ingot"] += 22  # next furnace output
                 state.set_inventory(world.inventory())
             decision = self.planner.select(state, [])
             self.assertIsNotNone(decision.skill, decision.reason)
             selected = decision.skill
             self.assertEqual((selected.name, selected.args["item"]), ("craft_iron_gear", item), decision.reason)
             drive(selected, ex, state)
-            self.assertEqual(state.count(item), loadout[:index + 1].count(item))
+            self.assertEqual(state.count(item), 1)
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
         self.assertEqual(equips, [("shield", "off-hand"), ("iron_helmet", "head"), ("iron_chestplate", "torso")])
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
+        restock = self.planner.select(state, []).skill
+        self.assertEqual((restock.name, restock.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual(state.count("iron_ingot"), 5)
+        world.items.update(iron_pickaxe=2, iron_ingot=2)
+        state.set_inventory(world.inventory())
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
-        self.assertEqual(state.count("iron_ingot"), 3)
-        self.assertEqual(state.count("bucket"), 2)
+        self.assertEqual(state.count("bucket"), 1)
 
     def night_iron_state(self, *, equipped=True, **stock):
         world = GridWorld(pos=(0.5, 40.0, 0.5), items={
@@ -867,7 +869,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         for equipped, stock, count in (
             (True, {"iron_pickaxe": 0, "stone_pickaxe": 1, "shield": 1}, 12),
             (False, {"iron_boots": 1, "shield": 1}, 12),
-            (True, {"oak_log": 1, "oak_planks": 2, "bucket": 2}, 1),
+            (True, {"oak_log": 1, "oak_planks": 2}, 1),
         ):
             with self.subTest(equipped=equipped, stock=stock):
                 state = self.night_iron_state(equipped=equipped, **stock)

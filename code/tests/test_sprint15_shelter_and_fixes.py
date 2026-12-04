@@ -243,9 +243,9 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         self.assertEqual(dec.skill.name, "manage_camp_chest")
         self.assertEqual(dec.skill.args["mode"], "setup")
 
-        # 2) 建箱后不再重复 setup；两只桶齐备，原木可以拆板制盾。
+        # 2) 建箱后不再重复 setup；有铁锭 + 原木(>=2根，0木板) -> 盾牌快路径生效且能自动拆板合盾
         memo_for(st).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={})
-        st_shield = _make_state(items={"iron_pickaxe": 2, "iron_ingot": 1, "oak_log": 2, "cooked_beef": 4, "bucket": 2})
+        st_shield = _make_state(items={"iron_pickaxe": 2, "iron_ingot": 1, "oak_log": 2, "cooked_beef": 4})
         memo_for(st_shield).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={})
         dec_sh = planner.choose_survival_or_safe_mode(st_shield)
         self.assertIsNotNone(dec_sh)
@@ -254,7 +254,7 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
 
         world = _Sprint15World(
             blocks={**_flat_ground(0, 64, 0), (1, 64, 0): "crafting_table"},
-            items={"iron_pickaxe": 1, "iron_ingot": 1, "oak_log": 2, "bucket": 2},
+            items={"iron_pickaxe": 1, "iron_ingot": 1, "oak_log": 2},
         )
         ex, ws = world.session()
         drive(make("craft_iron_gear", {"item": "shield"}), ex, ws)

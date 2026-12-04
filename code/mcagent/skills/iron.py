@@ -89,7 +89,7 @@ from .ore_ledger import (
     query_harvestable_memo_ores, record_ore_observations, walk_dry_ore_route,
 )
 from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
-from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_replacement_urgent
+from .pick_budget import iron_pick_count
 from .reach_check import _protected, move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
@@ -2149,9 +2149,9 @@ class SmeltIron(Skill):
             return
         reserve, keep_open = self._trip_reserve(state), self._trip_protected()
         upgraded = False
-        if state.count("iron_ingot") >= IRON_PICK_INGOTS and iron_pick_replacement_urgent(state):
+        if state.count("iron_ingot") >= 3 and best_pickaxe(state) not in PICKAXE_ORDER[:3]:
             upgraded = yield from craft_trip_gear(ex, state, "iron_pickaxe", reserve=reserve, protected=keep_open)
-        if iron_pick_count(state) and not iron_pick_replacement_urgent(state) and state.count("iron_ingot"):
+        if iron_pick_count(state) and state.count("iron_ingot"):
             gear = next_early_iron_gear(state)
             if gear is not None:
                 if (yield from craft_trip_gear(ex, state, gear, reserve=reserve, protected=keep_open)):
@@ -3764,7 +3764,7 @@ class SmeltIron(Skill):
             st = state.st
             _check_ore_context(ex, state, prospect_epoch, trail_scope)
             lava_stance = block_cell(st["pos"])
-            yield from try_fill_mine_lava(ex, state, st, reserve_for_water=True)
+            yield from try_fill_mine_lava(ex, state, st)
 
         if long_trip and high_shaft and resume_route:
             if (yield from self._trip_sweep(
