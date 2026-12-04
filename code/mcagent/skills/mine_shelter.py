@@ -23,7 +23,8 @@ from .mining import (
 from .nav import overlaps_player_aabb
 from .night_shelter import (
     DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
-    _box_solid, _is_solid_stable, _night_mine_hostile_blocker, deep_sealed_mine, hostile_clear, is_night_shelter_window,
+    _box_solid, _is_finite_num, _is_solid_stable, _night_mine_hostile_blocker, _pick_edible_food,
+    deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
 from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
@@ -201,19 +202,41 @@ def check_mine_seals(ex, state, info):
     return True
 
 
-def mine_work_safe(state, st, info, *, in_place=False, client=None):
-    return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
-            and (state.safety_intent or {}).get('severity') != 'urgent'
-            and state.is_in_sealed_shelter() and is_mine_night_window(st)
-            and st.get('on_ground') is True
-            and (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st))
-            and safe_for_night_work(state, st, clear_dist=12.0, in_place=in_place, client=client,
-                                    verify_isolation=True))
+def mine_work_safe(state, st, info, *, in_place=False, descent=False, client=None):
+    if (any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
+            or (state.safety_intent or {}).get('severity') == 'urgent'
+            or not state.is_in_sealed_shelter() or not is_mine_night_window(st)
+            or st.get('on_ground') is not True):
+        return False
+    if not (in_place or descent):
+        return (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st)) and safe_for_night_work(
+            state, st, clear_dist=12.0, client=client, verify_isolation=True,
+        )
+
+    if not info.get('cap'):
+        return False
+    food = st.get('food')
+    if descent and (not _is_finite_num(food) or food < DEEP_MINE_NO_FOOD_MINE_FLOOR
+                    or (food < 10 and _pick_edible_food(state, emergency=True) is not None)):
+        return False
+    if not safe_for_night_work(state, st, clear_dist=12.0, min_hp=4.0 if in_place else 8.0,
+                               client=client, verify_isolation=True, sealed_work=True):
+        return False
+    deep = info.get('kind') == KIND and st['pos'][1] < DEEP_MINE_WORK_MAX_Y
+    if not deep and (st['health'] < 14.0 or not _is_finite_num(food) or food < MINE_WORK_MIN_FOOD):
+        card_hit('C-1348', '保留原封口继续下探' if descent else '浅层封口矿道放行低血食原地作业')
+    elif deep and in_place and (st['health'] < 8.0 or (_is_finite_num(food) and food < 6)):
+        card_hit('C-1348', '深层封口矿道放行低血食原地作业')
+    elif deep and descent and food < DEEP_MINE_WORK_MIN_FOOD and st['health'] < 10.0:
+        card_hit('C-1348', '深层封口矿道中血量继续下探')
+    return True
 
 
-def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS, *, client=None, branch=False, table_recess=False):
+def mine_work_ready(
+    state, st, info, picks=STONE_OR_BETTER_PICKS, *, client=None, branch=False, table_recess=False, descent=False,
+):
     return ((table_recess or not (info.get('mining_exhausted') or info.get('shallow_descent_blocked')))
-            and mine_work_safe(state, st, info, client=client)
+            and mine_work_safe(state, st, info, client=client, descent=descent)
             and state.count(_BUILDING_BLOCK) >= (BRANCH_PLUG_RESERVE if branch else 1)
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
 
@@ -681,7 +704,8 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     allowed = _picks(state, reserve, picks)
 
     def ready(st):
-        return mine_work_ready(state, st, info, picks, client=ex.client, branch=level_only or descent_only)
+        return mine_work_ready(state, st, info, picks, client=ex.client,
+                               branch=level_only or descent_only, descent=descent_only)
 
     def has_budget():
         return deadline is None or monotonic() < deadline
@@ -744,7 +768,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         yield from repair_mine_cut(ex, state, info)
         state.refresh_inventory(ex.client)
         st = state.refresh_status(ex.client, max_age_s=0)
-        if not mine_work_safe(state, st, info, client=ex.client):
+        if not mine_work_safe(state, st, info, client=ex.client, descent=descent_only):
             raise Replan('敌情、血量或补粮变化，暂停支线开挖')
         if not ready(st) or not cut_picks.issubset(_picks(state, reserve, cut_picks)):
             return False  # Stop this sweep before it spends the seal or exit reserve.
@@ -870,7 +894,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
                 return True if (yield from repair_mine_cut(ex, state, info)) else None
 
             def before_action(st, cell):
-                if cell is None and (not mine_work_safe(state, st, info, client=ex.client)
+                if cell is None and (not mine_work_safe(state, st, info, client=ex.client, descent=descent_only)
                                      or not all(c in info['work_air'] for c in cuts)
                                      or (descent_only and not check_mine_seals(ex, state, info))):
                     raise Replan('下阶前未确认封口矿段仍可安全作业')

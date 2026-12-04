@@ -447,7 +447,7 @@ class NightMineWorkTests(unittest.TestCase):
         self.assertEqual(state.pos, [0.5, -40.0, 0.5])
         self.assertIsNone(state.get_sealed_shelter())
 
-    def test_food_six_can_smelt_in_place_but_food_five_must_wait(self):
+    def test_deep_mine_can_smelt_at_food_four_without_excavating(self):
         world = FurnaceMineWorld()
         pos = (0, -39, -1)
         world.blocks[pos] = 'furnace'
@@ -456,13 +456,11 @@ class NightMineWorkTests(unittest.TestCase):
         world.items['raw_iron'] = 2
         world.furnace_fuel[pos] = {'coal': 1}
         state.set_inventory(world.inventory())
-        for food in (5, 6):
-            with self.subTest(food=food):
-                world.st.update(health=10, food=food)
-                state.set_status(world.status())
-                self.assertFalse(safe_for_night_work(state, state.st, clear_dist=12))
-                skill = planner.choose(state).skill
-                self.assertEqual(skill.name, 'smelt_shelter_iron' if food == 6 else 'night_shelter')
+        world.st.update(health=5, food=4)
+        state.set_status(world.status())
+        self.assertFalse(safe_for_night_work(state, state.st, clear_dist=12))
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'smelt_shelter_iron')
         standing = state.pos
         drive(skill, ex, state)
         self.assertEqual(world.furnace_in[pos], {'raw_iron': 2})

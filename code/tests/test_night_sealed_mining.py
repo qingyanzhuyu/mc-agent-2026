@@ -25,7 +25,9 @@ from mcagent.skills.mine_shaft import (
     navigate_to_shaft,
     plug_cave_breach,
 )
-from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, mine_work_candidates, open_mine_shelter, seal_mine
+from mcagent.skills.mine_shelter import (
+    can_seal_mine, mine_night_site, mine_work_candidates, mine_work_safe, open_mine_shelter, seal_mine,
+)
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -1260,7 +1262,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
 
     def test_sealed_mining_refuses_low_health_near_zombie_and_surface_box(self) -> None:
         for kind, health, hostile in (
-            ("alcove", 13.9, None),
+            ("alcove", 7.9, None),
             ("alcove", 20.0, {"name": "zombie", "dist": 3.5}),
             ("surface_box", 20.0, None),
         ):
@@ -1270,6 +1272,39 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                     kind=kind, health=health, nearest_hostile=hostile,
                 )
                 self.assertEqual(RulePlanner().choose(state).skill.name, "night_shelter")
+
+    def test_shallow_mine_dispatches_static_iron_only_while_safe(self):
+        world = MineWorld(y=42)
+        ex, state = world.underground_session()
+        drive(seal_mine(ex, state, state.st), ex)
+        furnace = (0, world.y, -1)
+        world.blocks[furnace] = 'furnace'
+        world.items.update(raw_iron=2, coal=1)
+        world.items.pop('bread')
+        state.set_inventory(world.inventory())
+        info = {**state.get_sealed_shelter(), 'work_stations': {'furnace': furnace}}
+        state.set_sealed_shelter(info)
+        planner = RulePlanner()
+
+        for health, hostile, hurt, ready in (
+            (5.0, None, False, True),
+            (3.0, None, False, False),
+            (5.0, {'name': 'zombie', 'dist': 6}, False, False),
+            (5.0, None, True, False),
+        ):
+            with self.subTest(health=health, hostile=hostile, hurt=hurt):
+                world.st.update(health=health, food=4, nearest_hostile=hostile)
+                state.set_status(world.status())
+                if hurt:
+                    state.last_hurt_at = time.monotonic() - 3.5
+                    state.last_hurt_info = {'source': 'fall'}
+                self.assertEqual(mine_work_safe(state, state.st, info, in_place=True), ready)
+                self.assertFalse(mine_work_safe(state, state.st, info))
+                choice = planner.choose(state)
+                if ready:
+                    self.assertEqual(choice.skill.name, SmeltShelterIron.name)
+                else:
+                    self.assertNotIsInstance(choice.skill, SmeltShelterIron)
 
     def test_shelter_iron_window_backoff_suppresses_wake_and_dispatch_until_expiry(self):
         for mine in (False, True):
