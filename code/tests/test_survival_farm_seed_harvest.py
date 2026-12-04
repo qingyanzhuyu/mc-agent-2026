@@ -7,7 +7,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.food_forage import food_source_cooling
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
+from mcagent.skills.survival_farm import BreedAnimal, PlantSeed, _gather_wheat
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from test_food_fallback_sources import ShoreKelpWorld
@@ -57,6 +57,27 @@ def cut_and_pick_up(world, **request):
 
 def no_path():
     return ApiError("path_not_found", "no path")
+
+
+class BreedAnimalMenuTests(unittest.TestCase):
+    def test_breed_menu_offers_only_startable_species(self):
+        for items, expected in (
+            ({"wheat_seeds": 2}, ("auto", "chicken")),
+            ({"wheat": 2}, ("auto", "cow", "sheep")),
+            ({"hay_block": 1}, ("auto", "cow", "sheep")),
+        ):
+            with self.subTest(items=items):
+                world = ScriptedWorld(blocks={(0, 63, 0): "grass_block"}, items=items)
+                world.st.update(dimension="overworld", is_day=True, time_of_day=6000)
+                _, state = world.session()
+
+                reason, params = BreedAnimal.menu_entry(state)
+
+                self.assertEqual(reason, "")
+                choices = params["animal"].choices
+                self.assertEqual(choices, expected)
+                for animal in choices:
+                    self.assertTrue(BreedAnimal(animal=animal).can_start(state), animal)
 
 
 class SeedHarvestTests(unittest.TestCase):

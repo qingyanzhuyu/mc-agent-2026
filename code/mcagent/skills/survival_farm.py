@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 from time import monotonic
 
@@ -1128,6 +1128,18 @@ class BreedAnimal(Skill):
         if _feeding_route({}, state) or _can_gather_seeds(state) or _cached_wheat_feed(state, status):
             return _breeding_safety_blocker(state, status)
         return "先备两份匹配饲料，或找到成熟小麦"
+
+    @classmethod
+    def menu_entry(cls, state) -> tuple[str, dict[str, Param]]:
+        if reason := cls.blocked(state):
+            return reason, cls.params
+        status = state.snapshot()
+        valid_choices = ("auto", *(species for species in _FEEDS if can_feed_species(state, status, species)))
+        animal = cls.params["animal"]
+        if valid_choices == animal.choices:
+            return "", cls.params
+        card_hit("C-1197", "按可用饲料路线收窄繁殖动物菜单")
+        return "", {"animal": replace(animal, choices=valid_choices)}
 
     def can_start(self, state):
         status = state.snapshot()
