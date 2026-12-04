@@ -1900,6 +1900,26 @@ class RulePlanner:
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
 
+    def _night_mine_surface_wait(
+        self, state: State, skill_name: str, *, food_return: bool,
+    ) -> Optional[PlanDecision]:
+        st = state.st
+        if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
+                and is_mine_night_window(st) and not food_return
+                and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                and (pos := st.get("pos")) and is_in_known_mine(state, pos)
+                and safe_for_night_work(state, st, clear_dist=12.0)):
+            self._last_selected_goal_id = None
+            if (shelter := shelter_at_stance(state, st)) is not None:
+                return self._choose_shelter_work(state, st, shelter)
+            if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
+                return seal
+            if is_night_shelter_window(st):
+                card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
+                return PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill_name} 冒夜返表",
+                                    objective_deferred=True, idle_wake_on="day")
+        return None
+
     def _gate_surface_dispatch(self, state: State, choice: PlanDecision) -> PlanDecision:
         skill = choice.skill
         if skill is None or choice.mine_recovery:
@@ -1925,24 +1945,9 @@ class RulePlanner:
                 return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
                                objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state) and is_underground(state):
-            st = state.st
-            food_return = self._mine_food_return_needed(state, st)
-            gated = None
-            if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
-                    and not choice.safety_escape and is_mine_night_window(st)
-                    and not food_return
-                    and best_pickaxe(state) in STONE_OR_BETTER_PICKS
-                    and (pos := st.get("pos")) and is_in_known_mine(state, pos)
-                    and safe_for_night_work(state, st, clear_dist=12.0)):
-                self._last_selected_goal_id = None
-                if (shelter := shelter_at_stance(state, st)) is not None:
-                    gated = self._choose_shelter_work(state, st, shelter)
-                elif (seal := self._choose_dusk_mine_seal(state, st)) is not None:
-                    gated = seal
-                elif is_night_shelter_window(st):
-                    card_hit("C-894", f"安全矿道夜间推迟 {skill.name} 返表至天亮")
-                    gated = PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill.name} 冒夜返表",
-                                         objective_deferred=True, idle_wake_on="day")
+            food_return = self._mine_food_return_needed(state, state.st)
+            gated = (None if choice.safety_escape else
+                     self._night_mine_surface_wait(state, skill.name, food_return=food_return))
             if gated is None:
                 gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位", safety_return=food_return)
         elif choice.source == "llm":
@@ -3897,6 +3902,13 @@ class RulePlanner:
             return self._gate_surface_dispatch(
                 state, self._goal_decision(inst, reason, for_goal_id=self._last_expand_supply_goal_id),
             )
+        # 繁殖的技能门控先于地表派发，夜间矿道仍保留既有的目标挂起语义。
+        if (self.target_goal == "breed_an_animal" and is_underground(state)
+                and (wait := self._night_mine_surface_wait(
+                    state, "breed_animal", food_return=self._mine_food_return_needed(state, state.st),
+                )) is not None):
+            card_hit("C-938", "繁殖门控先于派发，夜间安全矿道仍保留目标至天亮")
+            return wait
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):

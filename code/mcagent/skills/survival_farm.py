@@ -23,7 +23,7 @@ from .landmark_nav import _landmark_region, available_landmark_anchors, landmark
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .mining import dry_footing
 from .nav import overlaps_player_aabb
-from .night_shelter import is_night_shelter_window
+from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
@@ -35,7 +35,7 @@ from .survival import (
     _can_reach, _cell, _center, _fresh_inventory, _has_progress, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
-from .surface_return import confirmed_surface
+from .surface_return import confirmed_surface, is_underground
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -59,7 +59,9 @@ _BREED_WHEAT_READS = 8
 _BREED_RETRY_S = 30.0
 _FLOCK_LANDMARKS = ("sheep_flock", "sheep")
 _FLOCK_ROUTE = ",".join(_FLOCK_LANDMARKS)
-_FLOCK_MISS = "breed_empty_flock"
+_FLOCK_LOCAL_RESCAN_DIST = 8
+_FLOCK_RETRY_S = 90.0
+_EMPTY_FLOCK_COOLDOWN_S = 300.0
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
 MAX_APPROACH_FAILS = 3
 _SEED_MISS_TTL_S = 120
@@ -966,8 +968,6 @@ def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
     best = None
     cells = memo.biome_or_landmark_positions("|".join(_FLOCK_LANDMARKS), dimension=dim)
     for cell in available_landmark_anchors(memo, cells, dimension=dim):
-        if memo.is_region_blocked(f"{_FLOCK_MISS}:{dim}", cell):
-            continue
         x, y, z = cell
         dist = math.dist(origin, (x + 0.5, y, z + 0.5))
         if dist <= max_dist and (best is None or dist < best[0]):
@@ -1096,6 +1096,21 @@ def _new_baby(observed, baseline, parents):
                for row in observed)
 
 
+def _breeding_safety_blocker(state, status):
+    if state.world_scope()[0] != "overworld":
+        reason = "只在主世界地表繁殖动物"
+    elif is_night_shelter_window(status):
+        reason = "夜间避难时段，等天亮再繁殖动物"
+    elif state.is_in_sealed_shelter() or is_underground(state):
+        reason = "仍在封口避难所或地下矿道，先安全返表"
+    elif state.safety_intent or not safe_for_night_work(state, status, clear_dist=8, min_hp=12):
+        reason = "先恢复至至少 12 点生命值并确认近场安全，再繁殖动物"
+    else:
+        return ""
+    card_hit("C-938", reason)
+    return reason
+
+
 @register
 class BreedAnimal(Skill):
     name = "breed_animal"
@@ -1111,14 +1126,20 @@ class BreedAnimal(Skill):
         if status.get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
         if _feeding_route({}, state) or _can_gather_seeds(state) or _cached_wheat_feed(state, status):
-            return ""
+            return _breeding_safety_blocker(state, status)
         return "先备两份匹配饲料，或找到成熟小麦"
 
     def can_start(self, state):
+        status = state.snapshot()
+        if status.get("ready") is False:
+            return False
         requested = self.args["animal"]
-        return bool(_feeding_route(self.args, state)
-                    or (requested in ("auto", "chicken") and _can_gather_seeds(state))
-                    or (requested in ("auto", "sheep", "cow") and _cached_wheat_feed(state, state.snapshot())))
+        return bool(
+            (_feeding_route(self.args, state)
+             or (requested in ("auto", "chicken") and _can_gather_seeds(state))
+             or (requested in ("auto", "sheep", "cow") and _cached_wheat_feed(state, status)))
+            and not _breeding_safety_blocker(state, status)
+        )
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -1142,14 +1163,21 @@ class BreedAnimal(Skill):
             status = state.snapshot()
             if anchor := breeding_flock_anchor(state, status, requested, memo):
                 dim, pos = anchor
+                scope = state.world_scope()
                 card_hit("C-698", "原地无可喂双亲，带小麦饲料前往已知羊群")
-                if eye_to_block_dist(status, pos) <= 8:
+                if eye_to_block_dist(status, pos) <= _FLOCK_LOCAL_RESCAN_DIST:
                     card_hit("C-824", "原地未见可喂双亲，复查八格内羊群锚点")
                 yield from walk_to_landmark_anchor(ex, state, status, pos, label=_FLOCK_ROUTE)
                 species, parents, food, crops = _scan_animal_pairs(ex, state, requested)
-                if food is None:
-                    card_hit("C-698", "羊群地标复扫无可喂双亲，短暂冷却此锚点")
-                    memo.record_blocked_region(f"{_FLOCK_MISS}:{dim}", pos, ttl_s=_BREED_RETRY_S)
+                if (food is None and state.world_scope() == scope
+                        and eye_to_block_dist(state.snapshot(), pos) <= _FLOCK_LOCAL_RESCAN_DIST):
+                    memo.mark_unreachable(pos, dimension=dim, category="landmark",
+                                          error_code="empty_flock_anchor", cooldown_s=_EMPTY_FLOCK_COOLDOWN_S)
+                    card_hit("C-938", "羊群锚点复扫无可喂双亲，锚点退避 300 秒，繁殖退避 90 秒")
+                    raise EnvBlocked("羊群地标附近未观察到可喂的成对亲本",
+                                     missing_predicate=f"reachable_pair:{requested}",
+                                     searched_volume=f"羊群地标附近半径 {_ANIMAL_RADIUS} 格",
+                                     wake_on="cooldown", retry_after_s=_FLOCK_RETRY_S)
         if parents is None:
             raise _pair_missing(requested)
         if food is None:

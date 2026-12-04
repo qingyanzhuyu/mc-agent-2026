@@ -431,6 +431,31 @@ class SurvivalTests(unittest.TestCase):
         world.queue("interact", *([feed] * action_count))
         return world
 
+    def test_breed_requires_safe_daylight_on_the_overworld_surface(self):
+        for case, status in (
+            ("low health", {"health": 8}),
+            ("dusk", {"time_of_day": 12600}),
+            ("night", {"is_day": False, "time_of_day": 16000}),
+            ("underground", {"pos": [0.5, 13, 0.5]}),
+            ("sealed", {}),
+            ("safety intent", {}),
+            ("nearby hostile", {"nearest_hostile": {"name": "zombie", "dist": 7.0}}),
+            ("nether", {"dimension": "the_nether"}),
+        ):
+            with self.subTest(case=case):
+                daylight = {"is_day": True, "time_of_day": 6000}
+                world = SurvivalWorld({"wheat": 2}, **(daylight | status))
+                _, state = world.session()
+                if case == "underground":
+                    memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(0, 13, 0))
+                elif case == "sealed":
+                    state.set_sealed_shelter({"dim": "overworld", "pos": world.st["pos"]})
+                elif case == "safety intent":
+                    state.set_safety_intent({"kind": "flee"})
+
+                self.assertTrue(BreedAnimal.blocked(state))
+                self.assertFalse(make("breed_animal", {"animal": "sheep"}).can_start(state))
+
     def test_breed_two_distinct_parents_and_read_advancement(self):
         world = self.breeding_world(confirmed=BREED, extra_polls=1)
         actions, steps = self.run_skill(world, "breed_animal")
@@ -441,7 +466,7 @@ class SurvivalTests(unittest.TestCase):
 
     def test_breed_sheep_with_wheat_from_one_hay_block(self):
         sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
-        world = SurvivalWorld({"hay_block": 1})
+        world = SurvivalWorld({"hay_block": 1}, is_day=True, time_of_day=6000, health=12)
         world.queue("advancements", progress(), progress(BREED))
         world.queue("get_entities", *([entities(*sheep)] * 5))
 
@@ -573,7 +598,7 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
 
-    def test_breed_skips_the_recently_empty_flock_and_feeds_at_the_next_anchor(self):
+    def test_breed_cools_empty_flock_and_visits_another_after_skill_retry(self):
         empty, occupied = (10, 64, 0), (20, 64, 0)
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
                               extra={(x, 63, z): "stone" for x in range(9, 25) for z in range(-1, 2)})
@@ -586,18 +611,28 @@ class SurvivalTests(unittest.TestCase):
         world.queue("get_entities", *([observe_flock] * 8))
         world.queue("interact", feed, feed)
         ex, state = world.session()
-        origin = list(world.st["pos"])
         memo = memo_for(state)
         for pos in (empty, occupied):
             memo.record_landmark("sheep_flock", pos)
 
-        with self.assertRaises(EnvBlocked) as ctx:
-            drive(make("breed_animal", {}), ex, state)
-        self.assertEqual(ctx.exception.wake_on, "entity_seen")
-        self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
-        world.st["pos"] = origin
+        now = 100.0
+        planner = RulePlanner(clock=lambda: now)
+        skill = make("breed_animal", {})
+        with patch.object(memo, "_clock", new=lambda: now):
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(skill, ex, state)
+            self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
+            planner.record_environment_block(skill, ctx.exception, state)
+            for elapsed, expected in ((89, True), (90, False)):
+                now = 100.0 + elapsed
+                planner.refresh_environment_blocks(state)
+                self.assertEqual(planner.environment_block(skill.goal) is not None, expected)
 
-        steps = drive(make("breed_animal", {}), ex, state)
+            steps = drive(make("breed_animal", {}), ex, state)
+            for elapsed, expected in ((299, True), (300, False)):
+                now = 100.0 + elapsed
+                self.assertEqual(memo.is_blocked(empty, category="landmark", error_code="empty_flock_anchor"), expected)
+
         world.assert_exhausted()
         self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
                          [(10.5, 64, 0.5), (20.5, 64, 0.5)])
