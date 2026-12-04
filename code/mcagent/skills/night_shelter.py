@@ -5983,6 +5983,16 @@ class NightShelter(Skill):
                 state.set_sealed_shelter(None)
                 raise
             state.set_sealed_shelter(None)
+            # Mine exits, the respawn pillar, ice boxes and offshore pads have their own arrival checks.
+            if (outcome == "exit" and prepare and info.get("kind") not in ("spawn_shelter", BURY_MODE)
+                    and "water_box_footings" not in info["exit_plan"]
+                    and not info["exit_plan"].get("ice_box")
+                    and info["entrance"][1] > DEEP_MINE_WORK_MAX_Y
+                    and state_dim(state) == "overworld" and _dawn_reached(state_snap(state))):
+                from .surface_departure import recover_surface_departure
+
+                if (yield from recover_surface_departure(ex, state, shelter_exit=True)):
+                    card_hit("C-1139", "破晓拆封后再脱离局部坑口，确认露天干路")
             if outcome == "food_exit":
                 from .food_forage import collect_visible_drops, forage_surface_stride
 

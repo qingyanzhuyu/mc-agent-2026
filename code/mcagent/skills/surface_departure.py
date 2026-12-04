@@ -1,0 +1,126 @@
+"""Bounded departure from a dry surface pocket after shelter or a failed first leg."""
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked
+from . import mine_exit_steps as steps
+from .items import total_placeable
+from .scout_recovery import _logical_feet_cell
+from .surface_return import _Guard, _LandingUnavailable, _MissingVoxels, _sky_obstruction, _surface_footing
+
+
+_MAX_HOPS = 8
+_OPEN_DISTANCE = 4
+_MAX_ASCENTS = 3
+
+
+def _local_blocked() -> EnvBlocked:
+    return EnvBlocked(
+        "当前起脚地形受困，未确认安全的近场出坑路线",
+        missing_predicate="walkable_surface_departure",
+        searched_volume="当前脚格周围八步干地、顶空与承重",
+        wake_on="cell_or_inventory_changed",
+    )
+
+
+def _sky(ex, cell):
+    try:
+        return _sky_obstruction(ex, cell, force=False) is None
+    except _MissingVoxels:
+        return None
+
+
+def _flat_exit(ex, search, here):
+    x, y, z = here
+    for dx, dz in steps.CARDINALS:
+        lane = tuple((x + i * dx, y, z + i * dz) for i in range(1, _OPEN_DISTANCE + 1))
+        blocks = search.read(p for cell in lane for p in steps.stance_cells(cell))
+        if all(_surface_footing(ex, cell, blocks) for cell in lane):
+            return True
+    return False
+
+
+def _walk(guard, here, path):
+    for step in path:
+        try:
+            here, problem = yield from steps.execute_step(guard, here, step, ())
+        except _LandingUnavailable as err:
+            raise _local_blocked() from err
+        if problem:
+            raise _local_blocked()
+    return here
+
+
+def recover_surface_departure(ex, state, *, shelter_exit=False):
+    """Return whether we moved to an open departure, or report a confirmed local block.
+
+    Landmark callers keep their own route diagnosis if there is already a walkable
+    departure or if the starting footing is not known. Dawn requires positive evidence.
+    """
+    guard = _Guard(ex, state)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    here = None
+    if (st.get("pos") and st.get("on_ground") is True and st.get("alive") is not False
+            and st.get("ready") is not False and not (st.get("jumping") or st.get("held_controls"))):
+        here = _logical_feet_cell(lambda cell: steps.read(ex, (cell,))[cell], st["pos"])
+    if (here is None or steps.exit_environment_unsafe(state, st)
+            or not _surface_footing(ex, here, steps.read(ex, steps.stance_cells(here)))):
+        if shelter_exit:
+            raise _local_blocked()
+        return False
+
+    moved = False
+    for built in range(_MAX_ASCENTS + 1):
+        search = steps.StepSearch(ex, (), (), {}, (), 0, state=state)
+        sky = _sky(ex, here)
+        if sky is True and _flat_exit(ex, search, here):
+            return moved
+
+        routes = list(search._open_paths(here, max_hops=_MAX_HOPS, min_y=here[1] - 1, new_descents=True))
+        outgoing = [(cell, path) for cell, path in routes if
+                    abs(cell[0] - here[0]) + abs(cell[2] - here[2]) >= _OPEN_DISTANCE]
+        if sky is None and outgoing and not shelter_exit and not moved:
+            return False  # No positive evidence of a local obstruction.
+        if sky is True and any(all(step.dest[1] <= here[1] for step in path) for _, path in outgoing):
+            return moved
+        for cell, path in outgoing[:3]:
+            if cell[1] >= here[1] and _sky(ex, cell) is True:
+                # Step out of the pocket, not all the way to the horizon candidate.
+                min_y = here[1] + int(sky is True)
+                for i, step in enumerate(path[:-1]):
+                    if step.dest[1] >= min_y and _sky(ex, step.dest) is True:
+                        path = path[:i + 1]
+                        break
+                card_hit("C-1139", "沿核验的近场干路走出坑沿或棚檐")
+                here = yield from _walk(guard, here, path)
+                if _sky(ex, here) is not True:
+                    raise _local_blocked()
+                return True
+
+        # A narrow island edge with sky overhead is not a pit. Require surrounding
+        # side walls before blaming local geometry when no long route was found.
+        x, y, z = here
+        sides = [(x + dx, y, z + dz) for dx, dz in steps.CARDINALS]
+        blocks = search.read(p for side in sides for p in (side, steps.above(side, 1)))
+        if sky is True and sum(
+            steps.floor(blocks[p]) or steps.floor(blocks[steps.above(p, 1)]) for p in sides
+        ) < 3:
+            return moved
+
+        if built == _MAX_ASCENTS:
+            break
+        # Prefer an existing uphill tread before cutting or placing anything.
+        path = next((path for cell, path in routes if cell[1] > here[1]), ())
+        if not path:
+            guard.check()
+            state.refresh_inventory(ex.client)
+            stock = steps.pick_stock(state)
+            search.pad_count = total_placeable(state)
+            path = tuple(step for step in search.new_stairs(here, stock)
+                         if not step.hard or steps.capable_picks(stock, step.hard))[:1]
+        if not path:
+            break
+        card_hit("C-1139", "出发仍受近场地形限制，沿短阶上行或凿阶垫脚")
+        here = yield from _walk(guard, here, path)
+        moved = True
+
+    card_hit("C-1139", "近场无安全出坑路线，仅上报起脚地形受困")
+    raise _local_blocked()
