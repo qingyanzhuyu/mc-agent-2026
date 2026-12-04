@@ -254,6 +254,10 @@ class GoalSpec:
             need = f"iron_ingot>={ingots}"
             return replace(self, skill_args=(("item", "iron_helmet"),), prereq_items=(need,),
                            gather_fallbacks=((need, "smelt_iron", (("count", max(1, ingots - state.count("iron_ingot"))),)),))
+        if self.id == "lava_bucket" and not state.inventory_dirty and state.count("bucket"):
+            if bucket_kit_priority(state):
+                card_hit("C-1339", "装岩浆已有一只空桶，不把两桶套装作为前置")
+            return self
         spends_kit_iron = (self.id == "lava_bucket"
                            or (self.id == "obtain_armor" and self.skill == "craft_iron_gear")
                            or (self.id == "deflect_arrow" and not state.count("shield")

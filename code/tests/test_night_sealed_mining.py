@@ -1101,8 +1101,10 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
             items={"stone_pickaxe": 1, "stone_sword": 1, "cobblestone": 64, "furnace": 1, "coal": 4},
         )
         planner = RulePlanner()
-        wait = planner.choose(state).skill
-        self.assertIsInstance(wait, NightShelter)
+        self.assertEqual(planner.choose(state).skill.name, "night_shelter_descent")
+        # A running refuge poll can still surface a more specific ore-work candidate.
+        wait = NightShelter()
+        planner.configure_dispatch(wait, state)
         info = state.get_sealed_shelter()
         seals = {cell: world.get_block(cell)["name"] for cell in info["exit_plan"]["seal_cells"]}
 
@@ -1324,7 +1326,8 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 drive(mine, ex, state)
                 self.assertEqual(len(world.dug), 1)
                 self.assertEqual(state.count("cobblestone") + state.count("cobbled_deepslate"), cap)
-                self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+                expected = "night_shelter" if pick == "wooden_pickaxe" else "night_shelter_descent"
+                self.assertEqual(planner.choose(state).skill.name, expected)
 
     def test_pending_local_furnace_lease_defers_mining_not_static_work(self) -> None:
         furnace = (0, 65, -1)

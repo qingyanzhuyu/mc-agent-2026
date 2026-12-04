@@ -3786,6 +3786,7 @@ class NightShelter(Skill):
             refresh_inventory(ex, state)
             return self.work_ready(state, info, now) is not None
 
+        from .night_mine_entry import NightShelterDescent
         from .registry import make
         from .shelter_work import (
             clear_shelter_mining_safety_pause, observe_shelter_station_recess, observe_shelter_stations,
@@ -3810,6 +3811,7 @@ class NightShelter(Skill):
         )
         if not (sleep_ready or kinds or pause or check_face
                 or next(shelter_work_candidates(state, info, now=now), None)
+                or (self.work_ready is not None and NightShelterDescent._ready(state, st, info, client=ex.client))
                 or (self.work_ready is not None and shelter_descent_ready(state, st, info, client=ex.client))):
             return False
         if not shelter_surroundings_clear(ex, state, info):
@@ -3841,6 +3843,8 @@ class NightShelter(Skill):
                 if (skill := make(name, args)) is not None
                 and not skill.is_cooling(state) and not skill.blocked(state) and skill.can_start(state)
             ), None)
+        if ready == NightShelterDescent.name:
+            card_hit("C-1338", "原封口内复查到可下探，不等天亮")
         if ready and ready != "mine_stone":
             if info["kind"] == "surface_box":
                 card_hit("C-243", f"地表围盒唤醒 {ready}")
@@ -3873,6 +3877,7 @@ class NightShelter(Skill):
 
     def _wait_inside(self, ex: "Executor", state: "State"):
         from .mine_shelter import mine_shelter_hazard
+        from .night_mine_entry import NightShelterDescent
         from .shelter_work import next_shelter_lease_check, shelter_meal_ready
         from .survival_camp import shelter_sleep_ready
 
@@ -3882,6 +3887,10 @@ class NightShelter(Skill):
         if self.work_ready is not None and shelter_sleep_ready(state, state.snapshot(), read_block=ex.client.get_block):
             next_work_check = now
             card_hit("C-679", "封口内床或同色床料就绪，首拍立即复核睡眠派发")
+        elif self.work_ready is not None:
+            st = state.snapshot()
+            if NightShelterDescent._ready(state, st, shelter_at_stance(state, st)):
+                next_work_check = now
         last_work_check = -math.inf
         lease_due = next_shelter_lease_check(state, state.get_sealed_shelter(), after=last_work_check)
         interval = self.args["poll_interval_s"]
@@ -6083,11 +6092,6 @@ class NightShelter(Skill):
                     state.set_sealed_shelter(None)
                     return
                 if outcome == "stay":
-                    # Keep the result with this enclosure, even if a short job runs next.
-                    if (self.args["max_wait_s"] > 0 and state.is_in_sealed_shelter()
-                            and (current := state.get_sealed_shelter()) is not None
-                            and not current.get("waited_in_sealed_mine")):
-                        state.set_sealed_shelter({**current, "waited_in_sealed_mine": True})
                     self._completed_safely = True
                     return
                 retreat = outcome == "emergency"
@@ -6097,7 +6101,13 @@ class NightShelter(Skill):
             raise Replan("矿道避难状态已失效，不能拆除旧封口")
         if retreat:
             info["retreat"] = True
-        yield from open_mine_shelter(ex, state, info)
+        surface = yield from open_mine_shelter(ex, state, info)
+        if surface is not None:
+            if retreat or info.get("retreat"):
+                surface.update(opening=True, dawn_exit=False)
+                state.set_sealed_shelter(surface)
+            yield from self._finish_inside(ex, state, surface)
+            return
         self._completed_safely = True
 
     def _finish_inside(self, ex, state, info):

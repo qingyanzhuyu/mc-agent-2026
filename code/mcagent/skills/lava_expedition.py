@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure
+from .camp_plan import empty_slot_count
 from .field import LocalMoveMiss, move_local
 from .items import (
     AIR, NAV_FAIL_CODES, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability, total_placeable,
@@ -25,7 +26,7 @@ from .mine_shaft import (
 from .mine_shelter import _picks
 from .mining import (
     CARDINALS, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, _mine_column_cells, dry_footing, matches_fluid,
-    mine_step, safe_mine_column,
+    mine_step, safe_mine_column, try_craft_spare_stone_pick,
 )
 from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked
@@ -43,6 +44,7 @@ _DETOUR_STEPS = 8
 _MIN_HP = 14
 _MIN_FOOD = 6
 _SEAL_RESERVE = 2
+_REFIT_BLOCK_COST = 9  # Three stone, up to four planks for the table and two for sticks.
 _MAX_TUNNEL_PLUGS = 16
 _DRY_AIR = AIR - {"void_air"}
 _ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"protected_region", "dig_unconfirmed", "out_of_reach"}
@@ -191,6 +193,7 @@ class _Expedition:
         self.ex, self.state = ex, state
         self.bucket = bucket
         self.excavated = False
+        self.refit_attempted = False
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.hp = status["health"]
         self.underground = _underground(ex, state)
@@ -211,7 +214,7 @@ class _Expedition:
         if monotonic() >= self.deadline:
             raise _pause("地下岩浆远征达到本趟预算，保留已走通路供续挖")
 
-    def _retreat_budget(self, trail_len, cuts):
+    def _retreat_budget(self, trail_len, cuts, *, allow_refit=False):
         # A verified tread can be walked again; only reserve wear for repairs and the shelter exit.
         reserve = self.exit_uses + min(24, max(4, trail_len // 4))
         inv = self.state.inventory
@@ -226,11 +229,31 @@ class _Expedition:
                 allowed.add(name)
                 total += left
                 best = max(best, left)
-        if total < reserve + cuts or total_placeable(self.state) < _SEAL_RESERVE:
+        stock = total_placeable(self.state)
+        if total < reserve + cuts or stock < _SEAL_RESERVE:
+            if allow_refit and stock >= _SEAL_RESERVE + _REFIT_BLOCK_COST and empty_slot_count(self.state) != 0:
+                return frozenset()
             raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
         if cuts and best < self.exit_uses + 2 * trail_len + cuts:
             card_hit("C-1244", "单镐不够旧预留，合计耐久足够本步开凿与有界返程")
         return frozenset(allowed)
+
+    def _budget_for_step(self, here, trail_len, cuts):
+        state, ex = self.state, self.ex
+        refit = self.bucket and cuts > 0 and not self.refit_attempted
+        allowed = self._retreat_budget(trail_len, cuts, allow_refit=refit)
+        if allowed:
+            return allowed
+        self.refit_attempted = True
+        self.check(state.refresh_status(ex.client, max_age_s=0), here)
+        # No recess cuts while on the return reserve; use a reachable table or a dry spot for a portable one.
+        made = yield from try_craft_spare_stone_pick(ex, state, replace_worn=True)
+        self.check(state.refresh_status(ex.client, max_age_s=0), here)
+        state.refresh_inventory(ex.client)
+        allowed = self._retreat_budget(trail_len, cuts)
+        if made:
+            card_hit("C-1339", "装桶远征就地补石镐，重新确认开凿和返程耐久")
+        return allowed
 
     def _work_bank(self, status, here, source, trail):
         ex = self.ex
@@ -287,7 +310,7 @@ class _Expedition:
                 return False
             if flows:
                 state.refresh_inventory(ex.client)
-                self._retreat_budget(trail_len, len(cuts))
+                yield from self._budget_for_step(here, trail_len, len(cuts))
                 if len(flows) > min(self.plugs_left, total_placeable(state) - _SEAL_RESERVE):
                     return False
                 for cell in flows:
@@ -300,7 +323,7 @@ class _Expedition:
                     return False
                 cuts = plan[0]
         state.refresh_inventory(ex.client)
-        allowed = self._retreat_budget(trail_len, len(cuts))
+        allowed = yield from self._budget_for_step(here, trail_len, len(cuts))
 
         def before_action(st, cut):
             self.check(st, here)

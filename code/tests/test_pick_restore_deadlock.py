@@ -71,14 +71,6 @@ class PickRestoreDeadlockTests(unittest.TestCase):
         craft_bucket = planner.select(state, []).skill
         self.assertEqual((craft_bucket.name, craft_bucket.args["item"]), ("craft_iron_gear", "bucket"))
         _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1, bucket=1))
-        smelt_for_second_bucket = planner.select(state, [])
-        self.assertEqual((smelt_for_second_bucket.skill.name, smelt_for_second_bucket.skill.args["count"]),
-                         ("smelt_iron", 3))
-        self.assertEqual(smelt_for_second_bucket.goal_work_for, "lava_bucket")
-        _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1, bucket=1, iron_ingot=3))
-        craft_bucket = planner.select(state, []).skill
-        self.assertEqual((craft_bucket.name, craft_bucket.args["item"]), ("craft_iron_gear", "bucket"))
-        _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1, bucket=1, water_bucket=1))
         self.assertEqual(planner.select(state, []).skill.name, "fill_lava_bucket")
 
     def test_focused_lava_with_empty_bucket_does_not_require_a_pick(self):

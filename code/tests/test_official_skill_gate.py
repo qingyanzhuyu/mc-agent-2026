@@ -21,6 +21,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "remedy_condition": "C-783 仅离线验证；由确定性失败补救派发，不进入模型选技菜单。",
     "bind_spawn_bed": "C-800 仅离线验证；待确认官方网关的白天绑定、迁床及跨段落点。",
     "night_mine_entry": "C-986 仅离线验证；夜间旧井接近及新井下阶待真机验收。",
+    "night_shelter_descent": "C-1338 仅离线验证；原封口内下阶、补封和沿原路回出需真机验收。",
     "build_home_room": "C-1241 仅离线验证；待验收真机挖室、封口、方块摆放和返家寻路。",
     "night_mine_branch": "C-986 仅离线验证；同层支道、补封与原地顺采待真机验收。",
     "night_mine_materials": "C-986 仅离线验证；隔离凹槽桶交互及原地掉落拾取待真机验收。",

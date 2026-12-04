@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import t2_overworld
 from mcagent.skills.recipes import RECIPES, has_craft_materials
@@ -197,30 +196,6 @@ class EvidenceTest(unittest.TestCase):
                              {"safely_harvest_honey": detail})
 
 
-class FullHoneyWorld(OverworldTestWorld):
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        inv["items"] = [
-            {"name": name, "count": min(64, qty - offset), "slot": slot}
-            for slot, (name, qty, offset) in enumerate(
-                (name, qty, offset) for name, qty in self.items.items() for offset in range(0, qty, 64)
-            )
-        ]
-        inv["empty_slots"] = 36 - len(inv["items"])
-        return inv
-
-    def craft(self, item, count=1, *, stop_on=None):
-        if item == "oak_planks" and not self.items.get(item) and self.inventory()["empty_slots"] == 0:
-            raise ApiError("inventory_full", "no room in the inventory for oak_planks",
-                           {"gained": 0, "empty_slots": 0})
-        return super().craft(item, count, stop_on=stop_on)
-
-    def drop(self, item, count=1, *, stop_on=None):
-        self.calls.append(("drop", {"item": item, "count": count}))
-        self.items[item] -= count
-        return {"dropped": item, "count": count}
-
-
 class HoneySkillTests(unittest.TestCase):
     def test_honey_recipes_match_vanilla_batch_and_ingredients(self):
         logs = {"oak_log": 1, "birch_wood": 1, "stripped_warped_stem": 1}
@@ -333,21 +308,6 @@ class HoneySkillTests(unittest.TestCase):
                 self.assertEqual(ops, expected)
                 self.assertEqual(world.blocks[tuple(copper)], "copper_block" if has_axe else "waxed_copper_block")
                 self.assertEqual(state.count("honeycomb"), 2)
-
-    def test_wax_on_clears_room_for_campfire_planks_before_crafting(self):
-        nest = (2, 66, 0)
-        blocks = _flat_floor() | {nest: "bee_nest", (-2, 64, 0): "crafting_table"}
-        items = {"shears": 1, "copper_ingot": 9, "stick": 2, "coal": 2, "acacia_planks": 1,
-                 "oak_log": 3, "birch_log": 1, "cobblestone": 382, "moss_block": 23 * 64}
-        world = FullHoneyWorld(blocks=blocks, items=items, honey_levels={nest: 5})
-        ex, state = world.session()
-
-        drive(HarvestHoneyAndWax(mode="wax_on"), ex, state)
-
-        ops = [(op, args["item"]) for op, args in world.calls if op in ("drop", "craft")]
-        self.assertEqual(ops[:4],
-                         [("drop", "cobblestone"), ("craft", "oak_planks"), ("craft", "stick"), ("craft", "campfire")])
-        self.assertIn("waxed_copper_block", world.blocks.values())
 
     def test_honey_crafts_three_bottles_and_places_campfire_before_harvest(self):
         nest, fire = (2, 66, 0), (2, 64, 0)

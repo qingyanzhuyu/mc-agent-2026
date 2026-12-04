@@ -209,15 +209,15 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.assertEqual(clock.total_slept, 2)
         return planner, world, state
 
-    def test_stalled_sealed_mine_does_not_redispatch_wait_before_dawn(self):
+    def test_stalled_sealed_mine_rechecks_work_instead_of_parking_until_dawn(self):
         for exhausted in (True, False):
             with self.subTest(exhausted=exhausted):
                 planner, world, state = self._wait_in_stalled_mine(exhausted=exhausted)
                 for tod in range(14200, 23401, 1000):
                     state.set_status({**world.st, "time_of_day": tod})
                     choice = planner.choose(state)
-                    self.assertIsNone(choice.skill, choice.reason)
-                    self.assertEqual(choice.idle_wake_on, "day")
+                    self.assertIsInstance(choice.skill, NightShelter, choice.reason)
+                    self.assertIsNone(choice.idle_wake_on)
                 self.assertTrue(state.is_in_sealed_shelter())
 
                 state.set_status({**world.st, "time_of_day": 23500})
@@ -413,6 +413,20 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
             skill, reason = planner.rules.expand_objective_skill(state)
             self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
         self.assertIn("C-1260", [call.args[0] for call in hits.call_args_list])
+
+    def test_focused_lava_does_not_spend_iron_on_a_second_bucket(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "time_of_day": 6000, "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}, {"name": "iron_ingot", "count": 4},
+                                       {"name": "iron_pickaxe", "count": 1}, {"name": "stone_pickaxe", "count": 1},
+                                       {"name": "crafting_table", "count": 1}, {"name": "cobblestone", "count": 16}]})
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        planner = CampaignPlanner(target_goal="lava_bucket", mode="campaign", strategy="rule")
+
+        self.assertEqual(planner.rule_objective(state).goal_id, "lava_bucket")
+        skill, reason = planner.rules.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
 
     def test_lava_with_completed_iron_does_not_report_a_skipped_prerequisite(self):
         state = State()

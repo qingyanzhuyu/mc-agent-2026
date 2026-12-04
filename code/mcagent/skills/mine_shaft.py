@@ -510,7 +510,13 @@ def navigate_to_shaft(
         return status
 
     def check_approach(status):
-        travel_guard(status)
+        if status.get("on_ground") is False:
+            landed = settled(status)
+            if not _grounded_dry(landed) or block_cell(landed["pos"]) != block_cell(status["pos"]):
+                raise Replan("接近矿井后未确认在原脚格干燥落地")
+            card_hit("C-1339", "接近矿井短等原脚格干燥落地，再继续下井")
+        else:
+            travel_guard(status)
         return False
 
     reached = check_approach if travel_guard is not None else None
