@@ -18,6 +18,7 @@ from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, buried_access_retry_remaining
 from mcagent.skills.expedition import OverworldExpedition
 from mcagent.skills.items import bare
 from mcagent.skills.mine_return import record_mine_trail
@@ -1344,6 +1345,53 @@ class DiscoverStructureSkillTests(unittest.TestCase):
         for a, b in zip([start, *world.move_calls], world.move_calls):
             self.assertLessEqual(math.dist(a, b), 28)
         self.assertLessEqual(math.dist(state.pos, (96.5, 64, 0.5)), 2)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_discover_trial_chambers_from_deeper_mine_cools_unconnected_anchor(self) -> None:
+        structure = "trial_chambers"
+        target = (180, -31, 0)
+        shaft = ((-1, -39, 0), (0, -40, 0))
+        world = _SurveyGridWorld(pos=(0.5, -40.0, 0.5), items={"iron_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(shaft[0], lowest_pos=shaft[-1], route=shaft)
+        memo.record_landmark(structure, target)
+        now = 1000.0
+
+        with (patch("time.monotonic", side_effect=lambda: now),
+              patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                    side_effect=AssertionError("井下不得回落到地表寻路"))):
+            for delay in (90.0, 83.0):
+                skill = DiscoverStructure(structure=structure, radius=48)
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                error = caught.exception
+                self.assertNotIsInstance(error, BuriedRouteBlocked)
+                self.assertEqual(error.missing_predicate, f"buried_access:{structure}")
+                self.assertEqual((error.wake_on, error.retry_after_s), ("cooldown", delay))
+                self.assertEqual(buried_access_retry_remaining(state, "overworld", structure, target), delay)
+                self.assertNotEqual(skill.verify_done(state), "")
+                now += 7
+        self.assertEqual(ex.acts, [])
+
+    def test_discover_trial_chambers_reuses_available_access_while_nearer_anchor_cools(self) -> None:
+        structure = "trial_chambers"
+        blocked, reachable = (12, -31, 0), (0, -40, 16)
+        route = [(0, -40, z) for z in range(16)]
+        blocks = {(x, -41, z): "deepslate" for x in range(-1, 2) for z in range(-1, 17)}
+        blocks[0, -38, 0] = "deepslate"
+        world = _SurveyGridWorld(pos=(0.5, -40.0, 0.5), blocks=blocks, items={"iron_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark(structure, blocked)
+        with patch("time.monotonic", return_value=1000.0):
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(DiscoverStructure(structure=structure, radius=48), ex, state)
+            self.assertEqual(caught.exception.missing_predicate, f"buried_access:{structure}")
+            memo.record_landmark(structure, reachable, meta={"access_route": route, "access_complete": True})
+            skill = DiscoverStructure(structure=structure, radius=48)
+            drive(skill, ex, state)
+        self.assertEqual(tuple(state.pos), (0.5, -40, 15.5))
         self.assertEqual(skill.verify_done(state), "")
 
     def test_discover_nether_fortress_in_nether(self) -> None:
