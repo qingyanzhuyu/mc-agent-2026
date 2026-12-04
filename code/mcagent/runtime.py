@@ -246,6 +246,7 @@ class State:
         self._coalescible_status: tuple[Client, int, float] | None = None
         self.safety_intent: Optional[dict] = None
         self.active_escape_intent: Optional[str] = None
+        self._checked_mine_landing: tuple[tuple[int, int, int], tuple[str, int, int], int, float, float] | None = None
         self._night_water_escape: tuple[tuple[str, int, int], float | None] | None = None
         self.risk_context = {"near_water": False, "near_void": False, "void_guard": False}
         self.support: dict = {}
@@ -313,6 +314,37 @@ class State:
             yield
         finally:
             self._end_status_mutation()
+
+    @contextlib.contextmanager
+    def checked_mine_landing(self, cell: tuple[int, int, int] | None):
+        """Expose one checked dry mining tread only while moving onto it."""
+        if cell is None:
+            yield
+            return
+        self._checked_mine_landing = (cell, self.world_scope(), self.connection_epoch, self.last_hurt_at, self.hp)
+        try:
+            yield
+        finally:
+            self._checked_mine_landing = None
+
+    def mine_landing_y(self, st: dict) -> int | None:
+        proof = self._checked_mine_landing
+        if proof is None:
+            return None
+        cell, scope, connection, hurt_at, hp = proof
+        pos, vel = st.get("pos"), st.get("velocity")
+        if (not _move_position(pos) or st.get("ready") is not True or st.get("alive") is not True
+                or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire",
+                                           "held_controls", "jumping", "is_sleeping"))
+                or self.world_scope() != scope or self.connection_epoch != connection
+                or self.last_hurt_at > hurt_at or _num_field(st, "health", 0) < hp):
+            return None
+        x, y, z = cell
+        if (y <= pos[1] < y + 1 and abs(pos[0] - x - 0.5) <= 0.25 and abs(pos[2] - z - 0.5) <= 0.25
+                and (st.get("on_ground") is True
+                     or st.get("on_ground") is False and _move_position(vel) and vel[1] < 0)):
+            return y
+        return None
 
     @_locked
     def _record_death(
@@ -1660,6 +1692,7 @@ _GROUND_MELEE_MOBS = frozenset({
     "creeper", "zombie", "husk", "zombie_villager", "vindicator", "piglin_brute", "zombified_piglin",
 })
 _MELEE_VERTICAL_GAP = 3.0
+_MINE_LANDING_CREEPER_GAP = 5.0
 _MELEE_SCAN_AGE_S = 0.75
 _STILL_LOWER_MELEE_SCAN_AGE_S = 1.5
 _STILL_LOWER_MELEE_GAP = 3.5
@@ -1690,10 +1723,12 @@ def lower_melee_out_of_reach(
     return not (attacker and _same_hostile(mob, attacker))
 
 
-def needs_lower_melee_observation(st: dict) -> bool:
+def needs_lower_melee_observation(st: dict, *, landing_y: int | None = None) -> bool:
     """§3.1 nearest_hostile normally lacks the §3.5 position needed for this decision."""
     raw = st.get("nearest_hostile")
-    if not isinstance(raw, dict) or _mob_name(raw) not in _GROUND_MELEE_MOBS or not _dry_grounded(st):
+    if not isinstance(raw, dict) or _mob_name(raw) not in _GROUND_MELEE_MOBS:
+        return False
+    if not (_dry_grounded(st) or (landing_y is not None and _mob_name(raw) == "creeper")):
         return False
     dist = raw.get("dist")
     return (_move_coordinate(dist) and _MELEE_VERTICAL_GAP <= dist <= _MELEE_OBSERVATION_RADIUS
@@ -1756,6 +1791,7 @@ def safety_proximity_hostile(
     raw_name = _mob_name(raw)
     pos = st.get("pos")
     cfg = config or s.config
+    landing_airborne = False
     if filter_neutral and _potentially_neutral(raw_name, st, cfg):
         # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
         attacker = s.confirmed_hurt_entity()
@@ -1774,13 +1810,28 @@ def safety_proximity_hostile(
     else:
         observed = raw
         scan = None
-        if needs_lower_melee_observation(st):
+        landing_y = s.mine_landing_y(st) if raw_name == "creeper" else None
+        landing_airborne = landing_y is not None and not _dry_grounded(st)
+        if landing_airborne:
+            dist = raw.get("dist")
+            if not _move_coordinate(dist) or dist < max(_MINE_LANDING_CREEPER_GAP, cfg.creeper_urgent_dist):
+                return raw
+        if needs_lower_melee_observation(st, landing_y=landing_y):
             scan = _current_melee_scan(s, st, raw["dist"])
             if scan is not None:
                 observed = next((row for row in scan.rows if _same_hostile(raw, row)), raw)
-        if not lower_melee_out_of_reach(s, st, observed):
+        if landing_airborne:
+            mob_pos = observed.get("pos")
+            if (not _move_position(mob_pos)
+                    or landing_y - mob_pos[1] < max(_MINE_LANDING_CREEPER_GAP, cfg.creeper_urgent_dist)
+                    or abs(math.dist(pos, mob_pos) - dist) > 1.0
+                    or ((source := s.confirmed_hurt_entity()) and _same_hostile(observed, source))):
+                return raw
+            card_hit("C-1118", "地下矿梯正在落入核验脚格，苦力怕在落脚层至少五格以下")
+        elif not lower_melee_out_of_reach(s, st, observed):
             return raw
-        card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
+        else:
+            card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
         if scan is None:
             scan = _current_melee_scan(s, st, 0.0)
         scans = (scan,) if scan is not None else ()
@@ -1800,7 +1851,8 @@ def safety_proximity_hostile(
             name = _mob_name(row)
             if _potentially_neutral(name, st, cfg) and not (attacker and _same_hostile(row, attacker)):
                 continue
-            if lower_melee_out_of_reach(s, st, row):
+            if (lower_melee_out_of_reach(s, st, row)
+                    or (landing_airborne and _same_hostile(raw, row))):
                 continue
             dist = math.dist(pos, row["pos"])
             if dist >= 24.0:
@@ -2801,6 +2853,7 @@ class SafetyMonitor:
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
         self._lower_melee_scan_at = -math.inf
+        self._lower_melee_scan_cell: tuple[int, int, int] | None = None
         self._bed_wake_at = -math.inf
         self._err_repeat: int = 0
         self._last_frame: tuple | None = None
@@ -3102,15 +3155,22 @@ class SafetyMonitor:
         s._publish_support(revision, evidence)
 
     def _observe_lower_melee(self, st: dict) -> None:
-        if not st.get("ready") or not needs_lower_melee_observation(st):
-            return
-        now = time.monotonic()
-        if now - self._lower_melee_scan_at < _MELEE_SCAN_AGE_S:
-            return
         s = self.state
+        landing_y = s.mine_landing_y(st)
+        if not st.get("ready") or not needs_lower_melee_observation(st, landing_y=landing_y):
+            return
+        raw = st["nearest_hostile"]
+        if not _dry_grounded(st) and raw["dist"] < max(_MINE_LANDING_CREEPER_GAP, self.config.creeper_urgent_dist):
+            return  # Close threats must not wait for this extra scan.
+        now = time.monotonic()
+        cell = tuple(map(math.floor, st["pos"]))
+        within_cooldown = now - self._lower_melee_scan_at < _MELEE_SCAN_AGE_S
+        new_landing = landing_y is not None and _mob_name(raw) == "creeper" and cell != self._lower_melee_scan_cell
+        if within_cooldown and not new_landing:
+            return
         if s.get_in_wall() or s.has_contact_fire(st) or s.get_support().get("risk"):
             return
-        if scan := _current_melee_scan(s, st, st["nearest_hostile"]["dist"]):
+        if scan := _current_melee_scan(s, st, raw["dist"]):
             if now - scan.observed_at >= _MELEE_SCAN_AGE_S:
                 card_hit("C-525", "静止且同一近战怪确认在脚下至少 3.5 格，监控延后复扫")
             return
@@ -3118,6 +3178,9 @@ class SafetyMonitor:
         if not callable(observe):
             return
         self._lower_melee_scan_at = now
+        self._lower_melee_scan_cell = cell
+        if within_cooldown:
+            card_hit("C-1118", "新矿梯脚格不复用上一格的敌情观测节流")
         scope = s.world_scope()
         try:
             if _accepts_keyword(observe, "timeout"):

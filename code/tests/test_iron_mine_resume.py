@@ -524,6 +524,31 @@ class IronMineResumeTests(unittest.TestCase):
                 self.assertEqual(tuple(steps[-1]["pos"]), (1, 97, 5))
                 self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
 
+    def test_prospect_branches_from_verified_tread_when_old_mine_is_broken(self):
+        side = (4, 91, 1)
+        ore = (4, 91, 2)
+        for recorded_route in ("live", "checkpoint"):
+            with self.subTest(route=recorded_route):
+                world = ResumeWorld()
+                world.blocks.update({(4, y, 1): "stone" for y in range(90, 95)})
+                world.blocks[ore] = "iron_ore"
+                world.exposed_after[ore] = side
+                if recorded_route == "live":
+                    ex, state = world.return_and_restock()
+                else:
+                    ex, state = self.restart_with_shaft(world, route=TRAIL)
+                # Escape removed a tread and plugged the one beyond it.
+                del world.blocks[(5, 90, 0)]
+                seal = (6, 91, 0)
+                world.blocks[seal] = "cobblestone"
+
+                steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+                moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
+                self.assertEqual(moves, [ENTRY, TRAIL[4], (4.5, 91.0, 1.5)])
+                self.assertEqual(state.count("raw_iron"), 1)
+                self.assertEqual(world.blocks[seal], "cobblestone")
+
     def test_visible_blocked_ore_trail_skips_the_walk_and_stays_cooled_after_30s(self):
         world = ResumeWorld()
         ex, state = world.return_and_restock()
@@ -790,6 +815,33 @@ class IronMineResumeTests(unittest.TestCase):
         steps = drive(resume(), ex)
         self.assertEqual(steps, [])
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_iron_route_accepts_the_checked_entrance_without_exact_centering(self):
+        off_center = (0.7, ENTRY[1], 0.3)
+        for already_there in (False, True):
+            with self.subTest(already_there=already_there):
+                world = ResumeWorld()
+                ex, state = world.return_and_restock()
+                if already_there:
+                    world.st["pos"] = list(off_center)
+                status = state.refresh_status(world, max_age_s=0)
+                move_to = world.move_to
+
+                def move(*args, pos, **kwargs):
+                    if tuple(pos) == ENTRY:
+                        world.st["pos"] = list(off_center)
+                        return {"pos": list(off_center), "dist": 0.28}
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=move):
+                    steps = drive(resume_iron_mine_trail(
+                        ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(),
+                    ), ex)
+
+                moves = [tuple(s["pos"]) for s in steps if s["op"] == "move_to"]
+                self.assertEqual(ENTRY in moves, not already_there)
+                self.assertEqual(moves[-1], TAIL)
+                self.assertEqual(tuple(state.pos), TAIL)
 
     def test_prospect_continues_from_walked_branch_instead_of_climbing_to_main_entrance(self):
         main = [(x, 40 - x, 0) for x in range(15)]

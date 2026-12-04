@@ -13,9 +13,13 @@ from mcagent.planner import llm as llm_mod
 from mcagent.planner import skill_choice
 from mcagent.planner.llm import LLMClient, LLMError
 from mcagent.runtime import EnvBlocked
-from mcagent.skills import Skill, base as skill_base
+from mcagent.skills import Skill, base as skill_base, make
+from mcagent.skills.combat import HuntMob
+from mcagent.skills.copper_smelt import SmeltCopper
 from mcagent.skills.end_rush import FindEndCity
 from mcagent.skills.iron import SmeltIron
+from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.t2_trials_oriented import UnlockTrialVault
 from mcagent.skills.t3_biomes import CatchTadpole, ManageWolfArmor, SpyglassObserve
 from mcagent.skills.testing import drive
@@ -114,6 +118,35 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertEqual(decision.source, "llm", self.calls)
         self.assertIsInstance(decision.skill, SmeltIron)
         self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False})
+
+    def test_rule_only_switches_are_hidden_and_rejected_by_tactical_choice(self) -> None:
+        for cls, param in (
+            (SmeltCopper, "local_pickup_only"),
+            (GatherFood, "shelter_only"),
+            (GatherFood, "hay_only"),
+            (NightShelter, "mine_refuge_only"),
+            (HuntMob, "solo_only"),
+        ):
+            with self.subTest(skill=cls.name, param=param):
+                night = cls is NightShelter
+                self.state = _fresh_state(on_ground=True, is_day=not night, time_of_day=16000 if night else 1000)
+                self._inventory(stone_sword=1, raw_copper=16, coal=4, furnace=2)
+                registry = {cls.name: cls}
+                menu = skill_choice.menu(self.state, registry, "offline")
+                self.assertIn(f"- {cls.name}(", menu)
+                self.assertNotIn(param, menu)
+                self.assertNotIn(param, skill_choice.SKILL_SYSTEM_PROMPT)
+
+                choice = {"skill": cls.name, "args": {}}
+                skill, errors, _ = skill_choice.resolve_choice(choice, self.state, registry, "offline")
+                self.assertIsInstance(skill, cls, errors)
+                self.assertIs(skill.args[param], False)
+                for value in (True, False):
+                    choice["args"] = {param: value}
+                    skill, errors, _ = skill_choice.resolve_choice(choice, None, registry, "offline")
+                    self.assertIsNone(skill, choice)
+                    self.assertTrue(errors, choice)
+                self.assertIs(make(cls.name, {param: True}).args[param], True)
 
     def test_completed_trial_vault_is_unavailable_and_not_a_cooldown(self) -> None:
         self._inventory(trial_key=1)

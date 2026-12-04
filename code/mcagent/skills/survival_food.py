@@ -728,9 +728,9 @@ class GatherFood(Skill):
         "target_cooked": Param(int, "目标熟食/即食份数，非零时替代饱食回复量目标", default=0, min=0, max=64),
         "cook": Param(bool, "是否尽量烹煮原料", default=True),
         "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
-        "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False),
+        "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False, internal=True),
         "for_wool": Param(bool, "专程狩猎以凑齐三块同色羊毛", default=False),
-        "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False),
+        "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False, internal=True),
     }
     goal = "survival:gather_food"
     verified = "live"
