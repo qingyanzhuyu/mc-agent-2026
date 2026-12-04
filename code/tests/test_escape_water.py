@@ -1391,6 +1391,176 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(steps[1]["op"], "move_to")
         self.assertEqual(steps[1]["pos"][1], 65.0)
 
+    def test_night_water_pillar_continues_after_place_submerges_player(self) -> None:
+        for landing in ("pillar", "midair", "other_block"):
+            with self.subTest(landing=landing):
+                column = [(1, y, 0) for y in range(60, 63)]
+                blocks = {(0, y, 0): "water" for y in range(55, 63)}
+                blocks.update(dict.fromkeys(column, "water"))
+                blocks[1, 59, 0] = "stone"
+                world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"cobblestone": 8}, in_water=True)
+                world.st.update(is_day=False, on_ground=False, oxygen=20)
+                ex, state = world.session()
+                placed = []
+                floats = []
+
+                def place(item, pos):
+                    x, y, z = pos
+                    self.assertIn(world.blocks[x, y - 1, z], {"stone", "cobblestone"})
+                    placed.append(tuple(pos))
+                    world.st.update(pos=[0.5, 60.8, 0.5], submerged=True, oxygen=20)
+
+                def control(keys):
+                    if not keys.get("jump") or placed != column:
+                        return
+                    if not keys.get("forward"):
+                        floats.append(keys["ms"])
+                        surfaced = len(floats) >= 2
+                        world.st.update(pos=[0.5, 62.85 if surfaced else 61.85, 0.5], submerged=not surfaced)
+                    elif len(floats) >= 2:
+                        if landing == "other_block":
+                            world.blocks[2, 62, 0] = "stone"
+                        world.st.update(
+                            pos=[2.5 if landing == "other_block" else 1.5, 63.0, 0.5],
+                            in_water=False, submerged=False, on_ground=landing != "midair",
+                        )
+
+                world.on_place = place
+                world.on_control = control
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+                self.assertEqual(placed, column)
+                self.assertEqual(floats, [500, 500])
+                self.assertEqual(ok, landing == "pillar")
+                self.assertEqual(world.items["cobblestone"], 5)
+                if ok:
+                    self.assertEqual(state.pos, [1.5, 63.0, 0.5])
+
+    def test_water_pillar_surfaces_before_continuing_with_low_oxygen(self) -> None:
+        for recovers in (True, False):
+            with self.subTest(recovers=recovers):
+                blocks = {(x, y, 0): "water" for x in (0, 1) for y in range(56, 63)}
+                blocks[1, 59, 0] = "stone"
+                world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"cobblestone": 8}, in_water=True)
+                world.st.update(is_day=False, on_ground=False, oxygen=20)
+                ex, state = world.session()
+                placed = []
+                floats = []
+
+                def place(item, pos):
+                    placed.append(pos[1])
+                    if len(placed) == 1:
+                        world.st.update(pos=[0.5, 60.8, 0.5], submerged=True, oxygen=8)
+
+                def control(keys):
+                    if not keys.get("jump"):
+                        return
+                    if not keys.get("forward"):
+                        floats.append(keys["ms"])
+                        if recovers and len(floats) == 2:
+                            world.st.update(pos=[0.5, 62.85, 0.5], submerged=False, oxygen=20)
+                    elif placed == [60, 61, 62]:
+                        world.st.update(pos=[1.5, 63, 0.5], in_water=False, on_ground=True)
+
+                world.on_place = place
+                world.on_control = control
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+                self.assertEqual(floats, [500, 500])
+                self.assertEqual(placed, [60, 61, 62] if recovers else [60])
+                self.assertEqual(ok, recovers)
+
+    def test_water_pillar_requires_night_or_threat_material_and_observed_safe_geometry(self) -> None:
+        for is_day, hostile, count, floor, roof, should_build in (
+            (True, None, 8, "stone", "air", False),
+            (True, {"name": "skeleton", "dist": 15}, 8, "stone", "air", True),
+            (False, None, 3, "stone", "air", False),
+            (False, None, 8, None, "air", False),
+            (False, None, 8, "stone", "stone", False),
+        ):
+            with self.subTest(day=is_day, hostile=hostile, count=count, floor=floor, roof=roof):
+                blocks = {(x, y, 0): "water" for x in (0, 1) for y in range(56, 63)}
+                blocks[1, 59, 0] = floor
+                blocks[1, 64, 0] = roof
+                world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"dirt": count},
+                                    in_water=True, nearest_hostile=hostile)
+                world.st.update(is_day=is_day, on_ground=False)
+                ex, state = world.session()
+
+                _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+                self.assertEqual(world.items["dirt"], count - 3 if should_build else count)
+                if should_build:
+                    self.assertEqual(world.blocks[1, 62, 0], "dirt")
+
+    def test_night_water_pillar_uses_the_cliff_side_without_a_reachable_bottom(self) -> None:
+        blocks = {(x, y, 0): "water" for x in (0, 1) for y in range(55, 63)}
+        blocks.update({(2, y, 0): "stone" for y in range(61, 66)})
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"cobblestone": 4}, in_water=True)
+        world.st.update(is_day=False, on_ground=False)
+        ex, state = world.session()
+
+        def control(keys):
+            if world.blocks[1, 62, 0] != "cobblestone":
+                return  # Can't approach or slide along the high bank.
+            if keys.get("forward") and keys.get("jump"):
+                world.st.update(pos=[1.5, 63, 0.5], in_water=False, on_ground=True)
+            elif keys.get("jump"):
+                world.st["pos"][1] = 62.85
+
+        world.on_control = control
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual([call["pos"] for op, call in world.calls if op == "place"], [[1, 61, 0], [1, 62, 0]])
+        self.assertEqual(world.move_requests, [])
+
+    def test_water_pillar_approaches_a_column_two_blocks_away_with_jump(self) -> None:
+        blocks = {(x, y, 0): "water" for x in range(3) for y in range(56, 63)}
+        blocks[2, 59, 0] = "stone"
+        blocks[1, 59, 0] = "kelp_plant"  # Exclude a second column anchored to the side of the exposed stone.
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"cobblestone": 8}, in_water=True)
+        world.st.update(is_day=False, on_ground=False, oxygen=20)
+        ex, state = world.session()
+
+        def control(keys):
+            if keys.get("forward") and keys.get("jump"):
+                if world.blocks[2, 62, 0] == "cobblestone":
+                    world.st.update(pos=[2.5, 63, 0.5], in_water=False, on_ground=True)
+                else:
+                    world.st["pos"] = [1.5, 62.85, 0.5]
+            elif keys.get("forward"):
+                world.st.update(pos=[1.5, 60.8, 0.5], submerged=True, oxygen=8)
+
+        world.on_control = control
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(state.pos, [2.5, 63, 0.5])
+        self.assertEqual([call["pos"] for op, call in world.calls if op == "place"], [[2, y, 0] for y in range(60, 63)])
+
+    def test_five_block_pillar_reaches_bottom_with_one_checked_dip(self) -> None:
+        blocks = {(x, y, 0): "water" for x in (0, 1) for y in range(56, 63)}
+        blocks[1, 57, 0] = "stone"
+        world = EscapeWorld(pos=(0.5, 62.4, 0.5), blocks=blocks, items={"cobblestone": 5}, in_water=True)
+        world.st.update(is_day=False, on_ground=False, oxygen=20)
+        ex, state = world.session()
+
+        def control(keys):
+            if keys.get("sneak"):
+                world.st.update(pos=[0.5, 60.9, 0.5], submerged=True, oxygen=18)
+            elif keys.get("forward") and keys.get("jump"):
+                world.st.update(pos=[1.5, 63, 0.5], in_water=False, on_ground=True)
+            elif keys.get("jump"):
+                world.st.update(pos=[0.5, 62.85, 0.5], submerged=False)
+
+        world.on_control = control
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual([call["pos"] for op, call in world.calls if op == "place"], [[1, y, 0] for y in range(58, 63)])
+        self.assertEqual(sum(req.get("sneak") is True for req in world.control_requests), 1)
+
     def test_placed_dirt_is_climbed_first_and_never_dug_as_bank_or_roof(self) -> None:
         for under_step in (False, True):
             with self.subTest(under_step=under_step):
