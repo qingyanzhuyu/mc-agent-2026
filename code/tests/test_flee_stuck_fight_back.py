@@ -1,15 +1,17 @@
 """Offline dispatch, knockback and cover regressions for close flee stalls."""
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result, take_flee_fallback_reason
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import Replan, SafetyMonitor
 from mcagent.skills.base import Param, Skill, _COOLDOWN, rec
 from mcagent.skills.combat_eval import HostileRelog
+from mcagent.skills.night_shelter import NightShelter, should_open_shelter
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 
@@ -153,7 +155,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
 
     def test_stalled_melee_without_scout_waits_but_reopens_when_evidence_changes(self):
         for change in ("expiry", "approach", "hurt", "new_mob"):
-            for distance in (3.2, 3.3):
+            for distance in (3.25, 3.3):
                 with self.subTest(change=change, distance=distance):
                     world, _, state, planner = self.setup_session()
                     planner.registry.pop("scout_island")
@@ -244,6 +246,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
 
     def test_third_matching_failure_switches_to_scout_even_when_retreats_are_slow(self):
         world, ex, state, planner = self.setup_session()
+        world.mob["pos"][0] = state.pos[0] + 3.3  # Outside the standing counterattack range.
         now = 0.0
         logs = []
 
@@ -262,11 +265,143 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(result.skills_replan, 3)
         self.assertEqual(ex.acts, ["move_to"] * 4)
         self.assertEqual(state.pos, [1.5, 64.0, 1.5])  # Fourth dispatch is ScoutFallback, not a retreat.
-        hits.assert_called_once()
-        self.assertEqual(hits.call_args.args[0], "C-1230")
-        self.assertIn(STALLED, hits.call_args.args[1])
+        retry_hit, = [hit for hit in hits.call_args_list if hit.args[0] == "C-1230"]
+        self.assertIn(STALLED, retry_hit.args[1])
         self.assertTrue(any("scout_island" in line and "贴身撤退 10 秒内连败三次" in line
                             and STALLED in line for line in logs))
+
+    def test_three_stalled_retreats_then_locked_counterattack_and_resume_work(self):
+        for items, weapon in (({}, "hand"), ({"iron_pickaxe": 1}, "iron_pickaxe"),
+                              ({"iron_pickaxe": 1, "stone_axe": 1}, "stone_axe")):
+            with self.subTest(weapon=weapon):
+                world, ex, state, _ = self.setup_session(health=9, items=items)
+                world.mob["pos"][0] = state.pos[0] + 3.0
+                planner = CampaignPlanner(mode="focus", focus_skill=ScoutFallback.name,
+                                          registry={"emergency_escape": EmergencyEscape,
+                                                    ScoutFallback.name: ScoutFallback})
+
+                def knockback(world):
+                    world.mob["pos"][0] += 1.0
+                    world.reapproach_after_scans = 2
+                    return {"hits": 1, "interval_ms": 900}
+
+                def killed(world):
+                    world.mob = None
+                    return {"hits": 1, "killed": weapon != "hand"}  # Final death can arrive after the swing reply.
+
+                world.hit_receipts = iter((knockback, killed))
+                world.advancements = lambda **_: {
+                    "advancements": [] if world.mob else [{"id": "minecraft:adventure/kill_a_mob"}],
+                }
+                with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                           return_value=self.stationary_retreat), \
+                        patch("mcagent.skills.stalled_defense.wait_attack_cooldown") as cooldown:
+                    result = self.loop(world, ex, state, planner, max_steps=6).run()
+                self.assertEqual(result.skills_replan, 3)
+                self.assertEqual(ex.acts, ["move_to"] * 3 + ["attack"] * 2 + ["move_to"])
+                hits = [args for action, args in world.calls if action == "attack"]
+                self.assertEqual([(h["entity_id"], h["weapon"], h["max_hits"], h["chase"]) for h in hits],
+                                 [(7, weapon, 1, False)] * 2)
+                interval = 1.25 if weapon == "stone_axe" else 0.9
+                self.assertEqual(cooldown.call_args.args[1], interval)
+                self.assertIn("minecraft:adventure/kill_a_mob", state.completed_advancements)
+                self.assertEqual(state.pos, [1.5, 64.0, 1.5])
+
+    def test_status_only_rounded_distance_still_dispatches_counterattack(self):
+        world, ex, state, planner = self.setup_session(health=11, items={"iron_pickaxe": 1})
+        x, y, z = state.pos
+        world.mob["pos"] = [x + 3, y + 1, z - 0.3]  # ep-000672: actual 3.176 m, status 3.2.
+        full_status = world.status
+
+        def coarse_status(**kw):
+            st = full_status(**kw)
+            if world.mob is not None:
+                st["nearest_hostile"] = {"id": 7, "name": "zombie", "dist": 3.2}
+            return st
+
+        with patch.object(world, "status", side_effect=coarse_status), \
+                patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                      return_value=self.stationary_retreat):
+            result = self.loop(world, ex, state, planner, max_steps=5).run()
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(ex.acts, ["move_to"] * 3 + ["attack"])
+        self.assertIsNone(world.mob)
+
+    def test_same_entity_counts_across_cells_and_other_threat_but_expires(self):
+        world, _, state, planner = self.setup_session(health=9)
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now, target_id, x in ((0.0, 7, 0.5), (20.0, 8, 1.5),
+                                      (30.0, 7, 2.5), (55.0, 7, 3.5)):
+                clock.monotonic.return_value = now
+                world.st["pos"][0] = x
+                world.mob.update(id=target_id, pos=[x + 3.0, 64, 0.5])
+                state.set_status(world.status())
+                self.assertFalse(planner.select(state, []).skill.defending_against_hostile)
+                record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED, fast=True)
+            self.assertTrue(planner.select(state, []).skill.defending_against_hostile)
+            clock.monotonic.return_value = 61.0
+            self.assertFalse(planner.select(state, []).skill.defending_against_hostile)
+
+    def test_monitor_defers_heal_to_locked_defense_but_stops_for_lava(self):
+        for lava in (False, True):
+            with self.subTest(lava=lava):
+                world, ex, state, planner = self.setup_session(health=7)
+                for _ in range(3):
+                    record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED, fast=True)
+                stops = []
+                monitor_ex = SimpleNamespace(active_action="attack", emergency=lambda reason, _: stops.append(reason))
+                monitor = SafetyMonitor(world, state, monitor_ex)
+
+                def during_swing(world):
+                    world.st["in_lava"] = lava
+                    state.set_status(world.status())
+                    monitor._dispatch()
+                    world.st["in_lava"] = False
+                    world.mob = None
+                    return {"hits": 1, "killed": True}
+
+                world.hit_receipts = iter((during_swing,))
+                drive(planner.select(state, []).skill, ex, state)
+                self.assertEqual(ex.acts, ["attack"])
+                if lava:
+                    reason, = stops
+                    self.assertIn("escape_lava", reason)
+                else:
+                    self.assertEqual(stops, [])
+
+    def test_falling_to_six_hp_seals_walls_and_roof_before_the_next_hit(self):
+        world, ex, state, planner = self.setup_session(health=9, items={"dirt": 10})
+        world.mob["pos"][0] = state.pos[0] + 3.0
+        state.set_status(world.status())
+        for _ in range(3):
+            record_flee_result(state, flee_retry_scope(state), tuple(state.pos), STALLED, fast=True)
+
+        def knocked_to_six(world):
+            world.st["health"] = 6
+            return {"hits": 1, "killed": False}
+
+        world.hit_receipts = iter((knocked_to_six,))
+        drive(planner.select(state, []).skill, ex, state)
+        planner.registry[NightShelter.name] = NightShelter
+        world.st.update(is_day=True, time_of_day=1000, food=20)
+        state.set_status(world.status())
+        self.assertEqual(ex.acts, ["attack"] + ["place"] * 10)
+        self.assertEqual(state.pos, [0.5, 64.0, 0.5])
+        self.assertEqual(world.blocks[(0, 66, 0)], "dirt")
+        self.assertTrue(all(world.blocks[(x, y, z)] == "dirt"
+                            for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)) for y in (64, 65)))
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertFalse(should_open_shelter(state, state.st))
+        recovery = planner.rules.choose_urgent_survival_or_safe_mode(state).skill
+        self.assertIsInstance(recovery, NightShelter)
+        recovery.step(ex, state)
+        recovery.abort()
+        self.assertEqual(ex.acts, ["attack"] + ["place"] * 10)
+        world.mob = None
+        world.st["health"] = 10
+        state.set_status(world.status())
+        self.assertTrue(should_open_shelter(state, state.st))
+        self.assertNotIn("minecraft:adventure/kill_a_mob", state.completed_advancements)
 
     def test_streak_requires_three_consecutive_failures_in_a_rolling_window(self):
         _, _, state, _ = self.setup_session()

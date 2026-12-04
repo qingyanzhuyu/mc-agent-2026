@@ -85,7 +85,7 @@ from ..skills.night_shelter import (
     pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, shelter_hunger_critical,
     shelter_exit_needs_pick, shelter_exit_pick_work_safe,
-    should_open_shelter,
+    should_open_shelter, stalled_cover_recovery_pending,
     _CAP_BLOCK_ORDER,
 )
 from ..skills.ocean_departure import DepartOceanSpawn, OceanDepartureBlocked
@@ -159,7 +159,9 @@ from .diamond_push import (
     next_core_gear_upgrade,
     observe_diamond_pick,
 )
-from .flee_retry import flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_flee_fallback_reason
+from .flee_retry import (
+    flee_hostile_isolated, flee_stall_active, stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
+)
 from .floating_surface import FloatingSurfaceBudget
 from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
@@ -2337,7 +2339,10 @@ class RulePlanner:
             state, state.st, read_block=read_block,
         )
         stall_backoff = not physical_hazard and (shore_flee_deferred(state) or flee_stall_active(state))
-        defend = not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+        counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state)
+        defend = counter_target is not None or (
+            not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+        )
         if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
@@ -2356,7 +2361,7 @@ class RulePlanner:
         )
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
-        if extracted is None and fight is not None:
+        if extracted is None and (fight is not None or counter_target is not None):
             extracted = "flee", "状态或受击确认近敌"
         resume_covered = extracted is None and covered_recovery and not close_only
         if resume_covered:
@@ -2414,7 +2419,7 @@ class RulePlanner:
             if state.st.get("submerged"):
                 card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
-        if intent == "flee" and not (physical_hazard or hostile_isolated or relog_reason):
+        if intent == "flee" and counter_target is None and not (physical_hazard or hostile_isolated or relog_reason):
             from ..skills.combat_eval import equipped_counterattack
 
             if (self.registry.get("emergency_escape") is EmergencyEscape
@@ -2422,6 +2427,7 @@ class RulePlanner:
                     and (esc := self._build_emergency_escape("fight", state)) is not None):
                 return PlanDecision(esc, "rule", counter.reason, safety_escape=True)
         if (intent == "flee" and relog_reason is None and not physical_hazard and not hostile_isolated
+                and counter_target is None
                 and self.registry.get(GatherString.name) is GatherString
                 and skill_choice.meets_verification(GatherString, self.min_verified)
                 and close_spider_candidate(self.station_client, state, state.snapshot()) is not None):
@@ -2432,6 +2438,7 @@ class RulePlanner:
             esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
             if isinstance(esc, EmergencyEscape):
                 esc.stalled_flee = True
+                esc.counter_target = counter_target
             else:
                 esc = None
         defending = esc is not None
@@ -2464,7 +2471,11 @@ class RulePlanner:
                 card_hit("C-737", "井下仍涉水，恢复有界脱险复查而非无限驻留")
             if fight is not None:
                 fight.attempted_escape = True
-            reason = "两次撤退无位移，改用有界近距自保" if defending else f"安全意图应急脱险 ({intent}: {why})"
+            if defending and counter_target is not None:
+                card_hit("C-1328", "同一近战怪 60 秒内三次撤退无位移，派发锁定自保")
+                reason = "同一近战怪三次撤退无位移，改用锁定反击或封口"
+            else:
+                reason = "两次撤退无位移，改用有界近距自保" if defending else f"安全意图应急脱险 ({intent}: {why})"
             return PlanDecision(esc, "rule", reason, safety_escape=True)
         if floating and self._floating_surface.attempted:
             # ScoutIsland can call the same shore primitive; wait instead of bypassing the budget.
@@ -4765,6 +4776,12 @@ class RulePlanner:
         return NightShelter.name if shallow_mine_exit_ready(state, state.st, info) else None
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
+        if not shelter_hazard(state, st) and stalled_cover_recovery_pending(state, st, info):
+            if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
+                                       ignore_environment=True)) is not None:
+                card_hit("C-1328", "残血受保护，留在已封四壁的避难盒内恢复")
+                return PlanDecision(wait, "rule", "保留应急封口，原地恢复血量", safety_escape=True)
+            return PlanDecision(None, "idle", "保留应急封口，等待恢复血量", safety_escape=True)
         opening = info.get("opening") or should_open_shelter(state, st)
         mine = info.get("kind") == MINE_SHELTER
         pending_cut = info.get("pending_cut")
@@ -6430,7 +6447,7 @@ class CampaignPlanner:
         st = state.snapshot()
         refuge = shelter_at_stance(state, st)
         if (state.respawn_corpse is not None or night_respawn_eligible(state)
-                or (refuge is not None and refuge.get("kind") == BURY_MODE)):
+                or (refuge is not None and (refuge.get("kind") == BURY_MODE or refuge.get("stalled_recovery")))):
             if (survival := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
                 self._last_selected_goal_id = self.rules._last_selected_goal_id = None
                 return survival

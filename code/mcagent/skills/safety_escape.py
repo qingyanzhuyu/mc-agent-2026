@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
+from ..runtime import STALLED_COUNTER_ESCAPE, Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
 from .base import Param, Skill, failure, rec
 from .items import bare
 from .mining import WATER_BLOCKS, matches_fluid
@@ -257,6 +257,7 @@ class EmergencyEscape(Skill):
     cooldown_s = 1.0
     verified = "live"
     stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
+    counter_target: tuple[str, int] | None = None
     _stalled_defense: StalledDefense | None = None
     _hostiles_cleared = False
 
@@ -285,14 +286,22 @@ class EmergencyEscape(Skill):
     def _defend_stall(self, ex, state):
         from .stalled_defense import StalledDefense
 
-        self._stalled_defense = StalledDefense()
+        self._stalled_defense = StalledDefense(self.counter_target)
         defense = yield from self._stalled_defense.run(ex, state)
         if defense is None:
             return False
         self._cover_taken = defense == "pillar"
         self._sealed_corridor = defense == "sealed"
-        self._hostiles_cleared = defense == "fought"
-        card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
+        self._hostiles_cleared = defense in ("fought", "clear")
+        if self.counter_target is not None:
+            if self._stalled_defense.killed or defense in ("sealed", "pillar"):
+                from ..loop.flee_retry import clear_stalled_counter
+
+                clear_stalled_counter(state, self.counter_target)
+            if defense == "hold":
+                raise Replan("近战怪仍在，原地等待有效射界或安全封口")
+        else:
+            card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
         return True
 
     def _defend_after_retreat_stall(self, ex, state, scope):
@@ -315,6 +324,13 @@ class EmergencyEscape(Skill):
     @property
     def stalled_flee_acted(self) -> bool:
         return self._stalled_defense is not None and self._stalled_defense.acted
+
+    @property
+    def stalled_flee_progress_pending(self) -> bool:
+        defense = self._stalled_defense
+        return defense is not None and (defense.killed or (
+            self.counter_target is not None and self._hostiles_cleared and defense.struck
+        ))
 
     @staticmethod
     def _has_active_hazard(state: Any, st: dict[str, Any]) -> bool:
@@ -428,8 +444,12 @@ class EmergencyEscape(Skill):
                 from ..loop.flee_retry import consume_close_flee_stalls
 
                 consume_close_flee_stalls(state)
+                if self.counter_target is not None and callable(setter):
+                    setter(STALLED_COUNTER_ESCAPE)
                 if (yield from self._defend_stall(ex, state)):
                     return True
+                if self.counter_target is not None and callable(setter):
+                    setter(intent)
             cooling_resurfaces = 0
             if escape_step is not None:
                 if intent == "surface":
@@ -536,8 +556,11 @@ class EmergencyEscape(Skill):
                     if flee_scope is not None:
                         from ..loop.flee_retry import close_flee_failure_reason
 
-                        if close_flee_failure_reason(reason) and (
-                            yield from self._defend_after_retreat_stall(ex, state, flee_scope)
+                        # Preserve the existing quick defense after an actual short retreat or
+                        # at critical HP. Stationary replans get the same-target dispatch budget.
+                        if (close_flee_failure_reason(reason)
+                                and (state.hp <= state.config.hp_crit or self._start_pos != _valid_pos(state.st.get("pos")))
+                                and (yield from self._defend_after_retreat_stall(ex, state, flee_scope))
                         ):
                             return True
                     raise Replan(reason)

@@ -71,8 +71,8 @@ from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .flee_retry import (
-    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, mark_fast_flee_stall,
-    record_flee_result, stalled_flee_ready,
+    clear_flee_retry, flee_counter_candidate, flee_oscillation_active, flee_retry_scope, flee_stall_active,
+    mark_fast_flee_stall, record_flee_result, stalled_counter_target, stalled_flee_ready,
 )
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -414,7 +414,7 @@ class MainLoop:
             return False
         if isinstance(active_skill, EmergencyEscape) and active_skill.defending_against_hostile:
             return False  # Do not relog between equipping, striking and taking cover.
-        if active_skill is None and stalled_flee_ready(self.state):
+        if active_skill is None and (stalled_counter_target(self.state) is not None or stalled_flee_ready(self.state)):
             escape_cls = self.planner.registry.get("emergency_escape")
             if escape_cls is not None and issubclass(escape_cls, EmergencyEscape):
                 return False
@@ -2666,6 +2666,7 @@ class MainLoop:
                 flee = (active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
                         and not stalled_defense)
                 flee_scope = flee_retry_scope(self.state) if flee else None
+                counter_candidate = flee_counter_candidate(self.state) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
                 close_flee_retry = False
                 escape_step_hp = None
@@ -2929,6 +2930,7 @@ class MainLoop:
                                 self.state, flee_scope, skill_start_pos, str(e) if count_failure else "",
                                 fast=skill_dt < 1.0, error_code=code if count_failure else "",
                                 hurt_interrupted=not needs_session_recovery and interrupted_by == "hurt",
+                                counter_candidate=counter_candidate,
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
@@ -3110,6 +3112,7 @@ class MainLoop:
                         reason = "" if self._is_dead_now() else post_err
                         close_flee_retry = record_flee_result(
                             self.state, flee_scope, skill_start_pos, reason, fast=skill_dt < 1.0,
+                            counter_candidate=counter_candidate,
                         )
                     if relog_flee:
                         if ok:
@@ -3138,7 +3141,12 @@ class MainLoop:
                     )
                     goal_specs = list(self._resolve_target_goal_specs())
                     active_rules_goals = getattr(getattr(self.planner, "rules", None), "active_goals", ()) or ()
-                    force_tick = any(
+                    counter_progress = (
+                        isinstance(finished_skill, EmergencyEscape) and finished_skill.stalled_flee_progress_pending
+                    )
+                    if counter_progress:
+                        card_hit("C-1328", "反击后收到击杀回执或不再观测到目标，立即查服务端进度")
+                    force_tick = counter_progress or any(
                         g.skill == finished_name and g.done_advancements
                         for g in (*goal_specs, *active_rules_goals, *GOAL_MAP.values())
                     )

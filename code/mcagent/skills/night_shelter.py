@@ -923,11 +923,20 @@ def _dawn_reached(st: Mapping[str, Any]) -> bool:
     return tod_mod >= SHELTER_DAWN_TICK or not is_night_shelter_window(st)
 
 
+def stalled_cover_recovery_pending(state, st, info):
+    return (info.get("stalled_recovery") and not info.get("opening") and state.is_in_sealed_shelter()
+            and state.hp <= max(6, state.config.hp_crit)
+            and (st.get("food", 20) >= 18 or _pick_edible_food(state, emergency=True)
+                 or not hostile_clear(st, 6.0)))
+
+
 def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     """派发出窖技能；黎明敌怪净空由技能在封口内轮询。"""
     if shelter_hazard(state, st):
         return True
     info = shelter_at_stance(state, st)
+    if info is not None and stalled_cover_recovery_pending(state, st, info):
+        return False
     mine = info is not None and info.get("kind") == "mine"
     day = not is_mine_night_window(st) if mine else _dawn_reached(st)
     if not state.in_safe_mode and day:
@@ -3899,7 +3908,12 @@ class NightShelter(Skill):
             mine = info.get("kind") == "mine"
             if mine and (info.get("opening") or mine_shelter_hazard(state, st, info)):
                 return "emergency"
-            dawn = not state.in_safe_mode and (not is_mine_night_window(st) if mine else _dawn_reached(st))
+            recovering = stalled_cover_recovery_pending(state, st, info)
+            if info.get("stalled_recovery") and not state.is_in_sealed_shelter():
+                return "emergency"
+            dawn = not (state.in_safe_mode or recovering) and (
+                not is_mine_night_window(st) if mine else _dawn_reached(st)
+            )
             if self._mining_safe_sample and (
                 dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
                 or state.last_hurt_at > self._mining_safe_sample[1]
@@ -3917,10 +3931,11 @@ class NightShelter(Skill):
                     return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
             hungry = shelter_hunger_critical(st)
-            if (not hungry and self.work_ready is not None and shelter_static_allowed(state, st, info)
+            if (not (hungry or recovering) and self.work_ready is not None and shelter_static_allowed(state, st, info)
                     and shelter_meal_ready(state, st) and self.work_ready(state, info, time.monotonic()) == "eat_food"):
                 return "stay"
-            item = _pick_edible_food(state, emergency=hungry) if (food < 18 or (hp < 18 and food < 20)) else None
+            item = (_pick_edible_food(state, emergency=hungry or recovering)
+                    if food < 18 or (hp < 18 and food < 20) else None)
             if item and (yield from _eat_shelter_food(
                 ex, state, st, item, hungry=hungry, site=block_cell(info["pos"]), cooldowns=cooldowns,
                 stop_on=("hurt", "death") if hungry else ("death",),
@@ -3928,7 +3943,7 @@ class NightShelter(Skill):
                 continue
 
             now = time.monotonic()
-            if not dawn and fresh_work_status:
+            if not (dawn or recovering) and fresh_work_status:
                 last_work_check = now
                 lease_woke_early = lease_due < next_work_check
                 next_work_check = now + _WORK_POLL_S
@@ -3945,8 +3960,12 @@ class NightShelter(Skill):
                     if info.get("opening"):
                         return "emergency"
                 now = time.monotonic()
-            lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
-            if hungry and not dawn and not mine:
+            if recovering:
+                next_work_check = now + _WORK_POLL_S
+                lease_due = math.inf
+            else:
+                lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
+            if hungry and not (dawn or mine or recovering):
                 if hungry_until is None:
                     hungry_until = now + _HUNGRY_PIT_WAIT_S
                 if now >= hungry_until:
@@ -3964,7 +3983,7 @@ class NightShelter(Skill):
             remaining = wake_deadline - now
             if remaining <= 0:
                 return "exit" if dawn else "stay"
-            if not dawn:
+            if not (dawn or recovering):
                 until_work = min(next_work_check, lease_due) - now
                 if until_work <= 0:
                     # Retire overdue wakeups; the retry still considers all ready leases.

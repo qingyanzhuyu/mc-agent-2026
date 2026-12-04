@@ -1,4 +1,4 @@
-"""Bounded last-resort tactics after two observed local flee stalls."""
+"""Last-resort cover and standing counterattacks after observed retreat stalls."""
 from __future__ import annotations
 
 import math
@@ -12,7 +12,8 @@ from .base import failure, rec
 from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
 from .combat_eval import (
     RANGED_MOBS, STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, best_melee_weapon,
-    decide_combat_or_flee, observe_nearby_hostiles, stalled_flee_kind,
+    _counterattack_terrain_blocked, decide_combat_or_flee, evaluate_combat_power, observe_nearby_hostiles,
+    stalled_flee_kind,
 )
 from .encounter import _held_weapon_name, _target_aim_point, pillar_up, wait_attack_cooldown, weapon_cooldown_s
 from .escape import (
@@ -29,6 +30,7 @@ from .tunnel_seal import tunnel_hostile_isolated
 from .voxel_cache import voxel_cache_for
 
 _OPEN_HEADROOM = AIR - {"void_air"}
+_COUNTER_COVER_HP = 6
 _MAX_STRIKES = 4
 _RETURN_WAIT_S = 1.2
 _RETURN_POLL_S = 0.15
@@ -224,17 +226,25 @@ def _backstep(ex, st, target_pos):
 class StalledDefense:
     """Defense progress survives a preemption between actions, including during cover."""
 
-    def __init__(self):
+    def __init__(self, counter_target=None):
+        self.counter_target = counter_target
         self.acted = False
+        self.struck = False
+        self.killed = False
 
     def run(self, ex, state):
-        with closing(_defend(ex, state)) as gen:
+        steps = (_defend(ex, state) if self.counter_target is None
+                 else _locked_counterattack(ex, state, self.counter_target))
+        with closing(steps) as gen:
             while True:
                 try:
                     step = next(gen)
                 except StopIteration as done:
                     return done.value
                 result = step.get("result")
+                if step["op"] == "attack" and result:
+                    self.struck |= bool(result.get("hits"))
+                    self.killed |= bool(result.get("killed"))
                 if result and not step.get("error_code") and (
                     (step["op"] == "dig" and result.get("dug"))
                     or (step["op"] == "place" and result.get("placed"))
@@ -242,6 +252,95 @@ class StalledDefense:
                 ):
                     self.acted = True
                 yield step
+
+
+def _locked_counterattack(ex, state, identity):
+    """Hold this target through knockback and cooldown; physical hazards can still preempt."""
+    from .stalled_cover import emergency_stalled_cover
+
+    scope = (state.world_scope(), state.connection_epoch)
+    name, target_id = identity
+    last_hit = None
+    cooldown = 0.0
+    out_since = None
+    while True:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _safe_stance(state, st, scope):
+            return None
+        seen = observe_nearby_hostiles(ex, state, radius=STALLED_FLEE_TRACK_RANGE, require_entities=True)
+        target = next((mob for mob in seen if mob["id"] == target_id and bare(mob["name"]) == name), None)
+        if target is None:
+            return "clear"
+        close = [mob for mob in seen if mob["dist"] <= STALLED_FLEE_STRIKE_RANGE]
+        if evaluate_combat_power(state, close).force_flee:
+            return None  # A new hard-veto threat takes precedence over the locked melee target.
+        if state.inventory_dirty:
+            state.refresh_inventory(ex.client)
+        if state.hp <= _COUNTER_COVER_HP or state.in_safe_mode:
+            base = block_cell(st["pos"])
+
+            def check_stance(fresh):
+                return _safe_stance(state, fresh, scope) and block_cell(fresh["pos"]) == base
+
+            if (yield from emergency_stalled_cover(ex, state, st, target, check_stance)):
+                return "sealed"
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not check_stance(st):
+                return None
+            blocks = total_placeable(state)
+            if blocks:
+                cover = yield from _take_cover(
+                    ex, state, st, target, scope, blocks, kind="melee", legacy_cover=True, allow_pocket=True,
+                )
+                if cover:
+                    return cover
+            break  # No verified construction is possible; do not resume the same futile retreat.
+        if last_hit is not None:
+            wait_attack_cooldown(last_hit, cooldown)
+            last_hit = None
+            continue  # Recheck stance, HP and the same target after the cooldown.
+        if target["dist"] > STALLED_FLEE_STRIKE_RANGE:
+            now = time.monotonic()
+            if out_since is None:
+                out_since = now
+            remaining = _RETURN_WAIT_S - (now - out_since)
+            if remaining <= 0:
+                break
+            time.sleep(min(_RETURN_POLL_S, remaining))
+            continue
+        if _counterattack_terrain_blocked(ex.client, state, st, target, fresh=True):
+            break
+        aim = _target_aim_point(target)
+        if eye_to_point_dist(st, aim) > ENTITY_EYE_REACH or not ray_clear_to_point(ex, eye_pos(st), aim):
+            break
+        weapon = best_melee_weapon(state, st) or best_pickaxe(state) or "hand"
+        # §4.6: chase=false faces the target automatically, without chasing or auto-pickup.
+        card_hit("C-1328", f"三次撤退无位移后锁定 {name}，原地用 {weapon} 反击")
+        try:
+            result = ex.attack(target_id, timeout_ms=600, max_hits=1, chase=False, weapon=weapon, stop_on=("death",))
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            if code not in ("no_such_entity", "out_of_reach", "blocked_by_wall"):
+                raise
+            yield rec("attack", entity_id=target_id, weapon=weapon, tactical="stalled_counterattack", error_code=code)
+            break
+        last_hit = time.monotonic()
+        interval = result.get("interval_ms")
+        actual_weapon = result.get("weapon", _held_weapon_name(state, st) if weapon == "hand" else weapon)
+        cooldown = max(weapon_cooldown_s(actual_weapon),
+                       interval / 1000 if type(interval) in (int, float) else 0)
+        yield rec("attack", result, entity_id=target_id, weapon=weapon, tactical="stalled_counterattack")
+        check_interrupted(result)
+        if result.get("killed"):
+            state.refresh_status(ex.client, max_age_s=0)
+            return "fought"
+        if not result.get("hits"):
+            break
+        out_since = None
+    # Don't report a kill or seal when the world hasn't confirmed either. Pace rechecks
+    # of inaccessible enemies or impossible cover without entering the flee fallback.
+    time.sleep(_RETURN_WAIT_S)
+    return "hold"
 
 
 def _defend(ex, state):
