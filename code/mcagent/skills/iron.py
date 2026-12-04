@@ -4534,6 +4534,7 @@ class SmeltIron(Skill):
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         branch_empty = False
+        branch_cut_blocked = False
         incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
         cave_limited = not water_blocked and blocked_heading is not None
@@ -4670,13 +4671,15 @@ class SmeltIron(Skill):
                 stalled = end_cell == round_start and progress.cut_cells == previous_cuts
                 if stalled and progress.cut_failed and not progress.advanced:
                     card_hit("C-715", "开凿受阻且无一步推进，结束本趟鱼骨续挖")
+                    branch_cut_blocked = True
                     break
                 zero_rounds = zero_rounds + 1 if stalled and not progress.cut_failed else 0
                 if zero_rounds == 2:
                     break
                 heading_override = progress.turn or heading_override
                 round_start = end_cell
-            branch_empty = progress is None or progress.cut_cells >= _IRON_BRANCH_EXHAUSTED_CELLS or zero_rounds == 2
+            branch_empty = (branch_cut_blocked or progress is None
+                            or progress.cut_cells >= _IRON_BRANCH_EXHAUSTED_CELLS or zero_rounds == 2)
             incomplete_branch = not branch_empty
 
         end = tuple(map(math.floor, state.pos))
@@ -4718,9 +4721,10 @@ class SmeltIron(Skill):
                 remember_shallow_start(end[1])
             if lowest_y > _IRON_BAND_TOP and shaft_steps >= 8:
                 card_hit("C-345", "未抵主产带，保留半截铁井而不标耗尽")
-        elif (high_shaft and searched_layer) or (
-            (shaft_steps >= 8 or (shaft_steps >= max_steps and end[1] <= SHALLOW_IRON_Y))
-            and (start_y - end[1] >= 6 or end[1] <= SHALLOW_IRON_Y + 16)
+        elif (
+            (branch_cut_blocked and end[1] <= _IRON_BRANCH_MAX_Y) or (high_shaft and searched_layer)
+            or ((shaft_steps >= 8 or (shaft_steps >= max_steps and end[1] <= SHALLOW_IRON_Y))
+                and (start_y - end[1] >= 6 or end[1] <= SHALLOW_IRON_Y + 16))
         ):
             if branch_empty and ((high_shaft and searched_layer) or end[1] <= _IRON_BRANCH_MAX_Y):
                 if primary_route is not None:
@@ -4728,6 +4732,8 @@ class SmeltIron(Skill):
                     exhausted_shafts.add((x // 16, z // 16))
                 exhausted_shafts.add(start_chunk)
                 exhausted_shafts.add((end[0] // 16, end[2] // 16))
+                if branch_cut_blocked:
+                    card_hit("C-797", "鱼骨开凿无推进，标记井底区块耗尽并交还换区")
             else:
                 card_hit("C-459", "未在有效深度完成无矿的支道尝试，保留矿井")
         elif not local_blocked:
@@ -4749,7 +4755,9 @@ class SmeltIron(Skill):
               f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
             + ("保留原井，等待续挖" if incomplete_high or incomplete_branch else
                "可换附近起挖柱位" if local_blocked else
-               "保留已验证矿道，不自动返表" if blocked is _IronRibsEmpty else "需换区域探索"),
+               "先返浅层或换区域探索" if branch_cut_blocked and end[1] < 0 else
+               "保留已验证矿道，不自动返表" if blocked is _IronRibsEmpty and not branch_cut_blocked
+               else "需换区域探索"),
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
                              f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"

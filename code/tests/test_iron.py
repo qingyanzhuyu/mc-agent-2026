@@ -24,7 +24,7 @@ from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
-    FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
+    FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _IronRibsEmpty, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
     _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prepare_furnace_spot, _prospect_step_limit,
     _retry_surface_start, reset_iron_memo,
 )
@@ -290,8 +290,7 @@ class SnowProspectingWorld(ProspectingWorld):
 
 
 class IronBranchWorld(ProspectingWorld):
-    def __init__(self, *, ore=None, exposed_by=None, flooded_spine=False, blocks=None):
-        y = 16
+    def __init__(self, *, y=16, ore=None, exposed_by=None, flooded_spine=False, blocks=None):
         if blocks is None:
             blocks = {(x, by, z): "stone" for x in range(-17, 19) for by in range(y - 1, y + 4)
                       for z in range(-17, 18) if (x, by, z) not in ((0, y, 0), (0, y + 1, 0))}
@@ -313,13 +312,12 @@ class IronBranchWorld(ProspectingWorld):
 
 
 class BlockedIronBranchWorld(IronBranchWorld):
-    coal = (2, 17, 2)
-
-    def __init__(self, *, allow_digs=(), **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, y=16, allow_digs=(), **kwargs):
+        super().__init__(y=y, **kwargs)
         self.allow_digs = allow_digs
+        self.coal = (2, y + 1, 2)
         self.blocks[self.coal] = "coal_ore"
-        self.blocks.pop((2, 18, 2))  # Exposed above, but not reachable from the tunnel.
+        self.blocks.pop((2, y + 2, 2))  # Exposed above, but not reachable from the tunnel.
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         if tuple(pos) in self.allow_digs:
@@ -1850,16 +1848,28 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(hits, [list(ore)])
         self.assertNotIn("move_to", ex.acts)
 
-    def test_failed_zero_step_fishbone_stops_after_one_resync_without_exhausting_the_shaft(self):
-        world = BlockedIronBranchWorld()
-        ex, state = world.session()
-        with self.assertRaisesRegex(EnvBlocked, "保留原井") as blocked:
-            drive(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=True), ex)
+    def test_failed_zero_step_fishbone_exhausts_shaft_after_one_resync(self):
+        for y, pick_target in ((16, None), (-1, 3)):
+            with self.subTest(y=y):
+                world = BlockedIronBranchWorld(y=y)
+                ex, state = world.session()
+                with self.assertRaises(_IronRibsEmpty) as blocked:
+                    drive(SmeltIron(count=1)._prospect(
+                        ex, state, _OreExclusions(), in_reach_only=True, pick_target=pick_target,
+                    ), ex)
 
-        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
-                         [(0, 17, 1), (0, 17, 1), (0, 17, -1), (1, 17, 0)])
-        self.assertEqual(blocked.exception.wake_on, "cooldown")
-        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+                digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                self.assertEqual(digs, [(0, y + 1, 1), (0, y + 1, 1), (0, y + 1, -1), (1, y + 1, 0)])
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(blocked.exception.retry_after_s, 0)
+                self.assertIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+
+                with self.assertRaises(EnvBlocked) as revisit:
+                    drive(SmeltIron(count=1)._prospect(
+                        ex, state, _OreExclusions(), in_reach_only=True, pick_target=pick_target,
+                    ), ex)
+                self.assertEqual(revisit.exception.wake_on, "chunk_moved")
+                self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"], digs)
 
     def test_failed_cut_after_walking_existing_rib_can_still_turn(self):
         head, ore = (-1, 17, 0), (-2, 17, 0)
