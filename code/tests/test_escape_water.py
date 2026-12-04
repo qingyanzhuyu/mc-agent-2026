@@ -17,12 +17,13 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore, open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore,
+    open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
-from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches
+from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
@@ -780,6 +781,30 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
         self.assertEqual(tuple(map(math.floor, state.pos)), (2, 62, 0))
         self.assertEqual(ex.acts, ["control"] * 6)
+
+    def test_covered_water_surfaces_before_feet_reach_upper_water_block(self) -> None:
+        for surfaced_y, top, expected in ((61.8, "air", True), (61.3, "air", False), (61.8, None, False)):
+            with self.subTest(surfaced_y=surfaced_y, top=top):
+                blocks = _basin_blocks(fy=61, depth=2, radius=0)
+                world = EscapeWorld(pos=(0.5, 61.1, 0.5), blocks=blocks, in_water=True, submerged=True)
+
+                def ascend(req):
+                    self.assertTrue(req.get("jump"))
+                    world.st.update(pos=[0.5, surfaced_y, 0.5], submerged=False)
+                    world.blocks[(0, 64, 0)] = top  # Post-action observation can lose the upper air cell.
+
+                world.on_control = ascend
+                ex, state = world.session()
+                flow = _escape_covered_water(
+                    ex, state, state.snapshot(), voxel_cache_for(state), "overworld", 2, False,
+                    protected_steps=set(),
+                )
+                if expected:
+                    drive(flow, ex)
+                else:
+                    with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                        drive(flow, ex)
+                self.assertEqual(ex.acts, ["control"])
 
     def test_no_complete_route_probes_water_toward_overhead_clearance(self) -> None:
         blocks = _basin_blocks(depth=2, radius=1)

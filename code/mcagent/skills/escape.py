@@ -31,7 +31,9 @@ from .items import (
 )
 from .mining import SOLID_SUPPORT
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
+from .sightline import (
+    DIG_EYE_REACH, block_cell, can_reach_block, eye_height, eye_pos, eye_to_block_dist, voxel_line_cells,
+)
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
 from .tunnel_seal import TunnelSeal, protected_tunnel_seal, tunnel_hostile_isolated
 from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
@@ -1431,9 +1433,22 @@ def _escape_covered_water(
         if pos is None:
             return False
         x, y, z = feet = block_cell(pos)
-        read = _terrain_reader(ex.client, cache, dim, ((x, y + h, z) for h in range(3)),
-                               reason="有顶水路脱水净空复核", fresh=True)
-        return _covered_breathing(read, feet)
+        # Eyes can enter the air while the feet still round down to the lower water cell.
+        eyes_above_upper_water = st.get("submerged") is False and pos[1] + eye_height(st) >= y + 2
+        read = _terrain_reader(
+            ex.client, cache, dim, ((x, y + h, z) for h in range(4 if eyes_above_upper_water else 3)),
+            reason="有顶水路脱水净空复核", fresh=True,
+        )
+        if _covered_breathing(read, feet):
+            return True
+        if (eyes_above_upper_water
+                and _covered_block_name(read(feet)) in _WATER_BLOCKS
+                and _covered_block_name(read((x, y + 1, z))) in _WATER_BLOCKS
+                and _covered_block_name(read((x, y + 2, z))) in _COVERED_AIR
+                and _covered_block_name(read((x, y + 3, z))) in _COVERED_AIR):
+            card_hit("C-1132", "脚格仍低一格，但眼睛已进入核验的两格空气")
+            return True
+        return False
 
     pos = _valid_vec3(st.get("pos"))
     if pos is None or not _water_escape_active(st, dim):
