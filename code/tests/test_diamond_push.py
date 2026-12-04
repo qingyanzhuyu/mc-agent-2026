@@ -413,12 +413,12 @@ class DiamondPushTests(unittest.TestCase):
             ("no table", state_with(("iron_pickaxe", 250), iron_ingot=6), {}),
             ("night", state_with(("iron_pickaxe", 250), day=False, bucket=1), {}),
             ("wounded", state_with(("iron_pickaxe", 250), hp=11.9, bucket=1), {}),
-            ("wet", state_with(("iron_pickaxe", 250), bucket=1), {}),
+            ("submerged", state_with(("iron_pickaxe", 250), bucket=1), {}),
             ("mine", state_with(("iron_pickaxe", 250), bucket=1), {}),
         ):
             with self.subTest(label=label):
-                if label == "wet":
-                    state.set_status({**state.st, "in_water": True})
+                if label == "submerged":
+                    state.set_status({**state.st, "on_ground": False, "in_water": True, "submerged": True})
                 elif label == "mine":
                     memo_for(state).set_mine_shaft((0, 80, 0), lowest_y=64, lowest_pos=(0, 64, 0))
                 if fish is not None:
