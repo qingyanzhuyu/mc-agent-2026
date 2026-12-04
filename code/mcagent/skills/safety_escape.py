@@ -289,19 +289,18 @@ class EmergencyEscape(Skill):
 
         self._stalled_defense = StalledDefense(self.counter_target, breakout=self.breakout_defense)
         defense = yield from self._stalled_defense.run(ex, state)
+        if self.counter_target is not None:
+            from ..loop.flee_retry import clear_stalled_counter
+
+            clear_stalled_counter(state, self.counter_target)
         if defense is None:
             return False
         self._cover_taken = defense == "pillar"
         self._sealed_corridor = defense == "sealed"
         self._hostiles_cleared = defense in ("fought", "clear")
-        if self.counter_target is not None:
-            if self._stalled_defense.killed or defense in ("sealed", "pillar"):
-                from ..loop.flee_retry import clear_stalled_counter
-
-                clear_stalled_counter(state, self.counter_target)
-            if defense == "hold":
-                raise Replan("近战怪仍在，原地等待有效射界或安全封口")
-        else:
+        if defense == "hold":
+            raise Replan("近战怪仍在，原地等待有效射界或安全封口")
+        if self.counter_target is None:
             card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
         return True
 
@@ -312,10 +311,11 @@ class EmergencyEscape(Skill):
 
         if (self._stalled_defense is not None or self._landing_recovery
                 or not callable(getattr(ex.client, "get_entities", None))
-                or not close_melee_stall(state, state.st, self._start_pos)):
+                or not close_melee_stall(state, state.st, self._start_pos, client=ex.client)):
             return False
         st = state.refresh_status(ex.client, max_age_s=0)
-        if (flee_retry_scope(state) != scope or not close_melee_stall(state, st, self._start_pos)
+        if (flee_retry_scope(state) != scope
+                or not close_melee_stall(state, st, self._start_pos, client=ex.client)
                 or not (state.inventory_dirty or total_placeable(state)
                         or (not state.in_safe_mode and best_melee_weapon(state, st)))):
             return False
@@ -397,7 +397,7 @@ class EmergencyEscape(Skill):
             self._read_surface_block = partial(_read_head_cell, ex.client)
         setter = getattr(state, "set_active_escape", None)
         if callable(setter):
-            setter(intent)
+            setter(STALLED_COUNTER_ESCAPE if self.counter_target is not None and intent == "fight" else intent)
         try:
             escape_step = _resolve_escape_hazard_step()
             if intent == "in_wall":
@@ -406,6 +406,10 @@ class EmergencyEscape(Skill):
                 if not self._wall_cleared:
                     raise Replan("窒息未解除：无已验证安全退路，或净空/伤害后验未通过")
                 return True
+            if intent == "fight" and self.counter_target is not None:
+                if (yield from self._defend_stall(ex, state)):
+                    return True
+                raise Replan("反击条件已改变，重新评估掩护或撤退")
             st = _state_dict(state)
             self._start_pos = _valid_pos(st.get("pos"))
             if intent == "surface":

@@ -7,7 +7,7 @@ from contextlib import closing
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, safety_hostiles_overwhelming, safety_mob_screened
 from .base import failure, rec
 from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
 from .combat_eval import (
@@ -30,7 +30,7 @@ from .tunnel_seal import tunnel_hostile_isolated
 from .voxel_cache import voxel_cache_for
 
 _OPEN_HEADROOM = AIR - {"void_air"}
-_COUNTER_COVER_HP = 6
+_COUNTER_COVER_HP = 8
 _MAX_STRIKES = 4
 _RETURN_WAIT_S = 1.2
 _RETURN_POLL_S = 0.15
@@ -269,7 +269,9 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
         st = state.refresh_status(ex.client, max_age_s=0)
         if not _safe_stance(state, st, scope):
             return None
-        seen = observe_nearby_hostiles(ex, state, radius=STALLED_FLEE_TRACK_RANGE, require_entities=True)
+        seen = observe_nearby_hostiles(ex, state, radius=max(6.0, STALLED_FLEE_TRACK_RANGE), require_entities=True)
+        if safety_hostiles_overwhelming(state, st, ex.client, rows=seen):
+            return None
         target = next((mob for mob in seen if mob["id"] == target_id and bare(mob["name"]) == name), None)
         if target is None:
             return "clear"
@@ -285,12 +287,13 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
                 card_hit("C-1342", "L5 已围成可验收且能出洞的四壁封顶")
                 return "sealed"
             break  # Do not chase or swing with a missing sword after a failed seal.
-        close = [mob for mob in seen if mob["dist"] <= strike_range]
+        close = [mob for mob in seen if mob["dist"] <= strike_range
+                 and not safety_mob_screened(state, st, mob, client=ex.client)]
         if evaluate_combat_power(state, close).force_flee:
             return None  # A new hard-veto threat takes precedence over the locked melee target.
         if state.inventory_dirty:
             state.refresh_inventory(ex.client)
-        if (breakout is None and state.hp <= retreat_hp) or state.in_safe_mode:
+        if (breakout is None and state.hp < retreat_hp) or state.in_safe_mode:
             base = block_cell(st["pos"])
 
             def check_stance(fresh):
@@ -308,7 +311,7 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
                 )
                 if cover:
                     return cover
-            break  # No verified construction is possible; do not resume the same futile retreat.
+            return None  # No verified cover; dispatch must re-evaluate escape, not trade hits at low HP.
         if last_hit is not None:
             wait_attack_cooldown(last_hit, cooldown)
             last_hit = None
@@ -322,7 +325,9 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
                 break
             time.sleep(min(_RETURN_POLL_S, remaining))
             continue
-        if _counterattack_terrain_blocked(ex.client, state, st, target, fresh=True):
+        if (abs(st["pos"][1] - target["pos"][1]) > 2.5
+                or safety_mob_screened(state, st, target, client=ex.client)
+                or _counterattack_terrain_blocked(ex.client, state, st, target, fresh=True)):
             break
         aim = _target_aim_point(target)
         if eye_to_point_dist(st, aim) > ENTITY_EYE_REACH or not ray_clear_to_point(ex, eye_pos(st), aim):

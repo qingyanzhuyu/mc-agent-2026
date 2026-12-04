@@ -489,7 +489,7 @@ class TestEndermanProximity(unittest.TestCase):
                 self.state = _make_state(nearest_hostile=self.mob)
                 self.state.drain(self.client)
                 self._hurt(
-                    age=8 if case == "stale" else 0, source="mob_attack",
+                    age=11 if case == "stale" else 0, source="mob_attack",
                     source_entity={"id": 74 if case == "wrong_id" else 73, "name": "enderman"},
                 )
                 if case == "dimension":
@@ -753,6 +753,12 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             on_ground=False,
         )
         state = State(dataclasses.replace(RuntimeConfig(), status_ttl_s=0.0))
+        state.set_status(client.status())
+        state.drain(client)
+        event = {"seq": 1, "type": "hurt", "source": "mob_attack", "damage": 2,
+                 "source_entity": {"id": 1, "name": "enderman"}}
+        with patch.object(client, "events", return_value={"last_seq": 1, "events": [event]}):
+            state.drain(client)
         state.set_safety_intent({"kind": "flee", "why": "monitor: enderman 距离 1.6", "severity": "soft"})
         ex = CountingExecutor(client, state)
         planner = CampaignPlanner(

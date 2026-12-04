@@ -385,6 +385,22 @@ def _close_hostile(hostile: Any) -> bool:
     return isinstance(dist, (int, float)) and not isinstance(dist, bool) and 0 <= dist <= _CLOSE_HOSTILE_DIST
 
 
+def _flee_intent_disproved(state: State, st: dict, hostile: dict, raw) -> bool:
+    reported = st.get("nearest_hostile")
+    if (not isinstance(reported, Mapping) or not reported or state.get_support().get("risk")
+            or state.get_recent_hurt(max_age_s=4.0)
+            or isinstance(raw, Mapping) and (raw.get("hurt_triggered") or raw.get("source") == "hurt_interrupt")):
+        return False
+    if not hostile:
+        return True
+    # Screening may uncover a different, distant entity rather than return an empty snapshot.
+    if (reported.get("id"), reported.get("name")) == (hostile.get("id"), hostile.get("name")):
+        return False
+    name = bare(hostile.get("name"))
+    dist = hostile.get("dist")
+    return type(dist) in (int, float) and dist >= max(_CLOSE_HOSTILE_DIST, effective_hostile_flee_dist(state, name))
+
+
 def _reports_unreturned_underground(message: str) -> bool:
     return "underground_not_returned" in message or ("地下" in message and any(reason in message for reason in (
         "未返表", "未能返表", "未确认返表", "未回到地表", "无可通行的返程路线", "未沿主矿井返回地表",
@@ -509,7 +525,7 @@ def _low_oxygen(st: Mapping[str, Any], threshold: float) -> bool:
 
 def _extract_escape_intent(
     state: State, *, physical_only: bool = False, read_block: BlockReader | None = None,
-    hostile_isolated: bool = False, record_night_water: bool = True,
+    hostile_isolated: bool = False, record_night_water: bool = True, client=None,
 ) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
@@ -563,10 +579,12 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
+    hostile = {} if hostile_isolated or physical_only else safety_proximity_hostile(state, st, client=client)
+    if kind == "flee" and _flee_intent_disproved(state, st, hostile, raw):
+        kind = ""
     if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
-    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
     if kind == "heal":
         if isinstance(hostile, Mapping) and hostile:
             hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
@@ -627,13 +645,13 @@ def _wait_for_physical_escape(why: str) -> PlanDecision:
 
 
 def _is_urgent_escape_hazard(
-    state: State, *, read_block: BlockReader | None = None, hostile_isolated: bool = False,
+    state: State, *, read_block: BlockReader | None = None, hostile_isolated: bool = False, client=None,
 ) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
     if _requires_physical_escape(st, read_block=read_block, state=state) or state.has_contact_fire(st):
         return True
-    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
+    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st, client=client)
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
         creeper_dist = float(getattr(state.config, "creeper_urgent_dist", 5.0))
@@ -671,7 +689,9 @@ def _is_urgent_escape_hazard(
             return False
         kind = str(raw.get("kind") or raw.get("intent") or "").strip().lower()
         sev = str(raw.get("severity") or "").strip().lower()
-        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
+        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS and not (
+            kind == "flee" and (hostile_isolated or _flee_intent_disproved(state, st, hostile, raw))
+        ):
             return True
     return False
 
@@ -2295,20 +2315,35 @@ class RulePlanner:
     def _observe_close_fight(self, state: State) -> Optional[_CloseFight]:
         st = state.snapshot()
         dimension = st.get("dimension")
-        hostile = st.get("nearest_hostile")
+        hostile = safety_proximity_hostile(state, st, client=self.station_client, close_contact=True)
         status_hp = hp = float(st.get("health", 20))
         receipt = self._close_hurt_receipt
         hurt = None
         if receipt is not None:
             at, receipt_dimension, extra = receipt
-            if state.status_at > at or dimension != receipt_dimension or time.monotonic() - at > _HURT_RECEIPT_TTL_S:
-                self._close_hurt_receipt = None
+            reported_hp = extra.get("health")
+            status_hostile_id = (st.get("nearest_hostile") or {}).get("id")
+            damage_not_visible = (
+                type(reported_hp) in (int, float) and reported_hp < status_hp and status_hostile_id is not None
+                and status_hostile_id == (extra.get("nearest_hostile") or {}).get("id")
+            )
+            if (state.status_at > at and not damage_not_visible
+                    or dimension != receipt_dimension or time.monotonic() - at > _HURT_RECEIPT_TTL_S):
+                self._close_hurt_receipt = receipt = None
             else:
                 hurt = extra
         if hurt is None and state.last_hurt_at >= state.status_at:
             hurt = state.get_recent_hurt(max_age_s=_HURT_RECEIPT_TTL_S)
         if hurt is not None and _close_hostile(hurt.get("nearest_hostile") or hurt.get("likely_attacker")):
-            hostile = hurt.get("nearest_hostile") or hurt.get("likely_attacker")
+            from ..runtime import safety_mob_screened
+
+            receipt_hostile = hurt.get("nearest_hostile") or hurt.get("likely_attacker")
+            if not safety_mob_screened(state, st, receipt_hostile, client=self.station_client):
+                # Do not replace a screened status mob by its coordinate-free receipt.
+                status_hostile = st.get("nearest_hostile") or {}
+                if (receipt is not None or hostile or not status_hostile
+                        or status_hostile.get("id") != receipt_hostile.get("id")):
+                    hostile = receipt_hostile
             hurt_hp = hurt.get("health")
             if isinstance(hurt_hp, (int, float)) and not isinstance(hurt_hp, bool) and 0 < hurt_hp < hp:
                 hp = hurt_hp
@@ -2318,11 +2353,12 @@ class RulePlanner:
             if fight is not None:
                 self._close_fight = None
                 raw = state.safety_intent
-                # The short recheck can disprove an older flee intent. Preserve other hazards.
-                name = bare(hostile.get("name") or "") if isinstance(hostile, Mapping) else ""
-                dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+                # Clear only a displaced/removed enemy, not generic hurt escape or physical hazards.
+                name = bare(hostile.get("name") or "")
+                dist = hostile.get("dist")
                 if (raw == "flee" or isinstance(raw, Mapping) and raw.get("kind") == "flee") and (
-                    dist is None or isinstance(dist, (int, float)) and dist >= effective_hostile_flee_dist(state, name)
+                    _flee_intent_disproved(state, st, hostile, raw) or not st.get("nearest_hostile") and dist is None
+                    or isinstance(dist, (int, float)) and dist >= effective_hostile_flee_dist(state, name)
                 ):
                     _clear_state_safety_intent(state)
             return None
@@ -2359,15 +2395,17 @@ class RulePlanner:
                 or state.st.get("is_sleeping")):
             if (defense := choose_breakout_defense(self, state)) is not None:
                 return defense
-        counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state)
+        counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state, self.station_client)
         defend = counter_target is not None or (
-            not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+            not (physical_hazard or hostile_isolated) and stalled_flee_ready(state, self.station_client)
         )
         if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         covered_recovery = mine_wait and covered_water_recovery_pending(state)
-        urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+        urgent = mine_wait and _is_urgent_escape_hazard(
+            state, read_block=read_block, hostile_isolated=hostile_isolated, client=self.station_client,
+        )
         continue_ocean = not (
             physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode
             or state.get_in_wall() is not None
@@ -2377,11 +2415,13 @@ class RulePlanner:
         ) if urgent else None
         extracted = physical or _extract_escape_intent(
             state, read_block=read_block, hostile_isolated=hostile_isolated,
-            record_night_water=not continue_ocean,
+            record_night_water=not continue_ocean, client=self.station_client,
         )
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
-        if extracted is None and (fight is not None or counter_target is not None):
+        if counter_target is not None and (extracted is None or extracted[0] == "flee") and relog_reason is None:
+            extracted = "fight", "同一近战怪三次撤退无位移"
+        if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
         resume_covered = extracted is None and covered_recovery and not close_only
         if resume_covered:
@@ -2454,11 +2494,15 @@ class RulePlanner:
             return PlanDecision(GatherString(defend=True), "rule", "井下单只蜘蛛已贴近，原地防守")
         stalled_flee = intent == "flee" and stall_backoff
         esc = None
-        if intent == "flee" and defend:
+        if intent == "fight" and counter_target is not None and self.registry.get("emergency_escape") is EmergencyEscape:
+            esc = self._build_emergency_escape("fight", state, confirmed=True)
+            if esc is not None:
+                esc.counter_target = counter_target
+                card_hit("C-1346", "三次撤退无位移，直接派发 fight 锁敌反击")
+        elif intent == "flee" and defend:
             esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
             if isinstance(esc, EmergencyEscape):
                 esc.stalled_flee = True
-                esc.counter_target = counter_target
             else:
                 esc = None
         defending = esc is not None
@@ -3442,7 +3486,9 @@ class RulePlanner:
         respawn = state.respawn_corpse
         respawn_recovery = None
         if shelter is None:
-            urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+            urgent = _is_urgent_escape_hazard(
+                state, read_block=read_block, hostile_isolated=hostile_isolated, client=self.station_client,
+            )
             if (respawn is not None and respawn[:2] == (state.death_epoch, state.world_scope()[0])
                     and not urgent and not state.in_safe_mode
                     and not return_pending(state) and not mine_exit_recovery_active(state)
@@ -3507,7 +3553,8 @@ class RulePlanner:
         respawn_refuge = not underground and night_respawn_eligible(state)
         if underground:
             if (covered_water_recovery_pending(state) or state.in_safe_mode
-                    or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
+                    or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated,
+                                              client=self.station_client) is not None):
                 return self._choose_safety_escape(
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 ) or PlanDecision(

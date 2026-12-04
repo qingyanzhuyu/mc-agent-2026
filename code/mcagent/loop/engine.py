@@ -74,7 +74,7 @@ from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .flee_retry import (
-    clear_flee_retry, flee_counter_candidate, flee_oscillation_active, flee_retry_scope, flee_stall_active,
+    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, flee_threat_candidate,
     mark_fast_flee_stall, record_flee_result, stalled_counter_target, stalled_flee_ready,
 )
 from .gear_table_wait import observe_gear_table_wait
@@ -430,7 +430,8 @@ class MainLoop:
             return False  # Use the observed L5 response before a logout/rejoin workaround.
         if isinstance(active_skill, EmergencyEscape) and active_skill.defending_against_hostile:
             return False  # Do not relog between equipping, striking and taking cover.
-        if active_skill is None and (stalled_counter_target(self.state) is not None or stalled_flee_ready(self.state)):
+        if active_skill is None and (stalled_counter_target(self.state, self.client) is not None
+                                     or stalled_flee_ready(self.state, self.client)):
             escape_cls = self.planner.registry.get("emergency_escape")
             if escape_cls is not None and issubclass(escape_cls, EmergencyEscape):
                 return False
@@ -2808,7 +2809,8 @@ class MainLoop:
                 flee = (active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
                         and not stalled_defense)
                 flee_scope = flee_retry_scope(self.state) if flee else None
-                counter_candidate = flee_counter_candidate(self.state) if flee else None
+                flee_damage_epoch = self.state.damage_epoch if flee else None
+                counter_candidate = flee_threat_candidate(self.state, self.client) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
                 close_flee_retry = False
                 escape_step_hp = None
@@ -3144,7 +3146,7 @@ class MainLoop:
                                 self.state, flee_scope, skill_start_pos, str(e) if count_failure else "",
                                 fast=skill_dt < 1.0, error_code=code if count_failure else "",
                                 hurt_interrupted=not needs_session_recovery and interrupted_by == "hurt",
-                                counter_candidate=counter_candidate,
+                                counter_candidate=counter_candidate, damage_epoch=flee_damage_epoch, client=self.client,
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
@@ -3326,7 +3328,7 @@ class MainLoop:
                         reason = "" if self._is_dead_now() else post_err
                         close_flee_retry = record_flee_result(
                             self.state, flee_scope, skill_start_pos, reason, fast=skill_dt < 1.0,
-                            counter_candidate=counter_candidate,
+                            counter_candidate=counter_candidate, damage_epoch=flee_damage_epoch, client=self.client,
                         )
                         if ok:
                             self._breakout.flee(self._clock(), skill_start_pos, self._pos_tuple(self.state.st), "")

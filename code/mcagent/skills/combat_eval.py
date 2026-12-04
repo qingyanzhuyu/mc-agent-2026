@@ -12,7 +12,7 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError, Client
 from ..runtime import (
     Replan, _EDIBLE_FOODS, _same_hostile, has_equipped_armor, lower_melee_out_of_reach,
-    needs_lower_melee_observation, safety_proximity_hostile,
+    needs_lower_melee_observation, safety_flee_required, safety_mob_screened, safety_proximity_hostile,
 )
 from .base import rec
 from .block_table import BLOCK_TABLE
@@ -46,6 +46,9 @@ _STALLED_MELEE = frozenset({
     "zombie", "husk", "drowned", "zombie_villager", "spider", "cave_spider", "slime", "magma_cube",
     "silverfish", "endermite",
 })
+_LEVEL_BOUND_MELEE = (_STALLED_MELEE - {"drowned", "spider", "cave_spider"}) | {
+    "vindicator", "ravager", "piglin_brute", "zombified_piglin", "iron_golem", "wolf",
+}
 STALLED_FLEE_CONTACT_RANGE = 3.0
 STALLED_FLEE_STRIKE_RANGE = 3.2
 STALLED_FLEE_TRACK_RANGE = 5.5
@@ -361,6 +364,39 @@ def _relog_is_day(state: "State") -> Optional[bool]:
     return None
 
 
+def melee_height_separated(name: str, origin, target) -> bool:
+    # Ranged, climbing and flying mobs can threaten across an open height difference.
+    return name in _LEVEL_BOUND_MELEE and abs(origin[1] - target[1]) > 2.5
+
+
+def _contact_cover_rays(st: Mapping, target) -> list[list[Cell]]:
+    x, y, z = point3(target)
+    eye = eye_pos(st)
+    return [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
+
+
+def contact_threat_behind_cover(client, state: "State", st: dict, mob: Mapping) -> bool:
+    if (bare(mob.get("name")) in _RELOG_THROUGH_COVER_MOBS
+            or not callable(getattr(client, "get_block", None))):
+        return False
+    try:
+        rays = _contact_cover_rays(st, mob.get("pos"))
+        if not all(rays):
+            return False
+        blocks = terrain_blocks(
+            client, chain.from_iterable(rays), reason="复核近敌与站位之间的整块地形",
+            cache=voxel_cache_for(state), dimension=str(st.get("dimension") or "overworld"),
+            max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
+        )
+    except Replan:
+        return False
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
+    return all(any(bare(blocks.get(cell, {}).get("name")) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+
+
 def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping, *, reopened_mine: bool = False) -> bool:
     name = mob["name"]
     if name in _RELOG_THROUGH_COVER_MOBS:
@@ -368,15 +404,14 @@ def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping, *, reopene
     if name == "creeper" and mob["dist"] <= 4.5:
         return False
     try:
-        x, y, z = point3(mob.get("pos"))
+        _, y, _ = point3(mob.get("pos"))
         dy = y - feet_pos(st)[1]
         if abs(dy) < 4.0 and not (reopened_mine and dy <= -3.0):
             return False
-        eye = eye_pos(st)
+        rays = _contact_cover_rays(st, mob.get("pos"))
     except Replan:
         return False
     # Only known whole-block cover counts. A missing block read is not cover.
-    rays = [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
     terrain = SkillTerrain(ex, chain.from_iterable(rays))
     blocked = all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
     if blocked and abs(dy) < 4.0:
@@ -404,6 +439,9 @@ def observe_active_relog_hostiles(
                 else:
                     card_hit("C-868", "异层敌怪的双视线均被整块地形遮挡，不计入重连威胁")
                 continue
+        if (type(mob.get("id")) is int and state.flee_threat_held((name, mob["id"]), time.monotonic())
+                and not safety_flee_required(state, st, ex.client, rows=hostiles)):
+            continue
         active.append(mob)
     return active
 
@@ -807,8 +845,8 @@ def equipped_counterattack(client, state: "State", *, fresh: bool = False,
     seen = _scan_counter_hostiles(client, state)
     if seen is None:
         return None
-    hostiles = _engaging_hostiles(seen)
-    threat = safety_proximity_hostile(state, st)
+    hostiles = [mob for mob in _engaging_hostiles(seen) if not safety_mob_screened(state, st, mob, client=client)]
+    threat = safety_proximity_hostile(state, st, client=client)
     if not _equipped_counter_group(hostiles) or (threat and not any(_same_hostile(h, threat) for h in hostiles)):
         return None
     target = next((mob for mob in hostiles if mob["dist"] <= _COUNTERATTACK_REACH), hostiles[0])
@@ -829,7 +867,8 @@ def decide_combat_or_flee(
     st = _state_snapshot(state)
     if stalled:
         radius = STALLED_FLEE_STRIKE_RANGE if locked_target_id is None else STALLED_FLEE_TRACK_RANGE
-        seen = observe_nearby_hostiles(ex, state, radius=radius, require_entities=True)
+        seen = [mob for mob in observe_nearby_hostiles(ex, state, radius=6.0, require_entities=True)
+                if not safety_mob_screened(state, st, mob, client=ex.client)]
         close = [mob for mob in seen if mob["dist"] <= STALLED_FLEE_STRIKE_RANGE]
         target = next((mob for mob in close if stalled_flee_kind(mob) == "creeper"), None)
         if target is None:
@@ -842,13 +881,14 @@ def decide_combat_or_flee(
                 card_hit("C-1303", "实测近战怪已在有界自保射程，不因旧 3 格门槛跳过")
         power = evaluate_combat_power(state, close)
         evasion = EvasionAssessment(False, 0.0, 0, False, "连续两次撤离未产生有效位移")
-        # Measured failed retreats override the usual HP and win-ratio floors, not hard vetoes.
+        # A stalled retreat waives the win-ratio floor, not hard danger vetoes.
         if (target is not None and stalled_flee_kind(target, radius=radius) == "melee"
-                and not state.in_safe_mode and not power.force_flee
+                and not power.force_flee and not safety_flee_required(state, st, ex.client, rows=seen)
                 and (weapon := best_melee_weapon(state, st)) is not None):
             return TacticalDecision("fight", weapon, target, power, evasion, evasion.reason)
         return TacticalDecision("flee", None, target, power, evasion, evasion.reason)
-    all_hostiles = observe_nearby_hostiles(ex, state, radius=max(radius, 16.0))
+    all_hostiles = [mob for mob in observe_nearby_hostiles(ex, state, radius=max(radius, 16.0))
+                    if not safety_mob_screened(state, st, mob, client=ex.client)]
     hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=radius)
     outer_creepers = [
         e for e in all_hostiles

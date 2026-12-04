@@ -288,6 +288,8 @@ class State:
         self.last_hurt_at: float = 0.0
         self.last_hurt_seq: int | None = None
         self.last_hurt_info: dict[str, Any] = {}
+        self.damage_epoch = 0  # Status drops and confirmed damage events both invalidate flee backoff.
+        self._flee_threat_holds: dict[tuple[str, int], tuple[float, tuple[tuple[str, int, int], int]]] = {}
         self._hurt_entity_at = -math.inf
         self._entity_evidence_since = -math.inf
         self._fire_hurt_at = -math.inf
@@ -451,6 +453,23 @@ class State:
                      if scan.scope == scope and scan.observed_at > after
                      and now - scan.observed_at <= _ENTITY_OBSERVATION_TTL_S)
 
+    @_locked
+    def hold_flee_threat(self, identity: tuple[str, int], until: float, damage_epoch: int, now: float) -> bool:
+        if damage_epoch != self.damage_epoch:
+            return False
+        scope = self.world_scope(), self.connection_epoch
+        for key, (expiry, old_scope) in tuple(self._flee_threat_holds.items()):
+            if expiry <= now or old_scope != scope:
+                del self._flee_threat_holds[key]
+        self._flee_threat_holds[identity] = (until, scope)
+        return True
+
+    @_locked
+    def flee_threat_held(self, identity: tuple[str, int], now: float) -> bool:
+        expiry, scope = self._flee_threat_holds.get(identity, (0.0, None))
+        return now < expiry and scope == (self.world_scope(), self.connection_epoch)
+
+
     def _reset_in_wall(self) -> None:
         self._in_wall = None
         self._in_wall_attempted = None
@@ -498,6 +517,8 @@ class State:
         hp = st.get("health", 20)
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
+            self.damage_epoch += 1
+            self._flee_threat_holds.clear()
             if self._in_wall is not None:
                 self._in_wall_damage_at = time.monotonic()
             self.bump_action_epoch()
@@ -878,8 +899,14 @@ class State:
         return copy.deepcopy(self.last_hurt_info)
 
     @_locked
-    def confirmed_hurt_entity(self, max_age_s: float = _SAFETY_ENTITY_TTL_S) -> dict | None:
+    def confirmed_hurt_entity(
+        self, max_age_s: float = _SAFETY_ENTITY_TTL_S, *, require_damage: bool = False,
+    ) -> dict | None:
         """§3.6 的真实伤害来源，不使用 likely_attacker 或跨作用域的旧事件。"""
+        if require_damage:
+            damage = self.last_hurt_info.get("damage")
+            if not _move_coordinate(damage) or damage <= 0:
+                return None
         if (self._hurt_entity_at > self._entity_evidence_since
                 and time.monotonic() - self._hurt_entity_at <= max_age_s):
             return copy.deepcopy(self.last_hurt_info.get("source_entity"))
@@ -1064,6 +1091,9 @@ class State:
                         self._in_wall_damage_at = now_mono
                     self.last_hurt_at = now_mono
                     self.last_hurt_seq = seq
+                    if _move_coordinate(ev.get("damage")) and ev["damage"] > 0:
+                        self.damage_epoch += 1
+                        self._flee_threat_holds.clear()
                     self._wake_safety()
                     self.last_hurt_info = {
                         "source": ev.get("source"),
@@ -1838,9 +1868,15 @@ def _current_melee_scan(s: State, st: dict, dist: float) -> EntityObservation | 
     return None
 
 
+_SAFETY_NEUTRAL_MOBS = frozenset({
+    "enderman", "zombified_piglin", "piglin", "wolf", "bee", "iron_golem", "llama",
+    "trader_llama", "polar_bear", "goat", "panda", "dolphin",
+})
+
+
 def _potentially_neutral(name: str, st: dict, cfg: RuntimeConfig) -> bool:
     if name != "spider":
-        return name in ("enderman", "zombified_piglin")
+        return name in _SAFETY_NEUTRAL_MOBS
     day = st.get("is_day")
     tod = st.get("time_of_day")
     if not isinstance(day, bool) and _move_coordinate(tod):
@@ -1848,10 +1884,109 @@ def _potentially_neutral(name: str, st: dict, cfg: RuntimeConfig) -> bool:
     return day is not False
 
 
+def confirmed_safety_attacker(state: State) -> dict | None:
+    return state.confirmed_hurt_entity(max_age_s=10.0, require_damage=True)
+
+
+def safety_hostile_rows(state: State, st: dict, client, radius: float) -> tuple[dict, ...]:
+    """Reuse a fresh §3.5 scan from this stance, or fill the gap left by coordinate-free /status."""
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return ()
+    now = time.monotonic()
+    scans = state.recent_entity_observations(after=max(state._entity_evidence_since, now - _MELEE_SCAN_AGE_S))
+    for scan in scans:
+        if (not scan.types or "hostile" in scan.types) and scan.radius >= radius and math.dist(pos, scan.origin) <= 0.5:
+            return scan.rows
+    observe = getattr(client, "get_entities", None)
+    if not callable(observe):
+        return ()
+    scope = state.world_scope()
+    try:
+        payload = observe(radius=math.ceil(radius), types=["hostile"], **(
+            {"timeout": _MELEE_SCAN_AGE_S} if _accepts_keyword(observe, "timeout") else {}
+        ))
+    except ApiError:
+        return ()
+    rows = payload.get("entities") if isinstance(payload, dict) and payload.get("ready") is not False else None
+    if not isinstance(rows, list) or scope != state.world_scope():
+        return ()
+    state.record_entity_observation(scope, now, pos, radius, ("hostile",), rows)
+    return tuple(row for row in rows if isinstance(row, dict) and type(row.get("id")) is int
+                 and _move_position(row.get("pos")))
+
+
+def safety_mob_screened(
+    state: State, st: dict, mob: Mapping, *, client=None,
+) -> bool:
+    name, dist = _mob_name(mob), mob.get("dist")
+    if _move_coordinate(mob.get("health")) and mob["health"] <= 0:
+        return True
+    if name in _SAFETY_NEUTRAL_MOBS:
+        if not ((source := confirmed_safety_attacker(state)) and _same_hostile(mob, source)):
+            if _move_coordinate(dist) and dist < effective_hostile_flee_dist(state, name):
+                card_hit("C-1346", "中立怪无十秒内确认致伤，不参与近敌派发")
+            return True
+    if not _dry_grounded(st) or (name == "creeper" and _move_coordinate(dist) and dist <= 4.0):
+        return False
+    pos, target = st.get("pos"), mob.get("pos")
+    if not (_move_position(pos) and _move_position(target)):
+        return False
+    from .skills.combat_eval import contact_threat_behind_cover, melee_height_separated
+
+    # A tactical seal has its own stronger checks for recent hurt and other routes.
+    seal = state.tunnel_seal
+    seal_stance = seal is not None and tuple(map(math.floor, pos)) == seal.stance
+
+    if melee_height_separated(name, pos, target) or (
+        client is not None and not seal_stance
+        and _move_coordinate(dist) and dist <= _MELEE_OBSERVATION_RADIUS
+        and contact_threat_behind_cover(client, state, st, mob)
+    ):
+        if (source := confirmed_safety_attacker(state)) and _same_hostile(mob, source):
+            return False  # Real damage still needs a response, even without a current strike lane.
+        card_hit("C-1346", "分层或整块地形隔开的实体不参与近敌派发")
+        return True
+    return False
+
+
+def safety_flee_required(state: State, st: dict, client, *, rows=None) -> bool:
+    """Conditions that veto an attack or a harmless-retreat hold."""
+    if (state.hp < 8 or state.in_safe_mode or not _dry_grounded(st) or state.get_support().get("risk")
+            or st.get("on_fire")
+            or state.has_contact_fire(st) or state.get_in_wall() is not None):
+        return True
+    return safety_hostiles_overwhelming(state, st, client, rows=rows)
+
+
+def safety_hostiles_overwhelming(state: State, st: dict, client, *, rows=None) -> bool:
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return False
+    raw = st.get("nearest_hostile") or {}
+    if _mob_name(raw) == "creeper" and _move_coordinate(raw.get("dist")) and raw["dist"] <= 4.0:
+        return True
+    count = 0
+    for row in safety_hostile_rows(state, st, client, 6.0) if rows is None else rows:
+        if row.get("type") != "hostile" or not _move_position(row.get("pos")):
+            continue
+        dist = math.dist(pos, row["pos"])
+        if dist > 6.0:
+            continue
+        if _mob_name(row) == "creeper" and dist <= 4.0:
+            return True
+        if not safety_mob_screened(state, st, {**row, "dist": dist}, client=client):
+            count += 1
+            if count >= 3:
+                return True
+    return False
+
+
 def safety_proximity_hostile(
     s: State, st: dict, *, config: RuntimeConfig | None = None, filter_neutral: bool = True,
+    client=None, close_contact: bool = False,
 ) -> dict:
-    """普通安全调度的近距威胁，仅读 /status、/events 和已有 §3.5 观测。"""
+    """近距威胁：融合状态、受击与短时实体观测，允许只读客户端补齐地形。"""
     raw = st.get("nearest_hostile")
     if not isinstance(raw, dict) or not raw:
         return {}
@@ -1871,22 +2006,25 @@ def safety_proximity_hostile(
             and time.monotonic() < expires
         )
     if isolated:
-        attacker = s.confirmed_hurt_entity()
         with s._lock:
             scans = s.recent_entity_observations(after=max(
                 s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
             ))
-    elif filter_neutral and _potentially_neutral(raw_name, st, cfg):
+    elif filter_neutral and _potentially_neutral(raw_name, st, cfg) and (not close_contact or raw_name != "spider"):
         # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
-        attacker = s.confirmed_hurt_entity()
+        attacker = confirmed_safety_attacker(s)
         if attacker and _same_hostile(raw, attacker):
             return raw
         dist = raw.get("dist")
         if _move_coordinate(dist) and dist < max(6.0, effective_hostile_flee_dist(s, raw_name)):
+            card_hit("C-1346", "状态中的中立怪无十秒内确认致伤，不参与近敌派发")
             if raw_name == "enderman":
                 card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
             else:
                 card_hit("C-1128", f"近距 {raw_name} 未确认致伤，改查已有实体观测")
+        if (client is not None and st.get("ready") and _dry_grounded(st)
+                and _move_coordinate(dist) and dist <= _MELEE_OBSERVATION_RADIUS):
+            safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
         with s._lock:
             scans = s.recent_entity_observations(after=max(
                 s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
@@ -1904,6 +2042,14 @@ def safety_proximity_hostile(
             scan = _current_melee_scan(s, st, raw["dist"])
             if scan is not None:
                 observed = next((row for row in scan.rows if _same_hostile(raw, row)), raw)
+        if (client is not None and st.get("ready") and scan is None and _dry_grounded(st)
+                and not _move_position(raw.get("pos"))
+                and type(raw.get("id")) is int and _move_coordinate(raw.get("dist"))
+                and raw["dist"] <= _MELEE_OBSERVATION_RADIUS):
+            rows = safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
+            observed = next((row for row in rows if _same_hostile(raw, row)), raw)
+        if observed is not raw:
+            observed = {**observed, "dist": raw["dist"]}
         if landing_airborne:
             mob_pos = observed.get("pos")
             if (not _move_position(mob_pos)
@@ -1912,14 +2058,20 @@ def safety_proximity_hostile(
                     or ((source := s.confirmed_hurt_entity()) and _same_hostile(observed, source))):
                 return raw
             card_hit("C-1118", "地下矿梯正在落入核验脚格，苦力怕在落脚层至少五格以下")
-        elif not lower_melee_out_of_reach(s, st, observed):
-            return raw
-        else:
+        elif lower_melee_out_of_reach(s, st, observed):
             card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
+        elif not filter_neutral:
+            return raw  # Already-dispatched escape preserves its raw threat and landing checks.
+        elif not safety_mob_screened(s, st, observed, client=client):
+            if (not s._flee_threat_holds or not s.flee_threat_held((raw_name, raw.get("id")), time.monotonic())
+                    or safety_flee_required(s, st, client)):
+                return observed
         if scan is None:
+            scan = _current_melee_scan(s, st, 0.0) if _move_position(pos) else None
+        if scan is None and filter_neutral and client is not None and st.get("ready") and _dry_grounded(st):
+            safety_hostile_rows(s, st, client, _MELEE_OBSERVATION_RADIUS)
             scan = _current_melee_scan(s, st, 0.0)
         scans = (scan,) if scan is not None else ()
-        attacker = s.confirmed_hurt_entity()
     if not _move_position(pos):
         return {}
     best, best_rank = None, (True, True, 24.0)
@@ -1933,13 +2085,19 @@ def safety_proximity_hostile(
             if row.get("type") != "hostile" or (_move_coordinate(health) and health <= 0):
                 continue
             name = _mob_name(row)
-            if _potentially_neutral(name, st, cfg) and not (attacker and _same_hostile(row, attacker)):
-                continue
-            if (lower_melee_out_of_reach(s, st, row)
-                    or ((isolated or landing_airborne) and _same_hostile(raw, row))):
+            if (isolated or landing_airborne) and _same_hostile(raw, row):
                 continue
             dist = math.dist(pos, row["pos"])
             if dist >= 24.0:
+                continue
+            if _potentially_neutral(name, st, cfg) and (not close_contact or name != "spider"):
+                if not ((source := confirmed_safety_attacker(s)) and _same_hostile(row, source)):
+                    continue
+            if (lower_melee_out_of_reach(s, st, row)
+                    or filter_neutral and safety_mob_screened(s, st, {**row, "dist": dist}, client=client)):
+                continue
+            if (s._flee_threat_holds and s.flee_threat_held((name, row["id"]), time.monotonic())
+                    and not safety_flee_required(s, st, client)):
                 continue
             urgent_creeper = name == "creeper" and dist < _creeper_urgent_distance(s, st, cfg)
             rank = not urgent_creeper, dist >= effective_hostile_flee_dist(s, name), dist
@@ -1966,7 +2124,7 @@ class Safety:
     def __init__(self, config: Optional[RuntimeConfig] = None):
         self.config = config or RuntimeConfig.load()
 
-    def hazards(self, s: State) -> list[dict]:
+    def hazards(self, s: State, *, client=None) -> list[dict]:
         st = s.snapshot()
         if not st:
             return [{"kind": "no_status", "severity": "soft"}]
@@ -2000,7 +2158,7 @@ class Safety:
             card_hit("C-227", "接触火焰或同生命新鲜 in_fire 优先 urgent douse")
             add("douse", "in_fire：接触火焰", source="contact_fire")
             return out  # Nearby mobs and hunger must not preempt the guarded fire retreat.
-        hostile = safety_proximity_hostile(s, st, config=self.config)
+        hostile = safety_proximity_hostile(s, st, config=self.config, client=None if out else client)
         hostile_name = _mob_name(hostile)
         raw_dist = hostile.get("dist", 99.0) if hostile else 99.0
         if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool) and math.isfinite(raw_dist):
@@ -3453,7 +3611,7 @@ class SafetyMonitor:
         return hazard
 
     def _dispatch(self, reconcile: bool = True, *, inspect_sleep: bool = False) -> Optional[dict]:
-        hazards = self.safety.hazards(self.state)
+        hazards = self.safety.hazards(self.state, client=self.client)
         if inspect_sleep and not any(
             h["kind"] in ("escape_lava", "surface", "in_wall", "void_risk", "douse") and h["severity"] == "urgent"
             for h in hazards
