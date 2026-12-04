@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -80,6 +80,7 @@ _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
 _ROCK_SITE_RETRY_S = 15.0
 _ROCK_SITE_COOLDOWN_S = 75.0
+_SHELTER_DIG_COOLDOWN_S = 120.0
 _BOX_FALLBACK_MIN_STOCK = 10
 _SAND_TYPES = frozenset({"sand", "red_sand"})
 _SAND_SUPPORT_DEPTH = 4
@@ -113,6 +114,10 @@ _DAWN_REROUTE_DIST = 16
 _DAWN_WAIT_LIMIT_S = 25.0
 _DAWN_UNDEAD = ("zombie", "skeleton", "drowned", "stray")
 _DAWN_APPROACH_THREATS = frozenset((*_DAWN_UNDEAD, "spider", "cave_spider"))
+
+# A failed block is shared across plans; an alcove direction belongs to its entrance.
+_AlcoveDirection = tuple[Cell, tuple[int, int]]
+_ShelterDigKey = Cell | _AlcoveDirection
 
 _COASTAL_WATER = frozenset({
     "water", "flowing_water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass",
@@ -808,6 +813,7 @@ def _plan_alcove(
     inv_caps: int,
     failed_entries: Sequence[tuple[int, int, int]],
     spawn: Sequence[int] | None,
+    cooling: Container[_ShelterDigKey] = (),
 ) -> Optional[dict[str, Any]]:
     if not _is_solid_non_fluid(snap.get((fx, fy - 1, fz))):
         return None
@@ -819,6 +825,9 @@ def _plan_alcove(
         if c2_0 in failed_entries:
             continue
         dig_cells = (c1_0, c1_1, c2_0, c2_1)
+        if ((fx, fy, fz), (dx, dz)) in cooling or any(c in cooling for c in dig_cells):
+            card_hit("C-994", "跳过挖掘未确认仍在冷却的壁龛方向")
+            continue
         if any(is_protected_cell(c) or _in_spawn_column(c, spawn) for c in dig_cells):
             continue
         if not (_is_solid_non_fluid(snap.get((fx + dx, fy - 1, fz + dz)))
@@ -879,6 +888,7 @@ def _can_clear_exit_column(
     top: int,
     *,
     has_pick: bool,
+    cooling: Container[_ShelterDigKey] = (),
 ) -> bool:
     """检查出口列净空与顶上流体/落沙。"""
     above = snap.get((x, top + 1, z))
@@ -886,6 +896,9 @@ def _can_clear_exit_column(
         return False
     for y in range(bottom, top + 1):
         cell = (x, y, z)
+        if cell in cooling:
+            card_hit("C-994", "跳过挖掘未确认仍在冷却的避难出口格")
+            return False
         blk = snap.get(cell)
         if is_clear_space(blk):
             continue
@@ -899,6 +912,7 @@ def _stair_exit_y(
     snap: Mapping[tuple[int, int, int], dict],
     fx: int, fy: int, fz: int, dx: int, dz: int,
     *, depth: int, has_pick: bool,
+    cooling: Container[_ShelterDigKey] = (),
 ) -> Optional[int]:
     for step in range(1, depth + 1):
         x, z = fx + step * dx, fz + step * dz
@@ -908,7 +922,7 @@ def _stair_exit_y(
         if not _is_solid_non_fluid(snap.get((x, y - 1, z))):
             return None
         top = fy + 1 if step == 1 else y + 1  # 第一跳需要额外净空。
-        if not _can_clear_exit_column(snap, x, z, y, top, has_pick=has_pick):
+        if not _can_clear_exit_column(snap, x, z, y, top, has_pick=has_pick, cooling=cooling):
             return None
     return y
 
@@ -928,12 +942,16 @@ def _plan_dig3_fill1(
     *,
     has_pick: bool,
     inv_caps: int,
+    cooling: Container[_ShelterDigKey] = (),
 ) -> Optional[dict[str, Any]]:
     d1 = (fx, fy - 1, fz)
     d2 = (fx, fy - 2, fz)
     d3 = (fx, fy - 3, fz)
     floor = (fx, fy - 4, fz)
     pit_cells = (d1, d2, d3)
+    if any(c in cooling for c in pit_cells):
+        card_hit("C-994", "挖三填一跳过未确认的冷却挖掘格")
+        return None
     if any(is_protected_cell(c) for c in pit_cells):
         return None
     if not _is_solid_non_fluid(snap.get(floor)):
@@ -968,12 +986,12 @@ def _plan_dig3_fill1(
     if not has_ref_support:
         return None
 
-    if not _can_clear_exit_column(snap, fx, fz, fy, fy + 1, has_pick=has_pick):
+    if not _can_clear_exit_column(snap, fx, fz, fy, fy + 1, has_pick=has_pick, cooling=cooling):
         return None
 
     # 检查至少存在一个可挖出地表阶梯出口方向
     for edx, edz in _CARDINAL_DIRS:
-        exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=3, has_pick=has_pick)
+        exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=3, has_pick=has_pick, cooling=cooling)
         if exit_y is None:
             continue
         return {
@@ -993,18 +1011,22 @@ def _plan_dig2_anchor_fill1(
     *,
     has_pick: bool,
     inv_caps: int,
+    cooling: Container[_ShelterDigKey] = (),
 ) -> Optional[dict[str, Any]]:
     d1 = (fx, fy - 1, fz)
     d2 = (fx, fy - 2, fz)
     floor = (fx, fy - 3, fz)
     cap = (fx, fy, fz)
+    if any(c in cooling for c in (d1, d2, cap)):
+        card_hit("C-994", "挖二锚点坑跳过未确认的冷却挖掘格或封口格")
+        return None
     if any(is_protected_cell(c) for c in (d1, d2, cap)):
         return None
     if not is_clear_space(snap.get(cap)):
         return None
     if not _is_solid_non_fluid(snap.get(floor)):
         return None
-    if not _can_clear_exit_column(snap, fx, fz, fy + 1, fy + 1, has_pick=has_pick):
+    if not _can_clear_exit_column(snap, fx, fz, fy + 1, fy + 1, has_pick=has_pick, cooling=cooling):
         return None
 
     guaranteed_drops = 0
@@ -1045,7 +1067,7 @@ def _plan_dig2_anchor_fill1(
         # 优先选择与锚点不同的方向作为天亮出坑阶梯
         ordered_exits = [d for d in _CARDINAL_DIRS if d != (adx, adz)] + [(adx, adz)]
         for edx, edz in ordered_exits:
-            exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=2, has_pick=has_pick)
+            exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=2, has_pick=has_pick, cooling=cooling)
             if exit_y is None:
                 continue
             return {
@@ -1383,6 +1405,7 @@ def _probe_shelter(
         return None, snap, False
     # Spawn protection already disables vertical digging, but can require the same retreat.
     coastal_blocked = not allow_vertical and _low_coastal_site(snap, origin)
+    cooling = _active_dig_misses(state, _entry_scope(state, state.st), time.monotonic()) or ()
 
     def _probe_alcove(*, has_pick: bool):
         for (dx, dz), cells in alcoves.items():
@@ -1392,7 +1415,7 @@ def _probe_shelter(
                     return None
                 if (plan := _plan_alcove(
                     snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps,
-                    failed_entries=failed_entries, spawn=spawn,
+                    failed_entries=failed_entries, spawn=spawn, cooling=cooling,
                 )) is not None:
                     return plan
         return None
@@ -1424,12 +1447,16 @@ def _probe_shelter(
                     continue
                 if not _fetch_missing(cells):
                     return None
-                if (plan := _plan_dig3_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                if (plan := _plan_dig3_fill1(
+                    snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, cooling=cooling,
+                )) is not None:
                     return plan
             for cells in exits.values():
                 if not _fetch_missing(cells):
                     return None
-                if (plan := _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                if (plan := _plan_dig2_anchor_fill1(
+                    snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, cooling=cooling,
+                )) is not None:
                     return plan
         return None
 
@@ -1621,6 +1648,19 @@ _EntryColumn = tuple[int, int]
 
 def _entry_scope(state: "State", st: Mapping[str, Any]) -> _EntryScope:
     return state.world_scope(), st.get("server")
+
+
+def _active_dig_misses(state: "State", scope: _EntryScope, now: float) -> dict[_ShelterDigKey, float] | None:
+    saved = getattr(state, "_night_shelter_dig_misses", None)
+    if saved is None:
+        return None
+    saved_scope, misses = saved
+    if saved_scope != scope:
+        state._night_shelter_dig_misses = None
+        return None
+    for key in [key for key, until in misses.items() if until <= now]:
+        del misses[key]
+    return misses
 
 
 def _entry_position(st: Mapping[str, Any]) -> Point3 | None:
@@ -2274,7 +2314,10 @@ class NightShelter(Skill):
         if bare((inv.get("held") or {}).get("name")) != pick:
             raise Replan(f"挖掘硬方块前未确认手持 {pick}")
 
-    def _dig_cell(self, ex: "Executor", state: "State", cell: tuple[int, int, int], blk: Any, *, collect: bool, dim: str):
+    def _dig_cell(
+        self, ex: "Executor", state: "State", cell: Cell, blk: Any, *, collect: bool, dim: str,
+        alcove: _AlcoveDirection | None = None,
+    ):
         if is_clear_space(blk):
             return
         ok, needs_pick = _can_dig_cell(blk, has_pick=True, allow_planks=True)
@@ -2282,7 +2325,9 @@ class NightShelter(Skill):
             raise Replan(f"挖掘格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
         if needs_pick:
             yield from self._ensure_pickaxe(ex, state)
-        yield from self._dig_at(ex, state, cell, target_name=_block_name(blk), collect=collect, dim=dim, recenter=True)
+        yield from self._dig_at(
+            ex, state, cell, target_name=_block_name(blk), collect=collect, dim=dim, recenter=True, alcove=alcove,
+        )
         if needs_pick and not collect:
             # The last pick can break even when the dig wasn't collecting a cap.
             state.refresh_inventory(ex.client)
@@ -2290,6 +2335,7 @@ class NightShelter(Skill):
     def _dig_at(
         self, ex: "Executor", state: "State", cell: tuple[int, int, int], *,
         target_name: str, collect: bool, dim: str, recenter: bool = False,
+        alcove: _AlcoveDirection | None = None,
     ):
         if _in_spawn_column(cell, memo_for(state).get_spawn(dimension=dim)):
             raise Replan("禁止挖掘精确出生柱")
@@ -2305,8 +2351,10 @@ class NightShelter(Skill):
         if shelter_at_stance(state, state.st) is None:
             check_stance(state.refresh_status(ex.client, max_age_s=0))
 
+        scope, epoch = _entry_scope(state, state.st), ex._preempt_epoch
+
         if recenter:
-            recovery_guard = _entry_scope(state, state.st), state.st.get("health"), ex._preempt_epoch
+            recovery_guard = scope, state.st.get("health"), epoch
 
         def resync_stance():
             # dig_with_recovery has freshly confirmed the original block is still present.
@@ -2343,8 +2391,20 @@ class NightShelter(Skill):
                 before_retry=resync_stance if recenter else None,
             )
         except Replan as exc:
-            if failure(exc)[0] == "protected_region":
+            code, _ = failure(exc)
+            if code == "protected_region":
                 record_protected_cell(cell, memo_for(state), dim)
+            elif (code == "dig_unconfirmed" and "抢占" not in str(exc) and ex._preempt_epoch == epoch
+                  and _entry_scope(state, state.st) == scope):
+                now = time.monotonic()
+                misses = _active_dig_misses(state, scope, now)
+                if misses is None:
+                    misses = {}
+                    state._night_shelter_dig_misses = (scope, misses)
+                misses[cell] = now + _SHELTER_DIG_COOLDOWN_S
+                if alcove is not None:
+                    misses[alcove] = misses[cell]
+                card_hit("C-994", f"避难补挖仍未确认，短期避开挖掘格 {cell} 及所属壁龛方向")
             raise
         if (remaining := res.get("remaining_block")) and remaining not in AIR:
             raise Replan(f"避难所挖掘格 {cell} 被 {remaining} 补位")
@@ -4587,7 +4647,10 @@ class NightShelter(Skill):
                 card_hit("C-328", f"耐久预算紧张，采用免开凿岩层的夜间避难方案 {plan['mode']}")
             if plan is not None and plan["mode"] == "alcove":
                 for cell in plan["dig_cells"]:
-                    yield from self._dig_cell(ex, state, cell, snap[cell], collect=_count_cap_blocks(state) < 2, dim=dim)
+                    yield from self._dig_cell(
+                        ex, state, cell, snap[cell], collect=_count_cap_blocks(state) < 2,
+                        dim=dim, alcove=(origin, plan["dir"]),
+                    )
                 inner = plan["inner_cell"]
                 ix, iy, iz = inner
                 if (yield from self._try_shelter_move(ex, [ix + 0.5, float(iy), iz + 0.5], rng=0.4)):

@@ -3,8 +3,9 @@ import unittest
 from itertools import product
 from unittest.mock import patch
 
-from mcagent.client import Client, Config
-from mcagent.runtime import Executor, State
+from mcagent.client import ApiError, Client, Config
+from mcagent.runtime import Executor, Replan, State
+from mcagent.skills.base import failure
 from mcagent.skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, _plan_dig2_anchor_fill1, _plan_dig3_fill1, _probe_shelter,
 )
@@ -26,12 +27,12 @@ def _flat_ground(material):
 
 
 class NightShelterPitTests(unittest.TestCase):
-    def _plan(self, planner, blocks):
+    def _plan(self, planner, blocks, **kwargs):
         x, y, z = _ORIGIN
         snap = {(x + dx, y + dy, z + dz): {"name": "air"}
                 for dx, dy, dz in product(range(-3, 4), range(3), range(-3, 4))}
         snap.update((cell, {"name": name}) for cell, name in blocks.items())
-        return planner(snap, *_ORIGIN, has_pick=False, inv_caps=2)
+        return planner(snap, *_ORIGIN, has_pick=False, inv_caps=2, **kwargs)
 
     def test_vertical_pits_require_closed_walls_at_head_and_feet(self):
         x, y, z = _ORIGIN
@@ -56,6 +57,18 @@ class NightShelterPitTests(unittest.TestCase):
                     wall = (x - 1, y + 1 - depth, z)
                     self.assertEqual(self._plan(planner, {**ground, wall: material})["stand_y"], y - depth)
 
+    def test_pits_skip_cooled_dig_cells_and_choose_another_exit(self):
+        x, y, z = _ORIGIN
+        ground = _flat_ground("dirt")
+        for planner, depth in _PITS:
+            with self.subTest(depth=depth):
+                self.assertIsNone(self._plan(planner, ground, cooling={(x, y - 1, z)}))
+
+                dx, dz = first_exit = self._plan(planner, ground)["exit_dir"]
+                failed_stair = (x + dx, y - depth + 1, z + dz)
+                alternate = self._plan(planner, ground, cooling={failed_stair})
+                self.assertNotEqual(alternate["exit_dir"], first_exit)
+
     def test_probe_rejects_cross_section_opening_without_point_reads(self):
         x, y, z = _ORIGIN
         gap = (x - 1, y - 2, z)
@@ -78,6 +91,38 @@ class NightShelterPitTests(unittest.TestCase):
 
                 self.assertEqual(plan and plan["mode"], expected)
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
+
+
+class NightShelterDigCooldownTests(unittest.TestCase):
+    def test_unconfirmed_alcove_cut_switches_direction_on_new_dispatch(self):
+        terrain = shelter_fixtures._flat_terrain()
+        for x, y, z in product((-3, -2, -1, 1, 2, 3), (64, 65, 66), (-1, 0, 1)):
+            terrain[x, y, z] = "dirt"
+        world = shelter_fixtures._ShelterGridWorld(blocks=terrain, items={"dirt": 2}, tod_seq=[18000])
+        ex, state = world.session()
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", []))
+        original_dig = world.dig
+        stuck = (1, 64, 0)
+        attempts = []
+
+        def dig(pos, collect=True, *, stop_on=None):
+            cell = tuple(pos)
+            attempts.append(cell)
+            if cell == stuck:
+                raise ApiError("dig_unconfirmed")
+            return original_dig(pos, collect, stop_on=stop_on)
+
+        with patch.object(world, "dig", side_effect=dig), patch("mcagent.skills.nav.sleep"):
+            with self.assertRaises(Replan) as raised:
+                drive(NightShelter(max_wait_s=0), ex, state)
+            self.assertEqual(failure(raised.exception)[0], "dig_unconfirmed")
+            self.assertEqual(attempts, [stuck, stuck])
+
+            drive(NightShelter(max_wait_s=0), ex, state)
+
+        self.assertEqual(attempts[2], (-1, 64, 0))
+        self.assertEqual(attempts.count(stuck), 2)
+        self.assertEqual(state.get_sealed_shelter()["pos"], [-2, 64, 0])
 
 
 class NightShelterDescentTests(unittest.TestCase):
