@@ -140,25 +140,3 @@ python3 tools/test-island/food_forage_pair.py \
 可执行恢复 hook 接收 `<归档绝对路径> <玩家名>`；每臂停服，从该归档恢复世界和玩家数据，重启本地服、专用网关并让该玩家在线就绪。不要为任一臂二次发料或载入旧检查点。驱动在每次恢复前后校验归档 SHA-256，通过 RCON 只读核对饱食、背包、时间、地形和附近无生物/掉落物，再核对 campaign 自己最初的状态和背包。两臂用同一正常规则 `campaign`，不传 `--goal`、`--skill`，不占模型额度。测 C-138 时，卡臂用带 C-138 机制的工作区；驱动不向任一臂注入技能。
 
 `$PAIR_OUTPUT/$SCENE/<sha256>/report.json` 和各臂 `prepared.json`、`timeline.jsonl`、`http_tape.jsonl` 独立于冷启动和分段报告。先看起点是否可比，再看两臂 `stages` 及未达理由。采拾回执和就绪租约不是实收入包的替代；胡萝卜及海带均预置足量来源，实测底仓须在同份背包观测中看到至少 8 点本场食物。只对已实际入包、可吃的食物计点，不重复计租约或累加已经吃掉的份量。退出 `0`：卡臂通过；`1`：可比但机制未证实或越过安全门；`2`：无效配对。换 `--output` 复测同档，不覆盖证据。隔离场景不用于外推真实收益或死亡差。回执字段见 [API v1.3.21 §3.1–3.6、§4.2、§4.5、§4.8–4.9](../../docs/99-原始记录/api-spec-v1.3.21.md)。
-
-## C-270：同炉未取铁的跨进程 A/B（仅 `local-target`）
-
-**用下列靶场命令判 C-270，不用公共分段 A/B。** G-1439 的普通 `campaign` 没运行双进程夹具，不能验收本卡。独占试验的两臂各有装炉、续跑日志；C-270 标记来自靶场 bot 核验批次、阻止补料或确认入包的分支，C-260 标记分别证明写盘与恢复。判卡读配对 `report.json` 和这些原始日志。
-
-1. 复用 C-262 的 `iron_vein`；未合入时，用 `bf3a0dc` 工作树的 `rcon_ctl.py scene iron_vein --exclusive --player "$BOT" --origin "$X,$Y,$Z"`（该提交 README「铁线配对夹具」有布置及读回说明）。布置完成后 `save-all flush`、停服，将**未装炉**的完整世界（区块、玩家数据与进度）封成单份只读归档。
-2. 使用 Linux、独占队内 Java 1.21.11 服、专用角色和本地桥。HTTP、桥的 `MC_HOST` 和 `RCON_HOST` 均用数字回环，不得代理或转发；桥与 RCON 指向同一服。开始前服和桥已就绪、无人在线、无其它控制器或强加载矿区的设施。设置 `RCON_PASS`、`RCON_PORT`（默认 25575）；`MC_PASS` 默认 `localdev`。
-3. 可信可执行 `$RESTORE_WORLD` 接收 `ARCHIVE PLAYER`，每臂开始前停服和桥，从归档替换**完整活动世界**，重启原端点，等待 RCON、`/healthz` 就绪后返回。不得修改归档、登录、补料或预装炉。**同臂两个进程之间不运行 hook，也不停服。**
-4. 用 C-260 单卡提交 `6cd4109` 与其直接父提交 `ca6d6c4` 的干净工作树。已含 C-260 的测试分支不能当基线。`$PROJECT` 指向已安装锁定依赖的 UV 项目。
-
-```bash
-export MC_API_BASE=http://127.0.0.1:8787/api/v1
-python3 tools/test-island/furnace_resume.py --isolated-local-target \
-  --project "$PROJECT" --base "$BASE_WORKTREE" --card "$CARD_WORKTREE" \
-  --snapshot "$SNAPSHOT_ARCHIVE" --restore-hook "$RESTORE_WORLD" \
-  --player "$BOT" --origin "$X" "$Y" "$Z" --output "$PAIR_OUTPUT"
-```
-
-- **装炉：** 每臂独立目录及 `--checkpoint`。沿用 C-262 的规则派发 `--goal smelt_iron --no-stop-on-goal`，不覆盖技能参数。出现 `smelt_lease_started` 后在技能边界停机，核对内存租约与同炉未取批量，再断开。已取的首锭不计入重启批量；卡臂须有同批检查点及 C-260 写盘命中，基线须有内存租约而无同批落盘。
-- **续跑：** 确认断开后至少等 31 秒，用同一账号、世界和检查点启动不带 `--goal` 的普通规则 campaign。不强派 `collect_only`。如果策略试图给炉加料或燃料，在发送请求前停止并记录 `refill_prevented`。仅在原地可达时打开诊断炉窗，不计入 campaign 首次开炉。连接及炉窗字段见 [API v1.3.21 §2、§4.9、§7](../../docs/99-原始记录/api-spec-v1.3.21.md)。
-- **判读：** 先看 `comparable`、逐臂 `comparison_issue`、起点／批次／重启前铁锭是否匹配。`metrics` 记录首次 `collect_only`、实际开炉、同炉铁锭入包时间、铁矿扫描／挖掘、内存销账；对照 C-260 恢复命中和最终检查点。`restored_and_collected` 与未恢复但通过旧炉取回的 `old_furnace_collection` 分列。以实际炉窗输出、燃烧和进度判读；区块不推进时不以墙钟到期代替产出，看不到后续炉窗则不推断最终炉况。
-- **产物：** `$PAIR_OUTPUT/furnace-resume/<归档 SHA-256>/` 保留恢复回执、分阶段原始日志、重启前检查点副本及最终检查点。装炉／续跑预算默认 600／180 秒（`--load-seconds`／`--resume-seconds`）。退出 `0`：两臂可比且卡臂恢复、取完、销账均证实，不要求基线失败；`1`：未证实或不可比；`2`：参数或独占锁拒绝。结束后关闭专用桥和服；复跑用新 `--output`，不要将产物放进公共挂机日志池或计入冷启动基线。
