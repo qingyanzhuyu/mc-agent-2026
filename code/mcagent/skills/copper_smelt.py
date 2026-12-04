@@ -16,10 +16,10 @@ from .copper_furnace import (
     _check_receipt, _copper_deficit, _fresh_stance, _fuel_plan, _inspect, _iron_pending, _load, _load_deficit,
     _reachable, _recoverable, _require_current_stance, nearby_copper_lease,
 )
-from .field import _fresh_block, _is_safe_support, place_block
+from .field import _fresh_block, _is_safe_support, _support_cells, place_block
 from .furnace_lease import FurnaceLease, collect_leased, lease_book_for
 from .iron_gear import _disposable_stack, copper_gear_candidates, copper_work_safe, has_outgrown_copper
-from .items import AIR, NAV_FAIL_CODES, bare
+from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare
 from .mine_return import _local_crafting_table, _plank_types
 from .mining import CARDINALS, matches_fluid
 from .nav import overlaps_player_aabb
@@ -29,7 +29,7 @@ from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Cell, block_cell, can_reach_block, eye_to_block_dist
 from .t2_workstations import _find_adjacent_stand
 from .windows import window_amount
-from .workstations import can_reclaim_station, reclaim_field_station, record_placed_station
+from .workstations import reclaim_field_station, record_placed_station
 from .world_memo import memo_for
 
 _STATIONS = ("blast_furnace", "furnace")
@@ -587,9 +587,8 @@ def _reclaim_copper_furnace(ex, state, lease, scope, epoch):
 
     def can_salvage(st):
         return (not state.inventory_dirty and state.count("furnace") < 2
-                and (bool(empty_slot_count(state)) or 0 < state.count(kind) < 64)
                 and copper_work_safe(state, st) and shelter_at_stance(state, st) is None
-                and can_reclaim_station(state, kind, pos, dimension=dim, newly_placed=lease.newly_placed)[0]
+                and pos not in _support_cells(st["pos"])
                 and can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, reject_waterlogged=True))
 
     st = _fresh_stance(ex, state, scope, epoch)
@@ -617,9 +616,15 @@ def _reclaim_copper_furnace(ex, state, lease, scope, epoch):
         state.refresh_inventory(ex.client)
         return can_salvage(st) and bare(_fresh_block(ex, pos).get("name")) == kind
 
-    if (yield from reclaim_field_station(ex, state, kind, pos, dimension=dim, newly_placed=lease.newly_placed,
-                                         before_dig=before_dig)) and state.count(kind) > before:
-        card_hit("C-602", "取铜后收回已熄火且三槽清空的便携炉")
+    reclaimed = yield from reclaim_field_station(
+        ex, state, kind, pos, dimension=dim, newly_placed=lease.newly_placed, before_dig=before_dig,
+        allow_registered_field=True, min_picks=STONE_OR_BETTER_PICKS, exact_remove=True, skip_equip=True, dig_retries=0,
+    )
+    if reclaimed:
+        if not lease.newly_placed:
+            card_hit("C-805", "取完铜锭后挖回已登记的空野炉")
+        elif state.count(kind) > before:
+            card_hit("C-602", "取铜后收回已熄火且三槽清空的便携炉")
 
 
 def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
@@ -741,7 +746,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         if owns_station(state, lease.station_kind, lease.pos):
             if state.world_scope() == scope and ex._preempt_epoch == epoch:
                 yield from reclaim_own_station(ex, state, lease.station_kind, lease.pos)
-        elif lease.newly_placed:
+        else:
             yield from _reclaim_copper_furnace(ex, state, lease, scope, epoch)
 
 

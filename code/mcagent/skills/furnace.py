@@ -289,6 +289,7 @@ def _blocks_shaft(state: State, dimension: str, cell: Cell, *, capped: bool) -> 
 def reclaim_empty_furnace(
     ex: Executor, state: State, kind: str, pos: Sequence[int], *,
     scope: tuple[str, int, int], view: dict | None = None, newly_placed: bool = False,
+    require_extinguished: bool = False,
 ) -> Generator[dict, None, bool]:
     """Supply furnace window and shaft-safety evidence to the shared reclaim primitive."""
     # The lease book and navigation modules also use the furnace helpers.
@@ -319,6 +320,7 @@ def reclaim_empty_furnace(
             observed = yield from window_view(ex, {"pos": list(cell)}, retries=0)
         if (observed.get("interrupted_by") or observed.get("dimension_changed")
                 or bare(observed.get("window")) != kind
+                or (require_extinguished and (observed.get("info") or {}).get("burning") is not False)
                 or not isinstance(sections := observed.get("sections"), dict)
                 or any(sections.get(slot) != [] for slot in ("input", "fuel", "output"))):
             return False

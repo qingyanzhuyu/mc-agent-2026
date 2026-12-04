@@ -287,15 +287,17 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(book.active_leases(), [lease])
                 self.assertEqual(state.count("furnace"), 2)
 
-    def test_pickup_reclaims_only_empty_cold_portable_copper_furnace(self):
+    def test_pickup_reclaims_empty_cold_new_or_registered_field_copper_furnace(self):
         for carried, burning, fuel, placed, camp, expected in (
             (0, False, False, True, False, True),
             (1, False, False, True, False, True),
             (2, False, False, True, False, False),
             (1, True, False, True, False, False),
             (1, False, True, True, False, False),
-            (1, False, False, False, False, False),
+            (1, False, False, False, False, True),
+            (1, True, False, False, False, False),
             (1, False, False, True, True, False),
+            (1, False, False, False, True, False),
         ):
             with self.subTest(carried=carried, burning=burning, fuel=fuel, placed=placed, camp=camp):
                 pos = (1, 64, 0) if placed else FURNACE
@@ -303,9 +305,12 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 world.items["stone_pickaxe"] = 1
                 drive(SmeltCopper(), ex, state)
                 book = lease_book_for(state)
+                self.assertIs(book.get_lease(pos).newly_placed, placed)
                 book.get_lease(pos).ready_at = 0
                 if camp:
                     memo_for(state).record_station("furnace", pos, scope="camp")
+                neighbor = (pos[0] + 1, pos[1], pos[2])
+                memo_for(state).record_station("blast_furnace", neighbor, scope="field")
                 world.items["furnace"] = carried
                 world.sections.update(input=[], output=[{"name": "copper_ingot", "count": 8}],
                                       fuel=[{"name": "coal", "count": 1}] if fuel else [])
@@ -313,17 +318,19 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 steps = drive(SmeltCopper(), ex, state)
 
                 self.assertEqual(any(step["op"] == "dig" for step in steps), expected)
+                self.assertNotIn("equip", [step["op"] for step in steps])
                 self.assertEqual(world.blocks.get(pos), None if expected else "furnace")
                 self.assertEqual(state.count("furnace"), carried + expected)
                 self.assertEqual(state.count("copper_ingot"), 8)
                 self.assertIsNone(book.get_lease(pos))
                 self.assertEqual(pos in memo_for(state).stations("furnace"), not expected)
+                self.assertIn(neighbor, memo_for(state).stations("blast_furnace"))
 
     def test_pickup_does_not_dig_if_another_lease_appears_after_empty_window(self):
-        world, ex, state = self.furnace_placement_site()
+        world, ex, state = self.furnace_placement_site(furnaces=1, blocks={FURNACE: "furnace"})
         world.items["stone_pickaxe"] = 1
         drive(SmeltCopper(), ex, state)
-        pos = (1, 64, 0)
+        pos = FURNACE
         book = lease_book_for(state)
         book.get_lease(pos).ready_at = 0
         world.sections.update(input=[], fuel=[], output=[{"name": "copper_ingot", "count": 8}])
@@ -331,13 +338,25 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         flow = SmeltCopper().run(ex, state)
         next(flow)  # Original copper window.
         next(flow)  # Take the copper.
-        next(flow)  # Equip the pickaxe.
-        next(flow)  # Fresh empty window, before the optional dig.
+        self.assertEqual(next(flow)["op"], "window_view")  # Fresh empty window before the dig.
         replacement = book.register_lease(pos, input_item="beef", count=1)
         drive(flow, ex)
         self.assertEqual(world.blocks[pos], "furnace")
         self.assertEqual(state.count("copper_ingot"), 8)
         self.assertIs(book.get_lease(pos), replacement)
+
+    def test_pickup_leaves_cold_field_furnace_supporting_the_player(self):
+        world = CopperFurnaceWorld({"stone_pickaxe": 1}, pos=(0.5, 65, 2.5))
+        ex, state = world.session()
+        world.info["burning"] = False
+        ready_copper(world, state)
+
+        drive(SmeltCopper(), ex, state)
+
+        self.assertEqual(state.count("copper_ingot"), 3)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(world.blocks[FURNACE], "furnace")
+        self.assertIn(FURNACE, memo_for(state).stations("furnace"))
 
     def furnace_placement_site(self, furnaces=2, *, cobblestone=8, blocks=None):
         site = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 63, 1): "stone"}

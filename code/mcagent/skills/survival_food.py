@@ -24,7 +24,7 @@ from .food_forage import (
     collect_visible_drops, cool_food_source, food_source_cooling, forage_move, forage_surface_stride,
     harvest_oak_apples, harvest_shore_kelp,
 )
-from .furnace import collect_furnace, load_furnace
+from .furnace import collect_furnace, load_furnace, reclaim_empty_furnace
 from .furnace_lease import (
     LOG_TO_PLANK_FUEL, FurnaceLease, FurnaceLeaseBook, best_fuel_for, collect_leased, ensure_plank_fuel,
     lease_book_for, smelt_output_for, smelt_seconds_per_item, window_open_timeout,
@@ -46,7 +46,6 @@ from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
 from .survival_camp import _WOOLS, needs_wool_for_bed
 from .voxel_cache import voxel_cache_for
 from .windows import put_window_item, take_container_item, window_amount, window_section, window_view
-from .workstations import reclaim_field_station
 from .wool_hunt import gather_bed_wool, nearby_wool_top_up, sheep_priority, wool_pickup, wool_total
 from .wool_surface import WOOL_RADIUS, wool_opportunity, wool_sheep
 from .world_memo import memo_for
@@ -596,6 +595,17 @@ def _take_output(ex, state, target: dict, win: str, item: str, count: int, view:
     return (yield from take_container_item(ex, state, target, "output", item, count, view=view))
 
 
+def _reclaim_food_furnace(ex, state, kind, pos, *, scope, epoch, deadline, view=None, newly_placed=False):
+    if monotonic() >= deadline or ex._preempt_epoch != epoch:
+        return
+    reclaimed = yield from reclaim_empty_furnace(
+        ex, state, kind, pos, scope=scope, view=view,
+        newly_placed=newly_placed, require_extinguished=True,
+    )
+    if reclaimed and not newly_placed:
+        card_hit("C-805", "取完熟食后挖回已登记的空野炉")
+
+
 def _food_window_open_error(exc: ApiError | Replan) -> ApiError | None:
     if isinstance(exc, Replan) and (cause := window_open_timeout(exc)) is not None:
         return cause
@@ -823,6 +833,7 @@ class GatherFood(Skill):
             if monotonic() >= deadline:
                 return
             pos, dim = list(lease.pos), lease.dimension
+            scope, epoch = state.world_scope(), ex._preempt_epoch
             kind = SkillTerrain(ex, (lease.pos,), fresh=True).name(lease.pos)
             if kind and kind != lease.station_kind:
                 book.complete_lease(pos, dimension=dim)
@@ -857,6 +868,9 @@ class GatherFood(Skill):
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已空"
                     elif (yield from collect_leased(ex, state, lease, view=view)) > 0:
                         _refresh_inv(ex, state)
+                        yield from _reclaim_food_furnace(
+                            ex, state, lease.station_kind, pos, scope=scope, epoch=epoch, deadline=deadline,
+                        )
                     else:
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
                     continue
@@ -896,7 +910,8 @@ class GatherFood(Skill):
         st = state.snapshot()
         if _cook_site_cooling(state, st):
             return True
-        dim, book = _state_dim(st), lease_book_for(state)
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        dim, book = scope[0], lease_book_for(state)
         newly_placed_furnaces: set[tuple[int, int, int]] = set()
         cache = voxel_cache_for(state)
         attempted: set[tuple[int, int, int]] = set()
@@ -945,12 +960,12 @@ class GatherFood(Skill):
                 out_count = int(slot.get("count", 0))
                 if out_count <= 0 or (out_name != cooked_item and out_name not in COOKED_FOODS):
                     continue
-                scope, epoch = state.world_scope(), ex._preempt_epoch
+                pickup_scope, pickup_epoch = state.world_scope(), ex._preempt_epoch
                 try:
                     view = (yield from _take_output(ex, state, target, win, out_name, out_count, view))["view"]
                 except Replan as exc:
                     if (failure(exc)[0] != "inventory_full" or
-                            ex._preempt_epoch != epoch or state.world_scope() != scope):
+                            ex._preempt_epoch != pickup_epoch or state.world_scope() != pickup_scope):
                         raise
                     yield rec("furnace_take_blocked", target=target, item=out_name, error_code="inventory_full")
                     break
@@ -960,6 +975,10 @@ class GatherFood(Skill):
                 _refresh_inv(ex, state)
                 used = True
             if used and self._target_reached(state):
+                yield from _reclaim_food_furnace(
+                    ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
+                    newly_placed=pos in newly_placed_furnaces,
+                )
                 return
             if window_section(view, "output"):
                 continue
@@ -1019,17 +1038,13 @@ class GatherFood(Skill):
                         book.update_after_pickup(lease, count=remaining, wait_for_bucket=False, batch_done=remaining == 0)
                     _refresh_inv(ex, state)
                 if not window_section(view, "input") and window_amount(view, "output", cooked_item) <= 0:
-                    book.complete_lease(pos, dimension=dim)
+                    if lease is not None and book.get_lease(pos, dimension=dim) is lease:
+                        book.complete_lease(pos, dimension=dim)
                     break
-            furnace_emptied = (
-                not window_section(view, "input")
-                and not window_section(view, "output")
-                and not window_section(view, "fuel")
+            yield from _reclaim_food_furnace(
+                ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
+                newly_placed=pos in newly_placed_furnaces,
             )
-            if tuple(pos) in newly_placed_furnaces and furnace_emptied and monotonic() < deadline:
-                yield from reclaim_field_station(
-                    ex, state, win, pos, dimension=dim, newly_placed=True, furnace_emptied=True,
-                )
             return
         if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
                 and not (self._made_progress(state) or self._target_reached(state))):

@@ -169,6 +169,12 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertEqual(state.count("cooked_chicken"), 1)
 
 
+class CookingFurnaceWorld(FoodWorld):
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
+
 class TestCookingOutput(unittest.TestCase):
     def test_takes_unleased_furnace_output_even_though_input_and_fuel_are_empty(self):
         pos = (2, 64, 0)
@@ -207,6 +213,73 @@ class TestCookingOutput(unittest.TestCase):
                 first_ops = next(req["ops"] for op, req in world.calls if op == "window_act")
                 self.assertEqual(first_ops, [{"op": "take", "from": "output", "item": "cooked_porkchop", "count": 3}])
                 self.assertIn("C-779", [call.args[0] for call in hit.call_args_list])
+
+    def test_reclaims_cold_registered_furnace_after_taking_last_food(self):
+        pos, neighbor = (2, 64, 0), (2, 64, 1)
+        for pickup in ("unleased", "ready_lease", "other_food"):
+            with self.subTest(pickup=pickup):
+                world = CookingFurnaceWorld(
+                    blocks={pos: "furnace", neighbor: "smoker"}, items={"mutton": 1, "coal": 1, "stone_pickaxe": 1},
+                )
+                cooked = "cooked_beef" if pickup == "other_food" else "cooked_mutton"
+                world.furnace["output"] = [{"name": cooked, "count": 1}]
+                ex, state = world.session()
+                memo, book = memo_for(state), lease_book_for(state)
+                memo.record_station("furnace", pos, scope="field")
+                memo.record_station("smoker", neighbor, scope="field")
+                neighbor_lease = book.register_lease(
+                    neighbor, station_kind="smoker", input_item="beef", count=1, consumer="gather_food",
+                    ready_at=float("inf"),
+                )
+                memo.record_station("furnace", pos, dimension="the_nether", scope="field")
+                if pickup == "ready_lease":
+                    book.register_lease(pos, input_item="mutton", count=1, consumer="gather_food", ready_at=0)
+
+                steps = drive(GatherFood(target_cooked=1, cook=True, hunt=False), ex, state)
+
+                self.assertEqual([step["pos"] for step in steps if step["op"] == "dig"], [list(pos)])
+                self.assertNotIn("equip", ex.acts)
+                self.assertNotIn(pos, world.blocks)
+                self.assertEqual(state.count(cooked), 1)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertIsNone(book.get_lease(pos))
+                self.assertEqual(memo.stations("furnace"), [neighbor])
+                self.assertIs(book.get_lease(neighbor), neighbor_lease)
+                self.assertEqual(memo.stations("furnace", dimension="the_nether"), [pos])
+
+    def test_preserves_camp_burning_or_newly_leased_food_furnace(self):
+        pos = (2, 64, 0)
+        for guard in ("camp", "burning", "active_lease"):
+            with self.subTest(guard=guard):
+                world = CookingFurnaceWorld(
+                    blocks={pos: "furnace"}, items={"mutton": 1, "coal": 1, "stone_pickaxe": 1},
+                )
+                world.furnace["output"] = [{"name": "cooked_mutton", "count": 1}]
+                ex, state = world.session()
+                memo, book = memo_for(state), lease_book_for(state)
+                memo.record_station("furnace", pos, scope="camp" if guard == "camp" else "field")
+                open_window = world.window_view
+                replacement = None
+
+                def window_view(target, **kwargs):
+                    nonlocal replacement
+                    view = open_window(target, **kwargs)
+                    if guard == "burning":
+                        view["info"]["burning"] = True
+                    if guard == "active_lease" and not view["sections"]["output"] and replacement is None:
+                        replacement = book.register_lease(pos, input_item="raw_iron", count=1)
+                    return view
+
+                with patch.object(world, "window_view", side_effect=window_view):
+                    drive(GatherFood(target_cooked=1, cook=True, hunt=False), ex, state)
+
+                self.assertEqual(state.count("cooked_mutton"), 1)
+                self.assertNotIn("dig", ex.acts)
+                self.assertEqual(world.blocks[pos], "furnace")
+                self.assertEqual(memo.stations("furnace"), [pos])
+                if guard == "active_lease":
+                    self.assertIsNotNone(replacement)
+                    self.assertIs(book.get_lease(pos), replacement)
 
     def test_leaves_nonfood_output_untouched(self):
         world = FoodWorld(items={"mutton": 1, "oak_planks": 1}, blocks={(2, 64, 0): "furnace"})
