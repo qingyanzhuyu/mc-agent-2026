@@ -7,6 +7,7 @@ from unittest.mock import patch
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.mine_return import recorded_mine_waypoints
 from mcagent.skills.nether_core import MineAncientDebris
+from mcagent.skills.nether_return import ReturnToOverworld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -36,11 +37,12 @@ class DebrisWorld(GridWorld):
         return inv
 
     def _exposed(self, x, y, z):
-        return any(self.blocks.get((x + dx, y + dy, z + dz), "air") == "air" for dx, dy, dz in _FACES)
+        return any(self.blocks.get((x + dx, y + dy, z + dz), "air") in {"air", "nether_portal"}
+                   for dx, dy, dz in _FACES)
 
     def get_block(self, pos):
         name = self.blocks.get(tuple(pos), "air")
-        return {"name": name if name in ("air", "lava") or self._exposed(*pos) else "occluded"}
+        return {"name": name if name in {"air", "lava", "nether_portal"} or self._exposed(*pos) else "occluded"}
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         hits = []
@@ -84,6 +86,29 @@ class DebrisWorld(GridWorld):
 
     def landings(self):
         return [block_cell(call["pos"]) for op, call in self.calls if op == "move_to"]
+
+
+class DebrisPortalWorld(DebrisWorld):
+    door = (-1, 40, 0)
+    landing = (80, 70, -30)
+
+    def __init__(self):
+        super().__init__(40, ore=(31, 15, 1), edits={
+            self.door: "nether_portal", (-1, 41, 0): "nether_portal", (-1, 39, 0): "obsidian",
+        })
+        self.st["pos"] = [-0.5, 40.0, 0.5]
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        if block_cell(pos) != self.door:
+            return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+        if block_cell(self.st["pos"]) != (0, 40, 0):
+            raise AssertionError("portal entry bypassed the verified staircase")
+        GridWorld.move_to(self, pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+        lx, ly, lz = self.landing
+        self.st.update(dimension="overworld", pos=[lx + 0.5, ly, lz + 0.5])
+        self.blocks = {self.landing: "nether_portal", (lx, ly + 1, lz): "nether_portal",
+                       (lx, ly - 1, lz): "obsidian"}
+        return {"pos": self.st["pos"], "dimension_changed": {"from": "the_nether", "to": "overworld"}}
 
 
 class NetherDebrisTests(unittest.TestCase):
@@ -133,6 +158,51 @@ class NetherDebrisTests(unittest.TestCase):
             drive(MineAncientDebris(), ex, state)
         self.assertEqual(err.exception.missing_predicate, "ancient_debris")
         self.assertEqual(world.landings(), [(x, 15, 0) for x in range(1, 41)])
+
+    def test_horizontal_tunnel_at_y16_when_the_final_descent_cannot_be_cut(self):
+        floor = dict.fromkeys(product(range(-5, 44), (15,), range(-8, 12)), "bedrock")
+        world = DebrisWorld(16, ore=(5, 16, 0), edits=floor)
+        ex, state = world.session()
+        drive(MineAncientDebris(), ex, state)
+        self.assertEqual(world.landings()[:5], [(x, 16, 0) for x in range(1, 6)])
+        self.assertEqual(state.count("ancient_debris"), 1)
+
+    def test_uses_recorded_staircase_instead_of_guessing_a_shortcut_to_portal(self):
+        world = DebrisPortalWorld()
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        drive(MineAncientDebris(), ex, state)
+        outward = world.landings()
+        self.assertEqual(outward[0], (0, 40, 0))
+        world.calls.clear()
+
+        drive(ReturnToOverworld(), ex, state)
+
+        self.assertEqual(world.landings(), [*reversed(outward[:-1]), world.door])
+        self.assertEqual(memo_for(state).active_portals(dimension="overworld"), (world.landing,))
+
+    def test_rechecks_recorded_portal_route_before_stepping_into_lava(self):
+        world = DebrisPortalWorld()
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        drive(MineAncientDebris(), ex, state)
+        world.blocks[world.landings()[-2]] = "lava"
+        world.calls.clear()
+
+        with self.assertRaisesRegex(Replan, "回撤路径已变化"):
+            drive(ReturnToOverworld(), ex, state)
+        self.assertFalse(world.landings())
+
+    def test_abort_at_move_yield_keeps_the_last_confirmed_tread(self):
+        world = DebrisWorld(40)
+        ex, state = world.session()
+        skill = MineAncientDebris()
+        while not world.landings():
+            self.assertFalse(skill.step(ex, state))
+        skill.abort()
+
+        trail, = recorded_mine_waypoints(state)
+        self.assertEqual(list(map(block_cell, trail)), [(0, 40, 0), (1, 39, 0)])
 
     def test_low_health_or_worn_pick_stops_before_any_cut(self):
         for args in ({"hp": 9}, {"durability": 1}):

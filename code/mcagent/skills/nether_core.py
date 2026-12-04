@@ -37,11 +37,7 @@ _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OFFSETS_6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
 def _in_nether(st: dict | None) -> bool:
-    dim = bare((st or {}).get("dimension"))
-    if dim == "nether":
-        card_hit("C-607", "下界技能接受 nether 维度别名")
-        return True
-    return dim == "the_nether"
+    return bare((st or {}).get("dimension")) in {"nether", "the_nether"}
 
 def _nether_gate(state: State, *, min_hp: float | None = None) -> str:
     if not state.ready:
@@ -199,6 +195,8 @@ class MineAncientDebris(Skill):
         )
     def run(self, ex: Executor, state: State):
         st = _nether_status(ex, state, "已离开下界，停止采掘远古残骸", min_hp=MIN_DEBRIS_HP)
+        if bare(st.get("dimension")) == "nether":
+            card_hit("C-607", "远古残骸采掘在 nether 维度别名下启动")
         yield from excavate_debris(ex, state, st, count=self.args["count"], max_steps=self.args["max_steps"])
     def verify_done(self, state: State, before_counts=None) -> str:
         need, have = self.args["count"], state.count("ancient_debris")
