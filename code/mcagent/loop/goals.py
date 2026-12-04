@@ -82,6 +82,9 @@ from .objective_opportunities import (
     opening_score_ready, sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
+from .side_goal_prep import (
+    copper_supply_available, dynamic_supplies, side_prep_cost, supply_predicate, supply_table_available,
+)
 from .starter_skills import (
     can_afford_gear,
     gear_prerequisite_ready,
@@ -208,6 +211,8 @@ class GoalSpec:
             or (not state.count("lapis_lazuli") and (state.count("diamond") >= 2 or diamond_pick_available(state)))
         ):
             return ()  # Existing supplies or lapis-only preparation need no mining advancement.
+        if self.id == "prep_spyglass" and supply_table_available(state):
+            return ()
         if self.id == "lava_bucket" and state.count("bucket"):
             return tuple(pid for pid in self.prereq_goals if pid != "iron_tools")
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
@@ -235,6 +240,8 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.prereq_items and (supplies := dynamic_supplies(self.id, state)) is not None:
+            return replace(self, gather_fallbacks=supplies)
         if (self.id == REINFORCE_IRON_ARMOR and not self.rebuild_armor
                 and (piece := next_iron_armor(state)) is not None):
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
@@ -998,6 +1005,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="hit_bullseye",
+        prereq_items=("@bullseye_ready",),
         done_advancements=("minecraft:adventure/bullseye",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -1295,6 +1303,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="summon_iron_golem",
+        prereq_items=("@golem_ready",),
         done_advancements=("minecraft:adventure/summon_iron_golem",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1309,6 +1318,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="sniper_duel",
+        prereq_items=("@sniper_ready",),
         done_advancements=("minecraft:adventure/sniper_duel",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -1392,8 +1402,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="harvest_honey_wax",
         skill_args=(("mode", "honey"),),
-        prereq_goals=("prep_wood",),
-        prereq_items=("glass_bottle|glass>=1", "campfire|soul_campfire|coal|charcoal>=1"),
+        prereq_items=("@honey_bottle", "@honey_fire"),
         done_advancements=("minecraft:husbandry/safely_harvest_honey",),
         budget_s=240.0,
         max_fails_per_ep=3,
@@ -1494,7 +1503,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="biome_quick_action",
         skill_args=(("action", "powder_snow"),),
-        prereq_items=("leather_boots|leather>=1",),
+        prereq_items=("@leather_boots",),
         done_advancements=("minecraft:adventure/walk_on_powder_snow_with_leather_boots",),
         budget_s=240.0,
         max_fails_per_ep=3,
@@ -1665,7 +1674,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="read_chiseled_bookshelf",
-        prereq_goals=("enter_the_nether",),
+        prereq_items=("@bookshelf_ready",),
         done_advancements=("minecraft:adventure/read_power_of_chiseled_bookshelf",),
         budget_s=240.0,
         max_fails_per_ep=3,
@@ -1840,12 +1849,14 @@ GOALS: tuple[GoalSpec, ...] = (
         skill_args=(("target", "prepare"),),
         done_items=("spyglass>=1",),
         must_hold_for_children=True,
+        prereq_goals=("prep_wood",),
+        prereq_items=("copper_ingot>=2",),
         gather_when_blocked=True,
         gather_fallbacks=(("copper_ingot>=2", "smelt_copper", (("target_ingots", 2),)),),
         budget_s=300.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=120.0,
+        est_cost_s=25.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
     ),
@@ -1874,7 +1885,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="spyglass_observe",
         skill_args=(("target", "parrot"),),
-        prereq_goals=("prep_wood", "prep_spyglass"),
+        prereq_goals=("prep_spyglass",),
         done_advancements=("minecraft:adventure/spyglass_at_parrot",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1882,7 +1893,7 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=200.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
-        requires_landmarks=("jungle",),
+        requires_landmarks=("jungle|parrot",),
     ),
 
     # ---- Stage 3 (Wave A, T4_PREP + T4)：高分收口与巧取（2 项准备 + 7 项计分，全部 stage="draft"） ----
@@ -1927,12 +1938,13 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T4",
         score=15,
         skill="crafter_chain",
+        prereq_items=("@crafter_ready",),
         prereq_goals=("iron_tools",),
         done_advancements=("minecraft:adventure/crafters_crafting_crafters",),
         budget_s=240.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=300.0,
+        est_cost_s=120.0,
         stage="graduated",
         editable_files=_T4_QUICK_EDITABLE,
     ),
@@ -2650,6 +2662,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     elif lhs == "bow|string":
         cur = need if state.count("bow") or state.count("crossbow") else state.count("string")
         label = lhs
+    elif lhs.startswith("@") and (supplied := supply_predicate(state, lhs)) is not None:
+        cur = supplied
+        label = lhs
     else:
         names = [x.strip() for x in lhs.split("|") if x.strip()]
         cur = sum(state.count(n) for n in names)
@@ -2714,8 +2729,10 @@ def goal_opportunity_available(
                 card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
             return False
     if goal.id == "bullseye":
-        if not bullseye_opportunity_ready(state, state.snapshot(), memo if memo is not None else memo_for(state)):
-            return False
+        known = memo_for(state) if memo is None else memo
+        if not bullseye_opportunity_ready(state, state.snapshot(), known):
+            return (not state.inventory_dirty and bool(iron_pick_count(state))
+                    and bool(dynamic_supplies(goal.id, state, known)))
         if "minecraft:adventure/shoot_arrow" not in completed_advs:
             card_hit("C-812", "铁阶与标靶射击物资齐备，未完成 shoot_arrow 也放行靶心")
         return True
@@ -2734,16 +2751,17 @@ def goal_opportunity_available(
             return False
         return True
     if goal.id == "summon_iron_golem":
-        if not golem_opportunity_ready(state, completed_advs, memo=memo):
-            return False  # This opportunity never expands into a mining/smelting prerequisite.
-        card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
+        if not golem_opportunity_ready(state, completed_advs, memo=memo, allow_carving_prep=True):
+            return False
+        if check_item_expr(state, "@golem_ready"):
+            card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
         return True
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state, destination="frontier")
     if goal.id == "prep_spyglass":
-        if "copper_ingot>=2" in goal.prereq_items:
+        if allow_diamond_prereqs:
             return True  # A fixed target may source copper/chest stock before finding a shard.
-        return SpyglassObserve.preparation_opportunity(state, memo)
+        return copper_supply_available(state) and SpyglassObserve.preparation_opportunity(state, memo)
     if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
             and bare(state.st.get("dimension") or "overworld") == "overworld"
             and not check_item_expr(state, _STRING_GOAL_STOCK[goal.id])):
@@ -3218,10 +3236,11 @@ def effective_goal_cost(
         return 35.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
+    prep_cost = side_prep_cost(goal, state, check_item_expr) if state is not None else 0
     if goal.id == "bullseye":
         if state is None or not bullseye_kit_ready(state, state.snapshot(), memo_for(state)):
             # A previous shot doesn't estimate the time to source missing materials.
-            return goal.est_cost_without_items_s or estimate
+            return estimate + prep_cost if prep_cost else goal.est_cost_without_items_s or estimate
     elif not funded and goal.est_cost_without_items_s is not None:
         estimate = goal.est_cost_without_items_s
     cost = max(1.0, estimate)
@@ -3244,7 +3263,7 @@ def effective_goal_cost(
         card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
     if goal.id == "bullseye" and using_estimate:
         card_hit("C-812", "标靶与弓箭齐备或可就地合成，使用已备料成本")
-    return min(cost, 15.0) if funded else cost
+    return min(cost, 15.0) if funded else (max(cost, estimate + prep_cost) if prep_cost else cost)
 
 
 def is_goal_stopped_out(
@@ -3362,7 +3381,7 @@ def compute_goal_marginal_rois(
 ) -> dict[str, float]:
     """计算每个可执行根目标在共享子图分摊后的边际 ROI，供战略菜单超长时做 Top-K 截断。"""
     resolved_memo = memo if memo is not None else memo_for(state)
-    goals_tuple = tuple(active_goals)
+    goals_tuple = tuple(g.for_state(state) for g in active_goals)
     by_id = {g.id: g for g in goals_tuple}
     target_ids = set(normalize_goal_ids(target_goal))
 
@@ -3755,8 +3774,6 @@ def gear_preparation_view(goal: GoalSpec, state: State, completed_advs: Collecti
     elif goal.id == "prep_diamond_pickaxe":
         goal = replace(goal, prereq_goals=("iron_tools",) if not iron_pick_count(state)
                        and state.count("diamond") < 3 else ())
-    elif goal.id == "prep_spyglass":
-        goal = replace(goal, prereq_items=("copper_ingot>=2",))
     if goal.prereq_goals and recovery_stock_ready(goal, state):
         return replace(goal, prereq_goals=())  # Take observed supplies before checking acquisition sites.
     if (goal.id in (REINFORCE_IRON_ARMOR, "prep_diamond_pickaxe", "prep_spyglass") and not goal.prereq_goals
@@ -4053,6 +4070,7 @@ def rank_actionable_goals(
     if core_active or diamond_ready:
         golem_ready = core_active and any(
             prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"
+            and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
             for prio, step in raw_candidates
         )
 

@@ -570,7 +570,12 @@ class StrategyOrchestrator:
             if skill is None or skill.name != rules.ledger_map[direct_goal].skill:
                 return None
         if best.side_trip:
-            card_hit("C-1082", f"规则按记忆地标收益选择 {best.goal_id}，限时 {best.default_budget_s:g} 秒")
+            from .side_goal_prep import PREPARABLE_SIDE_GOALS
+
+            if best.goal_id in PREPARABLE_SIDE_GOALS and not rules.ledger_map[best.goal_id].requires_landmarks:
+                card_hit("C-1254", f"钻后按本地备料和操作性价比选择 {best.goal_id}")
+            else:
+                card_hit("C-1082", f"规则按记忆地标收益选择 {best.goal_id}，限时 {best.default_budget_s:g} 秒")
         budget_s = (best.default_budget_s if best.side_trip
                     else max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4)))
         return Objective(
