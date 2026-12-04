@@ -16,7 +16,9 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape_hazard
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.escape import _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore
+from mcagent.skills.escape import (
+    _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore, open_water_surface_cooling,
+)
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
@@ -2012,6 +2014,69 @@ class TestWaterSafetyDispatch(unittest.TestCase):
         self.assertTrue(any(req.get("forward") for req in world.control_requests))
         self.assertFalse(state.st["submerged"])
         self.assertTrue(state.st["in_water"])
+
+    def test_cooling_ocean_repeat_requires_horizontal_progress(self) -> None:
+        x, z = 25611.4, -25578.0
+        for swimmer_moves in (True, False):
+            with self.subTest(swimmer_moves=swimmer_moves):
+                blocks = {(a, y, b): "water" for a in range(25605, 25620)
+                          for y in range(56, 63) for b in range(-25584, -25571)}
+                world = EscapeWorld(pos=(x, 62.2, z), blocks=blocks, in_water=True)
+                world.st.update(is_day=False, on_ground=False, oxygen=20)
+                ex, state = world.session()
+                state.terrain_view = SimpleNamespace(
+                    prefetch_names=lambda cells: {cell: blocks.get(cell, "air") for cell in cells},
+                )
+                memo_for(state).set_spawn([25626, 63, -25579])
+
+                def resubmerge():
+                    world.st["pos"][1] = 60.8  # Below the C-852 breathable swell band.
+                    world.st["submerged"] = True
+                    state.set_status(world.status())
+                    world.control_requests.clear()
+
+                def control(req):
+                    self.assertTrue(req.get("jump"))
+                    if req.get("forward") and swimmer_moves:
+                        _swim_one_block(world, req)
+                    world.st["pos"][1] = 62.2
+                    world.st["submerged"] = False
+
+                world.on_control = control
+                with patch("mcagent.skills.escape.time.monotonic", return_value=100.0) as clock:
+                    # Two real shore misses arm C-730; don't mock away C-852's submerged check.
+                    for _ in range(2):
+                        self.assertFalse(_drive_result(escape_water_to_shore(
+                            ex, state, max_steps=1, stop_at_open_water=True,
+                        ), ex)[0])
+                    self.assertTrue(open_water_surface_cooling(state, state.snapshot()))
+                    resubmerge()
+                    drive(EmergencyEscape(intent="surface"), ex, state)
+                    first, = world.control_requests
+                    self.assertFalse(first.get("forward"))
+
+                    clock.return_value = 103.0
+                    resubmerge()
+                    if swimmer_moves:
+                        drive(EmergencyEscape(intent="surface"), ex, state)
+                        self.assertGreater(state.pos[0], x)  # Toward the observed spawn bearing.
+                        self.assertGreaterEqual(math.hypot(state.pos[0] - x, state.pos[2] - z), 2)
+                    else:
+                        with self.assertRaisesRegex(Replan, "上浮未完成：.*水平移离"):
+                            drive(EmergencyEscape(intent="surface"), ex, state)
+                        self.assertEqual(state.pos[::2], [x, z])
+                    vertical, *directed = world.control_requests
+                    self.assertFalse(vertical.get("forward"))
+                    self.assertTrue(directed[0].get("forward"))
+                    self.assertLessEqual(len(directed), 3)
+                    self.assertFalse(state.st["submerged"])
+
+                    clock.return_value = 106.0 if swimmer_moves else 134.0
+                    self.assertTrue(open_water_surface_cooling(state, state.snapshot()))
+                    resubmerge()
+                    drive(EmergencyEscape(intent="surface"), ex, state)
+                    first, = world.control_requests
+                    self.assertFalse(first.get("forward"))  # A new location or an expired 30 s window.
 
     def test_surface_can_finish_with_air_after_entering_with_wet_head(self) -> None:
         for reported_submerged in (True, False):

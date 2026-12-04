@@ -245,6 +245,7 @@ class EmergencyEscape(Skill):
     _read_surface_block: BlockReader | None = None
     _surface_started_wet: bool = False
     _surface_from_below: bool = False
+    _cooling_resurface_stalled: bool = False
     _surface_boat_id: int | None = None
     _night_open_water: bool = False
 
@@ -360,6 +361,7 @@ class EmergencyEscape(Skill):
                 held_seal = False
                 cover_ok = False
                 pit_exit = None
+                cooling_resurfaces = 0
                 ok = False
                 try:
                     while True:
@@ -372,6 +374,8 @@ class EmergencyEscape(Skill):
                             self._night_open_water = True
                             if self._surface_from_below:
                                 card_hit("C-733", "夜间开阔水面露头后同次派发继续游，不能以换气代替登岸")
+                        if isinstance(step, Mapping) and step.get("op") == "cooling_resurface":
+                            cooling_resurfaces = step["count"]
                         if isinstance(step, Mapping) and not step.get("error_code"):
                             if step.get("tunnel_seal"):
                                 sealed_places += 1
@@ -393,6 +397,7 @@ class EmergencyEscape(Skill):
                 self._sealed_corridor = bool(ok and (sealed_places >= 2 or held_seal))
                 self._pit_exit_threat = pit_exit if ok else None
                 self._cover_taken = bool(ok and cover_ok and pit_exit is None)
+                self._cooling_resurface_stalled = cooling_resurfaces >= 2 and not ok
                 if intent == "douse" and not ok and (
                     self._contact_fire or (isinstance(state, State) and state.has_contact_fire())
                 ):
@@ -407,6 +412,8 @@ class EmergencyEscape(Skill):
                 if not ok:
                     self._surface_boat_id = None
                 if reason := self.verify_done(state):
+                    if self._cooling_resurface_stalled:
+                        card_hit("C-913", "冷却期再次露头但未脱离原位，不记为上浮完成")
                     raise Replan(reason)
                 if self._night_open_water and not ok:
                     raise Replan("登岸未完成：未确认干地支撑")
@@ -451,6 +458,8 @@ class EmergencyEscape(Skill):
             if (self._surface_boat_id is not None and isinstance(vehicle, Mapping)
                     and vehicle.get("id") == self._surface_boat_id and st.get("submerged") is False):
                 return ""  # Verified aboard; do not require or report a dry landing.
+            if self._cooling_resurface_stalled:
+                return "上浮未完成：冷却期反复上浮，未确认登岸或水平移离后仍能呼吸"
             if self._night_open_water or not self._surface_from_below:
                 if st.get("in_water") is True:
                     card_hit("C-445", "浮水登岸结束时身体仍在水中，不记为完成")

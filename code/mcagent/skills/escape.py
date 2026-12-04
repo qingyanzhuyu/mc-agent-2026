@@ -73,6 +73,7 @@ _SHORELESS_RADIUS = 16.0  # Matches the offshore shore radar, not the current fo
 _SHORELESS_WINDOW_S = 30.0
 _SHORELESS_COOLDOWN_S = 60.0
 _SHORELESS_MAX_COOLDOWN_S = 300.0
+_RESURFACE_RADIUS = 2.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
 _NIGHT_OPEN_WATER_RADIUS = 5
@@ -155,6 +156,9 @@ class _OpenWaterSearch:
     shoreless_until: float = 0.0
     shoreless_delay_s: float = 0.0
     shoreless_recheck_at: float = 0.0
+    resurface_origin: tuple[float, float, float] | None = None
+    last_resurface_at: float = 0.0
+    resurface_count: int = 0
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
@@ -280,6 +284,7 @@ def open_water_surface_cooling(
         return False
     if st.get("in_water") is False and st.get("on_ground") is True:
         search.shoreless_origin = None
+        search.resurface_origin = None
         return False
     if (search.shoreless_delay_s <= 0 or time.monotonic() >= search.shoreless_until
             or st.get("in_water") is not True or (pos := _valid_vec3(st.get("pos"))) is None):
@@ -298,6 +303,24 @@ def _breathing_at_surface(ex: "Executor", st: dict) -> bool:
 
     return (st.get("in_water") is True and st.get("submerged") is False
             and head_in_water(st, lambda cell: _read_head_cell(ex.client, cell)) is not True)
+
+
+def _same_resurface_site(pos: tuple[float, float, float], origin: tuple[float, float, float]) -> bool:
+    return math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _RESURFACE_RADIUS
+
+
+def _note_cooling_resurface(
+    search: _OpenWaterSearch, pos: tuple[float, float, float],
+) -> tuple[int, tuple[float, float, float]]:
+    now = time.monotonic()
+    origin = search.resurface_origin
+    if (origin is None or now - search.last_resurface_at >= _SHORELESS_WINDOW_S
+            or not _same_resurface_site(pos, origin)):
+        origin = search.resurface_origin = pos
+        search.resurface_count = 0
+    search.last_resurface_at = now
+    search.resurface_count += 1
+    return search.resurface_count, origin
 
 
 def _note_shoreless_surface(search: _OpenWaterSearch, pos: tuple[float, float, float]) -> None:
@@ -1970,8 +1993,12 @@ def escape_water_to_shore(
     ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
     night_surface: bool = False,
     shore_only: bool = False,
+    cooling_resurface_from: tuple[float, float, float] | None = None,
 ) -> Generator[dict, None, bool]:
     """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
+    # A repeated cooling resurface may also finish with observed horizontal escape
+    # while still afloat. It uses the same shore/step choices, but a short swim budget.
+    recovery_scope = state.world_scope() if cooling_resurface_from is not None else None
     st = _refresh_status(ex, state)
     dim = str(st.get("dimension") or "overworld")
 
@@ -1999,6 +2026,8 @@ def escape_water_to_shore(
     def check_landing(*, settling: bool = False) -> Optional[bool]:
         nonlocal st
         st, landed = _water_landing(ex, state, st, dim)
+        if recovery_scope is not None and state.world_scope() != recovery_scope:
+            return False
         if (landed is False and night_open_water and active() and st.get("on_ground") is False
                 and (pos := _valid_vec3(st.get("pos"))) is not None and _above_water(state, pos)):
             card_hit("C-733", "夜间续游中短暂弹出水面但仍悬在水上，保留本轮登岸")
@@ -2059,8 +2088,13 @@ def escape_water_to_shore(
 
     while True:
         landing = check_landing()
-        if landing is not None or not steps_left:
-            return landing is True
+        if landing is not None:
+            return landing
+        if (cooling_resurface_from is not None and (pos := _valid_vec3(st.get("pos"))) is not None
+                and not _same_resurface_site(pos, cooling_resurface_from) and _breathing_at_surface(ex, st)):
+            return True
+        if not steps_left:
+            return False
         steps_left -= 1
         nh_cur = st.get("nearest_hostile") if isinstance(st.get("nearest_hostile"), dict) else None
         nh_name = bare(nh_cur.get("name")).strip().lower() if nh_cur else ""
@@ -2160,7 +2194,8 @@ def escape_water_to_shore(
                     )
                     if stop_at_open_water and roof_attempted and st.get("submerged") is False:
                         _remember_covered_water(state, st, dim)
-                        return True  # The opened column already provides verified air.
+                        if cooling_resurface_from is None:
+                            return True  # The opened column already provides verified air.
                     continue
                 if not surface_pulsed and not control_unsupported and nav_control.available(ex):
                     card_hit("C-368", "水下无可直接登岸点，先检查垂直上浮再选垫脚")
@@ -2295,7 +2330,8 @@ def escape_water_to_shore(
                 if (stop_at_open_water and mode in ("blind", "spawn") and not st.get("submerged")
                         and covered_water_recovery_pending(state)):
                     return False  # Do not swim back into an unobserved pocket after finding air.
-                if (stop_at_open_water and mode in ("blind", "spawn") and dim == "overworld"
+                if (cooling_resurface_from is None and stop_at_open_water
+                        and mode in ("blind", "spawn") and dim == "overworld"
                         and p_cur is not None and SEA_SURFACE_Y - 2 <= p_cur[1] < SEA_SURFACE_Y + 1
                         and cur_cell is not None and _over_deep_water(ex, cache, dim, cur_cell)
                         and _breathing_at_surface(ex, st)):
@@ -2343,7 +2379,19 @@ def escape_water_to_shore(
                     yaw = math.atan2(-dx, -dz)
                     card_hit("C-854", "沿已验证水道短游靠近陡岸")
                     swim_ms = 350
-                started_night_swim = (night_surface and not night_open_water and mode != "retreat"
+                if cooling_resurface_from is not None:
+                    if p_cur is None or st.get("submerged"):
+                        return False
+                    seen: dict[Cell, str] = {}
+                    for turn in _SWIM_DETOURS:
+                        heading = yaw + turn
+                        if nav_control._swim_lane(ex, p_cur, -math.sin(heading), -math.cos(heading), 2.5, seen=seen):
+                            yaw = heading
+                            break
+                    else:
+                        return False
+                started_night_swim = (cooling_resurface_from is None and night_surface
+                                      and not night_open_water and mode != "retreat"
                                       and cur_cell is not None and _observed_open_water(state, cur_cell))
                 if started_night_swim:
                     night_open_water = True
@@ -6214,9 +6262,21 @@ def escape_hazard_step(
             ))
     if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
         st = state.snapshot()
-        if open_water_surface_cooling(state, st) and _breathing_at_surface(ex, st):
-            card_hit("C-730", "物理上浮仍立即执行，恢复呼吸后不重跑冷却中的登岸")
-            return True
+        if (state.get_in_wall() is None and open_water_surface_cooling(state, st) and _breathing_at_surface(ex, st)
+                and (pos := _valid_vec3(st.get("pos"))) is not None):
+            search = _open_water_search(state)
+            count, origin = _note_cooling_resurface(search, pos)
+            yield rec("cooling_resurface", count=count)
+            if state.world_scope() != search.scope:
+                return False
+            if count == 1:
+                card_hit("C-730", "物理上浮仍立即执行，恢复呼吸后不重跑冷却中的登岸")
+                return True
+            card_hit("C-913", "同处反复上浮，恢复有界登岸或核验水道短游")
+            return (yield from escape_water_to_shore(
+                ex, state, max_steps=3, stop_at_open_water=True, night_surface=night_surface,
+                cooling_resurface_from=origin,
+            ))
         if st.get("in_water") is False and st.get("on_ground") is False:
             card_hit("C-566", "上浮短暂离水但尚未落地，复查是否回沉")
         if st.get("in_water") or st.get("on_ground") is not True:
