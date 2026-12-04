@@ -16,10 +16,10 @@ from .mine_return import record_mine_trail, recorded_mine_waypoints
 from .mining import CONSERVATION_PICKS, _prepare_cut_pick, matches_fluid, prepare_mining_pick, under_feet
 from .mining_terrain import mining_blocks, mining_name
 from .ore_ledger import (
-    _center, _dry_edge, _edge_geometry, _floor, _near_ore_pickup, _neighbors, _walk_edge,
+    _dry_edge, _edge_geometry, _floor, _near_ore_pickup, _neighbors, _walk_edge,
     mine_reachable_ores_and_record, pickaxe_for_ore, walk_dry_ore_route,
 )
-from .sightline import block_cell, block_center, can_reach_block, eye_pos, feet_pos, voxel_line_cells
+from .sightline import block_cell, block_center, can_reach_block, eye_pos, feet_pos, foot_center, voxel_line_cells
 from .voxel_cache import Cell, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
@@ -107,7 +107,7 @@ def _horizontal_prefix(line: list[Cell], *, z_first: bool) -> list[Cell]:
 def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell], dim: str):
     origin = block_cell(st["pos"])
     start = feet_pos(st)
-    line = voxel_line_cells(_center(origin), _center((target[0], origin[1], target[2])))
+    line = voxel_line_cells(foot_center(origin), foot_center((target[0], origin[1], target[2])))
     prefixes = [_horizontal_prefix(line, z_first=True)]
     if len(prefixes[0]) != len(line):
         prefixes.append(_horizontal_prefix(line, z_first=False))
@@ -121,11 +121,11 @@ def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell],
         return True
 
     def plans(paths: list[list[Cell]]) -> list[tuple[str, Cell]] | None:
-        stances = {cell: st if cell == origin else {**st, "pos": _center(cell)}
+        stances = {cell: st if cell == origin else {**st, "pos": foot_center(cell)}
                    for path in paths for cell in path}
         rays = {cell: tuple(_ray(here, target)) for cell, here in stances.items()
                 if _near_ore_pickup(cell, target)}
-        edges = {(a, b): _edge_geometry(start if a == origin else _center(a), _center(b), single_step=True)
+        edges = {(a, b): _edge_geometry(start if a == origin else foot_center(a), foot_center(b), single_step=True)
                  for path in paths for a, b in pairwise(path)}
         cuts_and_rays = {target, *(p for ray in rays.values() for p in ray)}
         cells = set()
@@ -237,7 +237,7 @@ def approach_short_ore(
     waypoints = [feet_pos(st)]
 
     def landed(src: Cell, dst: Cell) -> None:
-        waypoints.append(_center(dst))
+        waypoints.append(foot_center(dst))
         if on_landing is not None:
             on_landing(src, dst)
 
@@ -293,7 +293,7 @@ def approach_short_ore(
                         used_tunnel = True
                     cuts_left -= 1
                 else:
-                    here, dest = feet_pos(st), _center(cell)
+                    here, dest = feet_pos(st), foot_center(cell)
                     edge = _edge_geometry(here, dest, single_step=True)
                     if edge is None:
                         raise OreTunnelInterrupted("短隧移动前站位偏离已核验短步")

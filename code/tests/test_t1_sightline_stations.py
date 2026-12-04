@@ -11,8 +11,8 @@ from mcagent.skills.enchant import _REACH, _face_reachable, _nearby_blocks
 from mcagent.skills.nether_mining import _at_work_site, _line_clear, _work_route
 from mcagent.skills.nether_site import _near
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.sightline import STATION_EYE_REACH, block_center
-from mcagent.skills.survival import _can_reach, _center, _stand_for
+from mcagent.skills.sightline import STATION_EYE_REACH, block_center, foot_center
+from mcagent.skills.survival import _can_reach, _stand_for
 from mcagent.skills.survival_camp import _existing_bed
 from mcagent.skills.survival_farm import _gather_wheat, _planting_site
 from mcagent.skills.survival_fish import _cast_clear
@@ -109,7 +109,7 @@ class T1SightlineStationsTests(unittest.TestCase):
         self.assertFalse(_line_clear(pinch_ex, standing, (1, 64, 1), wet=True))
 
     def test_survival_distinguishes_feet_center_from_block_center_and_rejects_walled_blocks(self):
-        self.assertEqual(_center((2, 64, 0)), (2.5, 64, 0.5))
+        self.assertEqual(foot_center((2, 64, 0)), (2.5, 64, 0.5))
         self.assertEqual(block_center((2, 64, 0)), (2.5, 64.5, 0.5))
 
         standing = {"ready": True, "alive": True, "on_ground": True, "pos": [0.5, 64.0, 0.5], "sneaking": False}

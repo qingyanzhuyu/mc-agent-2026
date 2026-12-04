@@ -3,10 +3,13 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import Client, Config
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.testing import CountingExecutor, drive
+from test_sprint1_survival_food import FoodWorld, _hostile
 
 
 class NightShelterWaitTests(unittest.TestCase):
@@ -100,3 +103,138 @@ class NightShelterWaitTests(unittest.TestCase):
         self.assertEqual(len(self.sleeps), 1)
         self.assertGreaterEqual(self.sleeps[0], 0.2)
         self.assertLessEqual(self.sleeps[0], 2.0)
+
+
+class ShelterFurnaceWorld(FoodWorld):
+    def window_act(self, target, ops, *, stop_on=None):
+        result = super().window_act(target, ops, stop_on=stop_on)
+        if self.furnace["fuel"] and self.furnace["input"] and self.furnace["input"][0]["name"] == "raw_iron":
+            raw = self.furnace["input"].pop()
+            self.furnace["output"].append({"name": "iron_ingot", "count": raw["count"]})
+        return result
+
+
+class LowHealthShelterWorkTests(unittest.TestCase):
+    wall = (1, 65, 0)
+    back = (2, 65, 0)
+    cap = (0, 66, 0)
+
+    def worksite(self, items, *, kind="dig3_fill1", backing="bedrock", entities=(), extra_seals=(), food=17):
+        blocks = {
+            (x, y, z): "bedrock" for x in range(-2, 3) for z in range(-2, 3) for y in range(63, 67)
+        }
+        del blocks[(0, 64, 0)], blocks[(0, 65, 0)]
+        blocks[self.wall] = "stone"
+        blocks[self.back] = backing
+        world = ShelterFurnaceWorld(blocks=blocks, items={"iron_pickaxe": 1, **items}, health=4.0, food=food,
+                                   is_day=False, time_of_day=18000, entities=entities)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "pos": state.pos, "dim": "overworld", "cap": self.cap, "kind": kind,
+            "exit_plan": {"seal_cells": (self.cap, *extra_seals)},
+        })
+        return world, ex, state
+
+    def wake(self, ex, state):
+        wait = NightShelter()
+        wait.work_ready = RulePlanner(ledger=())._shelter_work_ready
+        return wait._wake_for_work(ex, state, state.snapshot(), state.get_sealed_shelter(), 100)
+
+    def test_low_health_work_wakes_and_smelts_or_cooks_in_one_wall_cell(self):
+        for kind, raw, cooked, skill_name in (
+            ("dig3_fill1", "raw_iron", "iron_ingot", "smelt_shelter_iron"),
+            ("alcove", "beef", "cooked_beef", "gather_food"),
+            ("burrow", "raw_iron", "iron_ingot", "smelt_shelter_iron"),
+        ):
+            with self.subTest(kind=kind, raw=raw):
+                world, ex, state = self.worksite({"furnace": 1, "coal": 8, raw: 8}, kind=kind,
+                                                 food=20 if raw == "beef" else 17)
+                self.assertTrue(self.wake(ex, state))
+                candidates = list(shelter_work_candidates(state, state.get_sealed_shelter()))
+                self.assertEqual([name for name, _ in candidates], [skill_name])
+                skill = RulePlanner(ledger=()).choose(state).skill
+                self.assertEqual(skill.name, skill_name)
+                steps = drive(skill, ex, state)
+                self.assertEqual([step["pos"] for step in steps
+                                  if step["op"] == "dig" and step.get("reason") != "temp_station_reclaim"],
+                                 [list(self.wall)])
+                self.assertEqual([step["pos"] for step in steps if step["op"] == "place"], [list(self.wall)])
+                self.assertGreater(state.count(cooked), 0)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertNotIn("move_to", ex.acts)
+                self.assertEqual(world.blocks[self.cap], "bedrock")
+                self.assertEqual(world.blocks[self.back], "bedrock")
+
+    def test_furnace_work_precedes_table_work_when_both_fit_the_recess(self):
+        _, ex, state = self.worksite({
+            "furnace": 1, "crafting_table": 1, "coal": 8, "raw_iron": 8, "iron_ingot": 1, "oak_planks": 6,
+        })
+        self.assertTrue(self.wake(ex, state))
+        self.assertEqual(RulePlanner(ledger=()).choose(state).skill.name, "smelt_shelter_iron")
+
+    def test_carried_table_uses_same_enclosed_recess(self):
+        world, ex, state = self.worksite({"crafting_table": 1, "cobblestone": 8, "coal": 8, "raw_iron": 8})
+        self.assertTrue(self.wake(ex, state))
+        skill = RulePlanner(ledger=()).choose(state).skill
+        self.assertEqual((skill.name, skill.args), ("craft_gear", {"item": "furnace"}))
+        steps = drive(skill, ex, state)
+        self.assertEqual([step["pos"] for step in steps if step["op"] == "place"], [list(self.wall)])
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(world.blocks[self.cap], "bedrock")
+
+    def test_backing_is_rechecked_before_dig(self):
+        world, ex, state = self.worksite({"furnace": 1, "coal": 8, "raw_iron": 8})
+        self.assertTrue(self.wake(ex, state))
+        skill = RulePlanner(ledger=()).choose(state).skill
+        self.assertEqual(skill.name, "smelt_shelter_iron")
+        world.blocks[self.back] = "water"
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual(world.blocks[self.wall], "stone")
+        self.assertEqual(ex.acts, [])
+
+    def test_backing_is_rechecked_after_dig_before_placement(self):
+        world, ex, state = self.worksite({"furnace": 1, "coal": 8, "raw_iron": 8})
+        self.assertTrue(self.wake(ex, state))
+        skill = RulePlanner(ledger=()).choose(state).skill
+
+        def changing_world():
+            for step in skill.run(ex, state):
+                if step["op"] == "dig":
+                    world.blocks[self.back] = "air"
+                yield step
+
+        with self.assertRaises(Replan):
+            drive(changing_world(), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("furnace"), 1)
+
+    def test_keeps_furnace_if_reclaim_would_open_the_room(self):
+        world, ex, state = self.worksite({"furnace": 1, "coal": 8, "raw_iron": 8})
+        self.assertTrue(self.wake(ex, state))
+        skill = RulePlanner(ledger=()).choose(state).skill
+
+        def changing_world():
+            for step in skill.run(ex, state):
+                if step["op"] == "place":
+                    world.blocks[self.back] = "air"
+                yield step
+
+        drive(changing_world(), ex, state)
+        self.assertGreater(state.count("iron_ingot"), 0)
+        self.assertEqual(world.blocks[self.wall], "furnace")
+        self.assertEqual(ex.acts.count("dig"), 1)
+
+    def test_low_health_waits_when_recess_would_open_the_room(self):
+        for options in (
+            {"backing": "air"}, {"backing": "water"}, {"extra_seals": (self.wall,)},
+            {"entities": [_hostile("vex", 7, (2.5, 65, 0.5))]},
+        ):
+            with self.subTest(options=options):
+                world, ex, state = self.worksite({"furnace": 1, "coal": 8, "raw_iron": 8}, **options)
+                self.assertFalse(self.wake(ex, state))
+                self.assertIsInstance(RulePlanner(ledger=()).choose(state).skill, NightShelter)
+                self.assertEqual(world.blocks[self.wall], "stone")
+                self.assertEqual(ex.acts, [])

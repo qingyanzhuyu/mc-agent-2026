@@ -156,7 +156,7 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         world.properties[spring] = {"level": 0}
         world.st["pos"] = [bottom[0] + .5, bottom[1], .5]
 
-        def to_water(ex, state, status, cell, *, label, surface):
+        def to_water(ex, state, status, cell, *, label, surface, **_):
             self.assertEqual((block_cell(status["pos"]), cell, label, surface),
                              (entry, spring, "water_source", True))
             yield {"op": "move_to", "result": ex.move_to(pos=(.5, 50, -42.5), rng=0)}

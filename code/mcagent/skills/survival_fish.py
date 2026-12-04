@@ -14,10 +14,10 @@ from .items import AIR, bare
 from .observations import CachedTerrain
 from .recipes import craft_recipe
 from .registry import register
-from .sightline import block_center, eye_pos, ray_clear_to_point
+from .sightline import block_center, eye_pos, foot_center, ray_clear_to_point
 from .surface_return import is_underground
 from .survival import (
-    _FISH_PROGRESS, _above, _approach, _block, _center, _fresh_inventory,
+    _FISH_PROGRESS, _above, _approach, _block, _fresh_inventory,
     _has_progress, _on_ground, _require_ready, _site_missing, _stand_for,
 )
 from .voxel_cache import voxel_cache_for
@@ -48,7 +48,7 @@ def _open_water_surface(ex, pos):
 
 def _cast_clear(ex, stand, pos):
     """静态短视线作为可抛门槛，浮漂弹道由服务端决定。"""
-    return ray_clear_to_point(ex, eye_pos(stand), _above(_center(pos), 0.95), target_cell=pos)
+    return ray_clear_to_point(ex, eye_pos(stand), _above(foot_center(pos), 0.95), target_cell=pos)
 
 
 def _cast_stand(ex, status, pos):

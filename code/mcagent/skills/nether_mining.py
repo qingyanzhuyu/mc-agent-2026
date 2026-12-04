@@ -17,7 +17,10 @@ from .iron_lava import (
     lava_at_stance_edge, mine_lava_sources, return_to_mine_lava_stance, stationary_lava_footing, underground_lava_site,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare
-from .landmark_nav import SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
+from .landmark_nav import (
+    _ANCHOR_CLUSTER_RADIUS, _MAX_ANCHOR_CLUSTERS, _ROUTE_COOLDOWN_S, SURFACE_LAVA_MIN_Y,
+    LandmarkRouteBlocked, available_landmark_anchors, goto_known_landmark_or_biome, walk_to_landmark_anchor,
+)
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
 from .lava_mine_route import walk_recorded_lava_route
 from .lava_tunnel import LAVA_SCAN_RADIUS, LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
@@ -347,34 +350,58 @@ def _require_cast_water(ex, state):
     memo = memo_for(state)
     water = dict.fromkeys(chain((e.pos for e in memo.query("water", origin=status)),
                                 memo.landmarks("water_source")))
+    # Surface water needs a verified dry bank, not the default landmark arrival at the water cell.
+    candidates = list(available_landmark_anchors(
+        memo, sorted(water, key=lambda p: (underground and p[1] >= SURFACE_LAVA_MIN_Y,
+                                          eye_to_block_dist(status, p))), dimension="overworld",
+    ))
+
+    def already_checked(cell):
+        # The near-field collector only covered the original stance and level.
+        return (state.st["pos"] == status["pos"] and _near(status, cell, radius=_WATER_PREP_RADIUS)
+                and (cell[1] < SURFACE_LAVA_MIN_Y or not underground))
+
     exited = False
-    for cell in sorted(water, key=lambda p: (underground and p[1] >= SURFACE_LAVA_MIN_Y,
-                                            eye_to_block_dist(status, p))):
+    for _ in range(_MAX_ANCHOR_CLUSTERS):
+        cell = next((p for p in candidates if not already_checked(p)), None)
+        if cell is None:
+            break
         buried = cell[1] < SURFACE_LAVA_MIN_Y
-        if state.st["pos"] == status["pos"] and _near(status, cell, radius=_WATER_PREP_RADIUS) and (
-            buried or not underground
-        ):
-            continue  # Already tried from this stance and level through the near-field collector.
-        if buried:
-            if not (yield from walk_recorded_lava_route(ex, state, cell)):
-                continue
-        else:
-            if memo.is_blocked(cell, category="landmark", dimension="overworld"):
-                continue
-            if not exited and _obsidian_underground(ex, state):
-                if not (yield from walk_recorded_lava_route(ex, state, None)):
-                    break  # All remaining surface leads share the same exit.
-                exited = True
-                card_hit("C-1077", "井下缺水，沿主井踏格出井后走地表水源")
-                if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
-                    return
-            try:
-                yield from walk_to_landmark_anchor(ex, state, state.st, cell, label="water_source", surface=True)
-            except (LandmarkRouteBlocked, NavRouteBlocked):
-                continue
+        if not buried and not exited and _obsidian_underground(ex, state):
+            if not (yield from walk_recorded_lava_route(ex, state, None)):
+                break  # All remaining surface leads share the same exit.
+            exited = True
+            card_hit("C-1077", "井下缺水，沿主井踏格出井后走地表水源")
+            if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
+                return
+        x, _, z = cell
+        cluster, alternate = [], []
+        for anchor in candidates:
+            same_bank = max(abs(anchor[0] - x), abs(anchor[2] - z)) <= _ANCHOR_CLUSTER_RADIUS
+            (cluster if same_bank else alternate).append(anchor)
+        candidates = alternate
+        if len(cluster) > 1:
+            card_hit("C-1113", "远距水源按水平簇只选一个代表格")
+        try:
+            if buried:
+                if not (yield from walk_recorded_lava_route(ex, state, cell)):
+                    continue
+            else:
+                yield from walk_to_landmark_anchor(
+                    ex, state, state.st, cell, label="water_source", surface=True, cool_on_failure=False,
+                )
+        except (LandmarkRouteBlocked, NavRouteBlocked):
+            for anchor in cluster:
+                memo.mark_unreachable(anchor, dimension="overworld", category="landmark",
+                                      error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+            card_hit("C-1113", "远距水源路线失败，冷却同簇地标")
+            continue
         if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
             card_hit("C-1077", "抵达记忆中的水源并确认水桶入包")
             return
+    else:
+        if any(not already_checked(p) for p in candidates):
+            card_hit("C-1113", "远距水源簇预算耗尽，跳过剩余水源并挂起")
     raise EnvBlocked("浇铸需要水桶，近场与可达水源均未确认舀水",
                      missing_predicate="water_bucket", searched_volume="近场 12 格与水源台账",
                      wake_on="cell_or_inventory_changed")

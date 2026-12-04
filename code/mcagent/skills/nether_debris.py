@@ -12,7 +12,7 @@ from .mine_return import record_mine_trail, recorded_mine_waypoints
 from .mining_terrain import mining_names
 from .observations import refresh_inventory
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, ore_category, record_ore_observations
-from .sightline import block_cell, can_reach_block, eye_to_block_dist
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, foot_center
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
 
@@ -47,11 +47,6 @@ def _above(cell: Cell, dy: int) -> Cell:
 def _faces(cell: Cell):
     x, y, z = cell
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
-
-
-def _center(cell: Cell) -> tuple[float, float, float]:
-    x, y, z = cell
-    return x + 0.5, float(y), z + 0.5
 
 
 def debris_pick(inventory: dict) -> str | None:
@@ -148,7 +143,7 @@ class _Excavation:
         if (not self._dry(names, shell) or any(names[c] not in _SUPPORT for c in floors)
                 or any(names[c] not in _AIR for c in volume)):
             return False
-        pos = _center(dest)
+        pos = foot_center(dest)
         receipt = self.ex.move_to(pos=pos, rng=0, timeout=4, retries=0, stop_on=_STOP_ON)
         yield rec("move_to", receipt, pos=pos, reason="nether_debris_step")
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
@@ -326,7 +321,7 @@ def excavate_debris(ex, state, st: dict, *, count: int, max_steps: int):
     try:
         yield from mine.explore(stair_limit)
     finally:
-        record_mine_trail(state, [_center(cell) for cell in mine.path], scope=mine.scope,
+        record_mine_trail(state, [foot_center(cell) for cell in mine.path], scope=mine.scope,
                           extend=True, allow_level=True)
     if state.count(_DEBRIS) < count:
         raise EnvBlocked("安全下探或长巷采掘未取得足量远古残骸", missing_predicate=_DEBRIS,

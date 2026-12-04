@@ -32,6 +32,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
 from ..skills.corpse_recovery import defer_corpse_for_safety
+from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
 from ..skills.diamond import (
@@ -58,7 +59,7 @@ from ..skills.mine_return import (
 )
 from ..skills.mine_shelter import (
     KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, can_seal_mine, mine_needs_dusk_resupply, mine_night_site,
-    mine_shelter_retreat, mine_work_candidates,
+    mine_shelter_retreat, mine_work_candidates, mine_work_scope,
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
@@ -646,6 +647,10 @@ def _is_urgent_escape_hazard(
 def _material_plan(skill: Skill, state: State):
     plan = getattr(type(skill), "material_plan", None)
     return plan(skill.args, state) if callable(plan) else ()
+
+
+def _mining_or_craft_skill(name: str) -> bool:
+    return name.startswith(("mine_", "craft_", "smelt_"))
 
 
 def _uses_pick_reserve(skill: Skill) -> bool:
@@ -4577,6 +4582,10 @@ class RulePlanner:
                                         objective_deferred=True, goal_work_for=goal_id)
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
+                if info.get("refuge_only") and self.environment_block(mine_work_scope(NightShelter.goal, info)):
+                    return self._choose_safety_escape(state) or PlanDecision(
+                        None, "idle", "保留矿梯封口，短等复核近敌与掩体", safety_escape=True,
+                    )
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
@@ -6315,6 +6324,15 @@ class CampaignPlanner:
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:
             self.reservations.reset(state)
+        slots = _camp_plan.empty_slot_count(state)
+        if (slots is not None and slots <= PRESSURE_SLOTS and not state.inventory_dirty
+                and not self.reservations.stale and self.reservations.entries):
+            if (_mining_or_craft_skill(self.focus_skill or "") if self.mode == "focus" else any(
+                _mining_or_craft_skill(goal.skill) and goal.id not in self.rules._abandoned_goals
+                and not is_prereq_satisfied(goal, state, self.rules.completed_advancements)
+                for goal in self.rules.active_goals
+            )):
+                self.reservations.trim_background_shelter_stock()
         _camp_plan.observe_camp_advancements(state, self.rules.completed_advancements)
         self._latch_mine_failure(state, recent_failures)
         choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))

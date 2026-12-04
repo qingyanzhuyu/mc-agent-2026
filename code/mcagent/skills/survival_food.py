@@ -42,7 +42,7 @@ from .sightline import (
     Cell, Point3, block_cell, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
 )
 from .surface_return import is_underground
-from .survival import _cell, _on_ground, _stand_for
+from .survival import _on_ground, _stand_for
 from .survival_farm import SeedWorkInterrupted, farm_food_wheat
 from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
 from .survival_camp import _WOOLS, needs_wool_for_bed
@@ -745,7 +745,7 @@ def _find_station_candidates(
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描工作站")
         for blk in scan.get("blocks") or ():
             if (kind := bare(blk.get("name"))) in allowed and blk.get("pos"):
-                cell = _cell(blk["pos"])
+                cell = block_cell(blk["pos"])
                 memo.record_station(kind, cell, dimension=dim)
                 if (available is None or available(cell)) and reachable(cell):
                     found[cell] = kind

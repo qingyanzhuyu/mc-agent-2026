@@ -30,6 +30,7 @@ from collections.abc import Container, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Optional
 from weakref import WeakKeyDictionary
 
@@ -55,7 +56,7 @@ from .pick_budget import iron_pick_status
 from .recipes import EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS, RECIPES, _ingredient_items, craft_recipe
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block, point_blocks, section_blocks, shelter_block, shelter_blocks
-from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos, point3
+from .sightline import Cell, Point3, block_cell, can_reach_block, eye_pos, feet_pos, point3, voxel_line_cells
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -85,6 +86,7 @@ _SOLID_LANDING_RADIUS = 12
 _ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
 _MINE_REFUGE_HOSTILE_RADIUS = 8
+_MINE_REFUGE_RECHECK_S = 4.0
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -509,7 +511,7 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
     return dist is not None and dist >= distance
 
 
-def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, landing: Cell) -> bool:
+def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, landing: Cell, *, sealed=None) -> bool:
     hostile = st.get("nearest_hostile")
     if (state.get_recent_hurt(max_age_s=4.0) or not isinstance(hostile, Mapping)
             or type(hostile.get("id")) is not int):
@@ -522,16 +524,31 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
         # §3.1 may omit coordinates and only shows the closest mob; another mob can be on our level.
         response = ex.client.get_entities(radius=_MINE_REFUGE_HOSTILE_RADIUS, types=["hostile"])
         mobs = response.get("entities")
-        if response.get("ready") is False or not isinstance(mobs, list):
+        if response.get("ready") is False or not isinstance(mobs, list) or len(mobs) >= 40:
             return False
         matched = below = False
-        player_y = feet_pos(st)[1]
+        px, player_y, pz = feet_pos(st)
+        lateral_rays = []
         for mob in mobs:
-            if not isinstance(mob, Mapping) or bare(mob.get("name")) in _RELOG_THROUGH_COVER_MOBS:
+            if not isinstance(mob, Mapping):
                 return False
-            dy = point3(mob.get("pos"))[1] - player_y
+            name = bare(mob.get("name"))
+            if name in _RELOG_THROUGH_COVER_MOBS:
+                return False
+            mx, my, mz = mob_pos = point3(mob.get("pos"))
+            dy = my - player_y
+            if sealed is not None and block_cell(mob_pos) in sealed["mine_cells"]:
+                return False
             if abs(dy) < WORKSITE_HOSTILE_Y_GAP:
-                return False
+                # A rear-only seal is not a closed room. Keep waiting only if there
+                # is separately observed cover, not just because the rear plug holds.
+                if (sealed is None or name == "creeper"
+                        or math.dist((px, player_y, pz), mob_pos) < WORKSITE_HOSTILE_Y_GAP):
+                    return False
+                lateral_rays.extend((
+                    voxel_line_cells((px, player_y + 0.5, pz), (mx, my + 0.5, mz))[1:-1],
+                    voxel_line_cells(eye_pos(st), (mx, my + 1.5, mz))[1:-1],
+                ))
             matched |= mob.get("id") == hostile["id"]
             below |= dy < 0
         if not matched:
@@ -542,18 +559,29 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
             return False
         if below and not _known_box_solid(point_block(ex.client, (x, y - 1, z), force=True)):
             return False
+        if lateral_rays:
+            cover = _terrain(ex.client, chain.from_iterable(lateral_rays), dimension=scope[0], force=True,
+                             reason="复核矿道近敌的头身视线遮挡")
+            if not all(any(_known_box_solid(cover[cell]) for cell in ray) for ray in lateral_rays):
+                return False
     except (ApiError, Replan):
         return False
 
     latest = state.st
     nearest = latest.get("nearest_hostile")
-    return (
+    isolated = (
         state.world_scope() == scope and latest.get("pos") == st["pos"]
         and latest.get("ready") and latest.get("alive") and latest.get("on_ground")
         and (hostile_clear(latest, _MINE_REFUGE_HOSTILE_RADIUS)
              or (isinstance(nearest, Mapping) and nearest.get("id") == hostile["id"]))
         and not shelter_hazard(state, latest) and not state.get_recent_hurt(max_age_s=4.0)
     )
+    if isolated:
+        if lateral_rays:
+            card_hit("C-1169", "封口矿梯旁近敌高差不足，复核头身双线隔墙后继续守候")
+        else:
+            card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
+    return isolated
 
 
 def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
@@ -2604,6 +2632,10 @@ class NightShelter(Skill):
         elif self.args["emergency_bury"]:
             self.goal = "safety:night_respawn_refuge"
 
+    @property
+    def attempted_scope(self) -> str:
+        return getattr(self, "_refuge_wait_scope", self.goal)
+
     def can_start(self, state: "State") -> bool:
         if self.args["emergency_bury"]:
             return not self.args["mine_refuge_only"] and self._respawn_ready(state, state.st)
@@ -3507,9 +3539,9 @@ class NightShelter(Skill):
 
         from .registry import make
         from .shelter_work import (
-            clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
-            shelter_descent_ready, shelter_mining_allowed, shelter_mining_probe_due, shelter_mining_safety_pause,
-            shelter_station_needs,
+            clear_shelter_mining_safety_pause, observe_shelter_station_recess, observe_shelter_stations,
+            refresh_shelter_mining_evidence, shelter_descent_ready, shelter_mining_allowed,
+            shelter_mining_probe_due, shelter_mining_safety_pause, shelter_station_needs,
             shelter_surroundings_clear, shelter_work_candidates,
         )
 
@@ -3528,6 +3560,8 @@ class NightShelter(Skill):
             return False
         if not shelter_surroundings_clear(ex, state, info):
             self._mining_safe_sample = None
+            if info.pop("station_recess", None) is not None:
+                state.set_sealed_shelter(info)
             return False
         previous_stations = info.get("work_stations", {})
         if check_face:
@@ -3536,6 +3570,7 @@ class NightShelter(Skill):
                 kinds.update(shelter_station_needs(state, info, now=now))
         if kinds:
             info = observe_shelter_stations(ex, state, st, info, kinds)
+            info = observe_shelter_station_recess(ex, state, st, info, kinds)
         if pause:
             sample = getattr(self, "_mining_safe_sample", None)
             if sample is None or sample[0] != pause or state.last_hurt_at > sample[1]:
@@ -4832,7 +4867,7 @@ class NightShelter(Skill):
             yield from self._wait_mine_refuge(ex, state)
 
     def _wait_mine_refuge(self, ex, state, *, sealed=None):
-        from .mine_shelter import check_mine_seals
+        from .mine_shelter import check_mine_seals, mine_work_scope
 
         # A safe miner can continue on the existing night work path. Without
         # tools or with low HP, stay covered rather than immediately returning up.
@@ -4848,9 +4883,16 @@ class NightShelter(Skill):
                 if should_open_shelter(state, st) or not check_mine_seals(ex, state, sealed):
                     return True
             close_hostile = not hostile_clear(st, _MINE_REFUGE_HOSTILE_RADIUS)
-            if not unsafe and close_hostile and _mine_refuge_hostiles_isolated(ex, state, st, landing):
-                card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
-            else:
+            isolated = not unsafe and close_hostile and _mine_refuge_hostiles_isolated(
+                ex, state, st, landing, sealed=sealed,
+            )
+            if not isolated:
+                if not unsafe and close_hostile and sealed is not None:
+                    self._refuge_wait_scope = mine_work_scope(NightShelter.goal, sealed)
+                    card_hit("C-1169", "矿梯近敌隔离未确认，暂停同址重派并交安全层复核")
+                    raise EnvBlocked("矿梯封口仍在，但未确认近敌被隔开", missing_predicate="mine_refuge_cover",
+                                     searched_volume=f"矿梯落脚点及 {_MINE_REFUGE_HOSTILE_RADIUS} 格内敌怪",
+                                     wake_on="cooldown", retry_after_s=_MINE_REFUGE_RECHECK_S)
                 _guard_shelter_excavation(state, st)
                 if unsafe or close_hostile:
                     raise Replan("矿道避险处境已变，交回安全层")

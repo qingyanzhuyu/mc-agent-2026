@@ -23,7 +23,7 @@ from .nav import move_segmented
 from .night_shelter import _is_solid_stable, safe_for_night_work, shelter_hazard
 from .ore_ledger import required_picks_for_ore
 from .registry import register
-from .sightline import block_cell
+from .sightline import block_cell, foot_center
 from .surface_return import confirmed_surface, remember_underground
 from .world_memo import memo_for
 
@@ -32,11 +32,6 @@ _MAX_DROP = 8
 _NEW_MINE_PLUGS = 2
 _AIR = AIR - {'void_air'}
 _FACES = (*((dx, 0, dz) for dx, dz in CARDINALS), (0, 1, 0), (0, -1, 0))
-
-
-def _center(cell):
-    x, y, z = cell
-    return (x + 0.5, float(y), z + 0.5)
 
 
 def _up(cell, dy=1):
@@ -63,13 +58,13 @@ def _known_routes(state, st):
         route = tuple(map(block_cell, waypoints))
         if len(route) > 1 and len(set(route)) == len(route) and all(_stair_edge(a, b) for a, b in pairwise(route)):
             routes.add(route)
-    nearby = [(dist(st['pos'], _center(route[0])), route) for route in routes if route[-1][1] < route[0][1]]
+    nearby = [(dist(st['pos'], foot_center(route[0])), route) for route in routes if route[-1][1] < route[0][1]]
     return (route for distance, route in sorted(nearby, key=lambda row: (row[0], -len(row[1]), row[1]))
             if distance <= _ENTRY_RADIUS and not shaft_entry_cooling(state, route[0], dimension='overworld'))
 
 
 def _sealable(ex, state, st, root, rear):
-    if mine_shelter_retreat(state, {**st, 'pos': _center(root)}):
+    if mine_shelter_retreat(state, {**st, 'pos': foot_center(root)}):
         return False
     try:
         _seal_plan(ex, state, root, rear)
@@ -153,7 +148,7 @@ class _Descent:
         if not _dry_reentry_cells(ex, upper, (lower,)):
             raise Replan('已知矿梯不再干燥、承重或保有返程净空')
         self.stance(start)
-        dest = _center(target)
+        dest = foot_center(target)
         try:
             result = ex.move_to(pos=list(dest), rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
         except Replan as err:
@@ -170,7 +165,7 @@ class _Descent:
             raise Replan('矿梯抵达后未确认干燥落脚与退路')
 
     def record(self, route):
-        record_mine_trail(self.state, list(map(_center, route)), scope=self.scope,
+        record_mine_trail(self.state, list(map(foot_center, route)), scope=self.scope,
                           dry_descent=True, surface_entry=True)
 
     def follow(self, route):

@@ -792,6 +792,63 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(state.count("obsidian"), 0)
 
+    def test_water_prep_cools_unreachable_banks_and_stops_after_three_clusters(self):
+        clusters = [
+            [(15, 63, z) for z in range(4)],
+            [(x, 63, -17) for x in range(4)],
+            [(-19, 63, z) for z in range(4)],
+            [(x, 63, 21) for x in range(3)],
+        ]
+        cooling = (9, 63, 9)
+        for path_found in (False, True):
+            with self.subTest(path_found=path_found):
+                world = NetherWorld(items={"bucket": 1}, extra={
+                    (x, 63, z): "stone" for x in range(-22, 24) for z in range(-22, 24)
+                })
+                world.st.update(is_day=True, time_of_day=6000, on_ground=True)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("water_source", cooling)
+                memo.mark_unreachable(cooling, category="landmark", error_code="prior_failure")
+                for cluster in clusters:
+                    for cell in cluster:
+                        world.blocks[cell] = "water"
+                        memo.record_landmark("water_source", cell)
+                        memo.record_seen("water", "water", cell)  # Includes cells deduped as landmarks.
+
+                def blocked_move(*args, **kwargs):
+                    if not path_found:
+                        raise ApiError("path_not_found")
+                    return {"pos": list(world.st["pos"])}  # Receipt did not land on the dry bank.
+
+                with patch.object(world, "move_to", side_effect=blocked_move) as move:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(MineObsidian(fill_bucket=True), ex, state)
+
+                self.assertEqual(caught.exception.missing_predicate, "water_bucket")
+                self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+                self.assertEqual(state.count("bucket"), 1)
+                self.assertLessEqual(move.call_count, 6)  # At most two bank waypoints per cluster.
+                for cluster in clusters[:3]:
+                    self.assertTrue(any(
+                        dist(call.kwargs["pos"], cluster[0]) < 4 for call in move.call_args_list
+                    ), cluster)
+                    for cell in cluster:
+                        self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="route_blocked"), cell)
+                self.assertTrue(memo.is_blocked(cooling, category="landmark", error_code="prior_failure"))
+                for cell in clusters[3]:
+                    self.assertFalse(memo.is_blocked(cell, category="landmark"), cell)
+
+                # A fresh dispatch may try the fourth bank, but not the cooled banks.
+                with (patch.object(world, "move_to", side_effect=blocked_move) as retry_move,
+                      self.assertRaises(EnvBlocked) as retried):
+                    drive(MineObsidian(fill_bucket=True), ex, state)
+
+                self.assertEqual(retried.exception.missing_predicate, "water_bucket")
+                self.assertTrue(1 <= retry_move.call_count <= 2)
+                for call in retry_move.call_args_list:
+                    self.assertLess(dist(call.kwargs["pos"], clusters[3][0]), 4)
+
     def test_form_obsidian_fetches_water_on_land_then_casts_underground(self):
         source, flow = (7, 63, 0), (1, 63, -1)
         world = NetherWorld(items={_PICK: 1, "bucket": 2}, extra={source: "water", flow: "water"},

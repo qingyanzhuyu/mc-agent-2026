@@ -17,9 +17,9 @@ from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import crafting_table_unavailable
 from .registry import register
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos, foot_center
 from .surface_return import is_underground
-from .survival import _SUPPORT, _above, _center, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
+from .survival import _SUPPORT, _above, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
 from .survival_camp import (
     _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
     _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
@@ -53,8 +53,8 @@ def _work_points(memo):
 
 def _work_point(memo, origin):
     points = [block_cell(pos) for pos in _work_points(memo) if pos is not None]
-    nearest = min(points, key=lambda cell: math.dist(origin, _center(cell)), default=None)
-    return nearest if nearest is not None and math.dist(origin, _center(nearest)) <= _WORK_RADIUS else None
+    nearest = min(points, key=lambda cell: math.dist(origin, foot_center(cell)), default=None)
+    return nearest if nearest is not None and math.dist(origin, foot_center(nearest)) <= _WORK_RADIUS else None
 
 
 def _resume_move(state):
@@ -202,8 +202,8 @@ class BindSpawnBed(Skill):
         work = _resume_move(state) or _work_point(memo, feet_pos(st)) or block_cell(st["pos"])
         old = memo.get_respawn_bed()
         moved = bool(_resume_move(state) is not None and _RELOCATING[state][2])
-        if math.dist(feet_pos(st), _center(work)) > 3.5:
-            stand = _stand_for(ex, st, target=_center(work), max_distance=math.dist(st["pos"], work) + 3)
+        if math.dist(feet_pos(st), foot_center(work)) > 3.5:
+            stand = _stand_for(ex, st, target=foot_center(work), max_distance=math.dist(st["pos"], work) + 3)
             if stand is None:
                 raise Replan("工作点旁未确认安全落脚点")
             st = yield from walk(st, stand, rng=0.5)

@@ -18,7 +18,7 @@ from .recipes import (
 )
 from .sightline import (
     STATION_EYE_REACH, Cell, Point3, block_cell, can_reach_block, eye_pos,
-    eye_to_point_dist, feet_pos, point3, ray_clear_to_point,
+    eye_to_point_dist, feet_pos, foot_center, point3, ray_clear_to_point,
 )
 from .voxel_cache import get_cached_blocks
 from .workstations import record_placed_station
@@ -48,10 +48,6 @@ def _step(cell: Cell, direction: Direction, n: int = 1, *, dy: int = 0) -> Cell:
 
 def _at_y(cell: Cell, dy: int) -> Cell:
     return cell[0], cell[1] + dy, cell[2]
-
-
-def _center(cell: Cell) -> Point3:
-    return cell[0] + .5, float(cell[1]), cell[2] + .5
 
 
 def _yaw(direction: Direction) -> float:
@@ -236,7 +232,7 @@ def _exit_footprint(pos: Point3, bank: Cell, heading: Direction) -> set[Cell]:
 
 
 def _at_berth(pos: Point3, bank: Cell, heading: Direction) -> bool:
-    bx, y, bz = _center(bank)
+    bx, y, bz = foot_center(bank)
     offset = _BERTH_GAP + .5
     return (abs(pos[1] - y) <= 1.05
             and math.hypot(pos[0] - bx + heading[0] * offset, pos[2] - bz + heading[1] * offset) <= .18)
@@ -245,7 +241,7 @@ def _at_berth(pos: Point3, bank: Cell, heading: Direction) -> bool:
 def _steer(ex: Executor, check: Status, bank: Cell, heading: Direction) -> Flow:
     if _at_berth(feet_pos(check()), bank, heading):
         return True
-    bx, _, bz = _center(bank)
+    bx, _, bz = foot_center(bank)
     # §4.1 mounted move_to drives straight instead of pathfinding. Place the aim inland
     # so the gateway's 1.5-block minimum mounted range stops the hull on the water side.
     offset = _DRIVE_RANGE - _BERTH_GAP - .5
@@ -482,7 +478,7 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
     ux, uz = direction
     reverse = -ux, -uz
     far = _step(origin, direction, width + 1)
-    ox, y, oz = _center(origin)
+    ox, y, oz = foot_center(origin)
 
     def aboard() -> dict:
         st = observe()

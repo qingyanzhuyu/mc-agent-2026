@@ -20,7 +20,7 @@ from .mining import (
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_shelter_window
-from .sightline import DIG_EYE_REACH, block_center, can_reach_block, feet_pos
+from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, feet_pos, foot_center
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
 
 Cell = tuple[int, int, int]
@@ -43,14 +43,6 @@ _PLACE_VETOES = {"place_failed", "no_support", "occupied", "out_of_reach", "bloc
 class _DescentRejection:
     reason: str = "unobserved"
     repairs: tuple[Cell, ...] = ()
-
-
-def _cell(pos) -> Cell:
-    return tuple(map(math.floor, pos))
-
-
-def _center(cell: Cell) -> tuple[float, float, float]:
-    return cell[0] + 0.5, float(cell[1]), cell[2] + 0.5
 
 
 def _above(cell: Cell, dy: int) -> Cell:
@@ -93,7 +85,7 @@ def _standing_with(read_block, cell: Cell) -> bool:
 
 def _edge_support(ex, pos, *, snapshot, force=False) -> Cell | None:
     """A neighboring full block can support grounded feet straddling a grid edge."""
-    x, y, z = origin = _cell(pos)
+    x, y, z = origin = block_cell(pos)
     nearby = [(x + dx, y, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
               if (dx or dz) and overlaps_player_aabb(pos, (x + dx, y, z + dz))]
     if not nearby:
@@ -157,7 +149,7 @@ def _settled_status(ex, state, dimension: str | None) -> dict:
 def _safe_status(ex, state, dimension: str | None = None, *, force=False) -> dict:
     status = _settled_status(ex, state, dimension)
     pos = feet_pos(status)
-    cell = _cell(pos)
+    cell = block_cell(pos)
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)), force=force)
     if not _standing(ex, cell, snapshot=snapshot, force=force):
         if _edge_support(ex, pos, snapshot=snapshot, force=force) is None:
@@ -173,7 +165,7 @@ def ensure_stable_diamond_stance(
     if status is None:
         status = _settled_status(ex, state, dimension)
     pos = feet_pos(status)
-    origin = _cell(pos)
+    origin = block_cell(pos)
     snapshot = section_mining_blocks(ex, (_above(origin, dy) for dy in (-1, 0, 1)))
     if _standing(ex, origin, snapshot=snapshot):
         return status
@@ -184,17 +176,17 @@ def ensure_stable_diamond_stance(
     def check_start(current):
         if not _same_descent_context(ex, state, scope, epoch):
             raise Replan("采钻换位期间角色状态变化或安全抢占")
-        if not _grounded_dry_status(current, dimension) or _cell(current["pos"]) != origin:
+        if not _grounded_dry_status(current, dimension) or block_cell(current["pos"]) != origin:
             raise DiamondStanceUnconfirmed(_UNSAFE_STANCE)
         if before_move is not None:
             before_move(current)
 
     def move_to_stand(stand):
         # The radius is measured between columns, not from the fractional start position.
-        yield from move_local(ex, state, _center(stand), rng=0, max_distance=radius + 1,
+        yield from move_local(ex, state, foot_center(stand), rng=0, max_distance=radius + 1,
                               retries=0, check_start=check_start)
         checked = _safe_status(ex, state, dimension)
-        if _cell(checked["pos"]) != stand:
+        if block_cell(checked["pos"]) != stand:
             raise DiamondStanceUnconfirmed("钻石线短移后未确认在目标站位")
         return checked
 
@@ -214,7 +206,7 @@ def ensure_stable_diamond_stance(
         except CanopyRouteUnavailable as exc:
             # A partial descent can change the search level and starting column.
             status = _settled_status(ex, state, dimension)
-            origin = _cell(status["pos"])
+            origin = block_cell(status["pos"])
             check_start(status)
             if _standing(ex, origin, force=True):
                 card_hit("C-863", "短降未报成功，鲜读已确认实底站位")
@@ -223,7 +215,7 @@ def ensure_stable_diamond_stance(
             card_hit("C-863", "树冠短降失败，改查同层半径内实底")
         else:
             checked = _safe_status(ex, state, dimension)
-            if not _standing(ex, _cell(checked["pos"])):
+            if not _standing(ex, block_cell(checked["pos"])):
                 raise DiamondStanceUnconfirmed("短降后未确认实底中心站位，暂缓采钻")
             card_hit("C-776", "树冠上先下树再起步采钻")
             return checked
@@ -232,7 +224,7 @@ def ensure_stable_diamond_stance(
     candidates = sorted(
         ((x + dx, y, z + dz) for dx in range(-radius, radius + 1)
          for dz in range(-radius, radius + 1) if 0 < dx * dx + dz * dz <= radius * radius),
-        key=lambda cell: math.dist(status["pos"], _center(cell)),
+        key=lambda cell: math.dist(status["pos"], foot_center(cell)),
     )
     snapshot = section_mining_blocks(
         ex, (_above(cell, dy) for cell in candidates for dy in (-1, 0, 1)),
@@ -349,7 +341,7 @@ def _patch_descent_faces(ex, state, origin: Cell, landing: Cell, repairs: tuple[
         return False
     for cell in repairs:
         status = _safe_status(ex, state, "overworld", force=True)
-        if _cell(status["pos"]) != origin or not guard(status):
+        if block_cell(status["pos"]) != origin or not guard(status):
             return False
         if (overlaps_player_aabb(status["pos"], cell)
                 or not can_reach_block(ex, status, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
@@ -375,7 +367,7 @@ def _patch_descent_faces(ex, state, origin: Cell, landing: Cell, repairs: tuple[
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
             raise Replan("下探补洞期间中断或切换维度")
         status = _safe_status(ex, state, "overworld", force=True)
-        if (_cell(status["pos"]) != origin or not guard(status)
+        if (block_cell(status["pos"]) != origin or not guard(status)
                 or _dry_name(mining_block(ex, _above(landing, -2), force=True)) in ("", "void_air")
                 or _dry_name(mining_block(ex, cell, force=True)) != item):
             return False
@@ -465,19 +457,19 @@ def _nearby(ex, state, kinds, *, radius: int, limit: int) -> list[Cell]:
     observed = scan_blocks(ex, state, kinds, radius=radius, limit=limit)
     origin = observed.get("origin")
     return sorted((tuple(hit["pos"]) for hit in observed["blocks"]),
-                  key=lambda target: (math.dist(origin, _center(target)), target))
+                  key=lambda target: (math.dist(origin, foot_center(target)), target))
 
 
 def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
     """Use the current stance or try observed dry cardinal footholds beside it."""
     if _in_reach(ex, status, target, reach=DIG_EYE_REACH):
         return status
-    x, y, z = _cell(status["pos"])
+    x, y, z = block_cell(status["pos"])
     stances = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in stances for dy in (-1, 0, 1)))
     missed_stance = False
     for stand in stances:
-        next_stance = {"pos": _center(stand), "sneaking": bool(status.get("sneaking"))}
+        next_stance = {"pos": foot_center(stand), "sneaking": bool(status.get("sneaking"))}
         if not (_standing(ex, stand, snapshot=snapshot)
                 and _in_reach(ex, next_stance, target, reach=DIG_EYE_REACH)
                 and _safe_excavation(ex, stand, (target,), protected)):
@@ -491,9 +483,9 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
             after = None
         # An unsafe landing or a session change must stop the approach, not switch stances.
         status = _safe_status(ex, state, dimension)
-        actual = _cell(status["pos"])
+        actual = block_cell(status["pos"])
         if actual == stand:
-            if after is None or _cell(after["pos"]) != stand:
+            if after is None or block_cell(after["pos"]) != stand:
                 card_hit("C-777", "以最新安全状态确认已进入钻矿观察站位")
             return status
         # _safe_status already checked the actual cell's support and clearance.

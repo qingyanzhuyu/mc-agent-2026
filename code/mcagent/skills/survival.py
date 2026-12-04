@@ -10,7 +10,7 @@ from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SkillTerrain, is_stand
 from .observations import completed_advancements
 from .observations import refresh_inventory as _fresh_inventory
 from .recipes import RECIPES
-from .sightline import block_center, can_see_block, eye_to_point_dist
+from .sightline import block_cell, block_center, can_see_block, eye_to_point_dist, foot_center
 
 
 _SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
@@ -45,10 +45,6 @@ def _block(ex, pos):
     return SkillTerrain(ex, (pos,)).name(pos)
 
 
-def _cell(pos):
-    return tuple(math.floor(axis) for axis in pos)
-
-
 def _standing_cell(pos):
     x, y, z = pos
     # Match field._support_cells: feet on paths/slabs can be in the support voxel.
@@ -61,10 +57,6 @@ def _above(pos, offset=1):
 
 def _neighbors(pos, radius=1):
     return [(pos[0] + dx * radius, pos[1], pos[2] + dz * radius) for dx, dz in _SIDES]
-
-
-def _center(pos):
-    return pos[0] + 0.5, pos[1], pos[2] + 0.5
 
 
 def _on_ground(status):
@@ -106,11 +98,11 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
     current = status["pos"]
     here = _standing_cell(current)
     in_reach = _can_reach(status, aim, reach)
-    cell = _cell(block_pos if block_pos is not None else aim)
+    cell = block_cell(block_pos if block_pos is not None else aim)
     sneaking = status.get("sneaking")
     offsets = (0, 1, -1)
     candidates = [_above(p, dy) for p in _neighbors(cell) for dy in offsets]
-    candidates.sort(key=lambda pos: (offsets.index(pos[1] - cell[1]), math.dist(current, _center(pos))))
+    candidates.sort(key=lambda pos: (offsets.index(pos[1] - cell[1]), math.dist(current, foot_center(pos))))
     terrain = SkillTerrain(ex, standing_cells((here, *candidates) if in_reach else candidates))
     if (
         in_reach
@@ -124,7 +116,7 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
             card_hit("C-1100", "新增承重表面使当前站位可用于交互")
         return tuple(current)
     for pos in candidates:
-        spot = _center(pos)
+        spot = foot_center(pos)
         candidate = {"pos": spot, "sneaking": sneaking}
         if (
             math.dist(current, spot) <= max_distance
