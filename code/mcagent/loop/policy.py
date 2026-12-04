@@ -3075,6 +3075,15 @@ class RulePlanner:
             return PlanDecision(skill, "rule", "夜死重生无甲无镐，优先紧急避险", objective_deferred=True)
         return PlanDecision(None, "idle", "夜死重生等待可用避险条件，不派露天作业", objective_deferred=True)
 
+    @staticmethod
+    def _corpse_recovery_decision(state: State, corpse: Skill) -> PlanDecision:
+        route = corpse.corpse_plan
+        if not route.delayed and (not any(state.count(s) for s in _SURVIVAL_SWORDS)
+                                  or inventory_food_restore(state) < 4):
+            card_hit("C-987", "死后不要求随身剑粮即去捡尸")
+        card_hit("C-1102", f"派出{'延后' if route.delayed else '当场'}回收死亡#{route.death_id}，{route.dist:.0f}格")
+        return PlanDecision(corpse, "rule", "优先回收死亡台账中的待回收装备")
+
     def choose_urgent_survival_or_safe_mode(
         self, state: State, *, defer_mine_work: bool = False,
     ) -> Optional[PlanDecision]:
@@ -3153,9 +3162,7 @@ class RulePlanner:
             if mine and defer_mine_work and not state.in_safe_mode and not state.safety_intent:
                 return None  # After food, let strategic work use the covered work slot.
             return self._choose_shelter_work(state, st, shelter)
-        if not underground and night_respawn_eligible(state):
-            defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
-            return self._choose_respawn_refuge(state)
+        respawn_refuge = not underground and night_respawn_eligible(state)
         if underground:
             if (covered_water_recovery_pending(state) or state.in_safe_mode
                     or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
@@ -3185,11 +3192,26 @@ class RulePlanner:
                         # Breadcrumb-only sites retain their existing night work and furnace pickup options.
                         card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
                     return self._choose_surface_return(state, reason)
-        elif mine_exit_recovery_active(state):
+        elif not respawn_refuge and mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
                 return recovery
+        if (respawn := state.respawn_corpse) is not None:
+            state.respawn_corpse = None  # Ordinary ledger dispatch owns later retries.
+            if (respawn[:2] == (state.death_epoch, state.world_scope()[0])
+                    and not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
+                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
+                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+                if (escape := self._choose_safety_escape(
+                    state, read_block=read_block, hostile_isolated=hostile_isolated,
+                )) is not None:
+                    return escape
+                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{corpse.corpse_plan.dist:.0f}格")
+                return self._corpse_recovery_decision(state, corpse)
+        if respawn_refuge:
+            defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
+            return self._choose_respawn_refuge(state)
 
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
@@ -3239,12 +3261,7 @@ class RulePlanner:
             return escape
         if (not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
                 and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))):
-            route = corpse.corpse_plan
-            if not route.delayed and (not any(state.count(s) for s in _SURVIVAL_SWORDS)
-                                      or inventory_food_restore(state) < 4):
-                card_hit("C-987", "死后不要求随身剑粮即去捡尸")
-            card_hit("C-1102", f"派出{'延后' if route.delayed else '当场'}回收死亡#{route.death_id}，{route.dist:.0f}格")
-            return PlanDecision(corpse, "rule", "优先回收死亡台账中的待回收装备")
+            return self._corpse_recovery_decision(state, corpse)
         if not self.target_goal and bed_reclaim_ready(state, st):
             if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
                 return sleep

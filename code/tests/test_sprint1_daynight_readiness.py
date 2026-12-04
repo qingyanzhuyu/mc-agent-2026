@@ -900,9 +900,10 @@ class TestEngineDeathPersistence(unittest.TestCase):
         self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"iron_pickaxe": 1}))
         self.assertFalse(loop._is_dead_now())
 
+        state.set_inventory({"items": [{"name": "bucket", "count": 1, "slot": 0}]})
         state._record_death()
         self.assertTrue(loop._is_dead_now())  # The bounded history has not grown.
-        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"bucket": 1}))
+        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={}))
         self.assertEqual([d["lost_items"] for d in memo_for(state).death_ledger()],
                          [{"bucket": 1}, {"iron_pickaxe": 1}])
 

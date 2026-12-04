@@ -266,6 +266,9 @@ class State:
         self._dimension_epoch = 0
         self._world_dimension = ""
         self.inventory: dict = {}
+        self.last_alive_inventory: dict | None = None
+        self._alive_inventory_epoch: int | None = self.death_epoch
+        self.respawn_corpse: tuple[int, str, int] | None = None  # life epoch, dimension, ledger id
         self.completed_advancements: set[str] = set()
         self.safe_mode_until: float = 0.0
         self._status_booted: bool = False
@@ -603,6 +606,31 @@ class State:
         self.inventory = inv
         self.inventory_at = time.monotonic()
         self.inventory_dirty = False
+        if self._alive_inventory_epoch == self.death_epoch:
+            self._remember_alive_inventory(inv)
+
+    def _remember_alive_inventory(self, inv: dict) -> None:
+        hp = self.st.get("health")
+        if not (inv and self.st.get("ready") and self.st.get("alive", True) and _move_coordinate(hp) and hp > 0):
+            return
+        # /inventory can clear before /status or /events exposes the death.
+        # Keep the prior frame until a nonempty read or a confirmed new life.
+        armor = inv.get("armor")
+        if (self.last_alive_inventory is None or inv.get("items") or inv.get("offhand")
+                or (isinstance(armor, dict) and any(armor.values()))):
+            self.last_alive_inventory = inv
+
+    @_locked
+    def pause_alive_inventory(self) -> None:
+        self._alive_inventory_epoch = None
+
+    @_locked
+    def resume_alive_inventory(self, death_epoch: int, inv: dict, *, new_life: bool = True) -> None:
+        if self.death_epoch == death_epoch:
+            self._alive_inventory_epoch = death_epoch
+            if new_life:
+                self.last_alive_inventory = None
+            self._remember_alive_inventory(inv)
 
     @_locked
     def invalidate_inventory(self) -> None:
