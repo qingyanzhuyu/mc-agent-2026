@@ -312,6 +312,11 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
     except EnvBlocked as exc:
         state.refresh_inventory(ex.client)
         if state.count("crafting_table") < 1:
+            if field_stash:
+                status = require_field_work(ex, state)
+                if not field_stash_site_available(ex, state, status, "crafting_table"):
+                    card_hit("C-1358", "造台前无法同时保留可开箱位，跳过合成")
+                    raise field_stash_unavailable(state, status, "附近无法同时放置工作台和可原地打开的野外箱") from exc
             yield from _craft_planks_until(ex, state, 12, **craft_options)
             if sum(state.count(p) for p in _PLANK_ITEMS) < 12:
                 raise EnvBlocked(
@@ -334,7 +339,10 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
     bag_before = craft_bag_counts(state, state.refresh_inventory(ex.client))
     before = state.count("chest")
     if field_stash:
-        require_field_work(ex, state)
+        status = require_field_work(ex, state)
+        if not field_stash_site_available(ex, state, status):
+            card_hit("C-1358", "造箱前复核无可开箱落点，跳过合成")
+            raise field_stash_unavailable(state, status)
     try:
         receipt = craft_once(ex, state, "chest", before, bag_before, table_pos=table_pos)
     except Replan as exc:
