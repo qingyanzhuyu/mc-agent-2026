@@ -1,8 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import Replan
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
 from mcagent.skills.mine_shaft import saved_shaft_route
 from mcagent.skills.night_mine_entry import NightMineEntry, _UNSAFE_SURFACE
@@ -157,33 +156,6 @@ class NightMineEntryTests(unittest.TestCase):
                     drive(NightMineEntry(), ex, state)
                 self.assertEqual(actions(world), [])
                 self.assertEqual(_recorded(state), [])
-
-    def test_no_safe_direction_backs_off_the_chunk_then_reopens(self):
-        world = _SurfaceWorld()
-        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            world.blocks[x, 62, z] = 'water'
-        ex, state = world.session()
-        rules = RulePlanner(registry={NightMineEntry.name: NightMineEntry}, ledger=())
-        with patch.object(memo_for(state), '_clock', return_value=100.0) as clock:
-            skill = rules._try_make(NightMineEntry.name, {}, state)
-            self.assertIsNotNone(skill)
-            with self.assertRaises(EnvBlocked) as blocked:
-                drive(skill, ex, state)
-            self.assertEqual(blocked.exception.missing_predicate, 'surface_mine_entry_direction')
-            self.assertEqual(blocked.exception.wake_on, 'chunk_moved')
-            self.assertEqual(actions(world), [])
-            rules.record_environment_block(skill, blocked.exception, state)
-
-            clock.return_value = 159.9
-            for x, expected in ((1.5, False), (16.5, True), (0.5, False)):
-                world.st['pos'] = [x, 64, 0.5]
-                state.set_status(world.status())
-                rules.refresh_environment_blocks(state)
-                self.assertEqual(rules._try_make(NightMineEntry.name, {}, state) is not None, expected)
-
-            clock.return_value = 160
-            rules.refresh_environment_blocks(state)
-            self.assertIsNotNone(rules._try_make(NightMineEntry.name, {}, state))
 
     def test_sparse_sections_fall_back_to_cached_unsafe_blocks(self):
         for y, name, safe_name in ((63, 'water', 'grass_block'), (64, 'dirt', 'air'),

@@ -4,7 +4,7 @@ from math import dist, isfinite
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, is_mine_night_window
+from ..runtime import Replan, is_mine_night_window
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
@@ -37,20 +37,6 @@ _FACES = (*((dx, 0, dz) for dx, dz in CARDINALS), (0, 1, 0), (0, -1, 0))
 _UNSAFE_SURFACE = '下井前未确认当前位置是干燥的地表落脚格'
 _UNSAFE_SURFACE_COOLDOWN_S = 30.0
 _SURFACE_VOXEL_MAX_AGE_S = 60.0
-SURFACE_MINE_ENTRY_DIRECTION = 'surface_mine_entry_direction'
-_NO_SAFE_DIRECTION = '地表四向均未确认可安全开凿的下阶与拆封余量'
-_ENTRY_CHUNK_COOLDOWN_S = 60.0
-
-
-def _entry_chunk(cell):
-    return (cell[0] // 16, cell[2] // 16)
-
-
-def _direction_block():
-    return EnvBlocked(
-        _NO_SAFE_DIRECTION, missing_predicate=SURFACE_MINE_ENTRY_DIRECTION,
-        searched_volume='当前地表脚格相邻的四个下阶方向', wake_on='chunk_moved',
-    )
 
 
 def _up(cell, dy=1):
@@ -304,8 +290,6 @@ class NightMineEntry(Skill):
         if state.world_scope()[0] != 'overworld' or not _safe(state, st) or state.is_in_sealed_shelter():
             return '仅限黄昏或夜间安全站稳的主世界地表'
         cell = block_cell(st['pos'])
-        if memo_for(state).is_region_blocked(SURFACE_MINE_ENTRY_DIRECTION, _entry_chunk(cell)):
-            return _NO_SAFE_DIRECTION
         if voxel_cache_for(state).is_unreachable(NightMineEntry.name, cell, dimension='overworld'):
             card_hit('C-1191', '拒绝从仍处于冷却的同一站位下井')
             return _UNSAFE_SURFACE
@@ -328,8 +312,6 @@ class NightMineEntry(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
         if reason := self._block_reason(state, st):
-            if reason == _NO_SAFE_DIRECTION:
-                raise _direction_block()
             raise Replan(reason)
         entry = block_cell(st['pos'])
         if not has_open_mine_ceiling(ex, entry) or not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
@@ -352,11 +334,7 @@ class NightMineEntry(Skill):
         route = yield from trip.excavate(entry)
         st = trip.stance(route[-1])
         if len(route) == 1:
-            memo_for(state).record_blocked_region(
-                SURFACE_MINE_ENTRY_DIRECTION, _entry_chunk(entry), ttl_s=_ENTRY_CHUNK_COOLDOWN_S,
-            )
-            card_hit('C-1224', '地表四向开凿和拆封预算检查失败，冷却当前区块 60 秒')
-            raise _direction_block()
+            raise Replan('地表四向均未确认可安全开凿的下阶与拆封余量')
         short = entry[1] - route[-1][1] < _MAX_DROP
         if short or not can_seal_mine(state, st) or not _sealable(ex, state, st, route[-1], route[-2]):
             for lower, upper in pairwise(reversed(route)):

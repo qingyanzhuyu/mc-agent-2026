@@ -5,9 +5,8 @@ import math
 
 from mcagent.cardhit import card_hit
 
-from ..runtime import State, is_mine_night_window
+from ..runtime import State
 from ..skills.mine_return import is_in_known_mine
-from ..skills.night_mine_branch import covered_mine_stair_cooling
 from ..skills.sightline import block_cell
 from ..skills.surface_return import has_surface_exemption
 from ..skills.world_memo import memo_for
@@ -17,20 +16,13 @@ MINE_RETRY_WAKE = "cooldown_expired"
 MineRetry = tuple[str, float]  # tactical goal ID, seconds until its skill is ready
 
 
-def earlier_mine_retry(
-    current: MineRetry | None, goal_id: str, skill: str, remaining: float | None, *, state: State,
-) -> MineRetry | None:
+def earlier_mine_retry(current: MineRetry | None, goal_id: str, skill: str, remaining: float | None) -> MineRetry | None:
     if remaining is None or not 0 < remaining <= 30 or (current is not None and current[1] <= remaining):
         return current
     # A downstream goal may be waiting for ore through a supply step, e.g. iron_tools -> smelt_iron.
     if ((goal_id in CORE_MAINLINE_GOALS or goal_id == "shiny_gear") and skill in ("smelt_iron", "mine_diamond")
             or goal_id == "shiny_gear" and skill == "craft_diamond_gear"
             or goal_id == skill == "night_mine_branch"):
-        st = state.st
-        if (not is_mine_night_window(st) and not state.is_in_sealed_shelter()
-                and covered_mine_stair_cooling(state, st)):
-            card_hit("C-1224", "同一失败矿梯脚格仍在冷却，不以矿务短等待阻止换位")
-            return current
         return goal_id, remaining
     return current
 

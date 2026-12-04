@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.mine_cooldown import MINE_RETRY_WAKE, earlier_mine_retry, in_mine_retry_location
+from mcagent.loop.mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, State
@@ -18,7 +18,6 @@ from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
-from tests.test_underground_night import MineWorld
 
 
 class MineCooldownTests(unittest.TestCase):
@@ -179,69 +178,6 @@ class MineCooldownTests(unittest.TestCase):
                                searched_volume="矿道", wake_on="chunk_moved"), self.state,
         )
         self.assertEqual(planner.select(self.state, []).skill.name, ReturnToSurface.name)
-
-    def day_branch_fixture(self):
-        world = MineWorld(y=42)
-        y = world.y
-        world.st.update(is_day=True, time_of_day=6000)
-        del world.blocks[0, y + 2, 0]
-        world.blocks[1, y, -1] = "iron_ore"
-        ex, state = world.underground_session()
-        cache = voxel_cache_for(state)
-        self.enterContext(patch.object(cache, "_clock", self.clock))
-        cache.ingest_find_blocks(world.find_blocks(types=["iron_ore"]))
-        return world, ex, state
-
-    def test_open_mine_stance_moves_one_verified_step_under_cover_before_cutting(self):
-        world, ex, state = self.day_branch_fixture()
-        y = world.y
-        world.blocks[-1, y - 1, 0] = "water"  # The other recorded neighbor is unsafe.
-
-        def step_under_roof(world, **_):
-            world.st['pos'] = [1.5, y, 0.5]
-            return {}
-
-        world.queue("control", step_under_roof, {})
-        drive(NightMineBranch(item="raw_iron"), ex, state)
-
-        self.assertEqual(state.pos, [1.5, y, 0.5])
-        self.assertEqual(state.count("raw_iron"), 1)
-        self.assertEqual([kind for kind, _ in world.calls if kind in ("move_to", "control", "dig", "place")],
-                         ["control", "control", "dig"])
-
-    def test_uncovered_day_branch_does_not_retry_from_failed_cell(self):
-        world, ex, state = self.day_branch_fixture()
-        y = world.y
-        for x in (-1, 1):
-            del world.blocks[x, y + 2, 0]
-        branch = NightMineBranch(item="raw_iron")
-        rules = RulePlanner(registry={branch.name: NightMineBranch}, ledger=(), clock=self.clock)
-        self.assertIsNotNone(rules._try_make(branch.name, branch.args, state))
-        with self.assertRaises(EnvBlocked) as blocked:
-            drive(branch, ex, state)
-        self.assertEqual(blocked.exception.missing_predicate, "covered_mine_stair")
-        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
-        self.assertFalse(any(kind in ("control", "move_to", "dig", "place") for kind, _ in world.calls))
-        rules.record_environment_block(branch, blocked.exception, state)
-
-        def check(x, *, dispatchable):
-            world.st['pos'] = [x, y, 0.5]
-            state.set_status(world.status())
-            voxel_cache_for(state).ingest_find_blocks(world.find_blocks(types=["iron_ore"]))
-            rules.refresh_environment_blocks(state)
-            self.assertEqual(rules._try_make(branch.name, branch.args, state) is not None, dispatchable)
-            retry = earlier_mine_retry(None, "smelt_iron", "smelt_iron", 15, state=state)
-            self.assertEqual(retry, ("smelt_iron", 15) if dispatchable else None)
-
-        world.items['bread'] += 1
-        state.set_inventory(world.inventory())
-        rules.clear_tactical_cooldowns(state)
-        self.now += 29.9
-        check(0.8, dispatchable=False)
-        check(1.5, dispatchable=True)
-        check(0.5, dispatchable=False)
-        self.now = 1030.0
-        check(0.5, dispatchable=True)
 
     def test_side_environment_block_waits_for_iron_retry(self):
         rules = RulePlanner(self.registry, self.ledger, clock=self.clock)
