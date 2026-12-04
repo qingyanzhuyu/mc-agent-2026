@@ -1035,18 +1035,65 @@ class EnterSpawnShelterThreatTests(unittest.TestCase):
                 self.assertEqual(world.switches[-1], ((-1, 64, 0), False))
                 self.assertTrue(all(target[0] >= start[0] for start, target in world.walks))
 
-    def test_unverified_door_cannot_bypass_hostile_guard(self):
-        for wrong_side in (False, True):
-            with self.subTest(wrong_side=wrong_side):
-                world, ex, state = self._camp(distance=-4 if wrong_side else 4, hp=20, door=True)
-                if not wrong_side:
-                    del world.blocks[shelter_blueprint(0, 64, 0)["roof_cells"][0]]
+    def test_hostile_at_expanded_camp_entrance_still_allows_sealing(self):
+        for distance, hp in ((5, 20.0), (6.2, 20.0), (7.5, 8.0), (-5, 8.0)):
+            # Exterior stance +2, threshold +4.2, exterior limit, and camp-center limit.
+            with self.subTest(distance=distance, hp=hp):
+                world, ex, state = self._camp(distance=distance, hp=hp, door=True)
+                if distance < 0:
+                    world.blocks.update(dict.fromkeys(((4, 63, 0), (5, 63, 0)), "grass_block"))
                 world.st["nearest_hostile"] = {"name": "zombie_villager", "dist": 4.1}
                 state.set_status(world.status())
-                with self.assertRaisesRegex(Replan, "回营期间发现 12 格内敌怪"):
-                    drive(EnterSpawnShelter(), ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertFalse(state.is_in_sealed_shelter())
+
+                entry = RulePlanner()._night_surface_guard(state, state.snapshot(), "夜间避险").skill
+                self.assertIsInstance(entry, EnterSpawnShelter)
+                drive(entry, ex, state)
+                self.assertEqual(entry.verify_done(state), "")
+                self.assertEqual(world.switches[-1], ((-1, 64, 0), False))
+                self.assertFalse(getattr(state, "_refuge_threat_backoff", {}))
+
+    def test_healthy_trip_continues_when_hostile_appears_at_sixteen_blocks(self):
+        world, ex, state = self._camp(distance=26, hp=10, door=True)
+        move = world.move_to
+
+        def move_with_hostile(*args, **kwargs):
+            result = move(*args, **kwargs)
+            world.st["nearest_hostile"] = {"name": "zombie_villager", "dist": 4.1}
+            return result
+
+        skill = EnterSpawnShelter()
+        with patch.object(world, "move_to", side_effect=move_with_hostile):
+            drive(skill, ex, state)
+        self.assertEqual(world.walks[0][1], (-16, 64, 0))
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertFalse(getattr(state, "_refuge_threat_backoff", {}))
+
+    def test_hostile_does_not_mask_broken_shell_during_preflight(self):
+        world, ex, state = self._camp(distance=6.2, hp=8, door=True)
+        del world.blocks[shelter_blueprint(0, 64, 0)["roof_cells"][0]]
+        world.st["nearest_hostile"] = {"name": "zombie_villager", "dist": 4.1}
+        state.set_status(world.status())
+
+        skill = EnterSpawnShelter()
+        with self.assertRaisesRegex(Replan, "营地墙顶不完整"):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(state.is_in_sealed_shelter())
+        self.assertFalse(getattr(state, "_refuge_threat_backoff", {}))
+        world.st.pop("nearest_hostile")
+        state.set_status(world.status())
+        self.assertTrue(skill.blocked(state))
+
+    def test_wounded_trip_is_rejected_when_confirmed_door_is_farther_away(self):
+        world, ex, state = self._camp(distance=-6, hp=8, door=True)
+        world.st["nearest_hostile"] = {"name": "zombie_villager", "dist": 4.1}
+        state.set_status(world.status())
+        self.assertFalse(EnterSpawnShelter.blocked(state))  # The memo doesn't know the door side.
+        with self.assertRaisesRegex(Replan, "回营期间发现 12 格内敌怪"):
+            drive(EnterSpawnShelter(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(state.is_in_sealed_shelter())
+        self.assertTrue(state._refuge_threat_backoff)
 
     def test_hostile_mid_route_cools_only_wounded_trip_after_reconnect(self):
         for hp in (8, 18):
@@ -1109,8 +1156,8 @@ class EnterSpawnShelterThreatTests(unittest.TestCase):
         departure = state.snapshot()
         enter = EnterSpawnShelter()
         self.assertFalse(enter.step(ex, state))
-        # Safety closes the generator after observing a threat still five blocks from the entrance.
-        state.set_status({**state.snapshot(), "pos": [-6.5, 64.0, 0.5],
+        # Safety closes the generator after observing a threat beyond the expanded entrance range.
+        state.set_status({**state.snapshot(), "pos": [-7.5, 64.0, 0.5],
                           "nearest_hostile": {"name": "skeleton", "dist": 5}})
         enter.abort()
         state.set_status(departure)

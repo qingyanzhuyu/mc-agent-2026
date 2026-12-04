@@ -1662,7 +1662,8 @@ _REFUGE_RADIUS = 48.0
 _REFUGE_RETRY_S = 300.0
 _REFUGE_WOUNDED_RADIUS = 16.0
 _REFUGE_WOUNDED_HP = 10.0
-_REFUGE_CLOSE_ENTRY_RADIUS = 4.0
+_REFUGE_CLOSE_ENTRY_RADIUS = 4.5
+_REFUGE_CLOSE_CENTER_RADIUS = 5.0
 _REFUGE_CLEAR_DIST = 12.0
 _REFUGE_THREAT_RETRY_S = 120.0
 _REFUGE_HURT = "回营期间受伤"
@@ -1694,12 +1695,15 @@ def _foot_center(cell: Cell) -> Point3:
     return x + 0.5, y, z + 0.5
 
 
-def _near_refuge_entry(pos: Point3, center: Cell, entry: Cell | None = None) -> bool:
-    if entry is not None:
-        return math.dist(pos, _foot_center(entry)) <= _REFUGE_CLOSE_ENTRY_RADIUS
-    # The memo has no door orientation. Only preflight can confirm which threshold is usable.
-    return any(math.dist(pos, _foot_center(shelter_passage(center, direction)[1])) <= _REFUGE_CLOSE_ENTRY_RADIUS
-               for direction in _DOOR_DIRECTIONS)
+def _near_refuge_entry(pos: Point3, center: Cell, passage: tuple[Cell, Cell, Cell] | None = None) -> bool:
+    if math.dist(pos, _foot_center(center)) <= _REFUGE_CLOSE_CENTER_RADIUS:
+        return True
+    # Until preflight confirms a door, the memo only gives the possible approaches.
+    passages = (passage,) if passage is not None else (
+        shelter_passage(center, direction) for direction in _DOOR_DIRECTIONS
+    )
+    return any(math.dist(pos, _foot_center(cell)) <= _REFUGE_CLOSE_ENTRY_RADIUS
+               for _, entry, outer in passages for cell in (entry, outer))
 
 
 def _camp_approach_blocker(state: "State", st: Mapping[str, Any]) -> str:
@@ -1894,8 +1898,9 @@ class EnterSpawnShelter(Skill):
         center = block_cell(camp["pos"])
         scope, hp = _shelter_scope(state, st), st.get("health", 20.0)
         threat = ""
-        entry = None
+        passage = None
         took_near_entry = False
+        took_extended_entry = False
 
         def observed_threat(status) -> str:
             health = status.get("health", hp)
@@ -1912,25 +1917,39 @@ class EnterSpawnShelter(Skill):
             if reason != _REFUGE_HOSTILE or not (isinstance(health, (int, float)) and health < _REFUGE_WOUNDED_HP):
                 return False
             try:
-                return not _near_refuge_entry(feet_pos(status), center, entry)
+                return not _near_refuge_entry(feet_pos(status), center, passage)
             except Replan:
                 return False
 
         def check(status) -> bool:
-            nonlocal threat, hp, took_near_entry
+            nonlocal threat, hp, took_near_entry, took_extended_entry
             _check_site_world(state, status, scope)
             reason = observed_threat(status)
-            if reason and not (reason == _REFUGE_HOSTILE and entry is not None
-                               and _near_refuge_entry(feet_pos(status), center, entry)):
-                if eligible_for_backoff(status, reason):
-                    threat = reason
-                raise Replan(reason)
+            if reason:
+                continue_approach = False
+                if reason == _REFUGE_HOSTILE:
+                    pos = feet_pos(status)
+                    health = status.get("health", hp)
+                    continue_approach = _near_refuge_entry(pos, center, passage) or (
+                        isinstance(health, (int, float)) and health >= _REFUGE_WOUNDED_HP
+                        and math.dist(pos, _foot_center(center)) <= _REFUGE_WOUNDED_RADIUS
+                    )
+                if not continue_approach:
+                    if eligible_for_backoff(status, reason):
+                        threat = reason
+                    raise Replan(reason)
             blocker = _camp_approach_blocker(state, status)
             if not is_night_shelter_window(status) or (blocker and blocker != "hostile_clearance"):
                 raise Replan("回营期间站位不安全")
-            if reason and not took_near_entry:
-                took_near_entry = True
-                card_hit("C-946", "敌怪靠近时优先进入四格内已核验可封闭的营地")
+            if reason == _REFUGE_HOSTILE:
+                # Distinguish the original C-946 exemption from newly allowed approaches.
+                if passage is not None and math.dist(pos, _foot_center(passage[1])) <= 4.0:
+                    if not took_near_entry:
+                        took_near_entry = True
+                        card_hit("C-946", "敌怪靠近时优先进入四格内已核验可封闭的营地")
+                elif not took_extended_entry:
+                    took_extended_entry = True
+                    card_hit("C-1164", "夜间近营或血量达标，发现敌怪仍继续回营检查")
             hp = status.get("health", hp)
             return False  # A safety check does not replace the destination check in move_segmented.
 
@@ -1943,7 +1962,7 @@ class EnterSpawnShelter(Skill):
                 _refuge_cooldowns(state, scope[0])[center] = monotonic() + _REFUGE_RETRY_S
                 card_hit("C-869", f"营地入口预检失败，原址冷却 300 秒：{exc}")
                 raise
-            entry = plan[0][1]
+            passage = plan[0]
             with closing(self._enter(ex, state, camp, center, check, plan)) as entry_steps:
                 for step in entry_steps:
                     receipt = step["result"]
