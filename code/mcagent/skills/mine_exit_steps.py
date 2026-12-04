@@ -266,6 +266,20 @@ def _dry_gravity(block):
     return name(block) in _GRAVITY_CAP and not matches_fluid(block)
 
 
+def intact_gravity_footing(read, cell, blocks):
+    """Standing or walking on intact sand/gravel doesn't need a skyward cut path."""
+    base = above(cell, -1)
+    if not (_dry_gravity(blocks.get(base, {})) and footing(cell, blocks, surface=True, gravity_cap=True)):
+        return False
+    column = tuple(above(base, -dy) for dy in range(1, _MAX_CAP_LAYERS + 1))
+    under = read(column)
+    for p in column:
+        block = under[p]
+        if not _dry_gravity(block):
+            return floor(block) or (dry(block) and name(block).endswith("_terracotta"))
+    return False
+
+
 def _surface_gravity_cap(read, cell, sky_open):
     """Return the first air Y of a dry one- or two-block cap, not a buried seam."""
     if sky_open is None:
@@ -807,7 +821,8 @@ class StepSearch:
             for dest in candidates:
                 if len(seen) >= 32:
                     break
-                if not _open_transition(cell, dest, blocks, gravity_floor=self._gravity_floor(dest, blocks)):
+                if not _open_transition(cell, dest, blocks,
+                                        gravity_floor=intact_gravity_footing(self.read, dest, blocks)):
                     continue
                 step = Step(dest)
                 if not self.allows(cell, step):
@@ -842,8 +857,13 @@ class StepSearch:
                 best = tuple(run)
         return best
 
-    def open_route(self, start, *, reconnect=False, worksite=None, batch=True):
-        """Return (route, worksite, batched), preferring a verified known ascent."""
+    def open_route(self, start, *, reconnect=False, worksite=None, batch=True, surface_exit=None):
+        """Return (route, worksite, batched), preferring a proven exit when requested."""
+        if surface_exit is not None:
+            for cell, path in self._open_paths(start, max_hops=8, min_y=start[1] - 1, new_descents=True):
+                if surface_exit(cell):
+                    card_hit("C-1075", "无镐从有承重砂砾的棚檐沿干路绕至露天")
+                    return path, None, False
         if batch and not reconnect and (run := self._known_ascent(start)):
             return run, None, True
         for cell, path in self._open_paths(start, max_hops=12 if reconnect else 4, min_y=start[1] - 1):
@@ -1248,8 +1268,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                         for dx, dz in CARDINALS if (dx, dz) != (-direction[0], -direction[1]))
 
     def transition_open(blocks):
-        gravity = (_dry_gravity(blocks[above(dest, -1)]) and _surface_gravity_floor(
-            lambda cells: read(ex, cells, force=True), dest, guard.sky_open))
+        gravity = intact_gravity_footing(lambda cells: read(ex, cells, force=True), dest, blocks)
         return (_open_transition(origin, dest, blocks, gravity_floor=gravity)
                 and (dest[::2] not in guard.breach_rims or not _falling_in_column(ex, dest)))
 

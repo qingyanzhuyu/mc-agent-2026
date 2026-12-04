@@ -418,9 +418,11 @@ def _open_cap_sky(ex, air, *, force=True):
 
 def _surface_footing(ex, cell, blocks, *, require_sky=False):
     if steps._dry_gravity(blocks.get(steps.above(cell, -1), {})):
-        gravity = steps._surface_gravity_floor(
-            lambda cells: steps.read(ex, cells, force=True), cell, lambda air: _open_cap_sky(ex, air))
-        return steps.footing(cell, blocks, surface=True, gravity_cap=gravity)
+        if not steps.intact_gravity_footing(lambda cells: steps.read(ex, cells, force=True), cell, blocks):
+            return False
+        # This only confirms footing; callers still independently verify sky before clearing the mine latch.
+        card_hit("C-1075", "落地于干燥且有实底的完整砂砾，不以破顶条件拒收脚格")
+        return True
     return (steps.footing(cell, blocks, surface=True)
             and (not require_sky or _sky_obstruction(ex, cell) is None))
 
@@ -669,7 +671,7 @@ def observe_surface_return(ex, state) -> None:
                 station = _worksites(ex, state, st, (), mine)
                 mine.local_pick = (cell, state.inventory) if station.at(cell, actual=True, existing_only=True) else None
             return
-        if not (footing or edge):
+        if not (footing or edge or (surface_footing and steps._dry_gravity(blocks[stance[0]]))):
             return
         if hold.landing:
             mine.hold = None
@@ -1081,6 +1083,14 @@ class ReturnToSurface(Skill):
             else:
                 stalled += count
 
+        def exposed(dest):
+            if dest[1] < mine.breach_rims.get(dest[::2], dest[1]):
+                return False
+            try:
+                return _sky_obstruction(ex, dest, force=False) is None
+            except _MissingVoxels:
+                return False
+
         while True:
             mine.walked.add(cell)
             mine.reserved.add((cell[0], cell[2]))
@@ -1127,7 +1137,9 @@ class ReturnToSurface(Skill):
             )
             if obstruction is not None:
                 search.read((obstruction,))
-            route, job, batched = search.open_route(cell, batch=allow_batch)
+            sand_ledge = obstruction is not None and guard.landed_on_cap and not has_usable_pick(state)
+            route, job, batched = search.open_route(cell, batch=allow_batch,
+                                                   surface_exit=exposed if sand_ledge else None)
             allow_batch = True
             if batched and len(route) <= steps_left():
                 st, cell = yield from steps.execute_run(guard, cell, route)
