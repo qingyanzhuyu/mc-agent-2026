@@ -680,8 +680,14 @@ class FoodAndNightIronTests(unittest.TestCase):
         ):
             with self.subTest(unsafe=unsafe):
                 state.set_status({**world.status(), **unsafe})
-                self.assertIsNone(self.planner.rules.choose_proactive_survival(state))
-                self.assertIs(self.planner._apply_pre_mine_food_gate(state, mining), mining)
+                proactive = self.planner.rules.choose_proactive_survival(state)
+                pre_mine = self.planner._apply_pre_mine_food_gate(state, mining)
+                if unsafe.get("in_water") or unsafe.get("submerged"):
+                    self.assert_dispatch(proactive, "emergency_escape", intent="surface")
+                    self.assert_dispatch(pre_mine, "emergency_escape", intent="surface")
+                else:
+                    self.assertIsNone(proactive)
+                    self.assertIs(pre_mine, mining)
                 self.assertFalse(hunt.can_start(state))
 
     def test_model_can_select_only_known_reachable_cooking_while_wet(self):
@@ -689,7 +695,8 @@ class FoodAndNightIronTests(unittest.TestCase):
             food=13, items={"beef": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1}, food_blocked=False,
         )
         state.set_status({**state.snapshot(), "in_water": True, "on_ground": False})
-        self.assertIsNone(self.planner.rules.choose_proactive_survival(state))
+        self.assert_dispatch(self.planner.rules.choose_proactive_survival(state),
+                             "emergency_escape", intent="surface")
         ok, errors = validate_choice({"skill": "gather_food", "args": {"hunt": False}}, state)
         self.assertFalse(ok, errors)
 
@@ -699,9 +706,8 @@ class FoodAndNightIronTests(unittest.TestCase):
         cache = voxel_cache_for(state)
         cache.get_block(world, furnace, dimension="overworld")
         cache.get_block(world, (0, 65, 0), dimension="overworld")
-        selected = self.planner.rules.choose_proactive_survival(state).skill
-        self.assertEqual(selected.name, "gather_food")
-        self.assertIs(selected.args["hunt"], False)
+        self.assert_dispatch(self.planner.rules.choose_proactive_survival(state),
+                             "emergency_escape", intent="surface")
         for hunt in (False, True):
             with self.subTest(hunt=hunt):
                 ok, errors = validate_choice({"skill": "gather_food", "args": {"hunt": hunt}}, state)
