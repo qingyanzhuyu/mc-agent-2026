@@ -160,7 +160,7 @@ def _nearby_pickup_stance(ex, st, drop, cell, deadline):
 
 
 def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None):
-    """有界拾取并复读背包；自定义 approach(pos) 须验证站位，发出移动才返回 True。"""
+    """有界拾取；自定义 approach(pos) 验证站位，允许在该站位等拾取时返回 True。"""
     if monotonic() >= deadline:
         return
     scan = scan_entities(ex, state, "item", radius=radius)
@@ -177,19 +177,19 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
         cell = block_cell(pos)
         if cell in attempted:
             continue
-        settle_on_no_gain = None
+        before, epoch = state.count(item), ex._preempt_epoch
+        fallback = False
         if approach is not None:
-            if not (yield from approach(pos)):
+            moved = yield from approach(pos)
+            if not moved:
                 continue
         else:
             dest = pos
             fallback = not _standable_cell(ex, pos)
             if fallback:
-                epoch = ex._preempt_epoch
                 dest = _nearby_pickup_stance(ex, state.snapshot(), pos, cell, deadline)
                 if dest is None:
                     continue
-                before = state.count(item)
             timeout = min(4.0, deadline - monotonic())
             if timeout <= 0:
                 break
@@ -198,20 +198,18 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
                 card_hit("C-642", "掉落格不可站，改从已复核的低一级或相邻干地拾取")
             moved = yield from forage_move(ex, dest, rng=0.5, timeout=timeout, reason="food_pickup",
                                            stop_on=("hurt", "death") if fallback else None)
-            if fallback and moved:
-                settle_on_no_gain = (before, epoch)
         attempted.add(cell)
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
-        if settle_on_no_gain is not None:
-            before, epoch = settle_on_no_gain
-            # A short approach can arrive before a fresh drop is eligible for pickup.
-            if state.count(item) <= before and (remaining := min(0.5, deadline - monotonic())) > 0:
-                check_preempted(ex, state, epoch)
-                sleep(remaining)
-                check_preempted(ex, state, epoch)
-                state.invalidate_inventory()
-                state.refresh_inventory(ex.client)
+        # A short approach can arrive before a fresh drop is eligible for pickup.
+        if moved and state.count(item) <= before and (remaining := min(0.5, deadline - monotonic())) > 0:
+            check_preempted(ex, state, epoch)
+            if not fallback:
+                card_hit("C-952", "直接或自定义靠近掉落后未入包，等待拾取并复读")
+            sleep(remaining)
+            check_preempted(ex, state, epoch)
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
 
 
 def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, None]:

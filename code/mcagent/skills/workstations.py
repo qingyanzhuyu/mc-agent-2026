@@ -326,32 +326,48 @@ def _recover_crafting_table(ex, state, before, origin, scope, epoch):
         return True
 
     deadline = monotonic() + 2.0
+    approached = False
 
     def approach(drop):
+        nonlocal approached
         st = _state_snap(state)  # collect_visible_drops just refreshed status for the scan.
         feet = feet_pos(st)
-        if (block_cell(feet) != origin or math.dist(feet, drop) > 2
+        if (block_cell(feet) != origin or math.dist(feet, drop) > (1.6 if approached else 2.0)
                 or st.get("on_ground") is not True or not _reclaim_stance_safe(st)
                 or not dry_combat_stance(st) or state.in_safe_mode
                 or not dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
             return False
         # Lean toward the drop without entering a one-block alcove or leaving the mine stance.
         x, _, z = origin
-        dest = (x + min(0.68, max(0.32, drop[0] - x)), feet[1],
-                z + min(0.68, max(0.32, drop[2] - z)))
+        dx = min(0.84, max(0.16, drop[0] - x))
+        dz = min(0.84, max(0.16, drop[2] - z))
+        dest = (x + dx, feet[1], z + dz)
         timeout = deadline - monotonic()
         if timeout <= 0:
             return False
         check_scope()
+        if approached:
+            card_hit("C-952", "工作台仍在近场，按复扫位置再靠近或原地等拾取")
+            if math.dist(feet, dest) <= 0.15:  # Already within the precise move tolerance (§4.1).
+                return True
+        approached = True
+        if not (0.32 <= dx <= 0.68 and 0.32 <= dz <= 0.68):
+            card_hit("C-952", "在原干燥承重脚格内贴向工作台掉落一侧")
         card_hit("C-842", "在已核实承重的原脚格内靠近工作台掉落")
         yield from forage_move(ex, dest, rng=0, timeout=timeout, reason="reclaim_station_pickup",
                                stop_on=("hurt", "death"))
         return True  # Even a failed move can pick up the item en route.
 
-    yield from collect_visible_drops(ex, state, {"crafting_table"}, deadline=deadline,
-                                     radius=2, max_targets=1, approach=approach)
-    check_scope()
-    return state.count("crafting_table") > before
+    # Re-scan once if the first approach missed: the drop may have shifted as it landed.
+    for _ in range(2):
+        yield from collect_visible_drops(ex, state, {"crafting_table"}, deadline=deadline,
+                                         radius=2, max_targets=1, approach=approach)
+        check_scope()
+        if state.count("crafting_table") > before:
+            return True
+        if not approached or monotonic() >= deadline:
+            break
+    return False
 
 
 def reclaim_field_station(

@@ -1,4 +1,5 @@
 """Field crafting table drops are distinct from the dismantled block."""
+import math
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ class _Recess(GridWorld):
 
 
 class ReclaimCraftingTableTests(TestCase):
-    def _reclaim(self, world, on_wait=None):
+    def _reclaim(self, world, on_wait=None, on_settle=None):
         ex, state = world.session()
         memo = memo_for(state)
         memo.record_station("crafting_table", world.table, scope="field")
@@ -50,7 +51,8 @@ class ReclaimCraftingTableTests(TestCase):
             nonlocal reclaimed
             reclaimed = yield from flow
 
-        with patch("mcagent.skills.workstations.sleep", side_effect=on_wait):
+        with (patch("mcagent.skills.workstations.sleep", side_effect=on_wait),
+              patch("mcagent.skills.food_forage.sleep", side_effect=on_settle)):
             steps = drive(run(), ex)
         self.assertNotIn(world.table, memo.stations("crafting_table"))
         return reclaimed, state.count("crafting_table") - before, steps
@@ -74,6 +76,45 @@ class ReclaimCraftingTableTests(TestCase):
         self.assertEqual(gained, 1)
         self.assertEqual([step["op"] for step in steps], ["dig", "move_to"])
         self.assertEqual(tuple(int(v) for v in world.st["pos"]), (0, 13, 0))
+
+    def test_reaches_adjacent_drop_from_foot_cell_and_awaits_pickup(self):
+        drop = {**_Recess.drop, "pos": [1.8, 13.6, 0.3]}
+        world = _Recess(drops=[drop])
+
+        def pickup_ready(delay):
+            self.assertGreaterEqual(delay, 0.25)
+            x, _, z = world.st["pos"]
+            if math.hypot(x - drop["pos"][0], z - drop["pos"][2]) < 1.0:
+                world.drops.clear()
+                world.items["crafting_table"] += 1
+
+        reclaimed, gained, steps = self._reclaim(world, on_settle=pickup_ready)
+
+        self.assertTrue(reclaimed)
+        self.assertEqual(gained, 1)
+        self.assertEqual([step["op"] for step in steps], ["dig", "move_to"])
+        self.assertEqual(world.st["pos"], [0.84, 13.0, 0.3])
+
+    def test_rescans_and_corrects_approach_after_drop_lands(self):
+        drop = {**_Recess.drop, "pos": [1.8, 13.6, 0.3]}
+        world = _Recess(drops=[drop])
+
+        def land_or_pick_up(_delay):
+            if drop["pos"][1] > 13:
+                drop["pos"] = [1.78, 13.0, 0.7]
+                return
+            x, _, z = world.st["pos"]
+            if math.hypot(x - drop["pos"][0], z - drop["pos"][2]) < 1.0:
+                world.drops.clear()
+                world.items["crafting_table"] += 1
+
+        reclaimed, gained, steps = self._reclaim(world, on_settle=land_or_pick_up)
+
+        self.assertTrue(reclaimed)
+        self.assertEqual(gained, 1)
+        self.assertEqual([step["op"] for step in steps], ["dig", "move_to", "move_to"])
+        self.assertEqual(steps[1]["pos"], (0.84, 13.0, 0.3))
+        self.assertEqual(world.st["pos"], [0.84, 13.0, 0.7])
 
     def test_portable_table_disables_gateway_walk_after_dig(self):
         world = _Recess(drops=[_Recess.drop])
