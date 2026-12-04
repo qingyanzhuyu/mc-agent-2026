@@ -111,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="失败冷却上限秒数（默认 8.0s 防止长睡锁死；0 表示不额外封顶）")
     p.add_argument("--soak", action="store_true", help="挂载 SoakObserver（落盘 timeline/http_tape/progress_curve/异常包）")
     p.add_argument("--run-dir", type=Path, default=None, help="指定运行日志目录（默认 mcagent/logs/soak-YYYYmmdd-HHMMSS）")
+    p.add_argument("--match-supervised", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--baseline", type=Path, default=None, help="对比上一版运行目录的 progress_curve.jsonl")
     p.add_argument("--world-snapshot", default="unspecified", help="当前测试世界快照编号（写入异常包用于复现追踪）")
     p.add_argument("--sample-verify", type=float, default=0.0, help="低频 get_block 抽样复核比例 0..1（默认 0 零额外 RTT）")
@@ -191,6 +192,10 @@ def main(argv: list[str] | None = None) -> int:
         report = replay_incident(args.replay)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+
+    if args.match_supervised and (args.run_dir is None or not args.checkpoint):
+        print("--match-supervised 需要 --run-dir 和 --checkpoint", file=sys.stderr)
+        return 2
 
     try:
         focus_args = json.loads(args.skill_args)
@@ -360,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_on_goal=stop_on_goal,
         continue_after_focus=args.no_stop_on_goal,
         checkpoint_path=args.checkpoint,
+        match_run_dir=args.run_dir if args.match_supervised else None,
         failure_cooldown_cap_s=cooldown_cap,
         enable_mob_relog=not args.no_mob_relog,  # 赛中按敌情断线重连清怪已获允许（docs/04 A17，2026-12-01 用户确认）
     )

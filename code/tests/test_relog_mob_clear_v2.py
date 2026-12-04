@@ -1,4 +1,4 @@
-"""Offline policy and loop scenarios for deliberate mob-clearing reconnects."""
+"""Offline policy and loop scenarios for mob-clearing reconnects and run handoffs."""
 from __future__ import annotations
 
 import json
@@ -22,10 +22,11 @@ from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.tunnel_seal import tunnel_hostile_isolated
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_surface_return import park_return
 
 ORIGIN = (-8.5, 64.0, -8.5)
+HANDOFF_VERSION = "candidate-2"
 
 
 def open_ground(world):
@@ -835,6 +836,172 @@ class RelogLoopTests(unittest.TestCase):
         self.assertEqual(len(self.world.calls), before)
         self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def _handoff_time(self):
+        return 1_800_000_000 + self.world.now
+
+    def _enable_handoff(self):
+        run_dir = Path(self.logs.name)
+        self.handoff_request = run_dir / "handoff.request"
+        self.handoff_ready = run_dir / "handoff.ready"
+        self.checkpoint = run_dir / "world-memo.json"
+        self.loop.config.match_run_dir = run_dir
+        self.loop.config.checkpoint_path = str(self.checkpoint)
+        self.enterContext(patch("mcagent.loop.engine.time.time", side_effect=self._handoff_time))
+
+    def _request_handoff(self):
+        self.handoff_request.write_text(json.dumps({
+            "version": HANDOFF_VERSION, "requested_at": self._handoff_time(),
+        }), encoding="utf-8")
+
+    def _assert_handoff_checkpoint(self):
+        restored = WorldResourceMemo()
+        self.assertTrue(restored.load_checkpoint(self.checkpoint))
+        self.assertEqual(restored.spawn_pos, list(map(math.floor, ORIGIN)))
+
+    def _assert_clean_handoff(self, result, reason):
+        self.assertEqual(result.stop_reason, "handoff")
+        ready = json.loads(self.handoff_ready.read_text(encoding="utf-8"))
+        self.assertEqual((ready["version"], ready["reason"]), (HANDOFF_VERSION, reason))
+        calls = [name for name, _ in self.world.calls]
+        self.assertEqual(calls.count("disconnect"), 1)
+        self.assertFalse({"connect", "ensure_connected"} & set(calls))
+        self.assertNotIn("wait_ready", calls[calls.index("disconnect") + 1:])
+        with self.assertRaises(ApiError) as disconnected:
+            self.world.status()
+        self.assertEqual(disconnected.exception.code, "not_connected")
+        self._assert_handoff_checkpoint()
+        return ready
+
+    def test_handoff_replaces_relog_only_after_checkpoint_and_confirmed_disconnect(self):
+        open_ground(self.world)
+        self.threat(distance=3)
+        self.world.disconnect_delay_s = 0.3
+        self._enable_handoff()
+        self._request_handoff()
+        disconnect = self.world.disconnect
+        status = self.world.status
+        acknowledged_at, stale_ready_at, confirmed_at = [], [], []
+
+        def disconnect_after_checkpoint():
+            self._assert_handoff_checkpoint()
+            self.assertFalse(self.handoff_ready.exists())
+            acknowledged_at.append(self._handoff_time())
+            disconnect()
+
+        def observe_disconnect(timeout=10):
+            try:
+                frame = status(timeout=timeout)
+            except ApiError as e:
+                if e.code == "not_connected" and not confirmed_at:
+                    self.assertFalse(self.handoff_ready.exists())
+                    confirmed_at.append(self._handoff_time())
+                raise
+            if acknowledged_at and frame["ready"]:
+                stale_ready_at.append(self._handoff_time())
+                self.assertFalse(self.handoff_ready.exists())
+            return frame
+
+        with patch.object(self.world, "disconnect", side_effect=disconnect_after_checkpoint), \
+                patch.object(self.world, "status", side_effect=observe_disconnect):
+            result = self.loop.run()
+
+        ready = self._assert_clean_handoff(result, "relog")
+        self.assertTrue(stale_ready_at)
+        self.assertTrue(confirmed_at)
+        self.assertGreaterEqual(confirmed_at[0], acknowledged_at[0] + self.world.disconnect_delay_s)
+        self.assertAlmostEqual(ready["disconnected_at"], confirmed_at[0])
+        self.assertEqual(result.steps, 0)
+
+    def test_handoff_catches_request_published_while_relog_is_disconnecting(self):
+        open_ground(self.world)
+        self.threat(distance=3)
+        self.world.disconnect_delay_s = 0.3
+        self._enable_handoff()
+        disconnect = self.world.disconnect
+
+        def publish_during_disconnect():
+            disconnect()
+            self._request_handoff()
+
+        with patch.object(self.world, "disconnect", side_effect=publish_during_disconnect):
+            result = self.loop.run()
+
+        ready = self._assert_clean_handoff(result, "relog")
+        heartbeat = json.loads((Path(self.logs.name) / "heartbeat.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(heartbeat["online_at"], 1_800_000_100)
+        self.assertGreaterEqual(ready["disconnected_at"] - heartbeat["online_at"], 0.3)
+
+    def _run_handoff_requested_during_dig(self, *, unsafe):
+        self._enable_handoff()
+        open_ground(self.world)
+
+        def run_dig(_skill, ex, state):
+            first = ex.dig([0, 63, 0])
+            self._request_handoff()
+            if unsafe:
+                self.world.st.update(in_water=True)
+                state.set_status(self.world.status())
+                self.world.now += 3600.0  # Let the request expire while the skill is active.
+            yield rec("dig", first)
+            yield rec("dig", ex.dig([0, 63, 1]))
+
+        with patch.object(DigUntilInterrupted, "run", run_dig):
+            result = self.loop.run()
+
+        end, = self.event_rows("skill_end")
+        self.assertEqual((end["skill"], end["outcome"]), (DigUntilInterrupted.name, "completed"))
+        self.assertEqual(result.skills_completed, 1)
+        calls = self.world.calls
+        self.assertIn(("disconnect", {}), calls)
+        before_disconnect = calls[:calls.index(("disconnect", {}))]
+        self.assertEqual([args["pos"] for name, args in before_disconnect if name == "dig"],
+                         [[0, 63, 0], [0, 63, 1]])
+        return result
+
+    def test_handoff_waits_for_dry_landed_skill_to_finish(self):
+        result = self._run_handoff_requested_during_dig(unsafe=False)
+        self._assert_clean_handoff(result, "safe")
+
+    def test_handoff_safe_in_sealed_shelter_with_nearby_hostile(self):
+        open_ground(self.world)
+        x, y, z = map(math.floor, ORIGIN)
+        self.world.blocks[x, y + 2, z] = "stone"
+        self.world.blocks[x + 1, y, z] = self.world.blocks[x + 1, y + 1, z] = "stone"
+        self.state.set_sealed_shelter({"dim": "overworld", "pos": ORIGIN, "cap": (x, y + 2, z)})
+        self.threat(distance=3)
+        self.assertTrue(self.state.is_in_sealed_shelter())
+        self._enable_handoff()
+        self._request_handoff()
+
+        result = self.loop.run()
+
+        self._assert_clean_handoff(result, "safe")
+        self.assertEqual(result.steps, 0)
+
+    def test_handoff_timeout_lets_unsafe_skill_finish_before_disconnect(self):
+        result = self._run_handoff_requested_during_dig(unsafe=True)
+        self._assert_clean_handoff(result, "timeout")
+        self.assertTrue(self.world.st["in_water"])
+
+    def test_handoff_cannot_disconnect_if_written_checkpoint_is_invalid(self):
+        open_ground(self.world)
+        self._enable_handoff()
+        self._request_handoff()
+
+        def write_invalid_checkpoint(_memo, path, **_kwargs):
+            Path(path).write_text("{", encoding="utf-8")
+
+        with patch.object(WorldResourceMemo, "save_checkpoint", write_invalid_checkpoint), \
+                patch.object(self.planner, "select",
+                             return_value=PlanDecision(None, "idle", "test done", stop_episode=True)):
+            result = self.loop.run()
+
+        self.assertFalse(WorldResourceMemo().load_checkpoint(self.checkpoint))
+        self.assertNotEqual(result.stop_reason, "handoff")
+        self.assertFalse(self.handoff_ready.exists())
+        self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
+        self.assertTrue(self.world.status()["ready"])
 
     def test_relog_waits_out_stale_ready_reads_then_reconnects(self):
         self.world.disconnect_delay_s = 0.3  # First two polls (0, 0.2s) see the old session.
