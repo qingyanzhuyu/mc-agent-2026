@@ -17,8 +17,8 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _escape_covered_water, _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore,
-    open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _observed_roof, _solid_overhead, escape_hazard_step,
+    escape_water_to_shore, open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -1186,6 +1186,33 @@ class TestEscapeWater(unittest.TestCase):
                 for material, call in zip(roof, dig.call_args_list):
                     if material in ("packed_ice", "blue_ice"):
                         self.assertEqual(call.kwargs["tool"], "hand")  # Keep the equipped pick.
+
+    def test_surface_breaks_ice_overlapping_only_the_edge_of_the_player(self) -> None:
+        feet = (10, 60, 10)
+        roof = (9, 62, 10)
+        pos = (10.22, 60.5, 10.5)
+        blocks = {(x, y, 10): "water" for x in (9, 10) for y in range(57, 63)}
+        blocks[roof] = "ice"
+        world = EscapeWorld(pos=pos, blocks=blocks, in_water=True, submerged=True)
+        world.st.update(on_ground=False, oxygen=8)
+
+        def surface(req):
+            self.assertTrue(req.get("jump"))
+            self.assertEqual(world.blocks.get(roof), "water")
+            world.st.update(pos=[pos[0], 62.0, pos[2]], submerged=False)
+
+        world.on_dig = lambda cell: world.blocks.update({tuple(cell): "water"})
+        world.on_control = surface
+        ex, state = world.session()
+        self.assertEqual(_observed_roof(ex.client, voxel_cache_for(state), "overworld", feet, pos), roof)
+        skill = EmergencyEscape(intent="surface")
+
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([step["pos"] for step in steps if step and step["op"] == "dig"], [list(roof)])
+        self.assertEqual(ex.acts, ["dig", "control"])
+        self.assertFalse(state.st["submerged"])
+        self.assertEqual(skill.verify_done(state), "")
 
     def test_frozen_roof_respects_tool_oxygen_and_dig_safety(self) -> None:
         for roof, upper, held, oxygen, protected in (
