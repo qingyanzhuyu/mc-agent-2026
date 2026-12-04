@@ -7,8 +7,8 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.flee_retry import (
-    flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result, stalled_counter_target,
-    take_flee_fallback_reason,
+    flee_oscillation_active, flee_retry_scope, flee_stall_active, flee_threat_candidate, record_flee_result,
+    stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
 )
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan, SafetyMonitor
@@ -326,6 +326,132 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["attack"])
         hit, = [args for action, args in world.calls if action == "attack"]
         self.assertEqual((hit["entity_id"], hit["chase"]), (7, False))
+
+    @staticmethod
+    def completed_retreat(world, state, *, distance, hurt=False, source=None):
+        start = tuple(state.pos)
+        candidate = flee_threat_candidate(state, world)
+        epoch = state.damage_epoch
+        world.st["pos"][0] -= 0.5
+        if world.mob is not None:
+            world.mob["pos"][0] = world.st["pos"][0] + distance
+        if hurt:
+            world.st["health"] -= 1
+        state.set_status(world.status())
+        if source is not None:
+            seq = state.last_seq + 1
+            event = {"type": "hurt", "seq": seq, "damage": 1, "source": "mob_attack", "source_entity": source}
+            with patch.object(world, "events", return_value={"events": [event], "last_seq": seq}):
+                state.drain(world)
+            state.clear_recent_hurt()  # The loop acknowledges the safety intent before recording completion.
+        return record_flee_result(state, flee_retry_scope(state), start, "", counter_candidate=candidate,
+                                  damage_epoch=epoch, client=world)
+
+    def test_three_completed_retreats_against_same_zombie_dispatch_counter(self):
+        world, ex, state, planner = self.setup_session(health=14, items={"iron_sword": 1})
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now in (2, 4, 6):
+                clock.monotonic.return_value = now
+                self.assertEqual(self.completed_retreat(world, state, distance=4.0, hurt=True), now == 6)
+                self.assertEqual(stalled_counter_target(state, world), ("zombie", 7) if now == 6 else None)
+            skill = planner.select(state, []).skill
+            # The locked counter reobserves the target when it closes into strike range.
+            world.mob["pos"][0] = state.pos[0] + 2.6
+            state.set_status(world.status())
+            drive(skill, ex, state)
+            self.assertEqual(ex.acts, ["attack"])
+            hit, = [args for action, args in world.calls if action == "attack"]
+            self.assertEqual((hit["entity_id"], hit["chase"]), (7, False))
+
+    def test_completed_retreat_clearance_discards_even_an_armed_chase(self):
+        for clearance in (15.0, None):
+            with self.subTest(clearance=clearance):
+                world, _, state, _ = self.setup_session(health=14, items={"iron_sword": 1})
+                with patch("mcagent.loop.flee_retry.time") as clock:
+                    for now in (2, 4, 6):
+                        clock.monotonic.return_value = now
+                        self.completed_retreat(world, state, distance=4.0)
+                    self.assertEqual(stalled_counter_target(state, world), ("zombie", 7))
+                    clock.monotonic.return_value = 8
+                    mob = world.mob
+                    if clearance is None:
+                        world.mob = None
+                    self.assertFalse(self.completed_retreat(world, state, distance=clearance))
+                    world.mob = mob
+                    mob["pos"][0] = state.pos[0] + 4.0
+                    state.set_status(world.status())
+                    self.assertIsNone(stalled_counter_target(state, world))
+                    for now in (10, 12, 14):
+                        clock.monotonic.return_value = now
+                        self.assertEqual(self.completed_retreat(world, state, distance=4.0), now == 14)
+
+    def test_completed_chase_requires_three_observations_in_25_seconds_for_one_entity(self):
+        world, _, state, _ = self.setup_session(health=14)
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now, mob_id in ((2, 7), (4, 7), (6, 8), (8, 7), (30, 7), (33, 7), (35, 7)):
+                clock.monotonic.return_value = now
+                world.mob["id"] = mob_id
+                state.set_status(world.status())
+                self.assertEqual(self.completed_retreat(world, state, distance=4.0), now == 35)
+                self.assertEqual(stalled_counter_target(state, world), ("zombie", 7) if now == 35 else None)
+
+    def test_only_fresh_contact_by_same_attacker_extends_completed_counter_range(self):
+        for attacker in (("zombie", 7), ("spider", 8)):
+            with self.subTest(attacker=attacker), patch("mcagent.loop.flee_retry.time") as clock, \
+                    patch("mcagent.runtime.time", clock):
+                clock.time.return_value = 1000.0
+                clock.monotonic.return_value = 1.0
+                world, _, state, _ = self.setup_session(health=14)
+                state.drain(world)
+                for now, distance in ((2, 6.0), (4, 6.0), (6, 5.0)):
+                    clock.monotonic.return_value = now
+                    source = {"name": attacker[0], "id": attacker[1]} if now == 6 else None
+                    self.assertEqual(
+                        self.completed_retreat(world, state, distance=distance, hurt=True, source=source),
+                        now == 6 and attacker == ("zombie", 7),
+                    )
+                self.assertEqual(stalled_counter_target(state, world), attacker if attacker[0] == "zombie" else None)
+                clock.monotonic.return_value = 11
+                self.assertIsNone(stalled_counter_target(state, world))
+                world.mob["pos"][0] = state.pos[0] + 4.0
+                state.set_status(world.status())
+                self.assertEqual(stalled_counter_target(state, world), ("zombie", 7))
+
+    def test_completed_chase_uses_cover_for_critical_health_or_creeper(self):
+        for mob, hp, distance in (("zombie", 3, 2.5), ("creeper", 14, 4.0)):
+            with self.subTest(mob=mob):
+                world, ex, state, planner = self.setup_session(
+                    mob=mob, health=hp, items={"cobblestone": 4},
+                )
+                with patch("mcagent.loop.flee_retry.time") as clock:
+                    for now in (2, 4, 6):
+                        clock.monotonic.return_value = now
+                        self.assertEqual(self.completed_retreat(world, state, distance=distance), now == 6)
+                    self.assertIsNone(stalled_counter_target(state, world))
+                    self.assertTrue(stalled_flee_ready(state, world))
+                    drive(planner.select(state, []).skill, ex, state)
+                self.assertEqual(ex.acts, ["place", "place"])
+                self.assertEqual(state.pos[1], 66.0)
+
+    def test_completed_chase_dispatches_cover_instead_of_counter_when_outnumbered(self):
+        world, ex, state, planner = self.setup_session(health=14, items={"cobblestone": 4})
+        primary = world.get_entities
+
+        def hostiles(radius=10, **kwargs):
+            rows = primary(radius=radius, **kwargs)["entities"]
+            x, _, z = world.st["pos"]
+            if radius >= 4.0:
+                rows.extend({"id": entity, "type": "hostile", "name": "zombie", "pos": [x, 64.0, z + offset]}
+                            for entity, offset in ((8, -4.0), (9, 4.0)))
+            return {"entities": rows}
+
+        with patch.object(world, "get_entities", side_effect=hostiles), patch("mcagent.loop.flee_retry.time") as clock:
+            for now in (2, 4, 6):
+                clock.monotonic.return_value = now
+                self.assertEqual(self.completed_retreat(world, state, distance=2.5), now == 6)
+            self.assertIsNone(stalled_counter_target(state, world))
+            drive(planner.select(state, []).skill, ex, state)
+        self.assertEqual(ex.acts, ["place", "place"])
 
     def test_locked_zombie_waits_for_reach_or_seals_when_wait_expires(self):
         for closes_gap in (True, False):
