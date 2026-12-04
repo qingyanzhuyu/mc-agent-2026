@@ -113,6 +113,19 @@ class _TunnelTimeout:
 _tunnel_timeouts: WeakKeyDictionary[State, _TunnelTimeout] = WeakKeyDictionary()
 
 
+@dataclass(frozen=True, slots=True)
+class _MeleeAttempt:
+    world: tuple[tuple[str, int, int], int]
+    entity_id: int
+    pos: tuple[float, float, float]
+    until: float
+
+
+_MELEE_RETRY_S = 3.0
+_pushback_attempts: WeakKeyDictionary[State, _MeleeAttempt] = WeakKeyDictionary()
+_counterattack_attempts: WeakKeyDictionary[State, _MeleeAttempt] = WeakKeyDictionary()
+
+
 @dataclass(slots=True)
 class _SpawnRetreat:
     origin: tuple[float, float, float]
@@ -3717,6 +3730,16 @@ def _find_soft_bank_dig_cell(
     return loose_notch
 
 
+def _tunnel_mouth(
+    pos: tuple[float, float, float], threat: tuple[float, float, float],
+) -> tuple[Cell, Cell, Cell]:
+    x, y, z = block_cell(pos)
+    hx, hz = threat[0] - pos[0], threat[2] - pos[2]
+    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
+    x, z = x + dx, z + dz
+    return (x, y, z), (x - dz, y, z + dx), (x + dz, y, z - dx)
+
+
 def _try_seal_underground_tunnel(
     ex: "Executor", state: "State", st: dict, h_pos: Optional[list[float]], cache: Any, dim: str,
 ) -> Generator[dict, None, bool]:
@@ -3724,18 +3747,14 @@ def _try_seal_underground_tunnel(
     hp = _valid_vec3(h_pos)
     if p is None or hp is None:
         return False
-    px, py, pz = p
-    fx, fy, fz = block_cell([px, py, pz])
-
-    hx, hz = hp[0] - px, hp[2] - pz
-    d = math.hypot(hx, hz)
-    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
-    foot_cell, head_cell = (fx + dx, fy, fz + dz), (fx + dx, fy + 1, fz + dz)
-    left = (fx + dx - dz, fz + dz + dx)
-    right = (fx + dx + dz, fz + dz - dx)
-    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz)) if py >= 58.0 else ()
-    cross_section = (foot_cell, head_cell, (left[0], fy, left[1]), (left[0], fy + 1, left[1]),
-                     (right[0], fy, right[1]), (right[0], fy + 1, right[1]))
+    fx, fy, fz = block_cell(p)
+    foot_cell, left, right = _tunnel_mouth(p, hp)
+    x, y, z = foot_cell
+    head_cell = (x, y + 1, z)
+    d = math.hypot(hp[0] - p[0], hp[2] - p[2])
+    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz)) if p[1] >= 58.0 else ()
+    cross_section = (foot_cell, head_cell, left, (left[0], fy + 1, left[2]),
+                     right, (right[0], fy + 1, right[2]))
     read = _terrain_reader(ex.client, cache, dim, chain(roof, cross_section if 1.5 <= d <= 10.0 else ()),
                            reason="封道洞顶、横截面与两侧实墙", need_props=_snow_props)
     if roof and not any(_is_solid_wall_block(read(cell)) for cell in roof):
@@ -3756,8 +3775,8 @@ def _try_seal_underground_tunnel(
     if not (foot_blk and head_blk and is_clear_space(foot_blk) and is_clear_space(head_blk)):
         return False
 
-    left_solid = any(_is_solid_wall_block(read((left[0], y, left[1]))) for y in (fy, fy + 1))
-    right_solid = any(_is_solid_wall_block(read((right[0], y, right[1]))) for y in (fy, fy + 1))
+    left_solid = any(_is_solid_wall_block(read((left[0], y, left[2]))) for y in (fy, fy + 1))
+    right_solid = any(_is_solid_wall_block(read((right[0], y, right[2]))) for y in (fy, fy + 1))
     if not (left_solid and right_solid):
         return False
 
@@ -4440,47 +4459,152 @@ def _try_melee_water_retreat(
     return False
 
 
-def _try_melee_pushback(
-    ex: "Executor", state: "State", entity_id: int, cache: Any, dim: str,
-) -> Generator[dict, None, bool]:
-    st = state.snapshot()
-    pos = _valid_vec3(st.get("pos"))
-    if (pos is None or st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
-            or str(st.get("dimension") or "overworld") != dim):
-        return False
-    fx, fy, fz = block_cell(pos)
-    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz))
-    read = _terrain_reader(ex.client, cache, dim, roof, reason="贴脸近战兜底前确认矿道顶板", need_props=_snow_props)
-    if not any(_is_solid_wall_block(read(cell)) for cell in roof):
-        return False
+def _melee_pushback_cover(
+    ex: "Executor", state: "State", pos: tuple[float, float, float],
+    hostile: dict, cache: Any, dim: str,
+) -> bool:
+    x, y, z = block_cell(pos)
+    rim = [(x + dx, y, z + dz) for dx, dz in _CARDINALS]
+    roof = ((x, y + 2, z), (x, y + 3, z))
+    threat = _valid_vec3(hostile.get("pos"))
+    if threat is None:
+        threat = next((_valid_vec3(row["pos"]) for row in
+                       _collect_nearby_hostiles(ex, *pos, hostile, radius=4)
+                       if row.get("id") == hostile["id"]), None)
+    mouth = _tunnel_mouth(pos, threat) if threat and (threat[0], threat[2]) != (pos[0], pos[2]) else None
+    cells = [*roof, *((a, b + dy, c) for a, b, c in rim for dy in (0, 1))]
+    if mouth:
+        foot, left, right = mouth
+        a, b, c = foot
+        head = (a, b + 1, c)
+        shell = ((a, b - 1, c), (a, b + 2, c), left, (left[0], b + 1, left[2]),
+                 right, (right[0], b + 1, right[2]))
+        cells.extend((foot, head, *shell))
+    read = _terrain_reader(ex.client, cache, dim, cells, reason="近战单击前核验四向墙或可封断面")
 
-    # §4.6: strike once without chasing into the blocked exit. A swing alone isn't a retreat.
-    card_hit("C-650", "封闭矿道短撤和封道均未成，原地单击后复查封道距离")
+    def full(cell: Cell) -> bool:
+        return bare((read(cell) or {}).get("name")) in SOLID_SUPPORT
+
+    if all(full(cell) or full((cell[0], y + 1, cell[2])) for cell in rim):
+        return True
+    if (mouth and total_placeable(state) >= 2 and full(roof[0])
+            and all(full(cell) for cell in shell) and _dry_shore_space(read(foot)) and _dry_shore_space(read(head))
+            and not any(is_protected_cell(cell) for cell in (foot, head))):
+        return True
+    if any(_is_solid_wall_block(read(cell)) for cell in roof):
+        card_hit("C-910", "头顶有方块但没有四向实墙或可封矿道，跳过站桩单击")
+    return False
+
+
+def _melee_attempt_cooling(
+    attempts: WeakKeyDictionary[State, _MeleeAttempt], state: "State",
+    entity_id: int, pos: tuple[float, float, float],
+) -> bool:
+    prev = attempts.get(state)
+    return (prev is not None and prev.entity_id == entity_id and time.monotonic() < prev.until
+            and prev.world == (state.world_scope(), state.connection_epoch)
+            and (block_cell(prev.pos) == block_cell(pos) or math.dist(prev.pos, pos) <= 1.0))
+
+
+def _melee_fallback_attack(
+    ex: "Executor", state: "State", entity_id: int, pos: tuple[float, float, float],
+    attempts: WeakKeyDictionary[State, _MeleeAttempt], *, weapon: str | None = None,
+) -> Generator[dict, None, bool]:
+    world = state.world_scope(), state.connection_epoch
+    reason = "melee_counterattack" if weapon else "melee_pushback"
     try:
-        result = ex.attack(entity_id, timeout_ms=500, max_hits=1, chase=False, stop_on=("death",))
+        result = ex.attack(
+            entity_id, timeout_ms=2600 if weapon else 500, max_hits=4 if weapon else 1, chase=False,
+            weapon=weapon, stop_on=("hurt", "death") if weapon else ("death",),
+        )
     except Replan as err:
         if _is_preemption(err):
             raise
-        yield rec("attack", entity_id=entity_id, error_code=failure(err)[0])
+        yield rec("attack", entity_id=entity_id, error_code=failure(err)[0], reason=reason)
         return False
-    yield rec("attack", result, entity_id=entity_id, reason="melee_pushback")
-    if result.get("interrupted_by") == "death":
-        return False
+    finally:
+        attempts[state] = _MeleeAttempt(world, entity_id, pos, time.monotonic() + _MELEE_RETRY_S)
+    yield rec("attack", result, entity_id=entity_id, reason=reason)
     if result.get("interrupted_by") == "stop":
-        raise Replan("近战击退被抢占") from ApiError("interrupted", "stop")
+        raise Replan("近战兜底被抢占") from ApiError("interrupted", "stop")
+    return result.get("interrupted_by") != "death"
 
+
+def _try_melee_pushback(
+    ex: "Executor", state: "State", st: dict, hostile: dict, entity_id: int, cache: Any, dim: str,
+) -> Generator[dict, None, bool | None]:
+    """None declines the route; False is an attempted but unconfirmed escape."""
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None:
+        return None
+    if _melee_attempt_cooling(_pushback_attempts, state, entity_id, pos):
+        card_hit("C-910", "同一敌怪及站位的击退未脱险，冷却内不再单击")
+        return None
+    if not _melee_pushback_cover(ex, state, pos, hostile, cache, dim):
+        return None
+
+    card_hit("C-650", "封闭矿道短撤和封道均未成，原地单击后复查封道距离")
+    if not (yield from _melee_fallback_attack(ex, state, entity_id, pos, _pushback_attempts)):
+        return False
     st = _refresh_status(ex, state)
     pos = _valid_vec3(st.get("pos"))
-    if (pos is None or st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
-            or str(st.get("dimension") or "overworld") != dim):
+    if (pos is None or st.get("alive") is False or any(st.get(f) for f in ("in_water", "submerged", "in_lava"))
+            or _pushback_attempts[state].world != (state.world_scope(), state.connection_epoch)):
         return False
     hostile = safety_proximity_hostile(state, st, filter_neutral=False)
-    if not hostile:
-        return True
-    if hostile.get("id") != entity_id:
+    if hostile and hostile.get("id") != entity_id:
         return False
-    _, _, h_pos = _resolve_flee_vector(ex, *pos, hostile, cache, dim, state=state)
-    return (yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim))
+    if hostile:
+        _, _, h_pos = _resolve_flee_vector(ex, *pos, hostile, cache, dim, state=state)
+        if not (yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim)):
+            attempt = _pushback_attempts[state]
+            _pushback_attempts[state] = replace(attempt, until=time.monotonic() + _MELEE_RETRY_S)
+            return False
+    _pushback_attempts.pop(state, None)
+    return True
+
+
+def _counterattack_hostile(
+    ex: "Executor", state: "State", st: dict, entity_id: int, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    """When close retreat fails, a winning sword fight may clear the foe without chasing."""
+    from .combat_eval import evaluate_combat_power, observe_nearby_hostiles
+
+    pos, hp = _valid_vec3(st.get("pos")), st.get("health")
+    if (pos is None or type(hp) not in (int, float) or hp < 10.0 or state.in_safe_mode
+            or any(st.get(flag) for flag in ("on_fire", "in_vehicle"))):
+        return False
+    if _melee_attempt_cooling(_counterattack_attempts, state, entity_id, pos):
+        card_hit("C-910", "同一敌怪与站位的剑击未脱险，冷却内不再连派")
+        return False
+    try:
+        hostiles = observe_nearby_hostiles(ex, state, radius=16.0, require_entities=True)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
+    if len(hostiles) != 1 or hostiles[0].get("id") != entity_id or hostiles[0]["dist"] >= 3.2:
+        return False
+    power = evaluate_combat_power(state, hostiles)
+    weapon = power.best_weapon
+    if not weapon or not weapon.endswith("_sword") or power.force_flee or power.win_ratio < 1.25:
+        return False
+    card_hit("C-910", "无已核验短撤且单击不可用，战力占优时改用有界剑击，不追击")
+    if not (yield from _melee_fallback_attack(ex, state, entity_id, pos, _counterattack_attempts, weapon=weapon)):
+        return False
+    after = _refresh_status(ex, state)
+    if (after.get("alive") is False or any(after.get(f) for f in ("in_water", "submerged", "in_lava"))
+            or _counterattack_attempts[state].world != (state.world_scope(), state.connection_epoch)):
+        return False
+    remaining = safety_proximity_hostile(state, after, filter_neutral=False)
+    if not remaining:
+        _counterattack_attempts.pop(state, None)
+        return True
+    dist = remaining.get("dist")
+    if remaining.get("id") == entity_id and type(dist) in (int, float) and dist > hostiles[0]["dist"] + 0.35:
+        # Observed knockback can open a previously blocked escape lane; a swing receipt cannot.
+        return (yield from _flee_close_melee(ex, state, after, cache, dim)) is True
+    return False
 
 
 def _midrange_creeper_route(state: "State", st: dict) -> _CreeperRoute | None:
@@ -4754,8 +4878,22 @@ def _flee_hostile(
             if (h_name and h_name != "drowned" and h_dist <= 6.0 and h_pos is not None
                     and (yield from _try_melee_water_retreat(ex, state, st, h_pos, h_dist, cache, dim))):
                 return True
-            if h_dist < 2.5 and type(entity_id := hostile.get("id")) is int:
-                return (yield from _try_melee_pushback(ex, state, entity_id, cache, dim))
+            if h_dist < 3.2 and type(entity_id := hostile.get("id")) is int:
+                st = _refresh_status(ex, state)
+                if (st.get("alive") is False or str(st.get("dimension") or "overworld") != dim
+                        or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava"))):
+                    return False
+                hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+                if not hostile:
+                    return True
+                dist = hostile.get("dist")
+                if hostile.get("id") != entity_id or type(dist) not in (int, float) or not (0 <= dist < 3.2):
+                    return False
+                if dist < 2.5:
+                    pushed = yield from _try_melee_pushback(ex, state, st, hostile, entity_id, cache, dim)
+                    if pushed is not None:
+                        return pushed
+                return (yield from _counterattack_hostile(ex, state, st, entity_id, cache, dim))
             return False
         hp_raw = st.get("health", 20)
         hp_val = float(hp_raw) if isinstance(hp_raw, (int, float)) and not isinstance(hp_raw, bool) else 20.0

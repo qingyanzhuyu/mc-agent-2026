@@ -660,7 +660,8 @@ class Sprint1SkillsEscapeTests(unittest.TestCase):
             ([-1.5, 8.0, 0.5], math.sqrt(5), True, ["place", "place"]),
             ([-0.5, 9.0, 0.5], 1.0, False, ["attack"]),
         ):
-            with self.subTest(dist=dist, pushback=pushback):
+            with self.subTest(dist=dist, pushback=pushback), patch("mcagent.skills.escape.time", wraps=time) as clock:
+                clock.monotonic.return_value = 100.0
                 world = StairWorld(
                     pos=(0.5, 9.0, 0.5), blocks=blocks, items={"cobblestone": 4}, health=8.0,
                     nearest_hostile={"id": 7, "name": "zombie", "pos": hostile_pos, "dist": dist},
@@ -675,6 +676,67 @@ class Sprint1SkillsEscapeTests(unittest.TestCase):
                 seal_cells = [[-1, 9, 0], [-1, 10, 0]] if pushback else []
                 self.assertEqual([s["pos"] for s in steps if s.get("tunnel_seal")], seal_cells)
                 self.assertEqual(world.st["pos"], [0.5, 9.0, 0.5])
+                if not pushback:
+                    for now, new_entity, attacks in (
+                        (100.5, False, []), (101.0, False, []), (101.5, True, ["attack"]), (105.0, False, ["attack"]),
+                    ):
+                        clock.monotonic.return_value = now
+                        if new_entity:
+                            world.st["nearest_hostile"]["id"] = 8
+                        retried, steps = _drive_flow(_flee_hostile(ex, state), ex)
+                        self.assertFalse(retried)
+                        self.assertEqual([s["op"] for s in steps], attacks)
+
+    def test_close_melee_under_single_roof_does_not_loop_pushback(self) -> None:
+        class BankWorld(_Sprint1World):
+            def attack(self, entity_id, timeout_ms, *, max_hits, interval_ms, chase, stop_on, weapon=None):
+                self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "chase": chase,
+                                              "weapon": weapon, "stop_on": stop_on}))
+                if scenario == "kill" and max_hits > 1:
+                    self.st["nearest_hostile"] = None
+                    return {"killed": True, "hits": 2}
+                return {"killed": False, "hits": 1}
+
+            def get_entities(self, **_):
+                mob = self.st["nearest_hostile"]
+                if scenario == "crowd":
+                    return {"entities": [mob, {**mob, "id": 8, "pos": [3.5, 64.0, 0.5]}]}
+                return {"entities": [mob] if mob else []}
+
+        for scenario in ("unarmed", "kill", "crowd", "stalled_burst"):
+            with self.subTest(scenario=scenario), patch("mcagent.skills.escape.time", wraps=time) as clock:
+                clock.monotonic.return_value = 100.0
+                world = BankWorld(
+                    blocks={(0, 63, 0): "stone", (0, 66, 0): "stone"},
+                    items={} if scenario == "unarmed" else {"iron_sword": 1}, health=11.0,
+                    nearest_hostile={"id": 7, "name": "drowned", "type": "hostile",
+                                     "pos": [2.5, 64.0, 0.5], "dist": 2.0, "health": 10.0},
+                )
+                ex, state = world.session()
+                if scenario == "unarmed":
+                    for now in (100.0, 100.5, 101.0):
+                        clock.monotonic.return_value = now
+                        with self.assertRaisesRegex(Replan, "水平位移不足"):
+                            drive(EmergencyEscape(intent="flee"), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    continue
+                ok, steps = _drive_flow(_flee_hostile(ex, state), ex)
+                self.assertEqual(ok, scenario == "kill")
+                if scenario == "crowd":
+                    self.assertEqual(ex.acts, [])
+                    continue
+                self.assertEqual(ex.acts, ["attack"])
+                attack = world.calls[-1][1]
+                self.assertEqual((attack["entity_id"], attack["weapon"], attack["chase"]), (7, "iron_sword", False))
+                self.assertGreater(attack["max_hits"], 1)
+                self.assertEqual(attack["stop_on"], ("hurt", "death"))
+                if scenario == "kill":
+                    self.assertTrue(steps[0]["result"]["killed"])
+                else:
+                    for now in (100.5, 101.0):
+                        clock.monotonic.return_value = now
+                        self.assertFalse(_drive_flow(_flee_hostile(ex, state), ex)[0])
+                    self.assertEqual(ex.acts, ["attack"])
 
     def test_scenario_b_open_cavern_missing_side_wall_falls_through_to_flee_move(self) -> None:
         blocks = _tunnel_1x2_blocks(fy=20, x_range=range(-25, 10), left_wall=False, right_wall=True, ceiling=True)
