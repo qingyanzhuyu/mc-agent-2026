@@ -7,7 +7,8 @@ import unittest
 from mcagent.loop.starter_skills import ScoutIsland, VISITED_ANCHORS, _scout_anchor_cluster, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
-from mcagent.skills.survey import SurveyIsland, _pick_sector_waypoint
+from mcagent.skills.scout_breakout import ScoutBreakout
+from mcagent.skills.survey import SurveyIsland, _pick_sector_waypoint, survey_sector
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
@@ -235,6 +236,36 @@ class ScoutBreakoutTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as blocked:
             drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+
+    def test_survey_does_not_follow_spawn_or_radar_back_during_breakout(self):
+        origin = (0.5, 77, -48.5)
+        radar_floor = (0, 76, -33)
+        sector_floor = (5, 76, -34)
+        for heading, forward, prefer_radar, landing in (
+            (270, (0, 76, -65), True, (0, 76, -65)),
+            (270, (8, 76, -63), True, (8, 76, -63)),
+            (270, None, True, None),
+            (270, None, False, None),
+            (0, (16, 76, -49), True, (16, 76, -49)),
+            (None, None, True, radar_floor),
+            (None, None, False, sector_floor),
+        ):
+            with self.subTest(heading=heading, forward=forward, prefer_radar=prefer_radar):
+                blocks = dict.fromkeys(((0, 76, -49), radar_floor, sector_floor), "grass_block")
+                if forward is not None:
+                    blocks[forward] = "grass_block"
+                world = _SurveyGridWorld(pos=origin, blocks=blocks)
+                ex, state = world.session()
+                memo = memo_for(state)
+                spawn = memo.set_spawn((0.5, 77, 0.5))
+                memo.record_landmark("village", (0, 78, -16), meta={"radar": True})
+                memo.set_scout_breakout(ScoutBreakout(heading), dimension="overworld")
+
+                drive(survey_sector(ex, state, radius=16, ring_radius=16, anchor=spawn,
+                                    prefer_radar=prefer_radar), ex, state)
+
+                expected = [] if landing is None else [[landing[0] + 0.5, 77, landing[2] + 0.5]]
+                self.assertEqual(world.move_calls, expected)
 
     def test_keeps_heading_past_150_blocks_and_releases_on_first_log(self):
         world = MemoSkillWorld(blocks={

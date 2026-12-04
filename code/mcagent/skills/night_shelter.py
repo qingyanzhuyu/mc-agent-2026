@@ -161,7 +161,7 @@ _HARD_DIG_BLOCKS: frozenset[str] = frozenset({
     "deepslate_coal_ore", "deepslate_copper_ore", "deepslate_iron_ore",
     "netherrack", "blackstone", "basalt",
 })
-_SOLID_LANDING_DIG_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS) - {"snow_block"}
+_SOLID_LANDING_DIG_BLOCKS = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS
 
 #: 封口方块偏好顺序（严格排除沙子/沙砾/混凝土粉末/铁砧等重力方块）
 _PREFERRED_CAP_BLOCKS: tuple[str, ...] = (
@@ -1087,7 +1087,11 @@ def _known_box_solid(blk: Any) -> bool:
 
 
 def _bury_full(blk) -> bool:
-    return _block_name(blk) not in _SHORT_SOFT_FLOORS and _known_box_solid(blk)
+    name = _block_name(blk)
+    if name == "snow_block":
+        card_hit("C-959", "保守拒绝将雪块用于紧急埋身方案")
+        return False
+    return name not in _SHORT_SOFT_FLOORS and _known_box_solid(blk)
 
 
 def _bury_drop(name: str) -> str | None:
@@ -3818,6 +3822,8 @@ class NightShelter(Skill):
                 card_hit("C-617", "脚下工作站不可挖，短移至近邻已预检的干燥土石柱")
             else:
                 card_hit("C-684", "原站位不能封洞，定向移至最近通过预检的实心地")
+            if _block_name(fresh.get((x, y - 1, z))) == "snow_block":
+                card_hit("C-959", "移向已通过避难方案预检的雪块地基")
             if not (yield from self._try_shelter_move(
                 ex, [x + 0.5, float(y), z + 0.5], rng=0.4, timeout=min(_LANDING_MOVE_TIMEOUT_S, remaining),
                 stop_on=("hurt", "death"), phase="shelter_solid_relocate", allow_timeout_fallback=True,
@@ -4742,7 +4748,10 @@ class NightShelter(Skill):
                     break
             column = [snap.get((fx, fy - d, fz)) for d in range(1, 5)]
             if not searched_solid and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT and (
-                (floor and not rock_floor and (floor not in _SOLID_LANDING_DIG_BLOCKS or _is_waterlogged(column[0])))
+                # An unsealable snow column still needs the nearby-site fallback.
+                (floor and not rock_floor and (
+                    floor == "snow_block" or floor not in _SOLID_LANDING_DIG_BLOCKS or _is_waterlogged(column[0])
+                ))
                 or any(_block_name(blk) in AIR or _is_coastal_water(blk) for blk in column[1:])
             ):
                 searched_solid = True

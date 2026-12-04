@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import time
 import unittest
+from contextlib import closing
+from itertools import islice
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -21,8 +23,8 @@ from mcagent.skills.field import scan_blocks
 from mcagent.skills.iron_gear import copper_work_safe
 from mcagent.skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
+    _bury_full, _is_solid_excavation_site, _probe_shelter,
     can_dig_night_shelter, is_night_shelter_window, safe_for_night_work,
-    _probe_shelter,
 )
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
@@ -745,6 +747,53 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
+
+    def test_snow_excavation_requires_a_guaranteed_or_carried_cap(self) -> None:
+        target = (3, 64, 0)
+        for lower, items, accepted in (
+            (("dirt", "dirt", "stone"), {}, True),
+            (("snow_block", "snow_block", "snow_block"), {"oak_planks": 1}, True),
+            (("stone", "stone", "stone"), {"stone_pickaxe": 1}, True),
+            (("snow_block", "snow_block", "snow_block"), {}, False),
+        ):
+            with self.subTest(lower=lower, items=items):
+                blocks = _flat_terrain()
+                blocks.update({(3, y, 0): name for y, name in zip(range(63, 59, -1), ("snow_block", *lower))})
+                world = _ShelterGridWorld(blocks=blocks, items=items, tod_seq=[18000])
+                ex, state = world.session()
+                has_pick = "stone_pickaxe" in items
+                plan, snap, _ = _probe_shelter(
+                    ex, state, target, dim="overworld", has_pick=has_pick,
+                    inv_caps=items.get("oak_planks", 0), allow_vertical=True, spawn=None,
+                    failed_entries=(), fresh_landing=True,
+                )
+                self.assertTrue(_is_solid_excavation_site(snap, target, has_pick=has_pick))
+                if accepted:
+                    self.assertEqual(plan["mode"], "dig3_fill1")
+                    self.assertEqual(plan["dig_cells"], ((3, 63, 0), (3, 62, 0), (3, 61, 0)))
+                else:
+                    self.assertIsNone(plan)
+
+                drive(NightShelter()._relocate_to_solid_ground(
+                    ex, state, state.st, (0, 64, 0), dim="overworld", spawn=None,
+                    observe_landings=lambda: (target,), canopy_miss=False,
+                ), ex, state)
+                self.assertEqual(state.pos, [3.5 if accepted else 0.5, 64.0, 0.5])
+
+    def test_emergency_bury_does_not_treat_snow_as_full(self) -> None:
+        self.assertFalse(_bury_full({"name": "snow_block"}))
+
+    def test_unsealable_snow_column_still_searches_nearby_for_shelter(self) -> None:
+        blocks = dict.fromkeys(_flat_terrain(), "snow_block")
+        blocks[(3, 62, 0)] = blocks[(3, 61, 0)] = "dirt"
+        world = _ShelterGridWorld(blocks=blocks, tod_seq=[18000])
+        ex, state = world.session()
+
+        with closing(NightShelter().run(ex, state)) as shelter:
+            first, = drive(islice(shelter, 1), ex, state)
+
+        self.assertEqual((first["op"], first["phase"]), ("move_to", "shelter_solid_relocate"))
+        self.assertEqual(world.st["pos"], [3.5, 64.0, 0.5])
 
     def test_mangrove_site_preflights_barehand_shaft_but_not_flooded_wall(self) -> None:
         for soil in ("mud", "muddy_mangrove_roots"):

@@ -20,6 +20,7 @@ from .mining import MINE_FLUIDS, MineStepUnsafe, MiningToolUnavailable, matches_
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
 from .observations import observe_block
 from .registry import register
+from .scout_breakout import forward_waypoint
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .survival import _on_ground
@@ -499,22 +500,30 @@ def _pick_sector_waypoint(
     *, ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
     direction: Optional[tuple[float, float]] = None,
     deferred_canopy: Optional[list[list[float]]] = None,
+    breakout_heading: int | None = None,
 ) -> Optional[list[float]]:
     """沿扇区或环形目标射线探测经方块验证的干燥安全落脚路点，并避开虚空/熔岩海与悬崖边缘。"""
     waypoint_dim, dim = dim, _norm_dim(dim)
-    ux, uz = direction if direction is not None else _sector_direction(origin, sector_idx, total_sectors, ring_radius, anchor)
+    if breakout_heading is None:
+        if direction is None:
+            direction = _sector_direction(origin, sector_idx, total_sectors, ring_radius, anchor)
+        rays = (direction,)
+    else:
+        bearings = (math.radians(breakout_heading + offset) for offset in (0, 30, -30))
+        rays = tuple((math.cos(bearing), math.sin(bearing)) for bearing in bearings)
     ox, oy, oz = origin
     base_y, cache, memo = math.floor(oy), voxel_cache_for(state), memo_for(state)
     raw_rtt = getattr(ex.client, "smoothed_rtt_s", 0.0)
     high_rtt = (float(raw_rtt) if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) else 0.0) > 0.25
     full_dists = (min(radius, 48), min(radius, 40), 32, 24, 16, 8, 4)
-
-    def ray_columns(dists):
-        eff = dict.fromkeys(d for d in dists if 1 <= d <= radius) or [max(1, min(radius, 4))]
-        return [(math.floor(ox + d * ux), math.floor(oz + d * uz)) for d in eff]
-
+    dists = (min(radius, 32), 16, 8) if high_rtt else full_dists
+    eff = dict.fromkeys(d for d in dists if 1 <= d <= radius) or (max(1, min(radius, 4)),)
+    columns = list(dict.fromkeys(
+        (math.floor(ox + d * ux), math.floor(oz + d * uz)) for ux, uz in rays for d in eff
+    ))
+    if breakout_heading is not None:
+        columns = [(x, z) for x, z in columns if forward_waypoint(rays[0], origin, (x + 0.5, oy, z + 0.5))]
     dy_list = _SHORT_HEIGHTS if high_rtt else _WAYPOINT_HEIGHTS
-    columns = ray_columns((min(radius, 32), 16, 8) if high_rtt else full_dists)
     check_void = not high_rtt or base_y >= 58
     if dim == "overworld":
         return _pick_overworld_waypoint(
@@ -722,7 +731,16 @@ def survey_sector(
     direction = None
     deferred_canopy = None
     radar_canopy = False
-    if prefer_radar and not _has_active_threat(state, st):
+    breakout = memo.get_scout_breakout(dimension=dim) if dim == "overworld" else None
+    heading = breakout.heading if breakout is not None else None
+    if heading is not None:
+        if not _has_active_threat(state, st):
+            wp = _pick_sector_waypoint(
+                ex, state, origin, wp_dim, sector_idx, total_sectors, eff_r, breakout_heading=heading,
+            )
+            if wp is not None:
+                card_hit("C-959", "无木突围期间体检选中顺向安全落点")
+    elif prefer_radar and not _has_active_threat(state, st):
         hint = memo.query_unvisited_radar_direction(origin, dimension=dim)
         if hint is not None:
             dx = hint.pos[0] + 0.5 - origin[0]
@@ -737,7 +755,8 @@ def survey_sector(
             if wp is not None:
                 direction = hint.direction
                 card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
-    if wp is None:
+    if wp is None and heading is None:
+        # A blocked forward cone is not permission to undo the breakout.
         wp = _pick_sector_waypoint(
             ex, state, origin, wp_dim, sector_idx, total_sectors, eff_r,
             ring_radius=ring_radius, anchor=anchor, deferred_canopy=deferred_canopy,
