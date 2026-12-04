@@ -15,7 +15,7 @@ from mcagent.loop.night_prep import FOOD_RECHECK_WAKE, choose_critical_food, cho
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
-from mcagent.skills.survival_food import FoodSourceBlocked
+from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
 from tests.test_loop_soak import RichGridWorld
 
@@ -179,6 +179,11 @@ class CriticalFoodDispatchTests(unittest.TestCase):
         self.rules = self.planner.rules
         self.planner.record_environment_block(
             make("gather_food", {}), FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False), self.state,
+        )
+        self.planner.record_environment_block(
+            GatherFood.for_wide_search(),
+            FoodSourceBlocked("无宽域食源", seen_prey=set(), empty_scan=False, retry_local=True, wide=True),
+            self.state,
         )
 
     def _scout(self):

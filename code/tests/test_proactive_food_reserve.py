@@ -452,7 +452,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
             clock.return_value = 100.1
             self.assertIsNone(planner.choose_proactive_survival(state))
 
-            world.items["beef"] = 1
+            del world.items["beef"]
             world.st["food"] = 12
             state.set_inventory(world.inventory())
             state.set_status(world.status())

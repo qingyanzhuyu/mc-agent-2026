@@ -742,9 +742,11 @@ def best_food(state: "State", *, exclude: Optional[str] = None) -> Optional[str]
         if item != exclude and state.count(item) > 0:
             return item
     food = state.st.get("food")
-    if type(hp) in (int, float) and hp <= 12 and type(food) in (int, float) and food < 18:
+    hungry_health = type(hp) in (int, float) and hp <= 12
+    hungry_day = state.st.get("is_day") is True and not is_night_shelter_window(state.st)
+    if (hungry_health or hungry_day) and type(food) in (int, float) and food < 18:
         if (exclude != "rotten_flesh" and state.count("rotten_flesh")
-                and not any(state.count(item) for item in EMERGENCY_HEAL_FOODS)):
+                and not (hungry_health and any(state.count(item) for item in EMERGENCY_HEAL_FOODS))):
             return "rotten_flesh"
     if (type(hp) in (int, float) and hp <= 8) or (type(food) in (int, float) and food <= 6):
         return next((item for item in LAST_RESORT_FOODS if item != exclude and state.count(item) > 0), None)
@@ -1465,6 +1467,8 @@ class EatFood(Skill):
                 card_hit("C-628", "无其他食物时应急进食腐肉")
                 if 8 < before_hp <= 12 and 6 < before_food < 18:
                     card_hit("C-701", "残血时应急吃腐肉，把饱食补到回血线")
+                elif before_hp > 12 and 6 < before_food < 18 and st.get("is_day") is True:
+                    card_hit("C-969", "白天缺普通食物，确认吃腐肉补饱食")
             elif item in {
                 "cooked_rabbit", "pumpkin_pie", "rabbit_stew", "mushroom_stew", "beetroot_soup",
                 "honey_bottle", "dried_kelp", "cookie", "beetroot", "potato", "cod", "salmon", "rabbit",

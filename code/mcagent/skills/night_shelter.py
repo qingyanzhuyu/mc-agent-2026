@@ -47,7 +47,7 @@ from .items import (
 from .nav import PLACE_REACH, PLAYER_HEIGHT, dig_with_recovery, overlaps_player_aabb
 from .observations import WORKSITE_HOSTILE_Y_GAP, refresh_inventory, worksite_hostile_position
 from .pick_budget import iron_pick_status
-from .recipes import RECIPES, _ingredient_items, craft_recipe
+from .recipes import EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS, RECIPES, _ingredient_items, craft_recipe
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block, point_blocks, section_blocks, shelter_block, shelter_blocks
 from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos, point3
@@ -61,6 +61,7 @@ _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 1, 0))
 _WORK_POLL_S = 15.0
 _WORK_WAIT_MIN_S = 0.2
+_HUNGRY_PIT_WAIT_S = 120.0
 _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 DEEP_MINE_WORK_MAX_Y = 40
@@ -349,13 +350,23 @@ def _pick_cap_block(state: "State", *, exclude: str | None = None) -> Optional[s
                  and _is_usable_cap(name, has_pick=has_pick)), None)
 
 
-def _pick_edible_food(state: "State") -> Optional[str]:
+def shelter_hunger_critical(st: Mapping[str, Any]) -> bool:
+    return (is_night_shelter_window(st) and float(st.get("health", 20)) <= 8
+            and float(st.get("food", 20)) < 18)
+
+
+def _pick_edible_food(state: "State", *, emergency: bool = False) -> Optional[str]:
+    if emergency:
+        if item := next((food for food in EMERGENCY_HEAL_FOODS if state.count(food)), None):
+            return item
     for food in COOKED_FOOD_ORDER:
         if state.count(food) >= 1:
             return food
     for food in sorted(EDIBLE_FOODS):
         if state.count(food) >= 1:
             return food
+    if emergency:
+        return next((food for food in LAST_RESORT_FOODS if state.count(food)), None)
     return None
 
 
@@ -3088,6 +3099,23 @@ class NightShelter(Skill):
             card_hit("C-243", "没有可用室内工位，维持封口等待")
         return ready is not None
 
+    def _night_food_exit_clear(self, ex, state, st, info):
+        route = info.get("exit_cells") or ()
+        if (not route or info.get("kind") in ("mine", "spawn_shelter") or state.in_safe_mode
+                or state.get_recent_hurt(max_age_s=5) or state.active_escape_intent):
+            return False
+        distance = math.dist(feet_pos(st), route[-1])
+        radius = 24 + math.ceil(distance)
+        if distance > 10 or not hostile_clear(st, radius):
+            return False
+        try:
+            rows = ex.client.get_entities(radius=radius, types=["hostile", "phantom"]).get("entities")
+        except ApiError as exc:
+            if exc.code in ("not_loaded", "not_ready", "timeout", "read_timeout"):
+                return False
+            raise
+        return isinstance(rows, list) and not rows
+
     def _wait_inside(self, ex: "Executor", state: "State"):
         from .shelter_work import next_shelter_lease_check, shelter_meal_ready
 
@@ -3098,6 +3126,7 @@ class NightShelter(Skill):
         lease_due = next_shelter_lease_check(state, state.get_sealed_shelter(), after=last_work_check)
         interval = self.args["poll_interval_s"]
         dawn_deadline: Optional[float] = None
+        hungry_until = None
         self._mining_safe_sample = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
@@ -3132,11 +3161,14 @@ class NightShelter(Skill):
                 if now >= wake_deadline:
                     return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
-            if (self.work_ready is not None and shelter_static_allowed(state, st, info)
+            hungry = shelter_hunger_critical(st)
+            if (not hungry and self.work_ready is not None and shelter_static_allowed(state, st, info)
                     and shelter_meal_ready(state, st) and self.work_ready(state, info, time.monotonic()) == "eat_food"):
                 return "stay"
-            if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state)):
-                yield rec("use_item", ex.use_item(item, stop_on=("death",)), item=item)
+            if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state, emergency=hungry)):
+                if hungry:
+                    card_hit("C-969", "残血饥饿留在封口内立即进食，包括应急食物")
+                yield rec("use_item", ex.use_item(item, stop_on=("hurt", "death") if hungry else ("death",)), item=item)
                 state.refresh_inventory(ex.client)
                 continue
 
@@ -3151,6 +3183,21 @@ class NightShelter(Skill):
                     return "stay"
                 now = time.monotonic()
             lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
+            if hungry and not dawn:
+                if hungry_until is None:
+                    hungry_until = now + _HUNGRY_PIT_WAIT_S
+                if now >= hungry_until:
+                    state.refresh_inventory(ex.client)
+                    if _pick_edible_food(state, emergency=True):
+                        continue
+                    if self._night_food_exit_clear(ex, state, st, info):
+                        card_hit("C-969", "残血饥饿等满 120 秒，浅坑出口无敌后出坑短搜")
+                        return "food_exit"
+                    card_hit("C-969", "残血饥饿等满 120 秒，无安全出口，交回避险调度")
+                    return "stay"
+                wake_deadline = min(wake_deadline, hungry_until)
+            else:
+                hungry_until = None
             remaining = wake_deadline - now
             if remaining <= 0:
                 return "exit" if dawn else "stay"
@@ -4073,6 +4120,7 @@ class NightShelter(Skill):
         # A safe miner can continue on the existing night work path. Without
         # tools or with low HP, stay covered rather than immediately returning up.
         deadline = time.monotonic() + self.args["max_wait_s"]
+        hungry_until = None
         scope, landing = state.world_scope(), self._ground_cell(ex, state_snap(state))
         while True:
             st = state.refresh_status(ex.client, max_age_s=0)
@@ -4088,11 +4136,23 @@ class NightShelter(Skill):
             if _dawn_reached(st) or (best_pickaxe(state) and safe_for_night_work(state, st, clear_dist=12.0)):
                 break
             hp, food = state.hp, float(st.get("food", 20))
-            if (food < 18 or (hp < 18 and food < 20)) and (item := _pick_edible_food(state)):
+            hungry = shelter_hunger_critical(st)
+            if (food < 18 or (hp < 18 and food < 20)) and (item := _pick_edible_food(state, emergency=hungry)):
+                if hungry:
+                    card_hit("C-969", "矿道避险中残血饥饿立即吃随身食物")
                 yield rec("use_item", ex.use_item(item, stop_on=("hurt", "death")), item=item)
                 state.refresh_inventory(ex.client)
                 continue
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            if hungry:
+                if hungry_until is None:
+                    hungry_until = now + _HUNGRY_PIT_WAIT_S
+                remaining = min(deadline, hungry_until) - now
+                if remaining <= 0:
+                    card_hit("C-969", "矿道无可食补给，120 秒内交回避险调度")
+            else:
+                hungry_until = None
+                remaining = deadline - now
             if remaining <= 0:
                 break
             time.sleep(min(self.args["poll_interval_s"], remaining))
@@ -4785,8 +4845,8 @@ class NightShelter(Skill):
         if outcome == "dead":
             state.set_sealed_shelter(None)
             return
-        if outcome in ("exit", "emergency"):
-            prepare = info["dawn_exit"] if info.get("opening") else outcome == "exit"
+        if outcome in ("exit", "emergency", "food_exit"):
+            prepare = info["dawn_exit"] if info.get("opening") else outcome in ("exit", "food_exit")
             try:
                 yield from self._exit_shelter(ex, state, info, prepare=prepare)
             except EnvBlocked:
@@ -4794,6 +4854,20 @@ class NightShelter(Skill):
                 state.set_sealed_shelter(None)
                 raise
             state.set_sealed_shelter(None)
+            if outcome == "food_exit":
+                from .food_forage import collect_visible_drops, forage_surface_stride
+
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if (state.world_scope()[0] == "overworld" and hostile_clear(st, 24)
+                        and st.get("on_ground") is True and not shelter_hazard(state, st)
+                        and not state.active_escape_intent and not state.get_recent_hurt(max_age_s=5)):
+                    deadline = time.monotonic() + 6
+                    yield from collect_visible_drops(
+                        ex, state, {*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS},
+                        radius=8, max_targets=1, deadline=deadline,
+                    )
+                    if not _pick_edible_food(state, emergency=True):
+                        yield from forage_surface_stride(ex, state, deadline=deadline, recovery=True)
         self._completed_safely = True
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:

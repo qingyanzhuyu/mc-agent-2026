@@ -9,7 +9,7 @@ from mcagent.loop.starter_skills import best_food
 from mcagent.runtime import Replan, Safety
 from mcagent.skills import REGISTRY, make
 from mcagent.skills.food_forage import harvest_oak_apples
-from mcagent.skills.survival_food import FoodSourceBlocked
+from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from test_low_hp_eating import _FoodWorld as EatingWorld
@@ -17,9 +17,12 @@ from test_sprint1_survival_food import FoodWorld, _animal
 from test_survival import FISH, PLANT, progress
 
 
-def block_local_food(planner, state):
+def block_local_food(planner, state, *, wide=False):
+    skill = GatherFood.for_wide_search() if wide else make("gather_food", {})
     planner.record_environment_block(
-        make("gather_food", {}), FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False), state,
+        skill, FoodSourceBlocked(
+            "无宽域食源" if wide else "无近场食源", seen_prey=set(), empty_scan=False, wide=wide,
+        ), state,
     )
 
 
@@ -225,7 +228,7 @@ class FoodFallbackTests(unittest.TestCase):
                 state.set_safety_intent(next(h for h in Safety(state.config).hazards(state) if h["kind"] == "heal"))
                 planner = CampaignPlanner()
                 name_choice = make(name, {})
-                block_local_food(planner, state)
+                block_local_food(planner, state, wide=True)
                 with patch.object(planner, "_select_skill", return_value=PlanDecision(name_choice, "llm", "test")):
                     decision = planner.select(state, [])
                 self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
@@ -236,7 +239,7 @@ class FoodFallbackTests(unittest.TestCase):
         now = [1000.0]
         planner = CampaignPlanner(clock=lambda: now[0],
                                   registry={name: cls for name, cls in REGISTRY.items() if name != "survey_island"})
-        block_local_food(planner, state)
+        block_local_food(planner, state, wide=True)
         choice = PlanDecision(make("scout_island", {"radius": 32}), "rule", "远探")
         with patch.object(planner, "_select_skill", return_value=choice):
             start = planner.select(state, [])

@@ -1161,7 +1161,7 @@ class TestCachedFoodRoutes(unittest.TestCase):
 
 
 class TestFirstIronFoodGate(unittest.TestCase):
-    def test_first_iron_yields_to_empty_reserve_once_then_proceeds_when_food_search_fails(self):
+    def test_first_iron_resumes_after_food_attempts_are_exhausted(self):
         items = {"stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 2}
         for food, health in ((20, 20), (16, 18), (15, 16)):
             with self.subTest(food=food, health=health):
@@ -1177,4 +1177,9 @@ class TestFirstIronFoodGate(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as no_food:
                     drive(provision, ex, state)
                 planner.record_environment_block(provision, no_food.exception, state)
+                if food < 18:
+                    scout = planner.select(state, []).skill
+                    self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+                    survey = planner.select(state, []).skill
+                    self.assertEqual((survey.name, survey.minimum_distance), ("survey_island", 32))
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")

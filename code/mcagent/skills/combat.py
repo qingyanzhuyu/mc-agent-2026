@@ -31,7 +31,7 @@ from .registry import register
 from .string_gather import collect_day_spider_drops, fight_day_spider
 
 _CRITERIA = Path(__file__).resolve().parents[3] / "docs" / "99-原始记录" / "criteria-1.21.11.json"
-_DROPS = ("string", "bone", "arrow", "tipped_arrow", "spectral_arrow")
+_DROPS = ("string", "bone", "arrow", "tipped_arrow", "spectral_arrow", "rotten_flesh")
 _BACKSTOPS = ("stone", "cobblestone", "deepslate", "stone_bricks", "obsidian")
 _PREFERRED_HUNT_MOBS = frozenset(("spider", "zombie"))
 _SECONDARY_MELEE_MOBS = frozenset(("husk", "drowned", "slime", "silverfish", "endermite", "zombified_piglin"))
@@ -374,6 +374,12 @@ class HuntMob(Skill):
         except (ApiError, Replan) as exc:
             yield from interrupted(ex, state, scene, exc)
             raise
+        if drop == "rotten_flesh":
+            if state.count(drop) < quantity:
+                card_hit("C-969", "猎僵尸未确认腐肉入包，退避后再尝试")
+                raise EnvBlocked("未拾到足量腐肉", missing_predicate="rotten_flesh_drop",
+                                 searched_volume="击杀点周围 4 格", wake_on="cooldown", retry_after_s=60)
+            card_hit("C-969", "确认猎僵尸的腐肉入包")
 
 
 def _shield_pulse(ex, target):

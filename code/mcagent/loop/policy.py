@@ -66,7 +66,8 @@ from ..skills.night_shelter import (
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
     is_night_pickaxe_window, is_night_shelter_window, night_respawn_eligible,
     pending_shelter_entry, safe_for_night_work,
-    shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, should_open_shelter,
+    shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, shelter_hunger_critical,
+    should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
 from ..skills.ocean_departure import DepartOceanSpawn
@@ -146,8 +147,8 @@ from .goals import (
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_prep import (
-    FoodSearchBudget, choose_critical_food, choose_food_prep, choose_food_scout, choose_food_survey,
-    critical_food_shortage, food_sensitive_departure, in_dusk_food_window,
+    FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey,
+    critical_food_shortage, daytime_food_shortage, food_sensitive_departure, in_dusk_food_window,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -3274,6 +3275,8 @@ class RulePlanner:
                 scout.wood_descent = wood_block
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
+        if (meal := choose_day_food(self, state, st)) is not None:
+            return meal
         # 聚焦时只推进当前链；有床且在激活目标内时，仍优先执行即时睡眠。
         if self.target_goal:
             if (diamond := self._priority_diamond_work(state)) is not None:
@@ -3481,6 +3484,7 @@ class RulePlanner:
                 diamond is None and self._has_first_iron(state)
                 and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
             ))
+            and not daytime_food_shortage(state, st)
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
         ):
             if defer_food:
@@ -4005,6 +4009,9 @@ class RulePlanner:
                     card_hit("C-242", "封口洞内圆石已足，派发等待")
                     return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
                 return PlanDecision(wait, "rule", "封口等待安全作业或天亮")
+        if shelter_hunger_critical(st):
+            card_hit("C-969", "夜间残血饥饿且避难技能暂不可用，下一拍重新规划")
+            return PlanDecision(None, "idle", "原地暂停，复核夜间残血补给")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
                             idle_wake_on="day" if not (opening or pending_cut) else None)
 
@@ -5380,9 +5387,17 @@ class CampaignPlanner:
         skill = choice.skill
         if skill is None or not food_sensitive_departure(skill, state):
             return choice
+        st = state.snapshot()
+        if daytime_food_shortage(state, st):
+            if (choice.safety_escape or choice.mine_recovery or choice.environment_recovery
+                    or (critical_food_shortage(state) and not food_sensitive_departure(skill, state, critical=True))):
+                return choice
+            if (meal := choose_day_food(self.rules, state, st)) is not None:
+                return replace(meal, objective=choice.objective, objective_source=choice.objective_source,
+                               objective_trigger=choice.objective_trigger)
+            return choice
         if (self.mode == "campaign" and skill.name != "mine_stone"
                 and not (choice.safety_escape or choice.mine_recovery or choice.environment_recovery)):
-            st = state.snapshot()
             dusk = in_dusk_food_window(st)
             if ((dusk or is_daytime(state) is True and not is_night_shelter_window(st))
                     and (prep := choose_food_prep(self.rules, state, st, dusk=dusk, departing=True)) is not None):

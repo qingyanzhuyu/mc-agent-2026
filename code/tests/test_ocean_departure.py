@@ -724,7 +724,7 @@ class OceanDepartureTests(unittest.TestCase):
                 with self.subTest(hp=hp, islet=islet):
                     world = Ocean({(13, 48, -6): "coal_ore"}, islet_top=64, land=not islet)
                     world.items.update(birch_log=4, stone_pickaxe=1, stone_axe=1, stone_sword=1)
-                    world.st.update(health=hp, food=16)
+                    world.st.update(health=hp, food=18)
                     _, state = world.session()
                     planner = CampaignPlanner(
                         strategy="rule", ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),),

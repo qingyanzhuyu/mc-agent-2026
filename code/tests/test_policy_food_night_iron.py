@@ -13,6 +13,7 @@ from mcagent.skills import REGISTRY, base, make
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -126,7 +127,7 @@ class FoodAndNightIronTests(unittest.TestCase):
     def test_proactive_side_work_resumes_as_soon_as_the_first_pick_is_held(self):
         for name, stock, status in (
             ("gather_food", {"stone_sword": 1, "beef": 2, "coal": 1, "furnace": 1},
-             {"food": 12, "health": 14}),
+             {"food": 18, "health": 14}),
             ("build_spawn_shelter", {"cobblestone": 48, "shield": 1}, {}),
             ("survey_island", {"stone_sword": 1, "shield": 1, "cooked_beef": 10}, {}),
             ("gather_wood", {"white_wool": 3}, {}),
@@ -171,11 +172,11 @@ class FoodAndNightIronTests(unittest.TestCase):
                 _, state = world.session()
                 self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_shelter")
 
-    def test_first_pick_food_and_health_cutoffs_are_inclusive(self):
+    def test_food_recovery_threshold_takes_priority_over_first_pick(self):
         for food, hp, name in (
-            (12, 14, None),
-            (11, 14, "gather_food"),
-            (12, 13, "gather_food"),
+            (18, 14, None),
+            (17, 14, "eat_food"),
+            (18, 13, "gather_food"),
         ):
             with self.subTest(food=food, hp=hp):
                 world = self.ready_stone_world(beef=2, coal=1)
@@ -189,7 +190,7 @@ class FoodAndNightIronTests(unittest.TestCase):
 
     def test_at_low_water_reserve_does_not_leave_the_main_line_to_forage(self):
         planner = RulePlanner(min_verified="offline")
-        world = FoodWorld(items={"cooked_beef": 2, "stone_sword": 1}, food=13)
+        world = FoodWorld(items={"cooked_beef": 2, "stone_sword": 1}, food=18, health=13)
         _, state = world.session()
 
         decision = planner.choose_proactive_survival(state)
@@ -410,11 +411,11 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.st.update(is_day=True, food=food, health=hp)
         _, state = world.session()
         if food_blocked:
-            self.planner.record_environment_block(
-                make("gather_food", {"target_restore": 16, "cook": True}),
-                EnvBlocked("无动物", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved"),
-                state,
-            )
+            for gather in (make("gather_food", {}), GatherFood.for_wide_search()):
+                self.planner.record_environment_block(
+                    gather, EnvBlocked("无动物", missing_predicate="food_source", searched_volume="nearby",
+                                       wake_on="chunk_moved"), state,
+                )
         choice = PlanDecision(make(skill, {"count": 4}), "rule", "test")
         return world, state, choice
 
@@ -429,11 +430,11 @@ class FoodAndNightIronTests(unittest.TestCase):
             with self.subTest(smelted=smelted):
                 if smelted:
                     self.planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
-                _, state, choice = self.food_gate(food=14, hp=16, items=items, food_blocked=True)
+                _, state, choice = self.food_gate(food=18, hp=16, items=items, food_blocked=True)
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
     def test_well_fed_but_hurt_gets_at_most_one_short_scout_per_ten_minutes(self):
-        _, state, choice = self.food_gate(food=14, hp=13)
+        _, state, choice = self.food_gate(food=18, hp=13)
         scout = self.planner._apply_pre_mine_food_gate(state, choice).skill
         self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
         for now in (0, 300, 599):
@@ -445,7 +446,7 @@ class FoodAndNightIronTests(unittest.TestCase):
     def test_nearby_food_options_avoid_blind_scout_on_first_iron(self):
         for items in ({"bread": 1}, {"wheat": 3}, {"fishing_rod": 1}):
             with self.subTest(items=items):
-                _, state, choice = self.food_gate(food=14, hp=13, items=items)
+                _, state, choice = self.food_gate(food=18, hp=13, items=items)
                 if "fishing_rod" in items:
                     memo_for(state).record_seen("water", "water", (4, 64, 0))
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
@@ -464,31 +465,35 @@ class FoodAndNightIronTests(unittest.TestCase):
                 if smelted:
                     completed.add("minecraft:story/smelt_iron")
                 items = {"iron_pickaxe": 1} if smelted else {}
-                if food < 14:
-                    items["bread"] = 1  # Five restore is not enough for the iron provision gate.
                 _, state, choice = self.food_gate(food=food, hp=hp, skill=skill, items=items, food_blocked=False)
                 decision = self.planner._apply_pre_mine_food_gate(state, choice)
                 self.assertEqual(decision.skill.name, "gather_food")
 
     def test_diamond_food_gate_fails_open_when_healthy_and_no_food_source_remains(self):
-        for food, hp, items in ((20, 20, {}), (17, 14, {"bread": 1})):
+        for food, hp, items in ((20, 20, {}), (18, 14, {"bread": 1})):
             with self.subTest(food=food, hp=hp):
                 _, state, choice = self.food_gate(
                     food=food, hp=hp, items=items, skill="mine_diamond", food_blocked=True,
                 )
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
-    def test_low_food_and_deep_mining_fail_open_after_one_blocked_food_scout(self):
+    def test_low_food_and_deep_mining_fail_open_after_food_relocation_attempts(self):
         for food, skill in ((13, "smelt_iron"), (19, "mine_diamond")):
             with self.subTest(food=food, skill=skill):
                 self.now += 600
                 world, state, choice = self.food_gate(food=food, skill=skill, items={
                     "iron_pickaxe": 1, "cooked_beef": 1,
                 })
-                self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+                if food < 18:
+                    self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "eat_food")
+                else:
+                    self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
                 del world.items["cooked_beef"]
                 state.set_inventory(world.inventory())
-                self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "scout_island")
+                self.assert_dispatch(self.planner._apply_pre_mine_food_gate(state, choice), "scout_island", radius=12)
+                if food < 18:
+                    survey = self.planner._apply_pre_mine_food_gate(state, choice).skill
+                    self.assertEqual((survey.name, survey.minimum_distance), ("survey_island", 32))
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
     def test_c615_dusk_food_window_is_inclusive_even_before_the_first_pick(self):
