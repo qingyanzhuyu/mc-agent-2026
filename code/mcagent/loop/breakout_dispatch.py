@@ -6,7 +6,7 @@ from time import monotonic
 from ..cardhit import card_hit
 from ..client import ApiError, FATAL
 from ..runtime import safety_proximity_hostile
-from ..skills.breakout import BreakoutPitCraft, BreakoutTerrain, BreakoutTravel
+from ..skills.breakout import BreakoutPitCraft, BreakoutTerrain, BreakoutTravel, safety_intent_blocks_breakout
 from ..skills.combat_materials import carried_sword
 from ..skills.items import SOLID_SUPPORT, bare, best_pickaxe, total_placeable
 from ..skills.night_shelter import is_night_shelter_window, shelter_at_stance, shelter_hazard
@@ -35,6 +35,9 @@ def choose_breakout(rules, state, *, wet_escape: bool = False):
     if level is None or (wet_escape and level != 4):
         return None
     if state.in_safe_mode or st.get('in_lava') or st.get('submerged') or not state.ready:
+        return None
+    if safety_intent_blocks_breakout(state.safety_intent):
+        card_hit('C-1404', '非 soft 安全意图阻止派发待处理的破局')
         return None
     wet = st.get('in_water') is True
     if level == 4 and (st.get('on_ground') is True or wet):

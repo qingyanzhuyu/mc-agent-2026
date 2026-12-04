@@ -4,8 +4,8 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner
-from mcagent.loop.breakout_control import BreakoutConfig, BreakoutControl
-from mcagent.loop.breakout_dispatch import choose_breakout_defense
+from mcagent.loop.breakout_control import BreakoutConfig, BreakoutControl, chunk_of
+from mcagent.loop.breakout_dispatch import choose_breakout, choose_breakout_defense
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import breakout
 from mcagent.skills.night_shelter import BURY_MODE, NightShelter, shelter_at_stance
@@ -169,6 +169,45 @@ class BreakoutTests(unittest.TestCase):
             self.assertLessEqual(math.dist(prev, step["pos"]), 10)
             prev = step["pos"]
         self.hit.assert_called_once()
+
+    def test_l3_waits_for_urgent_safety_but_relocates_with_soft_heal(self):
+        world = TravelWorld(road())
+        world.st.update(health=7.728, food=6)
+        ex, state = world.session()
+        clock = _FakeClock(initial=0)
+        rules = CampaignPlanner(strategy="legacy", clock=clock).rules
+        config = BreakoutConfig()
+        control = rules.breakout = BreakoutControl(config, lambda *_: None)
+        for now in (clock(), config.score_relocate_s):
+            control.observe(now, chunk_of(state), tuple(state.pos), {}, 0)
+        clock.advance(config.score_relocate_s)
+
+        state.set_safety_intent({"kind": "flee", "severity": "urgent"})
+        self.assertIsNone(choose_breakout(rules, state))
+        self.assertEqual(control.pending_level(clock()), 3)
+
+        state.set_safety_intent({"kind": "heal", "severity": "soft"})
+        decision = choose_breakout(rules, state)
+        self.assertIsInstance(decision.skill, breakout.BreakoutTravel)
+        drive(decision.skill, ex, state)
+        self.assertTrue(decision.skill.arrived)
+        self.assertGreaterEqual(decision.skill.traveled, config.relocate_min)
+
+    def test_travel_rejects_urgent_safety_at_start_or_between_hops(self):
+        for en_route in (False, True):
+            with self.subTest(en_route=en_route):
+                world = TravelWorld(road())
+                ex, state = world.session()
+                skill = breakout.BreakoutTravel()
+                if en_route:
+                    self.assertFalse(skill.step(ex, state))
+                    self.assertGreater(world.moves, 0)
+                moves_before = world.moves
+                state.set_safety_intent({"kind": "flee", "severity": "urgent"})
+                with self.assertRaisesRegex(Replan, "突围期间站位或安全状态已变化"):
+                    drive(skill, ex, state)
+                self.assertEqual(world.moves, moves_before)
+                self.assertFalse(skill.arrived)
 
     def test_edges_restricted_corridors_and_wet_destinations_are_rejected(self):
         blocks = road()

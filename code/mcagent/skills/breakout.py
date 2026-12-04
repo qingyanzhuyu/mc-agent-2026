@@ -46,13 +46,22 @@ def _horizontal(a, b):
     return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
+def safety_intent_blocks_breakout(intent) -> bool:
+    """Only an explicitly soft intent is advisory; unknown intents still block."""
+    return bool(intent) and not (isinstance(intent, dict) and intent.get("severity") == "soft")
+
+
 def _check_status(state, st, scope):
     current = state.world_scope()
+    intent = state.safety_intent
     if ((scope is not None and current != scope) or current[0] != "overworld"
             or not st.get("pos") or not st.get("ready") or not st.get("alive")
             or any(st.get(flag) for flag in ("dimension_changing", "in_lava", "on_fire", "in_vehicle", "is_sleeping"))
-            or state.in_safe_mode or state.safety_intent or state.active_escape_intent or state.get_in_wall()):
+            or state.in_safe_mode or safety_intent_blocks_breakout(intent)
+            or state.active_escape_intent or state.get_in_wall()):
         raise Replan("突围期间站位或安全状态已变化")
+    if intent and scope is None:
+        card_hit("C-1404", "仅有 soft 安全意图，突围通过起步安全复核")
     return st
 
 
