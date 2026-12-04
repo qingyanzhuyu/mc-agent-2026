@@ -112,7 +112,7 @@ class _ShelterGridWorld(GridWorld):
             out[key] = self.get_block(list(key))
         return out
 
-    def dig(self, pos, collect: bool = True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect: bool = True, *, tool=None, stop_on=None) -> dict:
         cell = (int(pos[0]), int(pos[1]), int(pos[2]))
         old_name = self.blocks.get(cell, "air")
         res = super().dig(pos, collect=collect, stop_on=stop_on)
@@ -820,7 +820,7 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_non_excavatable_floor_relocates_to_nearest_solid_ground_and_seals(self) -> None:
         for floor, below, distance in (
             ("ice", ("water", "water", "water"), 12),
-            ("birch_leaves", ("birch_leaves", "air", "air"), 8),
+            ("birch_leaves", ("water", "air", "air"), 8),
             ("furnace", ("dirt", "dirt", "dirt"), 1),
         ):
             with self.subTest(floor=floor):
@@ -2111,11 +2111,12 @@ class NightShelterSkillTests(unittest.TestCase):
 
     def _paired_canopy_world(self, *, hollow=()):
         blocks = _flat_terrain()
-        blocks[(0, 69, 0)] = "oak_leaves"
+        blocks[(0, 67, 0)] = "oak_leaves"
+        blocks[(0, 63, 0)] = "water"  # Keep leaf descent from masking a landing-probe failure.
         for x, z in hollow:
             self._hollow_column(blocks, x, z)
         return _ShelterGridWorld(
-            blocks=blocks, pos=(0.5, 70, 0.5), items={"dirt": 64, "stone_pickaxe": 1}, tod_seq=[18000],
+            blocks=blocks, pos=(0.5, 68, 0.5), items={"dirt": 64, "stone_pickaxe": 1}, tod_seq=[18000],
         )
 
     def test_canopy_skips_hollow_grass_for_confirmed_shelter(self) -> None:
@@ -2239,6 +2240,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
         blocks = _flat_terrain()
         blocks[(0, 64, 0)] = "oak_leaves"
+        blocks[(0, 63, 0)] = "water"  # No vertical leaf descent; exercise the short-step landing check.
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             self._hollow_column(blocks, dx, dz)
         w = ControlShelterWorld(blocks=blocks, pos=(0.5, 65, 0.5), tod_seq=[18000])
@@ -2292,6 +2294,9 @@ class NightShelterSkillTests(unittest.TestCase):
         for code, stance in (("stalled", [0.5, 70, 0.5]), ("path_not_found", [1.5, 66, 0.5])):
             with self.subTest(code=code):
                 blocks = self._canopy_terrain()
+                # The alternate remains within a single safe drop from either refreshed stance.
+                blocks = {(x, y + 2 if x <= -3 else y, z): name for (x, y, z), name in blocks.items()}
+                blocks[(-2, 63, 0)] = blocks[(-2, 64, 0)] = "dirt"
                 if code == "stalled":
                     del blocks[(0, 66, -3)]  # east remains a tempting second choice
                 w = _ShelterGridWorld(blocks=blocks, pos=(0.5, 70, 0.5), tod_seq=[18000] * 15 + [23600])
@@ -2307,7 +2312,7 @@ class NightShelterSkillTests(unittest.TestCase):
                         raise ApiError(code)
                     return original_move(*args, pos=pos, stop_on=stop_on, **kwargs)
 
-                targets = [(3, 68, 0), (4, 66, 0), (-3, 64, 0)]
+                targets = [(3, 68, 0), (4, 66, 0), (-3, 66, 0)]
                 if code != "stalled":
                     targets.append((0, 67, -3))
                 with patch.object(w, "find_blocks", return_value=self._landing_scan(*targets)), \
@@ -2315,12 +2320,12 @@ class NightShelterSkillTests(unittest.TestCase):
                     steps = drive(NightShelter(poll_interval_s=0), ex, state)
 
                 relocations = [s for s in steps if s.get("phase") == "shelter_relocate"]
-                self.assertEqual([s["pos"] for s in relocations], [[3.5, 68.0, 0.5], [-2.5, 64.0, 0.5]])
+                self.assertEqual([s["pos"] for s in relocations], [[3.5, 68.0, 0.5], [-2.5, 66.0, 0.5]])
                 self.assertEqual(relocations[0]["error_code"], code)
                 landing = next(i for i, s in enumerate(steps) if s["op"] == "shelter_landing")
-                self.assertEqual((steps[landing]["pos"], steps[landing]["plan"]), ([-3, 64, 0], "dig3_fill1"))
+                self.assertEqual((steps[landing]["pos"], steps[landing]["plan"]), ([-3, 66, 0], "dig3_fill1"))
                 first_dig = next(s for s in steps[landing + 1:] if s["op"] == "dig")
-                self.assertEqual(first_dig["pos"], [-3, 63, 0])
+                self.assertEqual(first_dig["pos"], [-3, 65, 0])
                 self.assertIn(first_dig["pos"], [s["pos"] for s in steps if s["op"] == "place"])
                 self.assertEqual(w.blocks[(0, 69, 0)], "oak_leaves")
 
@@ -2387,6 +2392,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 if not clear:
                     blocks[(-3, 66, 0)] = "oak_leaves"  # above the tread, in the swept corridor
                     blocks[(-2, 64, 0)] = "birch_leaves"  # actual support after the failed move
+                    blocks[(-2, 63, 0)] = "water"  # No alternate descent from that support.
                 w = ControlShelterWorld(blocks=blocks, pos=(0.5, 70, 0.5), tod_seq=[18000] * 15 + [23600])
                 ex, state = w.session()
                 original_move = w.move_to
@@ -2423,7 +2429,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
     def test_low_hp_canopy_route_failure_dispatches_short_scout_or_local_recovery(self) -> None:
         w = self._paired_canopy_world()
-        w.blocks[(0, 69, 0)] = "spruce_leaves"
+        w.blocks[(0, 67, 0)] = "spruce_leaves"
         w.st.update(health=4.3, food=17, nearest_hostile=None)
         ex, state = w.session()
         registry = {name: REGISTRY[name] for name in ("night_shelter", "scout_island")}
@@ -2485,11 +2491,12 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIsInstance(shelter, NightShelter)
                 with self.assertRaises(EnvBlocked) as failed:
                     drive(shelter, ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertIn("oak_leaves,oak_leaves,air,air", str(failed.exception))
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(state.pos, [0.5, 63.0, 0.5])
+                self.assertEqual(failed.exception.floor, "oak_leaves")
                 planner.record_environment_block(shelter, failed.exception, state)
 
-                state.set_status({**state.snapshot(), "pos": [0.55, 64.0, 0.55]})
+                state.set_status({**state.snapshot(), "pos": [0.55, 63.0, 0.55]})
                 scout = planner.select(state, []).skill
                 self.assertEqual(getattr(scout, "name", None), "scout_island")
                 with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0) as now:
@@ -2497,9 +2504,9 @@ class NightShelterSkillTests(unittest.TestCase):
                     self.assertIsNone(planner.rules.choose_proactive_survival(state))
                     now.return_value += scout.cooldown_s
                     self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
-                state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
+                state.set_status({**state.snapshot(), "pos": [1.5, 63.0, 0.5]})
                 self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
-                state.set_status({**state.snapshot(), "pos": [8.5, 64.0, 0.5]})
+                state.set_status({**state.snapshot(), "pos": [8.5, 63.0, 0.5]})
                 self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
     def test_same_canopy_night_respawn_prefers_refuge_over_predeath_scout(self) -> None:

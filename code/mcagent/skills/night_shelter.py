@@ -14,7 +14,7 @@
 缺少封顶块时先短等首格掉落；未入包仅在复核安全后再挖第二格取料，仍不足可原地合一批木板。
 Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
 低位临水站位不能竖挖时，优先退向预检通过的高处干地；到位后复检再建造。
-树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
+树冠/悬空站位无可用方案时，有界预检干地后限落差移位（残血至多 3 格，其余至多 4 格）；无可用短路则尝试逐格下树，站稳重探后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
 洞内等待期间每轮轮询让出 `rec("shelter_wait", ...)` 以便主循环检查预算与死亡状态。
@@ -1655,11 +1655,15 @@ def _landing_distance_sq(cell: Cell, pos: Point3) -> float:
     return (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2
 
 
-def _landing_in_range(cell: Cell, here: Cell, pos: Point3) -> bool:
+def _safe_direct_drop(hp: float) -> int:
+    return 3 if hp <= 4.0 else 4
+
+
+def _landing_in_range(cell: Cell, here: Cell, pos: Point3, max_descent: int) -> bool:
     x, y, z = cell
     return (
         (x, z) != (here[0], here[2])
-        and max(50, here[1] - _LANDING_MAX_DESCENT) <= y <= here[1]
+        and max(50, here[1] - max_descent) <= y <= here[1]
         and _landing_distance_sq(cell, pos) <= _LANDING_RADIUS ** 2
     )
 
@@ -2664,10 +2668,14 @@ class NightShelter(Skill):
                               observe_landings: Callable[[], set[Cell]]):
         deadline = time.monotonic() + _LANDING_BUDGET_S
         scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
+        safe_drop = _safe_direct_drop(hp)
+        epoch = ex._preempt_epoch
 
         def check_safety():
             if state.world_scope() != scope:
                 raise Replan("避难所移位期间会话状态已变")
+            if ex._preempt_epoch != epoch:
+                raise Replan("避难所移位期间控制权已变")
             if state.hp < hp or state.last_hurt_at > hurt_at:
                 raise Replan("避难所移位期间受伤，交回安全层")
             reason = _shelter_precondition_reason(state)
@@ -2736,7 +2744,8 @@ class NightShelter(Skill):
         start, start_pos = here, feet_pos(st)
         pos = start_pos
         proposals = {cell for cell in observe_landings()
-                     if _landing_in_range(cell, start, start_pos) and _landing_outside_protection(cell, spawn)}
+                     if _landing_in_range(cell, start, start_pos, _LANDING_MAX_DESCENT)
+                     and _landing_outside_protection(cell, spawn)}
         short_drop = nav_control.available(ex)
         move_deadline = deadline - (_SHORT_DROP_RESERVE_S if short_drop else 0)
         failed: list[Cell] = []
@@ -2760,11 +2769,18 @@ class NightShelter(Skill):
             return None
 
         for _ in range(2):
-            candidates = sorted(
-                (cell for cell in proposals if cell not in probed and _landing_in_range(cell, here, pos)
-                 and _landing_heading(here, cell) != failed_heading),
-                key=lambda cell: (here[1] - cell[1], _landing_distance_sq(cell, pos), cell),
-            )
+            candidates = []
+            excluded_drop = False
+            for cell in proposals:
+                if cell in probed or _landing_heading(here, cell) == failed_heading:
+                    continue
+                if _landing_in_range(cell, here, pos, safe_drop):
+                    candidates.append(cell)
+                elif _landing_in_range(cell, here, pos, _LANDING_MAX_DESCENT):
+                    excluded_drop = True
+            if excluded_drop:
+                card_hit("C-903", f"树冠直走排除落差超过 {safe_drop} 格的候选")
+            candidates.sort(key=lambda cell: (here[1] - cell[1], _landing_distance_sq(cell, pos), cell))
             target = select_landing(candidates, move_deadline)
             if target is None:
                 break
@@ -2795,8 +2811,9 @@ class NightShelter(Skill):
             x, y, z = here
             steps = ((x + dx, y - 1, z + dz) for dx, dz in _CARDINAL_DIRS)
             candidates = [
-                cell for cell in steps if cell not in probed and _landing_in_range(cell, start, start_pos)
-                and _landing_in_range(cell, here, pos) and _landing_outside_protection(cell, spawn)
+                cell for cell in steps if cell not in probed
+                and _landing_in_range(cell, start, start_pos, _LANDING_MAX_DESCENT)
+                and _landing_in_range(cell, here, pos, 1) and _landing_outside_protection(cell, spawn)
                 and (not landing_rejected or _landing_heading(here, cell) != failed_heading)
             ]
             target = select_landing(candidates, deadline)
@@ -2815,14 +2832,29 @@ class NightShelter(Skill):
                     else:
                         failed.append(target)
 
+        def support_column(here: Cell) -> list[str]:
+            x, y, z = here
+            column = [_block_name(site_snap.get((x, y - d, z))) if site == here else "" for d in range(1, 5)]
+            if not column[0]:
+                support = (x, y - 1, z)
+                column[0] = _block_name(_terrain(
+                    ex.client, (support,), dimension=dim, force=True, reason="树冠移位受阻后确认实际脚下方块",
+                ).get(support))
+            return column
+
         _, here = observe_stance()
-        column = [_block_name(site_snap.get((here[0], here[1] - d, here[2]))) if site == here else ""
-                  for d in range(1, 5)]
-        if not column[0]:
-            support = (here[0], here[1] - 1, here[2])
-            column[0] = _block_name(_terrain(
-                ex.client, (support,), dimension=dim, force=True, reason="树冠移位受阻后确认实际脚下方块",
-            ).get(support))
+        column = support_column(here)
+        if (column[0].endswith("_leaves") and time.monotonic() < deadline
+                and _landing_outside_protection(here, spawn)):
+            from .brake_remedies import leaf_descent  # The remedy uses hostile_clear from this module.
+
+            card_hit("C-903", "树冠无可用短路，改用逐格下树")
+            descended = yield from leaf_descent(ex, state, allow_cell=partial(_landing_outside_protection, spawn=spawn))
+            st, actual = observe_stance()
+            if actual != here:
+                if descended:
+                    return st, None, None  # 由选址循环按新站位重探。
+                column = support_column(actual)
         if failed and not landing_rejected:
             card_hit("C-454", f"树冠移位受阻，记录实际站位的脚下方块 {column[0] or '?'}")
             raise self._route_blocked("树冠/悬空避难所移位", failed, floor=column[0])
@@ -3485,6 +3517,8 @@ class NightShelter(Skill):
         epoch = ex._preempt_epoch
         deadline = time.monotonic() + _LANDING_BUDGET_S
         pos = feet_pos(st)
+        safe_drop = _safe_direct_drop(guard[1])
+
         def candidate_groups():
             if from_station:
                 x, y, z = origin
@@ -3494,13 +3528,21 @@ class NightShelter(Skill):
                     if 0 < dx * dx + dz * dz <= 4 for fy in (y, y - 1)
                 }, True
             if time.monotonic() < deadline:
-                yield {
-                    cell for cell in observe_landings()
-                    if origin[1] - _LANDING_MAX_DESCENT <= cell[1] <= origin[1] + 1
-                    and _landing_distance_sq(cell, pos) <= _SOLID_LANDING_RADIUS ** 2
+                nearby = set()
+                excluded_drop = False
+                for cell in observe_landings():
                     # Widen the canopy search without restarting its budget for nearby candidates.
-                    and not (canopy_miss and _landing_in_range(cell, origin, pos))
-                }, False
+                    if (not origin[1] - _LANDING_MAX_DESCENT <= cell[1] <= origin[1] + 1
+                            or _landing_distance_sq(cell, pos) > _SOLID_LANDING_RADIUS ** 2
+                            or (canopy_miss and _landing_in_range(cell, origin, pos, _LANDING_MAX_DESCENT))):
+                        continue
+                    if origin[1] - cell[1] > safe_drop:
+                        excluded_drop = True
+                    else:
+                        nearby.add(cell)
+                if excluded_drop:
+                    card_hit("C-903", f"实心地直走排除落差超过 {safe_drop} 格的候选")
+                yield nearby, False
 
         def observed_sites():
             for candidates, station_step in candidate_groups():
@@ -4433,7 +4475,8 @@ class NightShelter(Skill):
                     canopy_miss = exc
                 else:
                     failed_entries.clear()
-                    landing = plan, snap
+                    fresh_landing = plan is None
+                    landing = (plan, snap) if plan is not None else None
                     continue
             target = (_safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
                       if near_spawn and not sand and not searched_landing and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT

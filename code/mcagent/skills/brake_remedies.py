@@ -381,12 +381,13 @@ def _drop_floor(read, here):
     return None
 
 
-def _leaf_perch_paths(state, read, here):
+def _leaf_perch_paths(state, read, here, *, allow_cell):
     def steps(origin):
         for dy in (0, 1):
             for neighbor in _neighbors(origin):
                 dest = _above(neighbor, dy)
-                if not cell_action_blocked(state, "move_to", dest) and _walkable_step(read, origin, dest):
+                if ((allow_cell is None or allow_cell(dest)) and not cell_action_blocked(state, "move_to", dest)
+                        and _walkable_step(read, origin, dest)):
                     yield dest
 
     for neighbor in steps(here):
@@ -396,11 +397,11 @@ def _leaf_perch_paths(state, read, here):
                 yield neighbor, dest
 
 
-def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad):
+def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell):
     # Prefer a shorter drop to placing a block and returning across the canopy.
     read = _observe(ex)
     pad_plan = ((), False) if _can_place(ex, st, pad, read) else None
-    for path in _leaf_perch_paths(state, read, here):
+    for path in _leaf_perch_paths(state, read, here, allow_cell=allow_cell):
         perch = path[-1]
         exit_perch = _standing(read, perch)
         if not exit_perch and not is_protected_cell(_above(perch, -1)):
@@ -450,13 +451,15 @@ def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad):
     return True
 
 
-def leaf_descent(ex, state):
+def leaf_descent(ex, state, *, allow_cell=None):
     """Cut the current support leaf only above a confirmed short, dry landing."""
     stance = _Stance(ex, state)
     for _ in range(16):
         if not (st := stance.fresh()) or state.is_in_sealed_shelter():
             return False
         here = block_cell(st["pos"])
+        if allow_cell is not None and not allow_cell(here):
+            return False
         leaf = _above(here, -1)
         read = _observe(ex)
         if _standing(read, here):
@@ -477,7 +480,7 @@ def leaf_descent(ex, state):
         fall_damage = 0
         if drop is None or drop > _MAX_LEAF_DROP:
             pad = _above(here, -2)
-            if (yield from _pad_or_find_leaf_drop(ex, state, stance, st, here, pad)):
+            if (yield from _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, allow_cell=allow_cell)):
                 if not (st := stance.fresh()):
                     return False
                 if block_cell(st["pos"]) != here:

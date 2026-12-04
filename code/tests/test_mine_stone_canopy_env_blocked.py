@@ -36,7 +36,7 @@ class MineStoneCanopyTests(unittest.TestCase):
 
     def test_canopy_retains_chunk_block_and_scouts_even_after_shelter_fallback(self):
         world = self._night_world(80, {
-            (0, 79, 0): "oak_leaves", (0, 78, 0): "oak_leaves", (0, 77, 0): "oak_leaves",
+            (0, 79, 0): "oak_leaves", (0, 78, 0): "water", (0, 77, 0): "oak_leaves",
             (1, 76, 0): "grass_block",
         }, has_pick=False)
         ex, state = world.session()
