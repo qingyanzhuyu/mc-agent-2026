@@ -112,10 +112,13 @@ class _Hold:
     @property
     def retry_at(self) -> float:
         if self.stalled_band is not None:
-            # Ignore in-band changes for one full backoff; then require fresh evidence as for other released holds.
+            # Ignore in-band changes for one full backoff before allowing a fresh ascent.
             return self.parked_at + _RETRY_DELAYS[-1]
         planned = self.parked_at + _RETRY_DELAYS[min(self.retry_count, len(_RETRY_DELAYS) - 1)]
         return max(planned, self.cell_retry_at) if self.cell_retry_at is not None else planned
+
+    def released_retry_due(self, now: float) -> bool:
+        return self.released and now >= self.retry_at
 
     def error(self) -> EnvBlocked:
         return EnvBlocked(self.reason, missing_predicate="mine_exit_route", wake_on="cell_or_inventory_changed",
@@ -375,12 +378,17 @@ def return_pending(state) -> bool:
     return bool(_position(state.st) is not None and (mine := _mine(state)) and mine.pending)
 
 
-def return_deferred(state) -> bool:
-    mine = _mine(state)
-    if mine and (hold := mine.hold) is not None and hold.released:
-        cell = _rest_cell(state.st)
-        return hold.stalled_band.contains(cell) if hold.stalled_band is not None else hold.cell == cell
-    return False
+def return_deferred(state, *, safety_return: bool = False) -> bool:
+    if not ((mine := _mine(state)) and (hold := mine.hold) is not None and hold.released):
+        return False
+    cell = _rest_cell(state.st)
+    same_site = hold.stalled_band.contains(cell) if hold.stalled_band is not None else hold.cell == cell
+    if same_site and hold.released_retry_due(now := monotonic()):
+        from ..loop import brake_ledger
+
+        if not brake_ledger.area_banned(ReturnToSurface.name, state, now=now, safety_return=safety_return):
+            return False
+    return same_site
 
 
 def landing_retry_remaining(state) -> float | None:
@@ -1173,8 +1181,10 @@ class ReturnToSurface(Skill):
         if _safety_retry_remaining(state, mine, st):
             return "返表遇敌短暂退避"
         # A probe-eligible enemy is checked by the guard before any ascent action.
-        if mine and (hold := mine.hold) is not None and (not hold.landing or monotonic() < hold.retry_at):
-            return hold.reason
+        if mine and (hold := mine.hold) is not None:
+            now = monotonic()
+            if not (hold.released_retry_due(now) or (hold.landing and now >= hold.retry_at)):
+                return hold.reason
         # An in-progress ascent may sample again, but cannot act without _Guard.landing().
         if not (mine and mine.pending) and _rest_cell(state.st) is None:
             return "尚未确认安全落地"
@@ -1186,6 +1196,9 @@ class ReturnToSurface(Skill):
         if mine.hold is not None and mine.hold.landing:
             card_hit("C-539", "落点等待已到期，重新采样，不依赖换格或路线变化")
             mine.hold = None
+        elif mine.hold is not None and mine.hold.released_retry_due(monotonic()):
+            mine.hold = None
+            card_hit("C-1340", "返表退避到期且已通过派发门控，保留失败路证并复检出口")
         _clear_surface(mine)
         mine.pending = True
         guard = _Guard(ex, state, mine=mine)

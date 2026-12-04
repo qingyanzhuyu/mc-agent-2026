@@ -1953,20 +1953,26 @@ class RulePlanner:
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
     def _surface_dispatch_deferred(self, state: State, *, safety_return: bool = False) -> bool:
-        return return_deferred(state) or (
+        return return_deferred(state, safety_return=safety_return) or (
             brake_ledger.area_banned(ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return)
             and is_underground(state)
         )
 
-    def _choose_surface_return(self, state: State, reason: str, *, safety_return: bool = False) -> PlanDecision:
+    def _choose_surface_return(
+        self, state: State, reason: str, *, safety_return: bool = False, recheck_mine_work: bool = False,
+    ) -> PlanDecision:
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
             )
             card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
+            retry_after = remaining or None
+            if not safety_return and (remaining <= 0 or recheck_mine_work):
+                retry_after = min(15.0, max(5.0, remaining))
+                card_hit("C-1340", "常规返表暂缓，限时复检区域禁用和矿道作业")
             return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=remaining > 0,
-                                cooldown_remaining_s=remaining or None, brake_safety_return=safety_return)
+                                cooldown_remaining_s=retry_after, brake_safety_return=safety_return)
         self._last_selected_goal_id = self._wood_stock_pending = None
         skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
         if skill is not None:
@@ -1982,8 +1988,11 @@ class RulePlanner:
             return PlanDecision(None, "idle", f"地下返表短暂退避：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining,
                                 brake_safety_return=safety_return)
-        return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
-                            objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE, brake_safety_return=safety_return)
+        if not safety_return:
+            card_hit("C-1340", "返表暂不可派且无冷却期限，短等后复检")
+        return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}", objective_deferred=True,
+                            idle_wake_on=MINE_RETURN_WAKE, cooldown_remaining_s=None if safety_return else 5.0,
+                            brake_safety_return=safety_return)
 
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state) and not return_deferred(state):
@@ -3605,9 +3614,7 @@ class RulePlanner:
                 if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
                     return work
                 if not underground:
-                    if (reason := _night_shelter_reason(state)) is not None:
-                        return self._night_surface_guard(state, st, reason)
-                    return PlanDecision(None, "idle", "夜间险情，停止推进")
+                    return self._choose_night_shelter_fallback(state, st)
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
             return bunker
@@ -3957,9 +3964,7 @@ class RulePlanner:
                 if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
                     return work
                 if not underground:
-                    if (reason := _night_shelter_reason(state)) is not None:
-                        return self._night_surface_guard(state, st, reason)
-                    return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
+                    return self._choose_safety_escape(state) or self._choose_night_shelter_fallback(state, st)
         if (not state.in_safe_mode and st.get("on_ground") is not False
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))
                 and mine_exit_pick_recovery_cooling(state)):
@@ -4918,6 +4923,20 @@ class RulePlanner:
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
                             idle_wake_on="day" if not (opening or pending_cut) else None)
 
+    def _choose_night_shelter_fallback(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
+        wait_reason = "夜间险情，停止推进"
+        if (reason := _night_shelter_reason(state)) is not None:
+            choice = self._night_surface_guard(state, st, reason)
+            if choice is None or choice.skill is not None or choice.safety_escape:
+                return choice
+            wait_reason = choice.reason
+        elif not state.is_in_sealed_shelter() and (shelter := self._try_make(NightShelter.name, {}, state)) is not None:
+            card_hit("C-1340", "夜间无可派逃生和夜工，改派可用封洞")
+            return PlanDecision(shelter, "rule", "夜间险情，先就地避难")
+        card_hit("C-1340", "夜间停步时带四秒复检期限，不无期限驻留")
+        return PlanDecision(None, "idle", wait_reason, objective_deferred=True,
+                            cooldown_remaining_s=4.0, idle_wake_on="day")
+
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
         if not state.is_in_sealed_shelter() and (ocean := self._choose_ocean_departure(state)) is not None:
             card_hit("C-515", "夜间无木海上落脚点已确认，离岛优先于尝试封洞")
@@ -5429,13 +5448,16 @@ class RulePlanner:
                     self._last_selected_goal_id = selected
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
-            if (wait := self._wait_for_underground_cooldown(state)) is not None:
+            wait = self._wait_for_underground_cooldown(state)
+            if wait is not None and not self._surface_dispatch_deferred(state):
                 return wait
             if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
                 if (work := self._choose_mine_supply(state, None)) is not None:
+                    if wait is not None:
+                        card_hit("C-1340", "返表暂缓且主矿务冷却，先派可用的矿内补料")
                     card_hit("C-986", "地下无事时先地下活再返表")
                     return work
-            return self._choose_surface_return(state, "地下不能用地表探索兜底")
+            return wait or self._choose_surface_return(state, "地下不能用地表探索兜底", recheck_mine_work=True)
 
         st_snap = state.snapshot()
         if nearby_land_only:

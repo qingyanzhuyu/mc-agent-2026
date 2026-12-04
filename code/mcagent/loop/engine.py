@@ -2340,7 +2340,7 @@ class MainLoop:
                 block_for_scope = getattr(getattr(self.planner, "rules", None), "environment_block", None)
                 if block_for_scope is not None:
                     environment = block_for_scope(last_env_scope)
-            if wake_on == FOOD_RECHECK_WAKE and decision.cooldown_remaining_s is not None:
+            if wake_on in (FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE) and decision.cooldown_remaining_s is not None:
                 deadline_mono = time.monotonic() + decision.cooldown_remaining_s
             elif environment is not None:
                 wake_on = wake_on or environment.wake_on
@@ -2718,6 +2718,9 @@ class MainLoop:
                             if night_recheck_at is None or night_retry_due:
                                 night_recheck_at = now + _NIGHT_HOLD_RETRY_S
                             idle_sleep_s = min(idle_sleep_s, max(0.0, night_recheck_at - now))
+                        if (decision.idle_wake_on in ("day", _NIGHT_RECHECK_WAKE, MINE_RETURN_WAKE)
+                                and (remaining := decision.cooldown_remaining_s) is not None and remaining > 0):
+                            idle_sleep_s = min(idle_sleep_s, remaining)
                         if idle_sleep_s > 0:
                             self._do_sleep(idle_sleep_s)
                         if self.observer is not None:

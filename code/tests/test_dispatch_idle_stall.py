@@ -169,7 +169,8 @@ class DispatchIdleTests(unittest.TestCase):
 
     def test_normal_shelter_countdown_and_safe_mode_do_not_report(self):
         planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
-        self.world.st.update(time_of_day=20000, is_day=False)
+        self.world.st.update(pos=[0.5, 81, 0.5], time_of_day=20000, is_day=False,
+                             nearest_hostile={"id": 1, "name": "spider", "dist": 9.6})
         self.state.set_status(self.world.status())
         self.state.set_sealed_shelter({"dim": "overworld", "pos": self.world.st["pos"], "kind": "alcove"})
 
@@ -180,10 +181,28 @@ class DispatchIdleTests(unittest.TestCase):
         self._run(planner, max_seconds=75, sleep=sleep)
         self.assertEqual(self._incidents(), [])
         self.state.set_sealed_shelter(None)
-        self.world.st.update(time_of_day=400, is_day=True)
+        self.world.st.update(time_of_day=400, is_day=True, nearest_hostile=None)
         self.state.safe_mode_until = self.clock.now + 70
         self._run(planner, max_seconds=75)
         self.assertEqual(self._incidents(), [])
+
+    def test_night_danger_rechecks_within_four_seconds_even_with_long_idle_sleep(self):
+        self.world.st.update(
+            pos=[0.1, 81, 0.5], is_day=False, time_of_day=18000,
+            nearest_hostile={"id": 1, "name": "spider", "dist": 9.6},
+        )
+        self.state.set_sealed_shelter({"dim": "overworld", "kind": "alcove", "pos": (-0.1, 81, 0.5)})
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.clock.advance(seconds)
+
+        result = self._run(planner, max_seconds=4, sleep=sleep)
+
+        self.assertEqual(result.steps, 0)
+        self.assertEqual(sleeps, [4.0])
 
     def test_verified_foot_cell_or_inventory_change_restarts_the_timer(self):
         planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)

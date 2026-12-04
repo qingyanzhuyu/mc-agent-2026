@@ -155,6 +155,7 @@ class DeferredMinePolicyTests(unittest.TestCase):
                 if released_hold:
                     surface_return._mine(state).hold = surface_return._Hold(
                         (0, 12, 0), "无原路可上行", no_route_with_pick=True, retry_count=1,
+                        parked_at=monotonic(),
                     )
                 else:
                     self.ban_return(state)
