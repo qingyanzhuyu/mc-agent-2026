@@ -3223,6 +3223,7 @@ class SmeltIron(Skill):
         self, ex: "Executor", state: "State", excluded: _OreExclusions, *,
         in_reach_only: bool, checked_wide_shallow: bool = False, pick_target: int | None = None,
         short_attempts: dict[tuple[Cell, Cell], int] | None = None,
+        searched_shafts: dict[Cell, Cell] | None = None,
     ) -> Iterator[dict]:
         # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
         prospect_started = time.monotonic()
@@ -3552,6 +3553,16 @@ class SmeltIron(Skill):
         if long_trip and start not in self._trip_walked:
             self._anchor_trip(ex, state, start)
 
+        def note_searched_shaft(entry: Cell, bottom: Cell) -> None:
+            if searched_shafts is not None and bottom[1] < searched_shafts.get(entry, entry)[1]:
+                searched_shafts[entry] = bottom
+
+        # Use the walked route, not a nearby checkpoint that was only considered for approach.
+        if resumed_shaft is not None and start == resumed_shaft[1]:
+            note_searched_shaft(*resumed_shaft)
+        elif primary_entry is not None and on_primary_route(start):
+            note_searched_shaft(primary_entry, start)
+
         blocked_chunks = flooded_chunks | exhausted_shafts
         blocked_stairs = _blocked_prospect_edges(state, saved_route, blocked_chunks)
         surface_origin = start
@@ -3614,16 +3625,23 @@ class SmeltIron(Skill):
         def remember_trail(*, checkpoint: bool = False) -> None:
             nonlocal existing_shaft, primary_entry, saved_route, track_primary, primary_has_route, seed_shaft
             trail = waypoints if checkpoint or deepest_trail is None else deepest_trail
-            if remember_shaft_descent(
+            entry = remember_shaft_descent(
                 ex, state, trail, scope=trail_scope, epoch=prospect_epoch, surface_entry=surface_entry,
                 checkpoint=checkpoint, water_blocked=water_blocked, bypassed_entry=bypassed_entry,
                 extend=high_shaft,
-            ) is not None:
+            )
+            if entry is not None:
                 track_primary, seed_shaft = True, False
                 existing_shaft = memo.get_mine_shaft(dimension=dim)
                 primary_entry = block_cell(existing_shaft["entry"])
                 saved_route = saved_shaft_route(existing_shaft)
                 primary_has_route = bool(saved_route)
+            if searched_shafts is not None and not checkpoint and not water_blocked and trail[-1][1] <= _IRON_BRANCH_MAX_Y:
+                bottom = block_cell(trail[-1])
+                if entry is None:
+                    route = recorded_workings(state, bottom)
+                    entry = route[0] if route else block_cell(trail[0])
+                note_searched_shaft(entry, bottom)
 
         def align_trail(status: dict, origin: Cell) -> None:
             nonlocal waypoints, surface_entry, surface_checked, track_primary, seed_shaft
@@ -4524,8 +4542,11 @@ class SmeltIron(Skill):
             else:
                 previous_loss = None
 
-    def _collect(self, ex: "Executor", state: "State", *, pick_target: int | None = None) -> Iterator[dict]:
+    def _collect(
+        self, ex: "Executor", state: "State", *, pick_target: int | None = None,
+    ) -> Generator[dict, None, dict[Cell, Cell] | None]:
         status = state.refresh_status(ex.client, max_age_s=0)
+        scope, epoch = state.world_scope(), ex._preempt_epoch
         excluded = _session_excluded_for(ex.client, state)
         if reason := _iron_work_block(state, status):
             raise Replan(reason)
@@ -4541,6 +4562,7 @@ class SmeltIron(Skill):
         checked_wide_shallow = False
         previous_loss = None
         short_attempts = {}
+        searched_shafts: dict[Cell, Cell] = {}
         for _ in range((pick_target or self.args["count"]) + MAX_ORE_ROUTE_FAILURES + 4):
             # 同一深洞常返回多块矿。直达预算用完后，只试一次 64 格浅表露矿便切入近场阶梯探矿。
             in_reach_only = route_failures >= MAX_ORE_ROUTE_FAILURES
@@ -4567,6 +4589,7 @@ class SmeltIron(Skill):
                     checked_wide_shallow=checked_wide_shallow,
                     pick_target=pick_target,
                     short_attempts=short_attempts,
+                    searched_shafts=searched_shafts,
                 )
                 if pick_target is not None and state.count("raw_iron_block"):
                     yield from self._unpack_raw_iron_blocks(ex, state, target=pick_target)
@@ -4685,6 +4708,10 @@ class SmeltIron(Skill):
             previous_loss = None
             if state.count("raw_iron") >= target:
                 break
+        else:
+            if searched_shafts and not self.has_iron_input(state):
+                _check_ore_context(ex, state, epoch, scope)
+                return searched_shafts
         if pick_target is None and state.count("raw_iron") >= target:
             if first_batch:
                 card_hit("C-345", "首批铁镐用铁已齐，不扫余矿，立即转入熔炼")
@@ -5427,6 +5454,7 @@ class SmeltIron(Skill):
         pick_target = remaining_goal if restoring_pick else None
         cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter) if self.covered_mining else None
         has_input = self.has_iron_input(state)
+        searched_shafts = None
         if has_input:
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，直接冶炼已有粗铁")
@@ -5443,7 +5471,7 @@ class SmeltIron(Skill):
                                           allowed_picks=STONE_OR_BETTER_PICKS, steps=MAX_PROSPECT_STEPS,
                                           min_y=SHALLOW_IRON_Y)
             else:
-                yield from self._collect(ex, state, pick_target=pick_target)
+                searched_shafts = yield from self._collect(ex, state, pick_target=pick_target)
                 if not stationary and not restoring_pick and self.has_iron_input(state):
                     yield from self._bonus_copper(ex, state, excluded=_session_excluded_for(ex.client, state).points)
         count = min(remaining_goal, state.count("raw_iron"))
@@ -5455,6 +5483,17 @@ class SmeltIron(Skill):
                         and lease_book_for(state).get_lease(lease.pos, dimension=lease.dimension) is lease)):
                 return
             self._furnace_phase = False
+            if searched_shafts:
+                dim = state.world_scope()[0]
+                for entry, bottom in searched_shafts.items():
+                    cool_shaft_entry(state, entry, dimension=dim)
+                    _cool_iron_route(state, entry, dim)
+                    card_hit("C-1119", "探采次数用尽且未获铁，冷却本趟实走井口")
+                    if bottom[1] <= _IRON_BRANCH_MAX_Y:
+                        _exhausted_shafts_for(ex.client, dim).update(
+                            (x // 16, z // 16) for x, _, z in (entry, bottom)
+                        )
+                        card_hit("C-1119", "无收获的探采已抵铁层，标记井口和井底区块耗尽")
             raise EnvBlocked(
                 "采集后当前无待冶炼的粗铁，暂挂探铁并换区",
                 missing_predicate="reachable_iron",

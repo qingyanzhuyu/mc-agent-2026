@@ -44,7 +44,7 @@ from mcagent.skills.mine_shaft import (
 from mcagent.skills.mining import (
     SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column, try_craft_spare_stone_pick,
 )
-from mcagent.skills.nav import _blacklist_hop
+from mcagent.skills.nav import NavRouteBlocked, _blacklist_hop
 from mcagent.skills.ore_ledger import mine_reachable_ores_and_record, record_ore_observations
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -1031,6 +1031,45 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertEqual(skill.attempted_scope, skill.goal)
         self.assertFalse(ex.acts)
+
+    def test_collection_limit_cools_and_exhausts_the_walked_shaft_across_surface_relocation(self):
+        entry, bottom = (0, 64, 0), (48, 16, 0)
+        route = [(x, 64 - x, 0) for x in range(49)]
+        blocks = {(x, y - 1, z): "stone" for x, y, z in route}
+        blocks.update({(0, 63, z): "stone" for z in range(41)})
+        blocks.update({(x, 63, 0): "stone" for x in range(-5, 0)})
+        world = IronWorld(blocks=blocks)
+        world.st["pos"] = [-4.5, 64.0, 0.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(entry, lowest_pos=bottom, route=route)
+
+        def branch_with_unreachable_ore(*args, **kwargs):
+            yield from ()
+            return [[48, 16, 12]]
+
+        with (patch.object(memo, "_clock", return_value=100.0) as clock,
+              patch.object(voxel_cache_for(state), "_clock", clock),
+              patch("mcagent.skills.iron.branch_mine_level", branch_with_unreachable_ore),
+              patch.object(SmeltIron, "_mine", side_effect=NavRouteBlocked("露铁没有可确认的干路"))):
+            with self.assertRaisesRegex(EnvBlocked, "采集后当前无待冶炼的粗铁") as blocked:
+                drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertEqual(block_cell(state.pos), bottom)
+            self.assertEqual(state.count("raw_iron"), 0)
+
+            cooling = shaft_entry_cooling(state, entry, dimension="overworld")
+            exhausted = _exhausted_shafts_for(world, "overworld").copy()
+            world.st["pos"] = [0.5, 64.0, 40.5]  # Surfaced and moved out of the shaft chunks.
+            state.refresh_status(world, max_age_s=0)
+            world.calls.clear()
+            clock.return_value += 1801  # Chunk exhaustion outlives the entry cooldown.
+            with self.assertRaises(EnvBlocked):
+                drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+        self.assertNotIn(entry, [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"])
+        self.assertTrue(cooling)
+        self.assertEqual(exhausted, {(0, 0), (3, 0)})
 
     def test_empty_collection_keeps_partial_iron_recovered_from_old_furnace(self):
         world = IronWorld(items={"stone_pickaxe": 1}, blocks={(2, 64, 0): "furnace"},
