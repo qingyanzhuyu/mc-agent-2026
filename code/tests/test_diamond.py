@@ -5068,6 +5068,56 @@ class DiamondTests(unittest.TestCase):
                     clock.return_value = 400.0
                     self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
 
+    def test_blocked_middle_descent_cools_rewalked_shaft_above_fishbone_band(self):
+        cases = ((-8, True, False), (-8, True, True), (-15, True, False),
+                 (0, True, False), (-16, True, False), (-8, False, False))
+        for y, walked, stops_short in cases:
+            with self.subTest(y=y, walked=walked, stops_short=stops_short):
+                route = [(x, y - x, 0) for x in range(-70, 1)]
+                entry, tip = route[0], route[-1]
+                world = self._blocked_stair_world(y=y)
+                world.blocks = dict.fromkeys(world.blocks, "bedrock")
+                for x, height, z in route:
+                    world.blocks[x, height - 1, z] = "stone"
+                    for dy in (0, 1, 2):
+                        world.blocks[x, height + dy, z] = "air"
+                world.blocks.update({
+                    (1, y, 0): "oak_fence", (1, y - 1, 0): "cave_air",
+                    (-1, y - 1, 0): "cave_air",
+                    (0, y, 1): "water", (0, y, -1): "water",
+                })
+                start = entry if walked else tip
+                world.st["pos"] = [start[0] + 0.5, start[1], 0.5]
+                ex, state = world.session()
+                if stops_short:
+                    route.append((1, y - 1, 0))
+                memo_for(state).set_mine_shaft(entry, lowest_pos=route[-1], heading=(1, 0), route=route)
+
+                with (patch.object(diamond, "cool_shaft_entry", wraps=cool_shaft_entry) as cool_entry,
+                      self.assertRaises(EnvBlocked) as blocked):
+                    drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual(tuple(map(floor, state.pos)), tip)
+                self.assertIn("下探否决", blocked.exception.searched_volume)
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                if walked and y > -16:
+                    cool_entry.assert_called_once_with(state, entry, dimension="overworld", ttl_s=300.0)
+                    self.assertIn("井口已冷却，请换区块另开干燥井道", str(blocked.exception))
+                    self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+                else:
+                    cool_entry.assert_not_called()
+                    self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+                if (y, walked, stops_short) == (-8, True, False):
+                    # Simulate returning to the surface beside the old mouth.
+                    world.st["pos"] = [entry[0] + 0.5, entry[1], 4.5]
+                    world.blocks[entry[0], entry[1] - 1, 4] = "stone"
+                    world.calls.clear()
+                    with self.assertRaises(EnvBlocked):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertFalse(any(op == "move_to" and tuple(map(floor, args["pos"])) in route
+                                         for op, args in world.calls))
+
     def test_blocked_upper_fishbone_cools_shaft_when_saved_route_stops_short(self):
         y = 7
         route = [(x, y - x, 0) for x in range(-60, 2)]
