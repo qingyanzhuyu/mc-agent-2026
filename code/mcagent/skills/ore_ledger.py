@@ -883,19 +883,29 @@ def ensure_ore_pickup_space(ex: Executor, state: State, item: str, st: dict, *,
         raise OrePickupFull(item)
     check_context(st)
     now = st
-    try:
-        for step in drop_junk_in_place(ex, state, target_slots=2):
-            yield step
-            _check_receipt(step["result"])
+    for aggressive in (False, True):
+        if aggressive:
+            if not full_without_pickup_stack(state, (item,)):
+                break
             now = state.refresh_status(ex.client, max_age_s=0)
             check_context(now)
             if not safe_footing(now):
                 raise Replan("interrupted: 采矿清包后未确认原干地站位")
             check_context(now)
-    except DropUnconfirmed:
-        # The primitive already refreshed /inventory; a reabsorbed drop does not make room.
-        pass
-    if not empty_slot_count(state):
+            card_hit("C-926", f"常规清包后仍无法拾取 {item}，在原干地按紧急配额清包")
+        try:
+            for step in drop_junk_in_place(ex, state, target_slots=2, protected=(item,), aggressive=aggressive):
+                yield step
+                _check_receipt(step["result"])
+                now = state.refresh_status(ex.client, max_age_s=0)
+                check_context(now)
+                if not safe_footing(now):
+                    raise Replan("interrupted: 采矿清包后未确认原干地站位")
+                check_context(now)
+        except DropUnconfirmed:
+            # The primitive refreshed /inventory; a reabsorbed drop does not make room.
+            pass
+    if empty_slot_count(state) is None or full_without_pickup_stack(state, (item,)):
         card_hit("C-813", f"清包后仍无 {item} 拾取空间，保留未挖矿石")
         raise OrePickupFull(item)
     card_hit("C-813", f"采 {item} 前就地清包确认腾出拾取空间")

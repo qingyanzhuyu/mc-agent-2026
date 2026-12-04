@@ -44,7 +44,8 @@ _MINING_BYPRODUCT_KEEP = {"raw_copper": 64, "gravel": 32, "flint": 16}
 _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
          "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
 _AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
-                    "dirt": 16, "raw_copper": 16, "rotten_flesh": 0}
+                    "dirt": 16, "raw_copper": 16, "rotten_flesh": 0,
+                    "sand": 16, "gravel": 8, "flint": 4}
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
@@ -297,6 +298,8 @@ def drop_junk_in_place(
                 card_hit("C-832", f"铁后清包确认丢弃富余粗铜 {count} 个，剩余 {remaining} 个")
         if aggressive:
             card_hit("C-837", f"按紧急配额清包，已丢弃 {item}")
+            if item in ("sand", "gravel", "flint"):
+                card_hit("C-926", f"按降低后的紧急配额丢弃 {count} 个 {item}")
         elif item in _MINING_BYPRODUCT_KEEP:
             card_hit("C-837", f"按新增矿副产物配额清包，已丢弃多余 {item}")
         slots = empty_slot_count(state)

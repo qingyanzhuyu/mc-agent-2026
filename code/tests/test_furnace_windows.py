@@ -78,6 +78,17 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
         self.assertEqual([(row["item"], row["count"]) for row in steps if row["op"] == "drop"],
                          [("cobblestone", 64)])
 
+    def test_collect_output_retries_after_emergency_drop(self):
+        world = FurnaceWorld([("sand", 32), ("sand", 32), ("copper_ingot", 64)], item="copper_ingot")
+        ex, state = world.session()
+
+        drive(collect_furnace(ex, state, TARGET, item="copper_ingot"), ex)
+
+        self.assertEqual(world.takes, 2)
+        self.assertEqual(world.sections["output"], [])
+        self.assertEqual(state.count("copper_ingot"), 66)
+        self.assertEqual(state.count("sand"), 16)
+
     def test_leased_output_retries_after_real_window_full_rejection(self):
         for metal in ("iron", "copper"):
             with self.subTest(metal=metal):
@@ -118,8 +129,8 @@ class FurnaceWindowRecoveryTests(unittest.TestCase):
                         self.assertEqual(world.sections["output"][0]["count"], 2)
 
     def test_collect_refuses_to_drop_requested_fuel_or_protected_stock(self):
-        world = FurnaceWorld([("leaf_litter", 64), ("granite", 1), ("dirt", 64), ("dirt", 7),
-                              *[("cobblestone", 64)] * 4], item="leaf_litter", section="fuel")
+        world = FurnaceWorld([("leaf_litter", 64), ("granite", 1), ("dirt", 64), ("dirt", 7)],
+                             item="leaf_litter", section="fuel")
         ex, state = world.session()
         reserve_granite(state)
 

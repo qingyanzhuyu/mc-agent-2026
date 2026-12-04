@@ -8,14 +8,18 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
+from mcagent.loop.starter_skills import _ensure_wood_space
 from mcagent.runtime import Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
+from mcagent.skills.furnace import _free_slot_for_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
+from mcagent.skills.ore_ledger import ensure_ore_pickup_space
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.windows import _output_take_scope
 from test_sprint1_camp_base import CampGridWorld, ControlCampGridWorld
 from test_terrain_view import _Gateway
 
@@ -79,7 +83,7 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(junk, {"dirt": 7, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
                                 "dandelion": 2, "poppy": 3})
         self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
-            "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 1,
+            "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
             "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
             "dandelion": 6, "poppy": 7,
         })
@@ -190,6 +194,67 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(state.inventory["empty_slots"], 1)
         self.assertEqual(state.count("gravel"), 32)
         self.assertFalse(DropJunk().can_start(state))
+
+
+class AggressiveDeclutterTests(unittest.TestCase):
+    def test_sand_gravel_and_flint_use_lower_emergency_quotas(self):
+        # Positive quotas retain one stack per item; splitting sand allows a slot to clear.
+        world = BagWorld([("sand", 32), ("sand", 32), ("gravel", 32), ("flint", 16),
+                          *(("stone", 64),) * 32])
+        ex, state = world.session()
+
+        drive(drop_junk_in_place(ex, state, target_slots=2, aggressive=True), ex)
+
+        self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual([state.count(name) for name in ("sand", "gravel", "flint")], [16, 8, 4])
+
+    def test_furnace_clears_only_stock_that_can_free_a_slot(self):
+        world = BagWorld([("cobblestone", 64), ("cobblestone", 64), ("gravel", 32),
+                          ("sand", 32), ("sand", 32), *(("stone", 64),) * 31])
+        ex, state = world.session()
+
+        drive(_free_slot_for_furnace(ex, state, "iron_ingot", _output_take_scope(ex, state), ("sand",)), ex)
+
+        self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("sand"), 64)
+        self.assertEqual(state.count("gravel"), 32)
+
+    def test_ore_and_wood_clear_a_slot_after_ordinary_drops_leave_the_bag_full(self):
+        for item in ("raw_iron", "oak_log"):
+            with self.subTest(item=item):
+                world = BagWorld([("gravel", 64), ("cobblestone", 64), ("cobblestone", 64),
+                                  *(("stone", 64),) * 33], blocks={(0, 63, 0): "stone"})
+                ex, state = world.session()
+                flow = (
+                    ensure_ore_pickup_space(ex, state, item, state.st,
+                                            epoch=ex._preempt_epoch, scope=state.world_scope())
+                    if item == "raw_iron" else _ensure_wood_space(ex, state, item, phase="开砍前")
+                )
+
+                steps = drive(flow, ex)
+
+                self.assertEqual((steps[0]["op"], steps[0]["item"], steps[0]["count"]), ("drop", "gravel", 32))
+                self.assertEqual(state.inventory["empty_slots"], 1)
+                self.assertEqual(state.count("cobblestone"), 64)
+
+    def test_ore_does_not_continue_to_emergency_drops_after_losing_dry_footing(self):
+        world = BagWorld([("gravel", 64), ("cobblestone", 64), ("cobblestone", 64),
+                          *(("stone", 64),) * 33], blocks={(0, 63, 0): "stone"})
+        ex, state = world.session()
+        drop = world.drop
+
+        def flood_after_drop(*args, **kwargs):
+            receipt = drop(*args, **kwargs)
+            world.st.update(in_water=True)
+            return receipt
+
+        world.drop = flood_after_drop
+        with self.assertRaisesRegex(Replan, "未确认原干地站位"):
+            drive(ensure_ore_pickup_space(ex, state, "raw_iron", state.st,
+                                          epoch=ex._preempt_epoch, scope=state.world_scope()), ex)
+
+        self.assertEqual(state.count("cobblestone"), 128)
 
 
 class PickupDispatchTests(unittest.TestCase):

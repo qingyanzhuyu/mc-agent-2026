@@ -3501,6 +3501,9 @@ def _ensure_wood_space(ex: "Executor", state: "State", name: str, *, phase: str)
     card_hit("C-916", f"补木{phase}背包已满且无法合并 {name}，尝试就地腾槽")
     yield from drop_junk_in_place(ex, state, target_slots=1)
     if full_without_pickup_stack(state, (name,)):
+        card_hit("C-926", f"补木{phase}常规清包未腾槽，按紧急配额为 {name} 清槽")
+        yield from drop_junk_in_place(ex, state, target_slots=1, aggressive=True)
+    if full_without_pickup_stack(state, (name,)):
         raise EnvBlocked(
             f"背包已满，{phase}无法为 {name} 腾出空槽",
             missing_predicate="wood_pickup_space", searched_volume="同类原木堆叠与就地清包白名单",
