@@ -1133,8 +1133,23 @@ _STANCE_COOLDOWN_S = 120.0
 _NIGHT_HOSTILE_COOLDOWN_S = 45.0
 _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
-# Keep unresolved stalls across skill switches, scoped to the world and shaft entrance.
-_SHALLOW_STALLS: WeakKeyDictionary[VoxelCache, dict[_StanceKey, tuple[int, int]]] = WeakKeyDictionary()
+_ShallowChunkKey = tuple[tuple[str, int, int], int, int]
+_SHALLOW_COOLDOWN_S = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ShallowStall:
+    entry: Cell
+    y: int
+    cool_until: float = 0.0
+
+
+_SHALLOW_STALLS: WeakKeyDictionary[VoxelCache, dict[_ShallowChunkKey, _ShallowStall]] = WeakKeyDictionary()
+_SHALLOW_REDIRECTS: WeakKeyDictionary[VoxelCache, tuple[str, int, int]] = WeakKeyDictionary()
+
+
+def _shallow_chunk_key(scope: tuple[str, int, int], entry: Cell) -> _ShallowChunkKey:
+    return scope, entry[0] >> 4, entry[2] >> 4
 
 
 def _stance_key(state) -> _StanceKey | None:
@@ -1610,6 +1625,17 @@ class MineDiamond(Skill):
             return
         prospect_epoch = ex._preempt_epoch
         approached_shaft_tip = None
+        shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
+
+        def shallow_chunk_cooling(entry):
+            key = _shallow_chunk_key(trail_scope, entry)
+            stall = shallow_stalls.get(key) if shallow_stalls else None
+            if stall is None or not stall.cool_until:
+                return False
+            if stall.cool_until > monotonic():
+                return True
+            del shallow_stalls[key]
+            return False
 
         try:
             # _safe_status settles dry airborne samples before accepting the stance.
@@ -1664,6 +1690,9 @@ class MineDiamond(Skill):
                 approach_shaft = (entry_pos is not None and 3.0 < math.dist(start_cell, entry_pos) <= approach_radius
                                   and start_cell[1] >= entry_pos[1] - 2)
             bypass_shaft = entry_pos is not None and shaft_entry_cooling(state, entry_pos, dimension="overworld")
+            if entry_pos is not None and not (bypass_shaft or deep_shaft) and shallow_chunk_cooling(entry_pos):
+                bypass_shaft = True
+                card_hit("C-1294", "跳过位于浅井冷却区块的已登记井口")
             shaft_route = shaft_waypoints(state, existing_shaft, target_y=_MIN_Y) if existing_shaft else ()
             shaft_anchors = {*shaft_route, _cell(existing_shaft["lowest_pos"])} if existing_shaft else set()
             saved_face = (existing_shaft or {}).get("diamond_face", ())
@@ -1705,6 +1734,7 @@ class MineDiamond(Skill):
                 and (not approach_shaft or bypass_shaft) and camp_entry is not None and camp_entry != entry_pos
                 and start_cell[1] >= camp_entry[1] - 2
                 and 3.0 < math.dist(start_cell, camp_entry) <= DIAMOND_SHAFT_RETURN_RADIUS
+                and not shallow_chunk_cooling(camp_entry)
                 and not shaft_entry_cooling(state, camp_entry, dimension="overworld")
             )
 
@@ -1794,7 +1824,6 @@ class MineDiamond(Skill):
             if initial < collected < goal_qty:
                 yield self._partial(initial, collected, goal_qty)
             raise
-        shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
         path = [_cell(start["pos"])]
         night_shaft = night_work and shelter is None
         if night_shaft:
@@ -3315,6 +3344,15 @@ class MineDiamond(Skill):
                     )
                     deferred_branch = branch_room and long_middle_descent and not partial_recovery
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
+                    if (not stop_descent and origin[1] > _DIAMOND_MAX_GEN_Y
+                            and not (shelter or (track_primary and deep_shaft))
+                            and shallow_chunk_cooling(_cell(dry_waypoints[0]))):
+                        card_hit("C-1294", "浅井区块仍在冷却，拒绝邻格重开井")
+                        raise EnvBlocked(
+                            "浅层下探区块仍在冷却，请换区块另开干燥井道",
+                            missing_predicate="reachable_diamond", searched_volume="当前井口所在区块",
+                            wake_on="chunk_moved",
+                        )
                     if not stop_descent:
                         yield from sweep_lapis(origin)
                         if not stairs:
@@ -3336,8 +3374,23 @@ class MineDiamond(Skill):
                     else:
                         directions = None
                     if step is None and not stop_descent:
+                        descent_heading = heading
+                        if (vc is not None and memo is not None and not (stairs or track_primary or night_work)
+                                and origin[1] > _DIAMOND_MAX_GEN_Y and downhill_ore is None
+                                and directions is None and _SHALLOW_REDIRECTS.get(vc) == trail_scope):
+                            del _SHALLOW_REDIRECTS[vc]
+                            # Long-range exposed ore is a bearing, not an approach target or a safe cut.
+                            for hint in memo.query("diamond_ore", origin=status):
+                                if eye_to_block_dist(status, hint.pos) > 128:
+                                    break
+                                dx, dz = hint.pos[0] - origin[0], hint.pos[2] - origin[2]
+                                if hint.ore_confirmed_at is not None and (dx or dz):
+                                    descent_heading = self._normalize_heading(dx, dz, heading)
+                                    if descent_heading != heading:
+                                        card_hit("C-1294", "浅层溶洞止损后，新井优先朝已观测露钻下探")
+                                    break
                         step = yield from within_budget(
-                            down_step(origin, heading, recover_water=not deep,
+                            down_step(origin, descent_heading, recover_water=not deep,
                                       mark_water_recovery=not deep and branch_room
                                       and (partial_recovery or long_middle_descent),
                                       ore_hint=downhill_ore if directions is None else None, directions=directions),
@@ -3489,47 +3542,65 @@ class MineDiamond(Skill):
             remember_trail()
             if shelter is None and shallow_stopped:
                 remember_shallow_tip()
-            stall_key = (
-                (trail_scope, _cell(existing_shaft["entry"]))
-                if vc is not None and track_primary and not bypass_shaft
-                and existing_shaft is not None and same_prospect()
+            primary_entry = (
+                _cell(existing_shaft["entry"]) if track_primary and not bypass_shaft and existing_shaft is not None
                 else None
             )
-            if (shallow_stalls is not None and stall_key is not None
-                    and (lowest_y <= _DIAMOND_MAX_GEN_Y or state.count("diamond") >= goal_qty)):
-                shallow_stalls.pop(stall_key, None)
+            stall_entry = primary_entry if primary_entry is not None else (
+                _cell(dry_waypoints[0]) if dry_waypoints else None
+            )
+            stall_key = (
+                _shallow_chunk_key(trail_scope, stall_entry)
+                if vc is not None and shelter is None and stall_entry is not None and same_prospect()
+                else None
+            )
+            if stall_key is not None and (lowest_y <= _DIAMOND_MAX_GEN_Y or state.count("diamond") >= goal_qty):
+                if shallow_stalls is not None and not shallow_chunk_cooling(stall_entry):
+                    shallow_stalls.pop(stall_key, None)
+                if _SHALLOW_REDIRECTS.get(vc) == trail_scope:
+                    del _SHALLOW_REDIRECTS[vc]
 
         shallow_entry_cooled = False
         if shallow_stopped and stall_key is not None and origin == path[-1] and lowest_y > _DIAMOND_MAX_GEN_Y:
             if shallow_stalls is None:
                 shallow_stalls = _SHALLOW_STALLS[vc] = {}
-            stall_count, previous_y = shallow_stalls.get(stall_key, (0, origin[1]))
-            stall_count += 1
-            if stall_count >= 2 or (origin == approached_shaft_tip and origin[1] == lowest_y):
-                cool_shaft_entry(state, stall_key[1], dimension="overworld", ttl_s=300.0)
-                shallow_stalls.pop(stall_key, None)
+            shallow_chunk_cooling(stall_entry)  # Discard an expired cooldown before counting a new stall.
+            previous = shallow_stalls.get(stall_key)
+            if not night_work and any(
+                reason in ("face_air", "landing_air", "unsafe_cut") for reason in descent_reasons.values()
+            ):
+                _SHALLOW_REDIRECTS[vc] = trail_scope
+            if previous is not None or (primary_entry is not None and origin == approached_shaft_tip):
+                cool_shaft_entry(state, stall_entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S)
                 shallow_entry_cooled = True
-                if stall_count >= 2:
-                    if previous_y != origin[1]:
-                        card_hit("C-1235", f"同一浅井从 Y={previous_y} 到 Y={origin[1]} 仍受阻，冷却井口 300 秒")
+                if previous is not None:
+                    if previous.entry != stall_entry:
+                        cool_shaft_entry(state, previous.entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S)
+                    shallow_stalls[stall_key] = _ShallowStall(
+                        stall_entry, origin[1], monotonic() + _SHALLOW_COOLDOWN_S,
+                    )
+                    card_hit("C-1294", "同区块累计两次浅停，冷却区块 300 秒并换区块唤醒")
+                    if previous.y != origin[1]:
+                        card_hit("C-1235", f"浅井从 Y={previous.y} 到 Y={origin[1]} 仍受阻，冷却井口 300 秒")
                     else:
                         card_hit("C-896", f"Y={origin[1]} 浅井连续两次下探无进展，冷却入口 300 秒")
                         card_hit("C-962", f"Y={origin[1]} 同井深累计两次浅停，冷却井口")
                 else:
+                    shallow_stalls[stall_key] = _ShallowStall(stall_entry, origin[1])
                     card_hit("C-962", f"Y={origin[1]} 沿井抵达浅端后首趟受阻，直接冷却井口 300 秒")
             else:
-                shallow_stalls[stall_key] = (stall_count, origin[1])
+                shallow_stalls[stall_key] = _ShallowStall(stall_entry, origin[1])
                 if stairs:
-                    card_hit("C-1235", f"本趟新增阶梯仍停在 Y={origin[1]}，累计同一浅井的停顿")
+                    card_hit("C-1235", f"本趟新增阶梯仍停在 Y={origin[1]}，累计浅停")
 
         collected = state.count("diamond")
         # The terminal foothold can be past the recorded tip after a dry bypass fails to descend.
         upper_entry_cooled = (
-            stall_key is not None and descent_stopped and collected == initial
+            primary_entry is not None and same_prospect() and descent_stopped and collected == initial
             and approached_shaft_tip is not None and blocked_upper_tip == origin == path[-1]
         )
         if upper_entry_cooled:
-            cool_shaft_entry(state, stall_key[1], dimension="overworld", ttl_s=300.0)
+            cool_shaft_entry(state, primary_entry, dimension="overworld", ttl_s=300.0)
             card_hit("C-1269", f"复走主井末端后在 Y={origin[1]} 下阶、绕洞与鱼骨均受阻，冷却井口 300 秒")
         if collected:
             yield self._partial(initial, collected, goal_qty)
