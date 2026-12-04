@@ -95,10 +95,6 @@ _LEGACY_ENTRY_CATEGORY = "mine_shaft"
 _LEGACY_ENTRY_BLOCKED = "route_blocked"
 _ENTRY_BACKOFF = (300.0, 1800.0)
 _ENTRY_REPLACEMENT_WINDOW = (1800.0, 3600.0)
-_ENTRY_REPAIR_RUBBLE = frozenset({
-    "snow", "snow_block", "grass_block", "dirt", "coarse_dirt", "podzol", "rooted_dirt",
-    "stone", "cobblestone", "granite", "diorite", "andesite", "sand", "red_sand", "gravel",
-})
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -334,96 +330,6 @@ def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) ->
     return _recent_shaft_route(state, block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"]), target_y)
 
 
-def _shaft_entry_repair_plan(
-    ex: Executor, route: Sequence[Cell], idx: int, limit: int,
-) -> list[tuple[Cell, list[Cell]]]:
-    """Find a dry rejoin within six treads past at most two blocked treads."""
-    # A downstep also needs clearance at the head height of the previous tread.
-    columns = [
-        [(x, y + dy, z) for dy in range(1 + (y < route[i - 1][1]), -2, -1)]
-        for i, (x, y, z) in enumerate(route[idx + 1:min(idx + 7, limit)], idx + 1)
-    ]
-    blocks = mining_blocks(ex, [cell for column in columns for cell in column], force=True)
-    plan = []
-    blocked_treads = 0
-    for column in columns:
-        *clearance, floor = column
-        if _dry_name(blocks.get(floor, {})) not in SOLID_SUPPORT:
-            break
-        cuts = []
-        for cell in clearance:
-            block = blocks.get(cell, {})
-            name = _dry_name(block)
-            if name not in _CLEAR_AIR:
-                x, y, z = cell
-                if (name not in _ENTRY_REPAIR_RUBBLE or block.get("diggable") is False
-                        or (x, y + 1, z) in route):  # Never cut support for another saved tread.
-                    return []
-                cuts.append(cell)
-        plan.append((clearance[-1], cuts))
-        if cuts:
-            blocked_treads += 1
-            if blocked_treads > 2:
-                break
-        elif blocked_treads:
-            return plan
-    return []
-
-
-def _repair_shaft_entry(
-    ex: Executor, state: State, route: Sequence[Cell], idx: int, limit: int,
-    settled: Callable[[dict], dict], dimension: str,
-) -> Generator[dict, None, tuple[int, dict] | None]:
-    def at_safe_tread(st: dict, cell: Cell) -> bool:
-        return iron_reentry_stance_safe(st) and block_cell(st["pos"]) == cell
-
-    start = route[idx]
-    st = settled(state.refresh_status(ex.client, max_age_s=0))
-    if not at_safe_tread(st, start) or not _dry_reentry_cells(ex, start, ()):
-        return None
-    plan = _shaft_entry_repair_plan(ex, route, idx, limit)
-    for tread, cuts in plan:
-        for cut in cuts:
-            x, y, z = cut
-            floor = (tread[0], tread[1] - 1, tread[2])
-            faces = [(x + dx, y + dy, z + dz) for dx, dy, dz in _FACES]
-            blocks = mining_blocks(ex, [floor, *faces], force=True)
-            block = observe_block(ex, cut, force=True)
-            name = _dry_name(block)
-            if name in _CLEAR_AIR:
-                continue
-            st = settled(state.refresh_status(ex.client, max_age_s=0))
-            if (name not in _ENTRY_REPAIR_RUBBLE or block.get("diggable") is False
-                    or _dry_name(blocks.get(floor, {})) not in SOLID_SUPPORT
-                    or any(_dry_name(blocks.get(face, {})) in ("", "occluded", "void_air")
-                           or matches_fluid(blocks.get(face)) for face in faces)
-                    or _dry_name(blocks.get((x, y + 1, z), {})) in _GRAVITY_OR_UTILITY_BLOCKS
-                    or not at_safe_tread(st, start) or overlaps_player_aabb(st["pos"], cut)
-                    or not can_reach_block(ex, st, cut, passable=_CLEAR_AIR, reject_waterlogged=True)):
-                return None
-            settled(st)
-            card_hit("C-1008", "确认主井入口局部堵塞和后继干阶，清除旧阶净空内碎块")
-            if (yield from _dig_and_record(ex, state, list(cut), collect=False, dim=dimension, recoverable=True)):
-                return None
-            st = settled(state.refresh_status(ex.client, max_age_s=0))
-            if not at_safe_tread(st, start):
-                raise Replan("主井入口清障后未确认仍在原阶")
-            if _dry_name(observe_block(ex, cut, force=True)) not in _CLEAR_AIR:
-                return None
-        if fire_landing_blocked(ex, state, tread, dimension) or not _dry_reentry_cells(ex, start, (tread,)):
-            return None
-        st = settled(state.refresh_status(ex.client, max_age_s=0))
-        if not at_safe_tread(st, start):
-            raise Replan("主井入口修复移动前未确认仍在原阶")
-        point = (tread[0] + 0.5, tread[1], tread[2] + 0.5)
-        st = settled((yield from _move_hop(ex, state, st, point, dest=point, rng=0, timeout=5.0,
-                                          reason="shaft_entry_repair")))
-        if not at_safe_tread(st, tread):
-            raise NavRouteBlocked(f"主井入口清障后未确认到达 {tread}", waypoint=tread)
-        start = tread
-    return (idx + len(plan), st) if plan else None
-
-
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
     alternate_entry: Cell | None = None, before_descent=None,
@@ -502,7 +408,6 @@ def navigate_to_shaft(
         yield from before_descent(ex, state, st)
         st = settled(state.st)
     initial_idx = idx
-    repair_attempted = False
     try:
         while idx + 1 < limit:
             start = route[idx]
@@ -523,31 +428,21 @@ def navigate_to_shaft(
                 break
             anchor = route[end - 1]
             if saved:
-                try:
-                    dry_group = (not is_hop_cluster_blocked(state, anchor, dimension=dimension)
-                                 and not fire_landing_blocked(ex, state, anchor, dimension)
-                                 and _dry_reentry_cells(ex, start, route[idx + 1:end]))
-                    if not _same_descent_context(ex, state, scope, epoch):
-                        raise Replan("主井阶梯复核期间角色状态变化或安全抢占")
-                    if not dry_group:
-                        raise NavRouteBlocked(f"持久化矿梯到 {anchor} 未确认干燥落脚", waypoint=anchor)
-                    x, y, z = anchor
-                    point = (x + 0.5, y, z + 0.5)
-                    # Only send the revalidated anchor; an adaptive hop could leave this staircase.
-                    st = yield from _move_hop(ex, state, st, point, dest=point, rng=0, timeout=12.0,
-                                             reason="saved_shaft_route")
-                    st = settled(st)
-                    if not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != anchor:
-                        raise NavRouteBlocked(f"持久化矿梯未确认到达 {anchor}", waypoint=anchor)
-                except NavRouteBlocked:
-                    if repair_attempted or idx >= 6:
-                        raise
-                    repair_attempted = True
-                    repaired = yield from _repair_shaft_entry(ex, state, route, idx, limit, settled, dimension)
-                    if repaired is None:
-                        raise
-                    idx, st = repaired
-                    continue
+                dry_group = (not is_hop_cluster_blocked(state, anchor, dimension=dimension)
+                             and not fire_landing_blocked(ex, state, anchor, dimension)
+                             and _dry_reentry_cells(ex, start, route[idx + 1:end]))
+                if not _same_descent_context(ex, state, scope, epoch):
+                    raise Replan("主井阶梯复核期间角色状态变化或安全抢占")
+                if not dry_group:
+                    raise NavRouteBlocked(f"持久化矿梯到 {anchor} 未确认干燥落脚", waypoint=anchor)
+                x, y, z = anchor
+                point = (x + 0.5, y, z + 0.5)
+                # Only send the revalidated anchor; an adaptive hop could leave this staircase.
+                st = yield from _move_hop(ex, state, st, point, dest=point, rng=0, timeout=12.0,
+                                         reason="saved_shaft_route")
+                st = settled(st)
+                if not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != anchor:
+                    raise NavRouteBlocked(f"持久化矿梯未确认到达 {anchor}", waypoint=anchor)
             else:
                 st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0)
             idx = end - 1
