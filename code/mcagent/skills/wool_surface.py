@@ -1,6 +1,7 @@
 """Same-world sheep observations and dry daylight stances for bed wool."""
+from collections.abc import Collection
 from dataclasses import dataclass
-from math import dist, isfinite
+from math import dist, inf, isfinite
 from time import monotonic
 
 from ..cardhit import card_hit
@@ -103,17 +104,19 @@ def flock_stance(cell: Cell) -> Point3:
     return x + 0.5, y, z + 0.5
 
 
-def nearest_wool_landmark(state, here: Point3) -> Cell | None:
+def nearest_wool_landmark(state, here: Point3, *, tried: Collection[Cell] = ()) -> Cell | None:
+    """Pick the closest first, then penalize elevation changes when looking for a backup."""
     memo, cache = memo_for(state), voxel_cache_for(state)
-    best, limit = None, _FLOCK_RADIUS
+    best, best_cost = None, inf
     for kind in _FLOCK_KINDS:
         for cell in memo.landmarks(kind, dimension="overworld"):
             distance = dist(here, flock_stance(cell))
-            if (distance > limit or (best is not None and distance == limit)
+            cost = distance + abs(here[1] - cell[1]) if tried else distance
+            if (distance > _FLOCK_RADIUS or cost >= best_cost or cell in tried
                     or memo.is_blocked(cell, dimension="overworld")
                     or cache.is_unreachable(_FLOCK_KEY, cell, dimension="overworld")):
                 continue
-            best, limit = cell, distance
+            best, best_cost = cell, cost
     return best
 
 

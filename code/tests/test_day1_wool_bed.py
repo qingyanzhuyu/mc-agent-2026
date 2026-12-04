@@ -230,12 +230,12 @@ class Day1WoolBedTests(unittest.TestCase):
                     clock.return_value = 150.0
                     self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
 
-    def test_flock_cools_only_the_target_if_unreached_unsafe_or_rescan_sees_sheep(self):
+    def test_flock_cools_only_the_target_if_unreached_or_rescan_sees_sheep(self):
         flock, neighbor = (35, 64, 0), (47, 64, 0)
-        for obstacle in ("unreached", "wet_target", "sheep_outside_hunt_radius"):
+        for obstacle in ("unreached", "sheep_outside_hunt_radius"):
             with self.subTest(obstacle=obstacle):
                 world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000,
-                                  blocks={(35, 63, 0): "water" if obstacle == "wet_target" else "stone"},
+                                  blocks={(35, 63, 0): "stone", (47, 63, 0): "stone"},
                                   entities=[sheep(1, 64.5)] if obstacle == "sheep_outside_hunt_radius" else [])
                 ex, state = world.session()
                 memo = memo_for(state)
@@ -249,6 +249,49 @@ class Day1WoolBedTests(unittest.TestCase):
                     self.assertEqual(nearest_wool_landmark(state, state.pos), neighbor)
                     clock.return_value = 150.0
                     self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
+
+    def test_unsafe_flock_stance_cools_then_hunt_prefers_a_flatter_backup(self):
+        first, steep, flat = (20, 64, 0), (25, 84, 0), (46, 64, 0)
+        for obstacle in ({(20, 65, 0): "stone"}, {(20, 63, 0): "water"}):
+            with self.subTest(obstacle=obstacle):
+                world = WoolWorld(items={"white_wool": 2}, time_of_day=9000, entities=[sheep(7, 46.5)],
+                                  blocks={**obstacle, (25, 83, 0): "stone", (46, 63, 0): "grass_block"})
+                ex, state = world.session()
+                origin = state.pos
+                memo = memo_for(state)
+                memo.record_landmark("sheep", first)
+                memo.record_landmark("sheep", steep)
+                memo.record_landmark("sheep_flock", flat)
+
+                with patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock:
+                    drive(make("gather_food", {"for_wool": True}), ex, state)
+                    self.assertEqual(nearest_wool_landmark(state, origin), steep)
+                    clock.return_value = 150.0
+                    self.assertEqual(nearest_wool_landmark(state, origin), first)
+
+                moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves[0], (46.5, 64, 0.5))
+                self.assertEqual(world.attacked, [7])
+                self.assertEqual(state.count("white_wool"), 3)
+
+    def test_unsafe_flock_search_stops_after_four_distinct_candidates(self):
+        blocked = [(x, 64, 0) for x in (5, 15, 25, 35)]  # Space beyond the memo's 8-block merge radius.
+        available = (46, 64, 0)
+        world = WoolWorld(time_of_day=9000, entities=[sheep(7, 46.5)],
+                          blocks={(x, y + 1, z): "stone" for x, y, z in blocked}
+                          | {(46, 63, 0): "grass_block"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for cell in blocked:
+            memo.record_landmark("sheep", cell)
+        memo.record_landmark("sheep_flock", blocked[0])
+        memo.record_landmark("sheep_flock", available)
+
+        with self.assertRaises(EnvBlocked):
+            drive(make("gather_food", {"for_wool": True}), ex, state)
+
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+        self.assertEqual(nearest_wool_landmark(state, state.pos), available)
 
     def test_morning_shears_dispatch_to_flock_and_collect_wool_without_killing(self):
         class ShearWorld(WoolWorld):

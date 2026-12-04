@@ -23,6 +23,7 @@ from .wool_surface import (
 
 _STOP_ON = ("hurt", "death")
 _TOP_UP_RADIUS = 32
+_MAX_FLOCK_CANDIDATES = 4
 _FLOCK_ARRIVAL_SLACK = 0.5
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _SHEAR_UNAVAILABLE = frozenset({"missing_item", "unsupported_api"})
@@ -154,31 +155,29 @@ def collect_wool_drops(ex, state, targets, *, deadline, refresh, move=None):
 
 
 def _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate):
-    """Return the requested radius only after the move and fresh feet position confirm arrival."""
+    """Return whether movement was attempted and the rescan radius if arrival was confirmed."""
     here, target = feet_pos(st), flock_stance(flock)
     distance = dist(here, target)
     if distance <= 2:
         cool_wool_landmark(state, flock, reason="已在地标旁，未发现可取毛的羊")
-        return None
-    if not surface_cell(state, ex.client, here):
-        return None
+        return False, None
     if not surface_cell(state, ex.client, target):
         cool_wool_landmark(state, flock, reason="地标未确认干燥地表站位")
-        return None
+        return False, None
     if distance > WOOL_RADIUS:
         rows, seen_at = _scene(ex, state, st, kind="hostile", radius=ceil(distance + WOOL_CLEARANCE))
     if (seen_at is None or hostile_near_segment(rows, here, target)
             or monotonic() - seen_at >= WOOL_SIGHTING_S or monotonic() >= deadline):
-        return None
+        return False, None
     validate(st)
     rng = WOOL_CLEARANCE if distance > WOOL_RADIUS else 2
     ok, after = yield from move(target, rng, 14.0, "wool_landmark")
     if not ok or dist(feet_pos(after), target) > rng + _FLOCK_ARRIVAL_SLACK:
         card_hit("C-912", "羊群地标未到达，只短冷却目标，不发起复扫")
         cool_wool_landmark(state, flock, reason="移动未到达羊群地标")
-        return None
+        return True, None
     card_hit("C-430", "近场无羊，已接近台账羊群地标，准备复扫")
-    return rng
+    return True, rng
 
 
 def _blocked():
@@ -360,6 +359,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
     rejected = unavailable = False
     failed = harvested = gained = 0
     followed_flock = None
+    tried_flocks: set[tuple[int, int, int]] = set()
     rescan_range = None
 
     def fall_back():
@@ -400,11 +400,25 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                    and not hostile_near_segment(rows, here, e["pos"])]
         if not choices:
             if (dedicated and followed_flock is None and not sheep and seen_at is not None
-                    and wool_landmark_window(state, st) and not is_in_known_mine(state, here)
-                    and (flock := nearest_wool_landmark(state, here)) is not None):
-                rescan_range = yield from _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate)
+                    and wool_landmark_window(state, st) and not is_in_known_mine(state, here)):
+                for i in range(_MAX_FLOCK_CANDIDATES - len(tried_flocks)):
+                    now = monotonic()
+                    if (now >= deadline or now - seen_at >= WOOL_SIGHTING_S
+                            or (flock := nearest_wool_landmark(state, here, tried=tried_flocks)) is None):
+                        break
+                    validate(st)
+                    if i == 0 and not surface_cell(state, ex.client, here):
+                        break
+                    if tried_flocks:
+                        card_hit("C-917", "前一处羊群地标未能出发，按高差加权尝试下一处未冷却地标")
+                    tried_flocks.add(flock)
+                    moved, rescan_range = yield from _flock_leg(
+                        ex, state, st, rows, seen_at, flock, deadline, move, validate)
+                    if moved:
+                        # Even a failed move may invalidate this position and scan.
+                        followed_flock = flock
+                        break
                 if rescan_range is not None:
-                    followed_flock = flock
                     continue
             if fall_back():
                 continue
