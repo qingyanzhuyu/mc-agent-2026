@@ -17,7 +17,7 @@ from .combat_scene import _aim, gate_reason
 from .day_hunt import SPIDER_RADIUS, STOP_ON, can_swing_spider, living, spider_candidate
 from .encounter import _retreat_clear, wait_attack_cooldown
 from .field import _drop_name, _standable_cell, collect_drops, equip_item, scan_entities
-from .items import AIR, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, best_axe, best_pickaxe, pick_placeable
+from .items import PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, best_axe, best_pickaxe, is_open_air_block, pick_placeable
 from .observations import observe_block, refresh_inventory
 from .sightline import block_cell, can_reach_block, feet_pos, foot_center
 from .surface_return import is_underground
@@ -26,7 +26,6 @@ from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_f
 
 ACTIVE_STOCK = 3
 PASSIVE_STOCK = 7
-_AIR = AIR - {"void_air"}
 _WALL = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {"bedrock"}
 _TYPES = ("hostile", "spider", "cave_spider", "creeper", "skeleton", "stray", "bogged", "parched")
 _RETRY = WeakKeyDictionary()
@@ -95,10 +94,6 @@ def close_spider_candidate(client, state, st):
     return None
 
 
-def _air(block):
-    return bare(block.get("name")) in _AIR
-
-
 def _wall(block):
     return bare(block.get("name")) in _WALL and (block.get("properties") or {}).get("waterlogged") not in (True, "true")
 
@@ -144,8 +139,9 @@ def mine_mouth(ex, state, st, spider):
     blocks = voxel_cache_for(state).get_blocks_batch(
         ex.client, (*solid, *air, *flanks[0], *flanks[1]), dimension="overworld", force=True,
     )
-    if (all(_wall(blocks.get(cell, {})) for cell in solid) and all(_air(blocks.get(cell, {})) for cell in air)
-            and any(all(_air(blocks.get(cell, {})) for cell in flank) for flank in flanks)):
+    if (all(_wall(blocks.get(cell, {})) for cell in solid)
+            and all(is_open_air_block(blocks.get(cell, {})) for cell in air)
+            and any(all(is_open_air_block(blocks.get(cell, {})) for cell in flank) for flank in flanks)):
         return plan
     return None
 
@@ -176,7 +172,7 @@ def _retreat_and_seal(ex, state, st, mouth, target_id, scope, epoch):
     for cell in ((x, y, z), (x, y + 1, z)):
         _guard(ex, state, scope, epoch)
         if (not any(state.count(b) for b in PLACEABLE_BLOCKS) or is_protected_cell(cell)
-                or not _air(observe_block(ex, cell, force=True)) or not can_reach_block(ex, st, cell)):
+                or not is_open_air_block(observe_block(ex, cell, force=True)) or not can_reach_block(ex, st, cell)):
             break
         block = pick_placeable(state)
         with track_local_mutation(ex, state, cell, kind="place", dimension="overworld"):

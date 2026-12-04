@@ -13,7 +13,8 @@ from ..runtime import Executor, Replan, State
 from . import nav_control
 from .base import failure, rec
 from .items import (
-    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, pick_placeable, total_placeable,
+    NAV_FAIL_CODES, OPEN_AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_open_air_block,
+    pick_placeable, total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid
 from .nav import overlaps_player_aabb
@@ -27,7 +28,6 @@ _SOFT = _FALLING | {"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol
 _HARD = {"terracotta", "stone", "andesite", "diorite", "granite", "tuff", "sandstone", "red_sandstone"}
 _COVER = PASSABLE_COVER | {"snow", "snow_layer", "cobweb"}
 _SUPPORT = SOLID_SUPPORT.union(PLACEABLE_BLOCKS, _SOFT, _HARD, {"moss_block", "pale_moss_block", "bedrock"})
-_AIR = AIR - {"void_air"}
 _STOP_ON = ("hurt", "death")
 _MOVE_FAILURES = (*NAV_FAIL_CODES, "timeout", "read_timeout")
 SCOUT_EXIT_LIMIT = 3
@@ -55,10 +55,6 @@ def scout_pit_recovery_available(state: State, cell: Cell) -> bool:
     return not (site and site.pit_opening_tried) and bool(best_pickaxe(state) or total_placeable(state))
 
 
-def _air(block: dict) -> bool:
-    return bare(block.get("name")) in _AIR and not matches_fluid(block)
-
-
 def _floor_name(name: str) -> bool:
     return name in _SUPPORT or name.endswith(("_terracotta", "_log", "_leaves"))
 
@@ -76,7 +72,7 @@ def _cut_tier(name: str, *, pit: bool, allow_cover: bool) -> int | None:
 
 
 def _cut_cost(block: dict, *, pit: bool, allow_cover: bool) -> int | None:
-    if _air(block):
+    if is_open_air_block(block, is_wet=matches_fluid):
         return 0
     tier = _cut_tier(bare(block.get("name")), pit=pit, allow_cover=allow_cover)
     hardness = block.get("hardness")
@@ -138,14 +134,14 @@ class _LocalExit:
 
     def air(self, cell: Cell) -> bool:
         if cell not in self.seen and (name := self.known_name(cell)):
-            return name in _AIR
-        return _air(self.read(cell))
+            return name in OPEN_AIR
+        return is_open_air_block(self.read(cell), is_wet=matches_fluid)
 
     def cut_cost(self, cell: Cell, *, pit: bool) -> int | None:
         # A repeated landing can be blocked by either rock or vegetation/snow.
         allow_cover = not pit or self.confirmed_pit
         if cell not in self.seen and (name := self.known_name(cell)):
-            if name in _AIR:
+            if name in OPEN_AIR:
                 return 0
             if name != OCCLUDED and _cut_tier(name, pit=pit, allow_cover=allow_cover) is None:
                 return None

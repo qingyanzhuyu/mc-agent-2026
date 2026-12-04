@@ -9,7 +9,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .field import _drop_name
-from .items import AIR, bare
+from .items import OPEN_AIR, bare, is_open_air_block
 from .nav_control import _full, _sweep, available as control_available
 from .observations import observe_block, refresh_inventory
 from .recipes import (
@@ -27,8 +27,7 @@ Direction = tuple[int, int]
 Status = Callable[[], dict]
 Flow = Generator[dict, None, bool]
 _STOP_ON = ("hurt", "death")
-_OPEN = AIR - {"void_air"}
-_WATER_RAY = _OPEN | {"water"}
+_WATER_RAY = OPEN_AIR | {"water"}
 _MIN_WIDTH, _MAX_WIDTH = 3, 12
 _DRIVE_RANGE = 1.5
 _BERTH_GAP = .75  # Hull half-width is .6875; dock just waterward of the solid shore.
@@ -59,10 +58,6 @@ def _land_block(block: dict) -> bool:
             and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
 
 
-def _air(block: dict) -> bool:
-    return bare(block.get("name")) in _OPEN
-
-
 def _source(block: dict) -> bool:
     return (bare(block.get("name")) == "water"
             and str((block.get("properties") or {}).get("level")) == "0")
@@ -72,8 +67,8 @@ def _dry_cells(ex: Executor, state: State, cells: Iterable[Cell]) -> bool:
     cells = tuple(cells)
     blocks = get_cached_blocks(ex, [_at_y(c, dy) for c in cells for dy in (-1, 0, 1)],
                                state=state, force=True)
-    return all(_land_block(blocks.get(_at_y(c, -1), {})) and _air(blocks.get(c, {}))
-               and _air(blocks.get(_at_y(c, 1), {})) for c in cells)
+    return all(_land_block(blocks.get(_at_y(c, -1), {})) and is_open_air_block(blocks.get(c, {}))
+               and is_open_air_block(blocks.get(_at_y(c, 1), {})) for c in cells)
 
 
 def _dry_at(ex: Executor, state: State, st: dict, *banks: Cell) -> bool:
@@ -91,8 +86,8 @@ def _clear_rows(ex: Executor, state: State, origin: Cell, direction: Direction, 
     columns = [_step(_step(origin, direction, i), flank, j) for i in rows for j in (-1, 0, 1)]
     blocks = get_cached_blocks(ex, [_at_y(c, dy) for c in columns for dy in (-1, 0, 1)],
                                state=state, force=True)
-    return all(_source(blocks.get(_at_y(c, -1), {})) and _air(blocks.get(c, {}))
-               and _air(blocks.get(_at_y(c, 1), {})) for c in columns)
+    return all(_source(blocks.get(_at_y(c, -1), {})) and is_open_air_block(blocks.get(c, {}))
+               and is_open_air_block(blocks.get(_at_y(c, 1), {})) for c in columns)
 
 
 def water_crossing_width(ex: Executor, state: State, origin: Cell, direction: Direction) -> int | None:

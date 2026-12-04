@@ -25,7 +25,8 @@ from .pick_budget import bucket_kit_priority, iron_pick_replacement_urgent, perm
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
 from .sightline import (
-    DIG_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist, sight_envelope,
+    DIG_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist,
+    face_neighbors, sight_envelope,
 )
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
@@ -372,11 +373,6 @@ def shelter_work_candidates(
             card_hit("C-242", "封口圆石已足且无可采矿石，跳过兜底采石")
 
 
-def _neighbors(cell):
-    x, y, z = cell
-    return ((x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1))
-
-
 def _sight_cells(st, targets):
     reach = max(DIG_EYE_REACH, STATION_EYE_REACH)
     return {cell for target in targets if eye_to_block_dist(st, target) <= reach
@@ -578,7 +574,7 @@ def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupi
     _, reserved = _room(info)
     reserved.add(tuple(info["cap"]))
     interior = {(x, y, z), (x, y + 1, z)}
-    cells = {p for inside in interior for p in _neighbors(inside) if p[1] == inside[1]}
+    cells = {p for inside in interior for p in face_neighbors(inside) if p[1] == inside[1]}
     if only is not None:
         cells.intersection_update((only,))
     dim, memo = info["dim"], memo_for(state)
@@ -607,7 +603,7 @@ def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupi
             continue
         if (all(bare(blocks.get(p, {}).get("name")) in _RECESS_AIR if p in interior
                 else _known_box_solid(blocks.get(p)) and bare(blocks[p]["name"]) not in _SHORT_SOFT_FLOORS
-                for p in _neighbors(cell))
+                for p in face_neighbors(cell))
                 and terrain.reachable(st, cell, reach=TEMP_STATION_REACH)):
             return cell
     return None
@@ -664,7 +660,7 @@ def _mine_station_slots(state, st, info):
     air, reserved = _room(info)
     pos = st["pos"]
     stance = block_cell(pos)
-    candidates = {p for p in _neighbors(stance)
+    candidates = {p for p in face_neighbors(stance)
                   if p[1] == stance[1] and p in air and p not in reserved and not is_protected_cell(p)}
     if not candidates:
         return candidates
@@ -680,7 +676,7 @@ def _mine_station_slots(state, st, info):
 
 def _mine_furnace_face(info, cell):
     return (cell not in info["exit_plan"]["seal_cells"] and cell not in info["breach_plugs"]
-            and any(p in info["work_air"] for p in _neighbors(cell)))
+            and any(p in info["work_air"] for p in face_neighbors(cell)))
 
 
 def _known_mine_furnaces(state, st, info):
@@ -703,7 +699,7 @@ def observe_shelter_stations(ex, state, st, info, kinds):
         faces = _known_mine_furnaces(state, st, info) | set(recorded.values())
     else:
         air, _ = _room(info)
-        faces = {cell for interior in air for cell in _neighbors(interior)} - air
+        faces = {cell for interior in air for cell in face_neighbors(interior)} - air
     if info.get("kind") == "surface_box":
         exit_columns = {cell[::2] for cell in info.get("exit_cells", ())}
         faces.intersection_update(cell for cell in _seal_cells(info) if cell[::2] not in exit_columns)
@@ -746,12 +742,12 @@ def _face_candidates(state, st, info, cells, air, reserved):
 
 
 def _face_observation_cells(frontier):
-    return set(frontier).union(neighbor for cell in frontier for neighbor in _neighbors(cell))
+    return set(frontier).union(neighbor for cell in frontier for neighbor in face_neighbors(cell))
 
 
 def _mining_frontier(ex, state, st, info, *, reason):
     air, reserved = _room(info)
-    cells = {p for cell in air for p in _neighbors(cell)}
+    cells = {p for cell in air for p in face_neighbors(cell)}
     frontier = _face_candidates(state, st, info, cells, air, reserved)
     terrain = _WorkTerrain(ex, st, info["dim"], _face_observation_cells(frontier),
                            sight_targets=frontier, reason=reason)
@@ -764,7 +760,7 @@ def _covered_face(st, frontier, terrain, air, *, materials, has_pick, probe=Fals
         observed = terrain.batch(frontier)
         frontier = (cell for cell in frontier if bare(observed.get(cell, {}).get("name")) in materials)
     for cell in frontier:
-        neighbors = _neighbors(cell)
+        neighbors = face_neighbors(cell)
         blocks = terrain.batch((cell, *neighbors))
         block = blocks.get(cell, {})
         name = bare(block.get("name"))

@@ -9,7 +9,7 @@ from ..client import ApiError
 from ..runtime import Replan, is_mine_night_window
 from .base import failure, rec
 from .camp_plan import is_protected_cell
-from .items import bare
+from .items import bare, is_open_air_block
 from .mine_return import _dry_reentry_cells, checkpoint_iron_route, iron_reentry_stance_safe
 from .mine_shaft import shaft_entry_cooling
 from .mining import SOLID_SUPPORT
@@ -21,7 +21,7 @@ from .world_memo import memo_for
 
 def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
     from .mine_shelter import (
-        KIND, _REFUGE_PICKS, _air, _building_seal, _can_place_from, _picks, _place, _read, _up,
+        KIND, _REFUGE_PICKS, _building_seal, _can_place_from, _picks, _place, _read, _up,
     )
     from .night_shelter import _is_solid_stable
 
@@ -32,7 +32,7 @@ def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
     plugs = (rear, head)
     snap = _read(ex, (floor, *plugs))
     if not _is_solid_stable(snap[floor]) or any(
-        not _air(snap[p]) or is_protected_cell(p) or not _can_place_from(ex, st, p, cache=snap)
+        not is_open_air_block(snap[p]) or is_protected_cell(p) or not _can_place_from(ex, st, p, cache=snap)
         for p in plugs
     ):
         return
@@ -48,7 +48,7 @@ def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
     with _building_seal(state, info, plugs):
         for cell in plugs:
             live = live_stance()
-            if not is_mine_night_window(live) or not _air(_read(ex, (cell,))[cell]):
+            if not is_mine_night_window(live) or not is_open_air_block(_read(ex, (cell,))[cell]):
                 raise Replan("封堵避险台阶的时段或开口已变化")
             yield from _place(ex, state, live, cell, materials[cell])
     card_hit("C-996", "矿梯避险落脚后只封堵上行台阶脚高与头高，保留已登记出口")
