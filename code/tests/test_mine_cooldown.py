@@ -12,8 +12,10 @@ from mcagent.skills import REGISTRY, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.iron import SmeltIron
+from mcagent.skills.night_mine_branch import NightMineBranch
 from mcagent.skills.surface_return import ReturnToSurface, remember_underground
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
@@ -103,6 +105,79 @@ class MineCooldownTests(unittest.TestCase):
 
         self.now += 30
         self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+
+    def test_campaign_waits_again_after_craft_while_diamond_stock_is_cooling(self):
+        items = self.items | {"diamond_pickaxe": 1, "cobblestone": 18, "crafting_table": 1}
+        self.inventory(items)
+        registry = dict(self.registry, mine_diamond=MineDiamond, craft_gear=REGISTRY["craft_gear"])
+        planner = CampaignPlanner(registry=registry, ledger=(GOAL_MAP["prep_stone_sword"],), clock=self.clock)
+        planner.rules.completed_advancements.add("minecraft:story/shiny_gear")
+        _COOLDOWN[SmeltIron.goal] = self.now + 4
+        _COOLDOWN[MineDiamond.goal] = self.now + 15
+
+        first = planner.select(self.state, [])
+        self.assertEqual(first.idle_wake_on, MINE_RETRY_WAKE, first.reason)
+        self.assertEqual((first.blocked_goal_id, first.cooldown_remaining_s), ("smelt_iron", 4))
+
+        self.now += 2
+        items["stick"] = 1
+        self.inventory(items)
+        memo_for(self.state).record_seen("crafting_table", "crafting_table", [15, 56, 0])
+        world = RichGridWorld(pos=self.state.pos,
+                              blocks={(14, 55, 0): "stone", (15, 56, 0): "crafting_table"}, items=items)
+        world.st.update(dimension="overworld", is_day=True, on_ground=True)
+        _COOLDOWN[registry["craft_gear"](item="stone_sword").goal] = self.now + 1
+        before_craft = planner.select(self.state, [])
+        self.assertIsNone(before_craft.skill, before_craft.reason)
+        self.assertEqual((before_craft.idle_wake_on, before_craft.blocked_goal_id,
+                          before_craft.cooldown_remaining_s), (MINE_RETRY_WAKE, "smelt_iron", 2))
+
+        self.now += 1
+        craft = planner.select(self.state, [])
+        self.assertIsNotNone(craft.skill, craft.reason)
+        self.assertEqual((craft.skill.name, craft.skill.args["item"]), ("craft_gear", "stone_sword"))
+        drive(craft.skill, CountingExecutor(world, self.state), self.state)
+        self.assertEqual(self.state.count("stone_sword"), 1)
+        planner.record_skill_outcome("craft_gear", ok=True, elapsed_s=1)
+
+        for now in (1004, 1009, 1014):
+            with self.subTest(now=now):
+                self.now = now
+                decision = planner.select(self.state, [])
+                self.assertIsNone(decision.skill, decision.reason)
+                self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
+                self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s),
+                                 ("mine_diamond", 1015 - now))
+
+        self.now = 1015
+        self.assertEqual(planner.select(self.state, []).skill.name, "mine_diamond")
+
+    def test_campaign_waits_for_unblocked_branch_retry_but_not_environment_block(self):
+        self.move(56)
+        memo_for(self.state).set_mine_shaft([0, 70, 0], lowest_pos=[14, 56, 0])
+        self.inventory(self.items | {"cobblestone": 16})
+        voxel_cache_for(self.state).ingest_find_blocks(
+            {"blocks": [{"name": "iron_ore", "pos": [15, 56, 0]}]}, dimension="overworld",
+        )
+        branch = NightMineBranch()
+        branch._attempted_scope = branch.cooldown_key(self.state)
+        _COOLDOWN[branch.cooldown_key(self.state)] = self.now + 15
+        planner = CampaignPlanner(
+            registry={branch.name: NightMineBranch, ReturnToSurface.name: ReturnToSurface},
+            ledger=(GOAL_MAP["mine_diamond"],), clock=self.clock,
+        )
+        planner.rules.completed_advancements.add("minecraft:story/mine_diamond")
+
+        decision = planner.select(self.state, [])
+        self.assertIsNone(decision.skill, decision.reason)
+        self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
+        self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), (branch.name, 15))
+
+        planner.rules.record_environment_block(
+            branch, EnvBlocked("未确认井下作业面", missing_predicate="branch_worksite",
+                               searched_volume="矿道", wake_on="chunk_moved"), self.state,
+        )
+        self.assertEqual(planner.select(self.state, []).skill.name, ReturnToSurface.name)
 
     def test_side_environment_block_waits_for_iron_retry(self):
         rules = RulePlanner(self.registry, self.ledger, clock=self.clock)

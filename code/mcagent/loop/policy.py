@@ -5122,6 +5122,25 @@ class RulePlanner:
         card_hit("C-210", "夜间深钻让位给即将出炉的近场铁锭，规则层等待上限 12 秒")
         return True
 
+    def _wait_for_underground_cooldown(self, state: State) -> Optional[PlanDecision]:
+        if ((self.target_goal and not self._autonomous_target) or return_pending(state)
+                or not (in_mine_retry_location(state) or is_underground(state, recorded_only=True))):
+            return None
+        # Recheck on every idle decision; completed advancements can hide work the miner still needs.
+        retry = None
+        quota = self._post_diamond_quota(state)
+        if quota is None or state.count("diamond") < quota:
+            args = {} if quota is None else {"count": quota}
+            _, _, remaining = self._diagnose_skill(MineDiamond.name, args, state, report_environment_cooldown=False)
+            retry = earlier_mine_retry(retry, MineDiamond.name, MineDiamond.name, remaining)
+        for name in (SmeltIron.name, NightMineBranch.name):
+            _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
+            retry = earlier_mine_retry(retry, name, name, remaining)
+        if retry is None:
+            return None
+        card_hit("C-817", f"地下等待复核 {retry[0]} 仅短冷却，留井待恢复")
+        return _mine_retry_decision(retry)
+
     def _choose_explore_fallback(
         self,
         state: State,
@@ -5154,18 +5173,8 @@ class RulePlanner:
                     self._last_selected_goal_id = selected
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
-            if not self.target_goal:
-                # Even an empty ranking can hide a cooling mining skill (e.g. its advancement is done).
-                retry = None
-                names = ((SmeltIron.name,) if self._post_diamond_quota(state) is not None
-                         else (MineDiamond.name, SmeltIron.name))
-                for name in names:
-                    _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
-                    retry = earlier_mine_retry(retry, name, name, remaining)
-                # The ascent guard is conservative: depth alone can also describe low open ground.
-                if retry is not None and (in_mine_retry_location(state) or is_underground(state, recorded_only=True)):
-                    card_hit("C-817", f"{retry[0]} 仅战术短冷却，地下探索兜底改为等待")
-                    return _mine_retry_decision(retry)
+            if (wait := self._wait_for_underground_cooldown(state)) is not None:
+                return wait
             if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
                 if (work := self._choose_mine_supply(state, None)) is not None:
                     card_hit("C-986", "地下无事时先地下活再返表")
@@ -5750,6 +5759,8 @@ class RulePlanner:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
                 if cooling_goal_id is not None:
+                    if is_underground(state) and (wait := self._wait_for_underground_cooldown(state)) is not None:
+                        return wait
                     if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
                         return ocean
                     if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
