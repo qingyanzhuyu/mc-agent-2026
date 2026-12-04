@@ -339,7 +339,7 @@ class RegistryContractTests(unittest.TestCase):
         for name, cls in expected.items():
             self.assertIs(REGISTRY.get(name), cls)
             self.assertEqual(contract_errors(cls), [], name)
-            self.assertEqual(cls.verified, "live", name)
+            self.assertEqual(cls.verified, "offline" if cls is TameAnimal else "live", name)
         self.assertIsNotNone(t2)
 
 

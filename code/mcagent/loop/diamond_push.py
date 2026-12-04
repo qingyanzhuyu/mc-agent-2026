@@ -26,7 +26,8 @@ from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe, live_fish,
+    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, SummonIronGolem,
+    fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
 )
 from ..skills.t3_biomes import SilkTouchBeeNest
 from .subgoals import tool_ready
@@ -68,7 +69,7 @@ NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
 READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
 QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | {"tactical_fishing", "breed_an_animal"}
 # Sleep has its own timed opportunity.
-IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket"}
+IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket", "tame_an_animal"}
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
@@ -77,7 +78,7 @@ _ANIMAL_TARGETS = {
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
-    "tame_an_animal": ("wolf", "cat"),
+    "tame_an_animal": TAMING_ENTITY_TYPES,
     "breed_an_animal": tuple(_FEEDS),
 }
 EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "heart_transplanter"))
@@ -363,12 +364,10 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         from .objective_opportunities import local_opportunity_reason
 
         return local_opportunity_reason(goal, state, status, memo, completed_advs=completed_advs)
-    tame = gid == "tame_an_animal"
-    if tame:
-        from .goals import has_taming_items
-
-        if not has_taming_items(state):
-            return "背包缺少驯服食物（bone/cod/salmon）"
+    if gid == "tame_an_animal":
+        if observed_taming_target(state, status, memo):
+            return ""
+        return f"附近未实见 {TAMING_RADIUS} 格内可安全试乘的坐骑或有对应食物的狼猫"
     species = _ANIMAL_TARGETS.get(gid)
     if species is None and gid not in _SURFACE_GOALS and not goal.requires_landmarks:
         return ""
@@ -395,23 +394,14 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
             return ""
         return "附近未实见可达嘎枝之心，仅有苍白之园线索不足"
     if species is not None:
-        if tame:
-            species = (("wolf",) if state.count("bone") else ()) + (
-                ("cat",) if state.count("cod") or state.count("salmon") else ()
-            )
-        elif gid == "breed_an_animal" and (animal := goal.args_dict.get("animal", "auto")) != "auto":
+        if gid == "breed_an_animal" and (animal := goal.args_dict.get("animal", "auto")) != "auto":
             species = (animal,)
         for row in memo.recent_objective_entities(scope, max_age_s=50):
             health = row.get("health")
             if bare(row.get("name")) not in species or (isinstance(health, (int, float)) and health <= 0):
                 continue
-            if tame and row.get("tamed"):
-                continue
             if _near_unblocked(memo, dim, origin, row["pos"], 48):
                 return ""
-        if tame:
-            # An entity landmark doesn't preserve recency or taming state.
-            return "附近未实见水平 48 格内可驯服的狼或猫"
         if gid == "breed_an_animal" and breeding_flock_anchor(
             state, status, goal.args_dict.get("animal", "auto"), memo, max_dist=48,
         ):
