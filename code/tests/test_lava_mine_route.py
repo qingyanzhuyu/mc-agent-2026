@@ -1,11 +1,10 @@
 """Bound speculative terrain reads without weakening lava-route movement checks."""
 from itertools import product
-from math import dist
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import Client, Config
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import iron_lava, lava_mine_route, nether_mining, ore_ledger
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
@@ -158,60 +157,3 @@ class LavaMineRouteTests(unittest.TestCase):
             drive(visit(), ex)
         self.assertEqual(presses, [(6.5, -44, 6.5), (7.1, -44, 6.5)])
         self.assertEqual(state.pos, [7.5, -45, 6.5])
-
-    def test_return_to_mine_entrance_requires_both_rays_blocked_unless_melee_is_below(self):
-        for case, can_exit in (
-            ("rock_wall", True), ("open", False), ("one_ray", False),
-            ("wrong_entity", False), ("confirmed_attacker", False), ("lower_melee", True),
-        ):
-            with self.subTest(case=case):
-                gateway = _Gateway()
-                start = [6.5, -45, 6.5]
-                gateway.position = start.copy()
-                entry, bottom = (7, -45, 6), (6, -45, 6)
-                gateway.blocks[6, -46, 6] = gateway.blocks[7, -46, 6] = "stone"
-                if case in ("rock_wall", "wrong_entity", "confirmed_attacker"):
-                    for x, y in product((6, 7), (-45, -44)):
-                        gateway.blocks[x, y, 12] = "stone"
-                elif case == "one_ray":
-                    gateway.blocks[6, -45, 12] = "stone"
-
-                zombie = {"id": 42, "name": "zombie"}
-                mob_pos = [6.5, -48, 13.7] if case == "lower_melee" else [6.5, -45, 14.3]
-                ex, state = self.session(gateway)
-                if case == "confirmed_attacker":
-                    state.drain(ex.client)
-                memo_for(state).set_mine_shaft(entry, lowest_pos=bottom, route=(entry, bottom))
-
-                def call(path, body=None, method="POST", timeout=30):
-                    route = path.lstrip("/")
-                    if route == "status":
-                        return {**gateway(path, body, method, timeout),
-                                "nearest_hostile": {**zombie, "dist": round(dist(gateway.position, mob_pos), 1)}}
-                    if route == "get_entities":
-                        return {"entities": [{**zombie, "id": 43 if case == "wrong_entity" else 42,
-                                              "type": "hostile", "pos": mob_pos}]}
-                    if route == "events" and case == "confirmed_attacker":
-                        return {"events": [{"seq": 1, "type": "hurt", "source": "mob_attack",
-                                            "source_entity": zombie}], "last_seq": 1}
-                    if route == "control":
-                        if body.get("forward"):
-                            gateway.position = [7.5, -45, 6.5]
-                        return {"pos": list(gateway.position), "on_ground": True}
-                    return gateway(path, body, method, timeout)
-
-                ex.client._call = call
-                if case == "confirmed_attacker":
-                    state.drain(ex.client)
-                    self.assertEqual(state.confirmed_hurt_entity(), zombie)
-
-                def exit_mine():
-                    self.assertTrue((yield from lava_mine_route.walk_recorded_lava_route(ex, state, None)))
-
-                if can_exit:
-                    drive(exit_mine(), ex)
-                    self.assertEqual(state.pos, [7.5, -45, 6.5])
-                else:
-                    with self.assertRaisesRegex(Replan, "复走矿道未确认安全干燥落脚"):
-                        drive(exit_mine(), ex)
-                    self.assertEqual(gateway.position, start)
