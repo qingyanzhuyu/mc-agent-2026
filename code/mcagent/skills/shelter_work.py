@@ -393,9 +393,10 @@ def _work_reachable(ex, st, info, cell, *, reason):
 
 
 def _seal_cells(info):
-    if info.get("kind") == "surface_box":
+    plan = info.get("exit_plan", {})
+    if info.get("kind") == "surface_box" and not plan.get("bed_cells"):
         return _box_shell(block_cell(info["pos"]))
-    return info.get("exit_plan", {}).get("seal_cells") or (tuple(info["cap"]),)
+    return plan.get("seal_cells") or (tuple(info["cap"]),)
 
 
 def shelter_seals_intact(ex, state, info):
@@ -543,7 +544,10 @@ def observe_shelter_stations(ex, state, st, info, kinds):
         exit_columns = {cell[::2] for cell in info.get("exit_cells", ())}
         faces.intersection_update(cell for cell in _seal_cells(info) if cell[::2] not in exit_columns)
     else:
-        faces.difference_update(_seal_cells(info))
+        seals = set(_seal_cells(info))
+        if (table := info.get("exit_plan", {}).get("bed_table")) is not None:
+            seals.discard(table)
+        faces.difference_update(seals)
     cells = sorted(faces)
     terrain = _WorkTerrain(ex, st, info["dim"], cells, sight_targets=cells,
                            needs_state=None, reason="work-station-observation")

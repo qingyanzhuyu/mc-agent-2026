@@ -1365,7 +1365,7 @@ def _probe_shelter(
     dim: str, has_pick: bool, inv_caps: int, allow_vertical: bool, spawn: Optional[Sequence[int]],
     failed_entries: Sequence[Cell], fresh_landing: bool = False,
     landing_snapshot: Mapping[Cell, dict] | None = None, deadline: float | None = None,
-    soft_landing: bool = False, prefer_pit: bool = False,
+    soft_landing: bool = False, prefer_pit: bool = False, bed_status: Mapping[str, Any] | None = None,
 ) -> tuple[Optional[dict[str, Any]], dict[Cell, dict], bool]:
     """Return the plan, its observations, and whether a failed plan needs coastal relocation."""
     fx, fy, fz = origin
@@ -1477,6 +1477,24 @@ def _probe_shelter(
 
     excavation = _probe_excavation(has_pick=has_pick)
     conserve_pick = has_pick and iron_pick_status(state) != "ok"
+    if bed_status is not None:
+        from .night_bed_box import bed_shelter_start_safe, plan_bed_shelter
+
+        pit = excavation if (excavation and excavation["mode"] == "dig3_fill1" and not (
+            conserve_pick and any(_can_dig_cell(snap[cell], has_pick=True)[1] for cell in excavation["dig_cells"])
+        )) else None
+        if (room := plan_bed_shelter(ex, state, bed_status, origin, pit, dim=dim,
+                                     spawn=spawn, allow_vertical=allow_vertical)) is not None:
+            plan, room_snapshot = room
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            if (fresh.get("on_ground") is not True or state_dim(state) != dim
+                    or block_cell(fresh["pos"]) != origin or _shelter_precondition_reason(state)
+                    or not is_night_shelter_window(fresh)):
+                raise Replan("睡床围盒预检期间落脚或避难窗口已变化")
+            if bed_shelter_start_safe(state, fresh, plan["mode"]) and not _dawn_reached(fresh):
+                _protect_spawn_column(room_snapshot, spawn)
+                card_hit("C-681", f"{plan['mode']} 通过睡床围盒预检，改用三列方案")
+                return plan, {**snap, **room_snapshot}, False
     excavation_snap = snap
     if excavation is not None:
         if not conserve_pick:
@@ -2454,9 +2472,13 @@ class NightShelter(Skill):
         self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *,
         stand_cell: tuple[int, int, int], dim: str, shelter: Optional[dict] = None,
         box_items: Optional[Sequence[str]] = None, optional_station: bool = False,
+        check_status: Optional[Callable[[dict], None]] = None,
+        on_placed: Optional[Callable[[str], None]] = None,
     ):
         stop_on = ("hurt", "death") if box_items is not None else ("death",)
         st = self._cap_status(ex, state, stand_cell, dim)
+        if check_status is not None:
+            check_status(st)
         if not self._can_place_cap(ex, st, cell):
             yield from self._adjust_cap_stance(ex, st, stand_cell)
             st = self._cap_status(ex, state, stand_cell, dim)
@@ -2492,8 +2514,12 @@ class NightShelter(Skill):
             if shelter is not None:
                 needed = shelter["exit_pick_uses"] + int(_can_dig_cell({"name": placed}, has_pick=True)[1])
                 state.set_sealed_shelter({**shelter, "entered_at": time.monotonic(), "exit_pick_uses": needed})
+            if on_placed is not None:
+                on_placed(placed)
 
         for attempt in range(2):
+            if check_status is not None:
+                check_status(st)
             try:
                 res = ex.place(item, pos=pos, stop_on=stop_on)
             except Replan as exc:
@@ -2543,6 +2569,8 @@ class NightShelter(Skill):
             else:
                 cache.invalidate(cell, dimension=dim)
                 if box_items is not None and (cause := res.get("interrupted_by")):
+                    if on_placed is not None and res.get("placed") == item and not res.get("dimension_changed"):
+                        on_placed(item)
                     yield rec("place", res, item=item, pos=pos)
                     raise Replan(f"围盒放置中断：{cause}")
                 mark_sealed(item)
@@ -3331,8 +3359,9 @@ class NightShelter(Skill):
                                fy + 3 if step == 1 else stand_y + step + 3)
             ]
 
+        preserved_columns = {cell[::2] for cell in (*plan.get("bed_cells", ()), plan.get("bed_table")) if cell}
         directions = [(dx, dz) for dx, dz in sorted(_CARDINAL_DIRS, key=projection)
-                      if projection((dx, dz)) < original_projection]
+                      if projection((dx, dz)) < original_projection and (fx + dx, fz + dz) not in preserved_columns]
         reads = [(dx, dz, stair_cells(dx, dz)) for dx, dz in directions]
         read = _terrain_reader(ex.client, (cell for _, _, cells in reads for cell in cells),
                                dimension=info["dim"], reason="黎明同时扫描背敌的备选阶梯")
@@ -3386,6 +3415,8 @@ class NightShelter(Skill):
         removable = {cell for cell, item in placed.items()
                      if _box_wall_matches(item, _block_name(snap.get(cell))) and not is_protected_cell(cell)}
         exits = list(_box_exits(snap, base, removable))
+        if pair := plan.get("bed_cells"):
+            exits = [route for route in exits if route[0][::2] != pair[0][::2]]
         if not exits:
             raise Replan("围盒没有仍可安全拆出的近场出口")
         exit_cell, cut = min(
@@ -3522,10 +3553,27 @@ class NightShelter(Skill):
         plan = info["exit_plan"]
         x, y, z = base
         station_cells = {cell: kind for kind, cell in plan["wall_stations"].items()}
+        bed_room = plan.get("bed_cells")
         st = self._cap_status(ex, state, base, dim)
         px, _, pz = feet_pos(st)
         if max(abs(px - (x + 0.5)), abs(pz - (z + 0.5))) > 0.18:
             yield from self._box_move(ex, state, base, dim)
+
+        def check_bed_build(fresh=None):
+            if fresh is None:
+                fresh = self._cap_status(ex, state, base, dim)
+            if not safe_for_night_work(state, fresh, clear_dist=10.0) or _dawn_reached(fresh):
+                raise Replan("睡床围盒未完工，露天施工窗口已不安全")
+
+        if plan.get("make_bed_table"):
+            from .survival_camp import prepare_shelter_bed_table
+
+            yield from prepare_shelter_bed_table(ex, state, check_safety=check_bed_build)
+        reserve = None
+        if plan.get("preserve_bed_planks"):
+            from .survival import _PLANKS
+
+            reserve = max(_PLANKS, key=state.count)
 
         placed = {}
         if prop := plan.get("prop"):
@@ -3556,8 +3604,29 @@ class NightShelter(Skill):
                 raise Replan("未回收围盒临时支柱")
             yield from self._box_move(ex, state, base, dim)
 
+        build_guard = check_bed_build if bed_room else None
+        closing_cell = plan["order"][-1] if bed_room and plan["order"] else None
+
+        def finish_bed_box(item):
+            # Register the confirmed exit before yielding the last placement to Safety.
+            placed[closing_cell] = item
+            self._record_built_box(ex, state, info, placed, station_cells)
+
         for cell in plan["order"]:
-            item = next((item for item in materials if state.count(item)), None)
+            on_placed = finish_bed_box if cell == closing_cell else None
+            if bed_room:
+                if cell in station_cells:
+                    if not state.count(station_cells[cell]):
+                        raise Replan("睡床围盒缺少预留的嵌壁工作台")
+                    placed[cell] = yield from self._place_cell(
+                        ex, state, station_cells[cell], cell, stand_cell=base, dim=dim,
+                        box_items=(), check_status=build_guard, on_placed=on_placed,
+                    )
+                    continue
+                materials_now = tuple(item for item in materials if item != reserve or state.count(item) > 3)
+            else:
+                materials_now = materials
+            item = next((item for item in materials_now if state.count(item)), None)
             if item is None:
                 raise Replan("围盒剩余建材不足")
             station = station_cells.get(cell)
@@ -3568,9 +3637,15 @@ class NightShelter(Skill):
             )
             placed[cell] = yield from self._place_cell(
                 ex, state, station if optional else item, cell, stand_cell=base, dim=dim,
-                box_items=materials, optional_station=optional,
+                box_items=materials_now, optional_station=optional, check_status=build_guard, on_placed=on_placed,
             )
-        shell = _box_shell(base)
+        if closing_cell is None:
+            self._record_built_box(ex, state, info, placed, station_cells)
+
+    def _record_built_box(self, ex, state, info, placed, station_cells):
+        dim, base, plan = info["dim"], info["entrance"], info["exit_plan"]
+        bed_room = plan.get("bed_cells")
+        shell = plan["seal_cells"] if bed_room else _box_shell(base)
         # The plan already checked these existing pieces as stable full blocks.
         # Here masking can confirm only that they still close the shell.
         natural_shell = set(shell) - placed.keys() - station_cells.keys()
@@ -3594,8 +3669,61 @@ class NightShelter(Skill):
             **info, "entered_at": time.monotonic(), "work_stations": stations,
             "exit_plan": {**plan, "placed": removable, "seal_cells": shell},
         })
+        if bed_room and station_cells and "crafting_table" not in stations:
+            raise Replan("围盒完工后未确认壁内工作台可原地触达")
+        if bed_room:
+            card_hit("C-681", "三列睡床围盒的墙、顶、承重和室内工位已验收")
         if plan.get("expanded_surface_box"):
             card_hit("C-615", "无法开挖的干地用实体建材补齐四墙和顶盖，并保留可拆出口")
+
+    def _build_pit_bed_room(self, ex, state, info, snap):
+        from .survival_camp import prepare_shelter_bed_table
+
+        dim, plan = info["dim"], info["exit_plan"]
+        stand = tuple(info["pos"])
+        table = plan["bed_table"]
+        cut_table = table is not None and _block_name(snap[table]) != "crafting_table"
+
+        def check_safety():
+            fresh = self._cap_status(ex, state, stand, dim)
+            if not safe_for_night_work(state, fresh, clear_dist=10.0) or _dawn_reached(fresh):
+                raise Replan("封口内扩凿床位的安全窗已结束")
+            return fresh
+
+        check_safety()
+        if plan["make_bed_table"]:
+            yield from prepare_shelter_bed_table(ex, state, check_safety=check_safety)
+        cuts = (*plan["bed_digs"], table) if cut_table else plan["bed_digs"]
+        shell = plan["seal_cells"]
+        cells = (*cuts, *shell, *(_box_neighbors(table) if cut_table else ()))
+        fresh = _terrain(ex.client, cells, dimension=dim, force=True, reason="封顶后复核扩凿床位、承重及嵌台背墙")
+        if any(not _known_box_solid(fresh[cell]) for cell in (*cuts, *shell)):
+            return
+        if cut_table and any(not _known_box_solid(fresh[cell]) for cell in _box_neighbors(table) if cell != stand):
+            return
+        if any(_block_name(fresh[cell]) != _block_name(snap[cell]) or
+               not _can_dig_cell(fresh[cell], has_pick=False)[0] for cell in cuts):
+            return
+        for cell in cuts:
+            st = check_safety()
+            if not can_reach_block(ex, st, cell, reject_waterlogged=True):
+                return
+            yield from self._dig_at(ex, state, cell, target_name=_block_name(fresh[cell]), collect=False, dim=dim)
+        if cut_table:
+            yield from self._place_cell(ex, state, "crafting_table", table, stand_cell=stand, dim=dim, box_items=())
+        st = check_safety()
+        fresh = _terrain(ex.client, (*shell, *plan["bed_digs"]), dimension=dim, force=True,
+                         reason="验收扩凿床位净空及完整封口")
+        if (not all(_known_box_solid(fresh[cell]) for cell in shell)
+                or not all(_block_name(fresh[cell]) in AIR for cell in plan["bed_digs"])
+                or (table is not None and (_block_name(fresh[table]) != "crafting_table"
+                                           or not can_reach_block(ex, st, table)))):
+            return
+        current = state.get_sealed_shelter()
+        state.set_sealed_shelter({
+            **current, "exit_plan": plan, "work_stations": {"crafting_table": table} if table else {},
+        })
+        card_hit("C-681", "挖三填一封顶后扩出两格床位，保留原安全阶梯")
 
     def _entry_status(self, ex, state, guard):
         st = self._settle(ex, state)
@@ -4644,7 +4772,7 @@ class NightShelter(Skill):
                 plan, snap, coastal_blocked = _probe_shelter(
                     ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
                     allow_vertical=not near_spawn, spawn=spawn, failed_entries=failed_entries,
-                    prefer_pit=self.prefer_pit,
+                    prefer_pit=self.prefer_pit, bed_status=st,
                 )
             else:
                 plan, snap = landing
@@ -4876,16 +5004,28 @@ class NightShelter(Skill):
                     actual = point_block(ex.client, plan["anchor_cell"], force=True)
                     info["exit_pick_uses"] += int(_can_dig_cell(actual, has_pick=True)[1])
 
-            cap_item = _pick_cap_block(state)
+            bed_cap = plan.get("bed_cap_item")
+            cap_item = bed_cap if bed_cap and state.count(bed_cap) else _pick_cap_block(state)
             if cap_item is None:
                 refresh_inventory(ex, state)
                 cap_item = _pick_cap_block(state)
             if cap_item is None:
                 raise Replan("缺少非重力封顶方块")
+            seal_info = info
+            if bed_cap:
+                legacy_plan = {k: v for k, v in plan.items() if k not in ("bed_cells", "seal_cells")}
+                seal_info = {**info, "exit_plan": legacy_plan}
             yield from self._place_cell(
-                ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim, shelter=info,
+                ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim, shelter=seal_info,
             )
-        yield from self._finish_inside(ex, state, state.get_sealed_shelter())
+            if bed_cap and cap_item == bed_cap:
+                yield from self._build_pit_bed_room(ex, state, info, snap)
+        sealed = state.get_sealed_shelter()
+        if sealed and sealed["exit_plan"].get("bed_cells"):
+            # The normal sealed-shelter priority selects SleepInBed before other work.
+            self._completed_safely = True
+            return
+        yield from self._finish_inside(ex, state, sealed)
 
     def _finish_mine_shelter(self, ex, state, st, info):
         from .mine_shelter import check_mine_seals, mine_shelter_hazard, open_mine_shelter, repair_mine_cut
