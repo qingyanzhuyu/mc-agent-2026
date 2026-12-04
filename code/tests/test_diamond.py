@@ -2919,6 +2919,39 @@ class DiamondTests(unittest.TestCase):
         self.assertNotIn(iron, world.blocks)
         self.assertEqual(state.count("diamond"), 1)
 
+    def test_descent_side_dig_rejoins_unrecorded_tread_only_with_dry_support(self):
+        first, lower = STAIR, (2, -55, 0)
+        iron, diamond = (1, -53, 1), (2, -54, 1)
+        for safe in (True, False):
+            with self.subTest(safe=safe):
+                blocks = {(x, y + dy, z): "deepslate" for x, y, z in (first, lower)
+                          for dy in (-1, 0, 1, 2)}
+                blocks.update({iron: "iron_ore", diamond: "deepslate_diamond_ore"})
+                world = ProspectWorld(start=START, blocks=blocks, exposures={first: (iron,), lower: (diamond,)})
+                world.items[STONE], world.picks[STONE] = 1, 100
+                ex, state = world.session()
+                dig = world.dig
+
+                def backstep_after_dig(pos, **kwargs):
+                    receipt = dig(pos, **kwargs)
+                    if tuple(pos) == iron:
+                        world.st["pos"] = list(START)
+                        if not safe:
+                            world.blocks[(0, -54, 0)] = "water"
+                            world.invalidate_block_cache((0, -54, 0))
+                    return receipt
+
+                with patch.object(world, "dig", side_effect=backstep_after_dig):
+                    if safe:
+                        drive(MineDiamond(count=1), ex, state)
+                    else:
+                        with self.assertRaisesRegex(Replan, "未确认邻近矿道站位安全"):
+                            drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual([tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"],
+                                 [first, first, lower] if safe else [first])
+                self.assertEqual(state.count("diamond"), int(safe))
+
     def test_descent_rejoins_verified_treads_after_pick_restock_moves_back(self):
         start = (0.5, 24.0, 0.5)
         first, tip, lower = (1, 23, 0), (2, 22, 0), (3, 21, 0)
