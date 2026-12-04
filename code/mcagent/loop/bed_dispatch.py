@@ -6,9 +6,9 @@ from time import time
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import EnvBlocked, Replan, State
+from ..runtime import EnvBlocked, Replan, State, _move_position
 from ..skills.night_shelter import safe_for_night_work
-from ..skills.sightline import Point3, block_center, feet_pos
+from ..skills.sightline import Cell, Point3, block_cell, block_center, feet_pos
 from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
@@ -38,6 +38,7 @@ class _SleepEpisode:
     started_at: float
     origin: Point3 | None = None
     bed: Point3 | None = None
+    clicked_bed: Cell | None = None
     confirmed: bool = False
     rejected: str = ""
     timed_out: bool = False
@@ -115,6 +116,8 @@ class SleepWait:
             self._episode.rejected = "点床回执未确认仍在睡眠"
         else:
             self._episode.confirmed = True
+            pos = step.get("pos")
+            self._episode.clicked_bed = block_cell(pos) if _move_position(pos) else None
             self._last_sleep_at[self._bed_history_key(state, state.st)] = time()
 
     @staticmethod
@@ -168,7 +171,12 @@ class SleepWait:
     def take_timeout_wake(self):
         if (episode := self._episode) is not None and episode.wake_pending:
             episode.wake_pending = False
-            return WakeTimedOutSleeper(episode.scope[1:])
+            return WakeTimedOutSleeper(episode.scope[1:], episode.clicked_bed)
+
+    def awaiting_wake_confirmation(self, st):
+        episode = self._episode
+        return (episode is not None and episode.timed_out and st.get("is_sleeping") is True
+                and self._live_sleep_window(st, episode) and episode.scope[0].has_live_sleep_event())
 
 
 class BedWindowPause(EnvBlocked):

@@ -30,12 +30,13 @@ from .sightline import (
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import memo_for
-from .workstations import _TEMP_EXCAVATABLE, temp_station
+from .workstations import _TEMP_EXCAVATABLE, TempStationUnavailable, temp_station
 
 _FOOD_STATIONS = ("smoker", "furnace")
 _IRON_STATIONS = ("blast_furnace", "furnace")
 _SHELTER_FURNACE_LOAD_KEY = "shelter_furnace_load"
 _SHELTER_FURNACE_LOAD_RETRY_S = 120.0
+_MINE_FURNACE_PLACEMENT_KEY = "mine_shelter_furnace_placement"
 _IRON_PICKS = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
 _IRON_GEAR = ("iron_sword", "iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _STONE = frozenset({"stone", "cobblestone", "deepslate", "cobbled_deepslate"})
@@ -96,7 +97,7 @@ def _can_load(state, st, info, kinds, *, can_place=True):
         or (can_place and any(kind not in stations and state.count(kind)
                               and _can_place_station(st, info, kind, carried=True) for kind in kinds)
             and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
-            and (not mine or bool(_mine_station_slots(st, info))))
+            and (not mine or bool(_mine_station_slots(state, st, info))))
     )
 
 
@@ -633,12 +634,26 @@ def check_shelter_station_recess(ex, state, cell, *, kind, digging=False, tool=N
                 raise Replan("保留出洞用的镐耐久，暂停开凿临时工位")
 
 
-def _mine_station_slots(st, info):
+def _mine_station_slots(state, st, info):
+    from .field import _support_cells
+    from .nav import overlaps_player_aabb
+
     # Mine work cannot cut a recess or occupy the stance, ascent, or plugs.
     air, reserved = _room(info)
-    stance = block_cell(st["pos"])
-    return {p for p in _neighbors(stance)
-            if p[1] == stance[1] and p in air and p not in reserved and not is_protected_cell(p)}
+    pos = st["pos"]
+    stance = block_cell(pos)
+    candidates = {p for p in _neighbors(stance)
+                  if p[1] == stance[1] and p in air and p not in reserved and not is_protected_cell(p)}
+    if not candidates:
+        return candidates
+    supports = set(_support_cells(pos))
+    clear = {p for p in candidates if p not in supports and not overlaps_player_aabb(pos, p)}
+    if not clear:
+        card_hit("C-1185", "封口矿道炉位与玩家碰撞箱或脚底承重重叠，跳过便携炉")
+        return clear
+    cache, dim = voxel_cache_for(state), info["dim"]
+    return {p for p in clear
+            if not cache.is_unreachable(_MINE_FURNACE_PLACEMENT_KEY, p, dimension=dim, stance_cell=stance)}
 
 
 def _known_mine_furnaces(state, st, info):
@@ -1008,7 +1023,7 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     stations = info.get("work_stations", {})
     kind = next((kind for kind in kinds if kind not in stations and state.count(kind)
                  and _can_place_station(st, info, kind, carried=True)), None)
-    slots = _mine_station_slots(st, info) if mine else None
+    slots = _mine_station_slots(state, st, info) if mine else None
     if (not _can_place_station(st, info, kind or "furnace", carried=kind is not None)
             or (mine and (kind is None or not slots))
             or (kind is None and "furnace" in stations)):
@@ -1070,12 +1085,25 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     book = lease_book_for(state)
 
     def available(pos):
-        return (slots is None or pos in slots) and _idle_shelter_furnace(state, book, pos, info["dim"])
+        return _idle_shelter_furnace(state, book, pos, info["dim"])
 
-    return (yield from temp_station(
-        ex, state, st, kind, reuse=False, check=check_site, work=smelt_here,
-        available=available, excavate=not mine and shelter_mining_allowed(state, st, info),
-    ))
+    try:
+        return (yield from temp_station(
+            ex, state, st, kind, reuse=False, check=check_site, work=smelt_here, slots=slots,
+            available=available, excavate=not mine and shelter_mining_allowed(state, st, info),
+        ))
+    except TempStationUnavailable as exc:
+        if not mine or exc.nearby_hostile or exc.missing_supplies:
+            raise
+        check_site()
+        cache = voxel_cache_for(state)
+        for pos in slots:
+            cache.mark_unreachable(_MINE_FURNACE_PLACEMENT_KEY, pos, dimension=info["dim"],
+                                   stance_cell=origin, ttl_s=_SHELTER_FURNACE_LOAD_RETRY_S)
+        card_hit("C-1185", "封口矿道便携炉位复核或放置失败，退避原站位的候选格")
+        raise EnvBlocked("避难所没有安全熔炉位：候选格未通过放置复核",
+                         missing_predicate="covered_station:furnace", searched_volume="已记录的矿道炉位",
+                         wake_on="cooldown", retry_after_s=_SHELTER_FURNACE_LOAD_RETRY_S) from exc
 
 
 def _load_at_shelter_station(ex, state, input_item, output_item, consumer, count, carried, kind, pos):

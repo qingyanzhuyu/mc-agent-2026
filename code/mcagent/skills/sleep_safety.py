@@ -7,9 +7,11 @@ from ..cardhit import card_hit
 from ..runtime import Replan, _accepts_keyword, _mob_name, _move_coordinate, _move_position, _sleeping_overworld
 from .base import Skill, failure, rec
 from .escape import _adjacent_dry_retreat
+from .items import bare
 from .nav_control import control_flee_burst
-from .sightline import block_center
-from .survival_camp import _BEDS
+from .observations import observe_block
+from .sightline import STATION_EYE_REACH, block_center, can_reach_block
+from .survival_camp import _BED_FACING, _BEDS
 from .voxel_cache import voxel_cache_for
 
 _CREEPER_RADIUS = 10
@@ -54,6 +56,29 @@ def find_occupied_bed(client, pos):
     return None
 
 
+def _confirmed_clicked_bed(ex, st, cell):
+    """Verify the occupied head of the bed from this episode's successful sleep click."""
+    if not can_reach_block(ex, st, cell, reach=STATION_EYE_REACH):
+        return None
+    block = observe_block(ex, cell, force=True)
+    name, props = bare(block.get("name")), block.get("properties") or {}
+    if name not in _BEDS:
+        return None
+    if props.get("part") == "foot":
+        facing = props.get("facing")
+        if facing not in _BED_FACING:
+            return None
+        dx, dz = _BED_FACING[facing]
+        x, y, z = cell
+        head = observe_block(ex, (x + dx, y, z + dz), force=True)
+        props = head.get("properties") or {}
+        if bare(head.get("name")) != name or props.get("facing") != facing:
+            return None
+    if props.get("part") == "head" and props.get("occupied") in (True, "true"):
+        return cell
+    return None
+
+
 def _same_live_session(state, st, scope):
     return ((state.world_scope(), state.connection_epoch) == scope
             and st.get("ready") is True and st.get("alive") is not False)
@@ -65,21 +90,26 @@ class WakeTimedOutSleeper(Skill):
     name = "wake_timed_out_sleeper"
     goal = "survival:wake_timed_out_sleeper"
 
-    def __init__(self, scope):
+    def __init__(self, scope, clicked_bed):
         super().__init__()
         self.scope = scope
+        self.clicked_bed = clicked_bed
 
     def run(self, ex, state):
         st = state.refresh_status(ex.client, force_network=True)
         if not _same_live_session(state, st, self.scope) or not _sleeping_overworld(st):
             return
-        if (bed := find_occupied_bed(ex.client, st["pos"])) is None:
+        bed = (_confirmed_clicked_bed(ex, st, self.clicked_bed) if self.clicked_bed is not None
+               else find_occupied_bed(ex.client, st["pos"]))
+        if bed is None:
             return
         fresh = state.refresh_status(ex.client, force_network=True)
         if (not _same_live_session(state, fresh, self.scope) or not _sleeping_overworld(fresh)
                 or fresh["pos"] != st["pos"]):
             return
         # §4.4: clicking toggles sleep. Never retry if the first click may have woken us.
+        if self.clicked_bed is not None:
+            card_hit("C-1186", "超时后点本次入睡时记录且已复核占用的床")
         card_hit("C-1061", "超时后复核仍卧床，点床唤醒一次")
         receipt = ex.interact(pos=bed, stop_on=("death",), retries=0)
         yield rec("interact", receipt, pos=bed, purpose="sleep_timeout_wake")

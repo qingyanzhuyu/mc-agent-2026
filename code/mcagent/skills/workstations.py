@@ -922,8 +922,9 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
-                 excavation_tool=None, reserve_inputs=(), on_carve=None):
+                 excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
+    # An explicit slot set is for placing a carried station in a known work area.
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
     from .shelter_work import _RECESS_STATIONS, _room, check_shelter_station_recess, low_health_station_work
 
@@ -967,7 +968,9 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         checked_stance()
         return (yield from work(cell))
     state.refresh_inventory(ex.client)
-    slots = recess = None
+    if slots is not None and not state.count(kind):
+        raise TempStationUnavailable(f"背包没有便携 {kind}", missing_supplies=True)
+    recess = None
     check_recess = None
     if (info := shelter_at_stance(state, st)) is not None and low_health_station_work(st, info):
         recess = info.get("station_recess") if kind in _RECESS_STATIONS and state.count(kind) else None

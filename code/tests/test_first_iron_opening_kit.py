@@ -1,10 +1,12 @@
 import unittest
 
+from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import (
     CraftGear, MineStone, ScoutIsland, has_starter_axe, missing_starter_kit, reset_world_memo,
     starter_kit_stone_shortfall, starter_pick_wood_ready,
 )
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
@@ -72,6 +74,36 @@ class FirstIronOpeningKitTests(unittest.TestCase):
     def assert_crafts(self, steps, table, expected):
         self.assertEqual([(step["item"], step["candidate_table"]) for step in steps if step["op"] == "craft"],
                          [(item, table) for item in expected])
+
+    def test_iron_gear_missing_table_supplies_wakes_after_wood_without_moving(self):
+        for item, planks, gathered in (
+            ("shield", 6, {"oak_log": 1}),
+            ("bucket", 0, {"oak_planks": 4}),
+        ):
+            with self.subTest(item=item):
+                # The shield has its recipe planks but none to spare for the table.
+                world = ScriptedWorld(items={"iron_ingot": 3, "oak_planks": planks})
+                world.queue("find_blocks", {"blocks": []}, {"blocks": []})
+                ex, state = world.session()
+                skill = CraftIronGear(item=item)
+                with self.assertRaises(EnvBlocked) as failed:
+                    drive(skill, ex, state)
+                self.assertEqual(failed.exception.missing_predicate, "station_ready:crafting_table")
+                self.assertEqual(failed.exception.wake_on, "cell_or_inventory_changed")
+                self.assertEqual(ex.acts, [])
+
+                planner = RulePlanner()
+                key = skill.cooldown_key(state)
+                planner.record_environment_block(skill, failed.exception, state)
+                world.items["cobblestone"] = 1
+                state.set_inventory(world.inventory())
+                planner.refresh_environment_blocks(state)
+                self.assertIsNotNone(planner.environment_block(key))
+
+                world.items.update(gathered)
+                state.set_inventory(world.inventory())
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(planner.environment_block(key))
 
     def test_kit_shortfall_is_incremental_and_pick_wood_accounts_for_the_table(self):
         world = ScriptedWorld(items={"cobblestone": 2, "cobbled_deepslate": 1, "copper_axe": 1, "oak_log": 1})

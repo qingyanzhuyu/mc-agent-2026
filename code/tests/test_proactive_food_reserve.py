@@ -23,7 +23,6 @@ from mcagent.skills.survival_food import (
     inventory_food_restore,
 )
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -286,8 +285,10 @@ class TestProactiveFoodReserve(unittest.TestCase):
         cook = planner.choose_proactive_survival(state).skill
         self.assertFalse(cook.args["hunt"])
         with (patch.object(world, "place", side_effect=ApiError("no_support")),
-              self.assertRaises(TempStationUnavailable)):
+              self.assertRaises(EnvBlocked) as caught):
             drive(cook, ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        planner.record_environment_block(cook, caught.exception, state)
         self.assertIsNone(planner.choose_proactive_survival(state))  # 同站位的烹煮失败也需要冷却。
 
         state.set_status({**state.snapshot(), "pos": [24.5, 64.0, 0.5]})

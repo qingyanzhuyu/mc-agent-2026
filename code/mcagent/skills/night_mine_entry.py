@@ -26,6 +26,7 @@ from .ore_ledger import required_picks_for_ore
 from .registry import register
 from .sightline import block_cell, foot_center
 from .surface_return import confirmed_surface, remember_underground
+from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 _ENTRY_RADIUS = 48
@@ -34,6 +35,8 @@ _NEW_MINE_PLUGS = 2
 _AIR = AIR - {'void_air'}
 _FACES = (*((dx, 0, dz) for dx, dz in CARDINALS), (0, 1, 0), (0, -1, 0))
 _UNSAFE_SURFACE = '下井前未确认当前位置是干燥的地表落脚格'
+_UNSAFE_SURFACE_COOLDOWN_S = 30.0
+_SURFACE_VOXEL_MAX_AGE_S = 60.0
 
 
 def _up(cell, dy=1):
@@ -54,16 +57,32 @@ def _safe(state, st):
 
 
 def _observed_unsafe_surface(state, cell):
-    """Veto known bad terrain using sections only; run() still verifies safety."""
-    if (view := state.terrain_view) is None:
-        return False
+    """Veto known bad terrain; unknown cells are still verified in run()."""
+    view = state.terrain_view
     floor, head = _up(cell, -1), _up(cell)
-    names = view.prefetch_names((floor, cell, head), dimension='overworld')
-    for pos, allowed in ((floor, SOLID_SUPPORT), (cell, _CLEAR_WITH_COVER), (head, _CLEAR_WITH_COVER)):
-        if (name := names.get(pos)) is not None and name not in allowed:
-            return True
-    names = view.prefetch_names(_ceiling_cells(*cell), dimension='overworld')
-    return any(map(_blocks_open_ceiling, names.values()))
+    footing = ((floor, SOLID_SUPPORT), (cell, _CLEAR_WITH_COVER), (head, _CLEAR_WITH_COVER))
+    names = view.prefetch_names((floor, cell, head), dimension='overworld') if view is not None else {}
+    if any((name := names.get(pos)) is not None and name not in allowed for pos, allowed in footing):
+        card_hit('C-1141', '区块段确认脚下承重或头顶净空不合格，拒绝派发下井')
+        return True
+    ceiling = _ceiling_cells(*cell)
+    roof_names = view.prefetch_names(ceiling, dimension='overworld') if view is not None else {}
+    if any(name is not None and _blocks_open_ceiling(name) for name in roof_names.values()):
+        card_hit('C-1141', '区块段确认头顶不露天，拒绝派发下井')
+        return True
+
+    cache = voxel_cache_for(state)
+
+    def cached_name(pos):
+        return bare(cache.peek_block(pos, dimension='overworld', max_age_s=_SURFACE_VOXEL_MAX_AGE_S).get('name'))
+
+    if (any(names.get(pos) is None and (name := cached_name(pos)) not in ('', 'occluded', 'unknown')
+            and name not in allowed for pos, allowed in footing)
+            or any(roof_names.get(pos) is None and (name := cached_name(pos)) not in ('', 'occluded', 'unknown')
+                   and _blocks_open_ceiling(name) for pos in ceiling)):
+        card_hit('C-1191', '区块段缺失，体素缓存确认站位或顶板不适合下井')
+        return True
+    return False
 
 
 def _known_routes(state, st):
@@ -270,7 +289,11 @@ class NightMineEntry(Skill):
     def _block_reason(state, st):
         if state.world_scope()[0] != 'overworld' or not _safe(state, st) or state.is_in_sealed_shelter():
             return '仅限黄昏或夜间安全站稳的主世界地表'
-        if confirmed_surface(state) != block_cell(st['pos']) and is_in_known_mine(state, st['pos'], recorded_only=True):
+        cell = block_cell(st['pos'])
+        if voxel_cache_for(state).is_unreachable(NightMineEntry.name, cell, dimension='overworld'):
+            card_hit('C-1191', '拒绝从仍处于冷却的同一站位下井')
+            return _UNSAFE_SURFACE
+        if confirmed_surface(state) != cell and is_in_known_mine(state, st['pos'], recorded_only=True):
             return '已在已知矿道内，交给原矿道封口或撤离'
         if not state.inventory_dirty and (not state.count('cobblestone') or not _picks(state, 1)):
             return '缺少圆石封口或可拆封的镐'
@@ -282,7 +305,6 @@ class NightMineEntry(Skill):
         if reason := cls._block_reason(state, st):
             return reason
         if _observed_unsafe_surface(state, block_cell(st['pos'])):
-            card_hit('C-1141', '区块段确认脚下承重或头顶净空不合格，拒绝派发下井')
             return _UNSAFE_SURFACE
         return ''
 
@@ -293,6 +315,10 @@ class NightMineEntry(Skill):
             raise Replan(reason)
         entry = block_cell(st['pos'])
         if not has_open_mine_ceiling(ex, entry) or not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
+            voxel_cache_for(state).mark_unreachable(
+                self.name, entry, dimension='overworld', ttl_s=_UNSAFE_SURFACE_COOLDOWN_S,
+            )
+            card_hit('C-1191', '实测站位不安全，同格下井冷却 30 秒')
             raise Replan(_UNSAFE_SURFACE)
         trip = _Descent(ex, state, st)
         for route in _known_routes(state, st):

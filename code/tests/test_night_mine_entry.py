@@ -1,13 +1,15 @@
 import unittest
+from unittest.mock import Mock, patch
 
 from mcagent.runtime import Replan
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
 from mcagent.skills.mine_shaft import saved_shaft_route
-from mcagent.skills.night_mine_entry import NightMineEntry
+from mcagent.skills.night_mine_entry import NightMineEntry, _UNSAFE_SURFACE
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.registry import make
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_underground_night import MineWorld, actions
 
@@ -154,3 +156,58 @@ class NightMineEntryTests(unittest.TestCase):
                     drive(NightMineEntry(), ex, state)
                 self.assertEqual(actions(world), [])
                 self.assertEqual(_recorded(state), [])
+
+    def test_sparse_sections_fall_back_to_cached_unsafe_blocks(self):
+        for y, name, safe_name in ((63, 'water', 'grass_block'), (64, 'dirt', 'air'),
+                                   (65, 'dirt', 'air'), (66, 'dirt', 'air')):
+            with self.subTest(y=y):
+                world = _SurfaceWorld()
+                _, state = world.session()
+                pos = (0, y, 0)
+                cache = voxel_cache_for(state)
+                state.terrain_view = Mock()
+                with patch.object(cache, '_clock', return_value=100.0) as clock:
+                    world.blocks[pos] = name
+                    cache.get_block(world, pos, ttl_s=120.0)
+
+                    state.terrain_view.prefetch_names.return_value = {}
+                    self.assertEqual(NightMineEntry.blocked(state), _UNSAFE_SURFACE)
+
+                    state.terrain_view.prefetch_names.side_effect = (
+                        lambda cells, **_: {pos: safe_name} if pos in cells else {}
+                    )
+                    self.assertEqual(NightMineEntry.blocked(state), '')
+
+                    state.terrain_view.prefetch_names.side_effect = None
+                    clock.return_value += 61.0
+                    self.assertEqual(NightMineEntry.blocked(state), '')
+
+    def test_live_surface_failure_cools_only_that_cell_for_thirty_seconds(self):
+        for y in (64, 66):
+            with self.subTest(y=y):
+                world = _SurfaceWorld()
+                ex, state = world.session()
+                pos = (0, y, 0)
+                cache = voxel_cache_for(state)
+                world.blocks[pos] = 'dirt'
+                self.assertEqual(NightMineEntry.blocked(state), '')
+
+                with patch.object(cache, '_clock', return_value=100.0) as clock:
+                    with self.assertRaisesRegex(Replan, _UNSAFE_SURFACE):
+                        drive(NightMineEntry(), ex, state)
+                    self.assertEqual(actions(world), [])
+                    del world.blocks[pos]
+                    cache.invalidate(pos)
+
+                    clock.return_value = 129.9
+                    self.assertEqual(NightMineEntry.blocked(state), _UNSAFE_SURFACE)
+                    world.st['pos'] = [1.5, 64, 0.5]
+                    state.set_status(world.status())
+                    self.assertEqual(NightMineEntry.blocked(state), '')
+                    world.st['pos'] = [0.5, 64, 0.5]
+                    state.set_status(world.status())
+                    self.assertEqual(NightMineEntry.blocked(state), _UNSAFE_SURFACE)
+                    _, fresh_state = world.session()
+                    self.assertEqual(NightMineEntry.blocked(fresh_state), '')
+                    clock.return_value = 130.0
+                    self.assertEqual(NightMineEntry.blocked(state), '')

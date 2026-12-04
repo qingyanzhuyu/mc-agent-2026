@@ -5,9 +5,10 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone
-from mcagent.skills.recipes import RECIPES, _ingredient_items
+from mcagent.skills.recipes import RECIPES, _ingredient_items, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -213,7 +214,17 @@ class LodestoneTests(unittest.TestCase):
                 if "oak_log" in items:
                     expected_logs = 2 if "crafting_table" in items else 3
                     self.assertEqual(sum(n for item, n, _ in plan if item == "oak_log"), expected_logs)
-                steps = drive(AttuneLodestone(), ex, state)
+                with patch("mcagent.skills.lodestone.craft_recipe", wraps=craft_recipe) as craft_at:
+                    steps = drive(AttuneLodestone(), ex, state)
+
+                table_pos, = (pos for pos, name in world.blocks.items() if name == "crafting_table")
+                products = ("compass", "stone_bricks", "stone_brick_slab", "chiseled_stone_bricks", "lodestone")
+                self.assertEqual(
+                    [(call.args[2], tuple(call.kwargs.get("table_pos") or ()))
+                     for call in craft_at.call_args_list if call.args[2] in products],
+                    [(item, table_pos) for item in products],
+                )
+                self.assertNotIn("move_to", ex.acts)
 
                 self.assertTrue(steps[-1]["variant_confirmed"])
                 self.assertEqual(world.blocks[world.binding], "lodestone")
@@ -221,6 +232,18 @@ class LodestoneTests(unittest.TestCase):
                 self.assertEqual([pos for pos, name in world.blocks.items() if name == "furnace"],
                                  [_STONE] if reuse else [])
                 world.assert_exhausted()
+
+    def test_insufficient_cobblestone_does_not_fund_lodestone(self):
+        planner = RulePlanner()
+        for stone in (0, 7, 12):
+            with self.subTest(stone=stone):
+                _, state = LodestoneWorld(items={
+                    "iron_ingot": 8, "redstone": 1, "crafting_table": 1, "cobblestone": 1, "stone": stone,
+                }, placed=False).session()
+
+                plan = AttuneLodestone.material_plan({}, state)
+                self.assertEqual(sum(n for item, n, mode in plan if (item, mode) == ("stone", "consume")), 12)
+                self.assertEqual(planner._materials_ready(AttuneLodestone(), state), stone == 12)
 
     def test_table_stock_gates_dispatch_and_is_reserved_separately_from_fuel(self):
         for wood, ready, table_material in (

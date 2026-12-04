@@ -610,6 +610,14 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         if not has_budget():
             raise Replan('本趟封口支道作业预算已用完')
 
+    if (info.get('pending_cut') is not None
+            and not any(info.get(k) for k in ('opening', 'building', 'retreat', 'refuge_only'))
+            and not (shelter_hazard(state, st) or mine_shelter_hazard(state, st, info))):
+        plugged = yield from repair_mine_cut(ex, state, info)
+        card_hit('C-1187', '开工时清理上批遗留的矿道开凿记录')
+        if plugged:
+            return True  # Stop this batch after sealing a breach, as for an in-flight cut.
+        st = state.st
     if not ready(st):
         raise Replan('当前不宜继续开挖封口矿段')
     start = block_cell(st['pos'])
@@ -663,9 +671,25 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     def before_move(st, dest):
         check_budget()
         if (state.world_scope() != info['scope'] or not ready(st)
-                or not st.get('pos') or block_cell(st['pos']) not in info['mine_cells']
-                or dest not in info['work_air'] or _up(dest) not in info['work_air']):
+                or not st.get('pos') or (here := block_cell(st['pos'])) not in info['mine_cells']):
             raise Replan('矿道移动须留在已核验的封闭段')
+        clearance = (dest, _up(dest))
+        missing = tuple(cell for cell in clearance if cell not in info['work_air'])
+        if not missing:
+            return
+
+        # Admit both halves provisionally so they don't count as breaches of each other.
+        work_air = info['work_air'] + missing
+        if (dest[1] != here[1] or abs(dest[0] - here[0]) + abs(dest[2] - here[2]) != 1
+                or any(c in info['exit_plan']['seal_cells'] or c in info['breach_plugs'] for c in clearance)
+                or not dry_footing(ex, dest, SOLID_SUPPORT)
+                or any(foreign or not _air(block)
+                       for block, foreign in (_boundary_open(ex, c, work_air) for c in clearance))):
+            card_hit('C-1187', '未登记的矿道前格不安全，放弃当前支道')
+            raise MineStepUnsafe('cut', '矿道前格未核验封闭')
+        info['work_air'] = work_air
+        state.set_sealed_shelter(info)
+        card_hit('C-1187', '补登迟到的同层封闭空气格后继续掘进')
 
     def guarded(flow):
         with closing(flow):

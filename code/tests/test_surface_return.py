@@ -357,6 +357,61 @@ class ShallowCutPillarReturnTest(unittest.TestCase):
                 ex, state, origin, 5, steps.pick_stock(state), {known}))
 
 
+class ShortTreadRecoveryTest(unittest.TestCase):
+    origin = (0, 40, 0)
+    dest = (1, 41, 0)
+
+    def move_step(self, world):
+        ex, state = world.session()
+        guard = surface_return._Guard(ex, state)
+        landings = []
+
+        def attempt():
+            landings.append((yield from steps._move_step(guard, self.origin, self.dest, 6, clear_roof=False)))
+
+        drive(attempt(), ex)
+        world.assert_exhausted()
+        moves = [(tuple(req["pos"]), req["rng"]) for op, req in world.calls if op == "move_to"]
+        return landings[0], moves
+
+    def test_pulse_landing_over_origin_finishes_on_the_tread(self):
+        world = ScriptedWorld(pos=steps.center(self.origin),
+                              blocks={(0, 39, 0): "stone", (1, 40, 0): "stone", (2, 40, 0): "stone"})
+
+        def jump(w, **_):
+            # The body catches the tread edge, but the feet's center is still over the original column.
+            w.st["pos"] = [0.8, 41, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def finish(w, *, pos, **_):
+            w.st["pos"] = list(pos)
+            return {"pos": pos}
+
+        world.queue("control", jump, {"released": True})
+        world.queue("move_to", finish)
+        self.assertEqual(self.move_step(world), (self.dest, [(steps.center(self.dest), 0)]))
+
+    def test_rejected_off_center_takeoff_recenters_before_precision_ascent(self):
+        for tread_closes in (False, True):
+            with self.subTest(tread_closes=tread_closes):
+                # An overhang rejects the off-center pulse; the far drop also
+                # rejects the default pulse from center, not the one-tread approach.
+                world = ScriptedWorld(pos=(0.5, 40, 0.82),
+                                      blocks={(0, 39, 0): "stone", (1, 40, 0): "stone", (0, 42, 1): "stone"})
+
+                def move(w, *, pos, **_):
+                    w.st["pos"] = list(pos)
+                    if tread_closes:
+                        w.blocks[steps.above(self.dest, 1)] = "stone"
+                    return {"pos": pos}
+
+                world.queue("move_to", move, *(() if tread_closes else (move,)))
+                expected = [(steps.center(self.origin), 0)]
+                if not tread_closes:
+                    expected.append((steps.center(self.dest), 0))
+                self.assertEqual(self.move_step(world), (self.origin if tread_closes else self.dest, expected))
+
+
 class SurfaceReturnHandoffTest(unittest.TestCase):
     def test_plant_seed_at_confirmed_exit_below_old_trail_entry(self):
         field = (-1, 62, 1)

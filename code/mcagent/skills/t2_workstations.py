@@ -29,8 +29,11 @@ from .sightline import (
 )
 from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
-from .village_run import VILLAGE_RUN_DISTANCE, VillageRun, safe_village_run, village_plan_ready, village_run_anchor
-from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VillageSupplies, safe_village_work
+from .village_run import (
+    VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR,
+    VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
+)
+from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
 from .world_memo import memo_for
 from .workstations import reclaim_field_station, verify_or_prune_station
 
@@ -356,7 +359,7 @@ class TradeVillager(Skill):
     def blocked(cls, state) -> str:
         status = state.snapshot()
         if (anchor := village_run_anchor(state, status)) is not None:
-            return "" if village_plan_ready(state, status, anchor) else "赴村需白天、至少 14 血且站在安全干燥地表"
+            return "" if village_plan_ready(state, status, anchor) else VILLAGE_RUN_BLOCKED
         if any(isinstance(row, dict) and int(row.get("count", 0)) >= 1
                for row in (state.inventory or {}).get("items") or ()):
             return ""
@@ -381,9 +384,18 @@ class TradeVillager(Skill):
 
         def before_travel(st):
             if state.world_scope() != scope or not safe_village_run(state, st):
-                raise Replan("赴村需白天、至少 14 血且站在安全干燥地表")
+                raise Replan(VILLAGE_RUN_BLOCKED)
             if not _grounded(ex, st, force=True):
                 raise Replan("赴村前未确认脚下干燥承重")
+
+        marked_departure = False
+
+        def on_travel_leg(kind, before):
+            nonlocal marked_departure
+            if (not marked_departure and kind == "village"
+                    and VILLAGE_RUN_HP_FLOOR < before["health"] < VILLAGE_WORK_MIN_HP):
+                marked_departure = True
+                card_hit("C-1184", "低于原血量门槛，安全白天走上已知村庄路线")
 
         unavailable_until = _UNAVAILABLE_MERCHANT_UNTIL.setdefault(state, {})
         now = time.monotonic()
@@ -414,6 +426,7 @@ class TradeVillager(Skill):
                 ex, state, _MERCHANTS, radius, f"未发现{_MERCHANT_LABEL}", "villager",
                 landmarks="village|villager|wandering_trader", max_distance=VILLAGE_RUN_DISTANCE,
                 select=select, before_travel=before_travel, at_empty_anchor=at_empty_anchor,
+                on_travel_leg=on_travel_leg,
             )
         except EnvBlocked as err:
             # Cool an empty merchant destination, not supplies in a village we already occupy.

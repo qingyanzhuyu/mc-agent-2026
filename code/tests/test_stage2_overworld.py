@@ -639,7 +639,7 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
 
     def test_rule_wax_on_keeps_iron_if_no_reachable_full_nest(self):
         for nest, level, reason in (
-            ((40, 66, 0), None, "地表暂不可达"),
+            ((40, 66, 0), None, "短坡、短沟对岸或可挖短障"),
             ((10, 66, 0), 4, "蜂巢尚未蓄满"),
             ((10, 70, 0), 5, "目标附近无安全站位"),
         ):

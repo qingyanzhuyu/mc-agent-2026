@@ -936,6 +936,42 @@ class FoodAndNightIronTests(unittest.TestCase):
                 else:
                     self.assert_dispatch(choice, "craft_iron_gear", item="bucket")
 
+    def test_blocked_lava_focus_takes_shelter_or_waits_until_dawn(self):
+        for has_shelter in (True, False):
+            with self.subTest(has_shelter=has_shelter):
+                world = GridWorld(pos=(20.5, 70, 20.5), items={
+                    "iron_pickaxe": 1, "iron_sword": 1, "bucket": 2, "cobblestone": 32, "bread": 4,
+                })
+                world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+                _, state = world.session()
+                state.set_inventory({**world.inventory(), "armor": {
+                    slot: {"name": "iron_" + piece, "count": 1}
+                    for slot, piece in (("head", "helmet"), ("torso", "chestplate"),
+                                        ("legs", "leggings"), ("feet", "boots"))
+                }})
+                names = ["fill_lava_bucket", "scout_island"]
+                if has_shelter:
+                    names.append("night_shelter")
+                rules = RulePlanner(target_goal="lava_bucket", ledger=(GOAL_MAP["lava_bucket"],),
+                                    registry={name: REGISTRY[name] for name in names}, clock=lambda: self.now)
+                for name, predicate, wake in (
+                    ("fill_lava_bucket", "lava_source", "chunk_moved"),
+                    ("scout_island", "safe_scout_route", "day"),
+                ):
+                    rules.record_environment_block(
+                        make(name), EnvBlocked(predicate, missing_predicate=predicate,
+                                               searched_volume="本区块", wake_on=wake), state,
+                    )
+                night = rules.choose(state)
+                if has_shelter:
+                    self.assert_dispatch(night, "night_shelter")
+                else:
+                    self.assertIsNone(night.skill, night.reason)
+                    self.assertEqual(night.idle_wake_on, "day", night.reason)
+                world.st.update(is_day=True, time_of_day=1000)
+                state.set_status(world.status())
+                self.assert_dispatch(rules.choose(state), "scout_island", radius=36)
+
     def night_surface_goal_state(self, **status):
         world = GridWorld(pos=(0.5, 70.0, 0.5), items={
             "iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "cobblestone": 64, "oak_log": 4, "wheat": 2,

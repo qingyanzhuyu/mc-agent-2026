@@ -3306,6 +3306,9 @@ class RulePlanner:
             return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
         if (wake := self._sleep_wait.take_timeout_wake()) is not None:
             return PlanDecision(wake, "rule", "跳夜超时，原地点床下床")
+        if self._sleep_wait.awaiting_wake_confirmation(st):
+            card_hit("C-1186", "跳夜超时后仍有本会话睡眠证据，暂停封口和普通作业")
+            return PlanDecision(None, "idle", "跳夜超时，等待确认下床")
         mine = shelter is not None and shelter.get("kind") == MINE_SHELTER
         if shelter is not None and (not mine or shelter.get("opening") or shelter.get("pending_cut")
                                     or should_open_shelter(state, st)):
@@ -5119,6 +5122,25 @@ class RulePlanner:
         card_hit("C-210", "夜间深钻让位给即将出炉的近场铁锭，规则层等待上限 12 秒")
         return True
 
+    def _wait_for_underground_cooldown(self, state: State) -> Optional[PlanDecision]:
+        if ((self.target_goal and not self._autonomous_target) or return_pending(state)
+                or not (in_mine_retry_location(state) or is_underground(state, recorded_only=True))):
+            return None
+        # Recheck on every idle decision; completed advancements can hide work the miner still needs.
+        retry = None
+        quota = self._post_diamond_quota(state)
+        if quota is None or state.count("diamond") < quota:
+            args = {} if quota is None else {"count": quota}
+            _, _, remaining = self._diagnose_skill(MineDiamond.name, args, state, report_environment_cooldown=False)
+            retry = earlier_mine_retry(retry, MineDiamond.name, MineDiamond.name, remaining)
+        for name in (SmeltIron.name, NightMineBranch.name):
+            _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
+            retry = earlier_mine_retry(retry, name, name, remaining)
+        if retry is None:
+            return None
+        card_hit("C-817", f"地下等待复核 {retry[0]} 仅短冷却，留井待恢复")
+        return _mine_retry_decision(retry)
+
     def _choose_explore_fallback(
         self,
         state: State,
@@ -5151,18 +5173,8 @@ class RulePlanner:
                     self._last_selected_goal_id = selected
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
-            if not self.target_goal:
-                # Even an empty ranking can hide a cooling mining skill (e.g. its advancement is done).
-                retry = None
-                names = ((SmeltIron.name,) if self._post_diamond_quota(state) is not None
-                         else (MineDiamond.name, SmeltIron.name))
-                for name in names:
-                    _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
-                    retry = earlier_mine_retry(retry, name, name, remaining)
-                # The ascent guard is conservative: depth alone can also describe low open ground.
-                if retry is not None and (in_mine_retry_location(state) or is_underground(state, recorded_only=True)):
-                    card_hit("C-817", f"{retry[0]} 仅战术短冷却，地下探索兜底改为等待")
-                    return _mine_retry_decision(retry)
+            if (wait := self._wait_for_underground_cooldown(state)) is not None:
+                return wait
             if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
                 if (work := self._choose_mine_supply(state, None)) is not None:
                     card_hit("C-986", "地下无事时先地下活再返表")
@@ -5747,6 +5759,8 @@ class RulePlanner:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
                 if cooling_goal_id is not None:
+                    if is_underground(state) and (wait := self._wait_for_underground_cooldown(state)) is not None:
+                        return wait
                     if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
                         return ocean
                     if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
@@ -5823,6 +5837,18 @@ class RulePlanner:
                         return PlanDecision(scout, "rule", reason, environment_recovery=True)
                 if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                     return recovery
+                st = state.snapshot()
+                if is_night_shelter_window(st):
+                    reason = "聚焦目标挂起，夜间无法外迁"
+                    if safe_for_night_work(state, st, clear_dist=12.0) and (
+                        shelter := self._night_surface_guard(state, st, reason)
+                    ) is not None and (shelter.skill is not None or shelter.safety_escape):
+                        card_hit("C-1178", "聚焦目标夜间无法外迁，改派既有避险流程")
+                        return replace(shelter, objective_deferred=True)
+                    # The engine verifies the refuge before treating dawn as a scheduled wait.
+                    card_hit("C-1178", "聚焦目标夜间无可派避险，交执行层确认能否等天亮")
+                    return PlanDecision(None, "idle", f"{reason}，等候天亮或安全作业",
+                                        objective_deferred=True, idle_wake_on="day")
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
             exhausted = self.targets_exhausted(state)
             return PlanDecision(

@@ -100,6 +100,8 @@ def bind_args(cls: "type[Skill]", args: Any, *, for_model: bool = False) -> tupl
             errs.append(f"{cls.name} 缺少必填参数: {name}")
         else:
             bound[name] = p.default
+    if not errs and (reason := cls.bound_args_error(bound)):
+        errs.append(reason)
     return bound, errs
 
 
@@ -153,6 +155,11 @@ class Skill:
         #: 最近一步的记录（`run()` 里 yield 出来的东西）
         self.last: Optional[dict] = None
         self._flow: Optional[Iterator] = None
+
+    @classmethod
+    def bound_args_error(cls, args: dict) -> str:
+        """校验已补齐默认值的参数组合；模型绑定时不含内部参数。"""
+        return ""
 
     # ---- 能不能开始
     @classmethod

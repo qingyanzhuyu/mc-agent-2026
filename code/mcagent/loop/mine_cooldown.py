@@ -21,7 +21,8 @@ def earlier_mine_retry(current: MineRetry | None, goal_id: str, skill: str, rema
         return current
     # A downstream goal may be waiting for ore through a supply step, e.g. iron_tools -> smelt_iron.
     if ((goal_id in CORE_MAINLINE_GOALS or goal_id == "shiny_gear") and skill in ("smelt_iron", "mine_diamond")
-            or goal_id == "shiny_gear" and skill == "craft_diamond_gear"):
+            or goal_id == "shiny_gear" and skill == "craft_diamond_gear"
+            or goal_id == skill == "night_mine_branch"):
         return goal_id, remaining
     return current
 

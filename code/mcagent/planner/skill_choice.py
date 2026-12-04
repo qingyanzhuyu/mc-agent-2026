@@ -188,6 +188,8 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
                 else:
                     signature.append(param.describe(param_name))
             ready.append(f"- {name}({', '.join(signature)}) — {cls.description}")
+            if name == "gather_food":
+                card_hit("C-1172", "战术菜单展示补粮的 cook/hunt 组合约束")
     lines = ["可启动技能（只能从这里选）：", *(ready or ["- （无）"])]
     if held:
         lines += ["暂不可启动（原因）：", *held]

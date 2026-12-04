@@ -556,7 +556,8 @@ class AttuneLodestone(Skill):
             if not make_cutter:
                 plan.append((_STONECUTTER, 1, "borrow"))
             return tuple(plan)
-        return (*compass.consumed, *table)
+        card_hit("C-1180", "无已知磁石且无法补齐石料，物资计划保留配方缺额")
+        return (*fallback.consumed, *table, *((item, qty, "consume") for item, qty in fallback.missing))
 
     def run(self, ex, state):
         if _completed(ex, _ADVANCEMENT):
@@ -630,14 +631,15 @@ class AttuneLodestone(Skill):
                              searched_volume="半径 8 格 5 个磁石和 5 个容器候选及四邻落点", wake_on="chunk_moved")
         if pos is None and prepare.steps:
             _, niche = yield from _require_placement_sites(ex, state, preferred=niche)
-        if prepare.steps and table_pos is None:
-            table_pos = yield from _ready_table(ex, state, niche)
+        if prepare.steps:
             if table_pos is None:
-                raise crafting_table_unavailable(supplies_can_wake=True)
+                table_pos = yield from _ready_table(ex, state, niche)
+                if table_pos is None:
+                    raise crafting_table_unavailable(supplies_can_wake=True)
+            else:
+                card_hit("C-1180", "制备磁石材料后，后续合成复用已核实工作台")
             for item, qty in prepare.steps:
                 yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table_pos)
-        else:
-            yield from prepare.run(ex, state)
         # 合成工作台可能改变站位，先重扫，再选新落点。
         if pos is not None and prepare.steps:
             reused = _nearby_blocks(ex, state, (_STONE,))

@@ -3,9 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
-from mcagent.skills.t2_overworld import _smelt_copper_ingots
-from mcagent.skills.testing import drive
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.t2_overworld import _ensure_campfire_under_nest, _smelt_copper_ingots
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld, FURNACE
@@ -74,3 +74,126 @@ class WaxCopperSmeltingTests(unittest.TestCase):
                 self.assertEqual(failed_views, [FURNACE] * (1 if disappears else 2))
                 self.assertEqual(world.ops, [("put", "raw_copper", FURNACE), ("put", "coal", FURNACE)])
                 self.assertFalse(any(op in ("place", "dig") for op, _ in world.calls))
+
+
+class NestCampfireWorld(GridWorld):
+    campfire_lit = True
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block["name"] == "campfire":
+            block["properties"] = {"lit": self.campfire_lit}
+        return block
+
+
+class NestCampfirePlatformTests(unittest.TestCase):
+    nest = (0, 75, 0)
+    fire = (0, 70, 0)
+    pad = (0, 69, 0)
+    leaf = (0, 73, 0)
+
+    def setUp(self):
+        protection = patch("mcagent.loop.starter_skills.PROTECTED_ZONES", [])
+        protection.start()
+        self.addCleanup(protection.stop)
+
+    def test_suspended_nest_uses_only_the_blocks_needed_to_reach_its_column(self):
+        for anchor_x, items, pads in (
+            (1, {"cobblestone": 1}, [("cobblestone", self.pad)]),
+            (2, {"cobblestone": 1, "oak_planks": 1},
+             [("cobblestone", (1, 69, 0)), ("oak_planks", self.pad)]),
+        ):
+            with self.subTest(anchor_x=anchor_x):
+                anchor = (anchor_x, 69, 0)
+                # The one-block case starts across the fire cell's edge even
+                # though the player's feet are in the neighboring block.
+                start_x = 1.15 if anchor_x == 1 else 2.5
+                world = NestCampfireWorld(
+                    pos=(start_x, 70.0, 0.5),
+                    blocks={self.nest: "bee_nest", self.leaf: "oak_leaves", anchor: "stone"},
+                    items={"campfire": 1, **items},
+                )
+                ex, state = world.session()
+
+                with patch("mcagent.skills.t2_overworld.card_hit") as hit:
+                    drive(_ensure_campfire_under_nest(ex, state, self.nest), ex)
+
+                self.assertEqual(
+                    [(args["item"], tuple(args["pos"])) for op, args in world.calls if op == "place"],
+                    [*pads, ("campfire", self.fire)],
+                )
+                if anchor_x == 1:
+                    self.assertIn("move_to", ex.acts)
+                self.assertEqual(world.get_block(self.fire), {"name": "campfire", "properties": {"lit": True}})
+                self.assertEqual(world.blocks[anchor], "stone")
+                self.assertTrue(all((0, y, 0) not in world.blocks for y in range(71, 75)))
+                self.assertTrue(all(world.items[item] == 0 for item in items))
+                self.assertIn("C-1184", [call.args[0] for call in hit.call_args_list])
+
+    def test_unsafe_or_unaffordable_platform_still_cools_without_editing(self):
+        for anchor_x, anchor, items, protected in (
+            (3, "stone", {"cobblestone": 2}, False),  # Outside the two-block budget.
+            (1, "stone_slab", {"cobblestone": 2}, False),
+            (1, "lava", {"cobblestone": 2}, False),
+            (2, "stone", {"cobblestone": 1}, False),
+            (1, "stone", {"cobblestone": 2}, True),
+        ):
+            with self.subTest(anchor_x=anchor_x, anchor=anchor, items=items, protected=protected):
+                world = NestCampfireWorld(
+                    pos=(3.5, 70.0, 0.5),
+                    blocks={self.nest: "bee_nest", (3, 69, 0): "stone", (anchor_x, 69, 0): anchor},
+                    items={"campfire": 1, **items},
+                )
+                ex, state = world.session()
+
+                with patch("mcagent.skills.t2_overworld.is_protected_cell",
+                           side_effect=lambda pos: protected and pos == self.pad):
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(_ensure_campfire_under_nest(ex, state, self.nest), ex)
+
+                self.assertEqual(blocked.exception.wake_on, "cooldown")
+                self.assertTrue(memo_for(state).is_region_blocked("nest_campfire:overworld", self.nest))
+                self.assertFalse(any(op in ("place", "dig") for op, _ in world.calls))
+
+    def test_rechecks_support_and_smoke_before_placing_fire(self):
+        for support_lost in (True, False):
+            with self.subTest(support_lost=support_lost):
+                world = NestCampfireWorld(
+                    pos=(1.5, 70.0, 0.5),
+                    blocks={self.nest: "bee_nest", (1, 69, 0): "stone"},
+                    items={"campfire": 1, "cobblestone": 1},
+                )
+                ex, state = world.session()
+
+                def change_after_pad_placement():
+                    for step in _ensure_campfire_under_nest(ex, state, self.nest):
+                        yield step
+                        if step.get("op") == "place" and tuple(step["pos"]) == self.pad:
+                            if support_lost:
+                                del world.blocks[self.pad]
+                                world.invalidate_block_cache(self.pad)
+                            else:
+                                world.blocks[self.leaf] = "stone"
+                                world.invalidate_block_cache(self.leaf)
+
+                with self.assertRaises(EnvBlocked):
+                    drive(change_after_pad_placement(), ex)
+
+                self.assertEqual([args["item"] for op, args in world.calls if op == "place"], ["cobblestone"])
+                self.assertEqual(world.items["campfire"], 1)
+
+    def test_unlit_fire_does_not_complete_platform(self):
+        world = NestCampfireWorld(
+            pos=(1.5, 70.0, 0.5),
+            blocks={self.nest: "bee_nest", (1, 69, 0): "stone"},
+            items={"campfire": 1, "cobblestone": 1},
+        )
+        world.campfire_lit = False
+        ex, state = world.session()
+
+        with patch("mcagent.skills.t2_overworld.card_hit") as hit:
+            with self.assertRaisesRegex(EnvBlocked, "未确认营火点燃"):
+                drive(_ensure_campfire_under_nest(ex, state, self.nest), ex)
+
+        self.assertEqual(world.blocks[self.fire], "campfire")
+        self.assertNotIn("C-1184", [call.args[0] for call in hit.call_args_list])
