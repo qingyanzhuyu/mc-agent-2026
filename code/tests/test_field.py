@@ -1,7 +1,7 @@
 import unittest
 
 from mcagent.client import ApiError
-from mcagent.skills.field import _ground_support, _grounded, approach_move_limit
+from mcagent.skills.field import _ground_support, _grounded
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld
 
@@ -48,18 +48,3 @@ class FieldGroundSupportTests(unittest.TestCase):
         world.queue("get_block", ApiError("not_loaded", "base is not loaded"))
         ex, state = world.session()
         self.assertIsNone(_ground_support(ex, state.st, force=True, names={(0, 63, 0): "ice"}))
-
-
-class ApproachMoveLimitTests(unittest.TestCase):
-    def test_adds_reach_and_slack_rounding_up(self):
-        limit = approach_move_limit(32, reach=4.5)
-        self.assertEqual(limit, 41.0)
-        self.assertIsInstance(limit, float)
-
-    def test_honors_cap_and_does_not_shorten_radius_unless_capped(self):
-        self.assertEqual(approach_move_limit(63, reach=4.5), 64.0)
-        self.assertEqual(approach_move_limit(32, reach=4.5, cap=40.5), 40.5)
-        self.assertEqual(approach_move_limit(32.5, slack=-4), 32.5)
-
-    def test_negative_reach_does_not_erase_slack(self):
-        self.assertEqual(approach_move_limit(32, reach=-4.5), 36.0)

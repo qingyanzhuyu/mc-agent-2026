@@ -329,12 +329,6 @@ def settle_local_status(ex, state):
     return settle_dry_landing(ex, state, delays=(0.05,) * 6, sleep_fn=time.sleep)
 
 
-def approach_move_limit(radius: float, *, reach: float = 0.0, slack: float = 4.0,
-                        cap: float = 64.0) -> float:
-    """Allow for a nearby stance and position drift without widening the scan."""
-    return float(min(cap, max(radius, math.ceil(radius + max(0.0, reach) + slack))))
-
-
 def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None,
                stop_on=None, check_start=None, avoid_recent_stalls=False, allow_surface_snow=False):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""

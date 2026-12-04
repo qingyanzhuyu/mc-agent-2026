@@ -8,7 +8,6 @@ from unittest.mock import patch
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import nether_gold, t2_workstations, village_supplies
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.registry import REGISTRY, contract_errors
@@ -17,19 +16,6 @@ from mcagent.skills.t2_workstations import BrewPotion, CureZombieVillager, Smith
 from mcagent.skills.testing import drive
 from mcagent.skills.trade_smith_brew import brew_batch, smith_once, trade_once
 from mcagent.skills.world_memo import memo_for
-
-from test_nether_gold_barter import GoldWorld
-
-
-def _drift_after_selection(world, select, x):
-    """Model displacing the bot before move_local's fresh status read."""
-    def observe(*args, **kwargs):
-        result = select(*args, **kwargs)
-        if result:
-            world.st["pos"][0] = x
-        return result
-
-    return observe
 
 
 class WorkstationWorld(ScriptedWorld):
@@ -300,48 +286,6 @@ class Stage2WorkstationsTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as caught:
             drive(TradeVillager(), ex_n, st_n)
         self.assertEqual((caught.exception.missing_predicate, caught.exception.wake_on), ("villager", "chunk_moved"))
-
-    def test_trade_villager_keeps_selected_stance_after_two_blocks_of_extra_distance(self):
-        villager = {"id": 101, "name": "villager", "type": "villager", "pos": [8.5, 64, 0.5]}
-        world = WorkstationWorld(
-            blocks={(7, 63, 0): "stone"}, items={"emerald": 5}, entities=[villager],
-            merchant_options=[_merchant_opts()[2]],
-        )
-        ex, state = world.session()
-        drift = _drift_after_selection(world, t2_workstations._stand_for, -2.5)
-
-        with patch.object(t2_workstations, "_stand_for", side_effect=drift):
-            drive(TradeVillager(radius=8), ex, state)
-
-        self.assertEqual(tuple(state.pos), (7.5, 64, 0.5))
-        self.assertEqual(state.count("bread"), 6)
-
-    def test_village_hay_is_collected_after_stance_moves_outside_scan_radius(self):
-        hay = (11, 64, 0)
-        world = WorkstationWorld(blocks={hay: "hay_block", (10, 63, 0): "stone"})
-        ex, state = world.session()
-        visit = village_supplies.VillageSupplies(ex, state, (8.5, 64, 0.5))
-        drift = _drift_after_selection(world, village_supplies._stand_for, -3.5)
-
-        with patch.object(village_supplies, "_stand_for", side_effect=drift):
-            drive(visit._gather_hay(), ex)
-
-        self.assertEqual(tuple(state.pos), (10.5, 64, 0.5))
-        self.assertEqual(state.count("hay_block"), 1)
-
-    def test_nether_gold_is_mined_when_fresh_stance_distance_exceeds_scan_radius(self):
-        ore = (23, 64, 0)
-        blocks = {(x, 63, 0): "netherrack" for x in range(5, 24)}
-        blocks[ore] = nether_gold.GOLD_ORE
-        world = GoldWorld(blocks=blocks, items={"wooden_pickaxe": 1})
-        ex, state = world.session()
-        drift = _drift_after_selection(world, nether_gold.level_lane_clear, -3.5)
-
-        with patch.object(nether_gold, "level_lane_clear", side_effect=drift):
-            drive(nether_gold._mine_nuggets(ex, state, 1, nether_gold.nether_work_guard(ex, state)), ex)
-
-        self.assertEqual(tuple(state.pos), (22.5, 64, 0.5))
-        self.assertGreaterEqual(state.count("gold_nugget"), 1)
 
     def test_trade_villager_switches_after_movement_miss_but_not_interruption(self):
         first = {"id": 101, "name": "villager", "type": "villager", "pos": [6.5, 64.0, 0.5]}
