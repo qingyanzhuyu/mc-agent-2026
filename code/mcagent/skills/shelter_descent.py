@@ -13,10 +13,10 @@ from .mining_terrain import mining_blocks, mining_name
 from .night_shelter import _bury_full, _is_solid_stable, is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from .observations import observe_block
 from .shelter_work import (
-    _mining_site, _neighbors, _room, require_exit_pick_reserve, require_shelter_worksite,
+    _mining_site, _room, require_exit_pick_reserve, require_shelter_worksite,
     shelter_descent_ready, shelter_seals_intact,
 )
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, face_neighbors
 from .voxel_cache import track_local_mutation
 
 COVERED_MINING_STAIR = "covered_mining_stair"
@@ -93,7 +93,7 @@ class CoveredMining:
         x, y, z = origin
         if any(c == (x, y - 1, z) or c in self.reserved or is_protected_cell(c) for c in cuts):
             return None
-        boundary = {n for c in cuts for n in _neighbors(c)}.difference(cuts)
+        boundary = {n for c in cuts for n in face_neighbors(c)}.difference(cuts)
         blocks = mining_blocks(self.ex, (*cuts, *sorted(boundary)), state=self.state, force=True)
         roof = None
         if stair or level:

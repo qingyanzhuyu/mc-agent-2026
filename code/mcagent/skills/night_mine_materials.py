@@ -9,9 +9,9 @@ from .camp_plan import empty_slot_count, full_without_pickup_stack, is_protected
 from .field import _has_silk_touch
 from .interaction import use_item_on
 from .iron_lava import _fill_source, _lava_source
-from .items import bare, stack_remaining_durability
+from .items import OPEN_AIR, bare, is_open_air_block, stack_remaining_durability
 from .mine_shelter import (
-    _AIR, _air, _faces, _picks, _read, _up, check_mine_seals, mine_shelter_at_stance,
+    _faces, _picks, _read, _up, check_mine_seals, mine_shelter_at_stance,
     mine_work_safe, mine_work_scope,
 )
 from .mining import prepare_mining_pick
@@ -116,7 +116,7 @@ def _read_air(ex, air, cell):
 
 def _reach(ex, st, cell, air, *, fluid=False):
     # Check the center ray for fluid use; a face ray is admissible for a solid cut.
-    return can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=_AIR,
+    return can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=OPEN_AIR,
                            reject_waterlogged=True, face_fallback=not fluid,
                            read_block=lambda pos: _read_air(ex, air, pos))
 
@@ -135,9 +135,9 @@ def _enclosed(ex, cell, air, *, low_roof=False):
     snap = _read(ex, (cell, *faces))
     return snap[cell] if (
         _wall(snap, _up(cell, -1))
-        and any(p in air and _air(snap[p]) for p in faces)
+        and any(p in air and is_open_air_block(snap[p]) for p in faces)
         and (not low_roof or _bury_full(snap[_up(cell)]))
-        and all(_wall(snap, p) or (p in air and _air(snap[p])) for p in faces)
+        and all(_wall(snap, p) or (p in air and is_open_air_block(snap[p])) for p in faces)
     ) else {}
 
 
@@ -155,17 +155,17 @@ def _cast_pair(ex, st, lava, air, protected):
             continue
         faces = _faces(water)
         snap = _read(ex, (water, *faces, *_faces(lava)))
-        if (not _air(snap[water]) or not _air(snap[ceiling])
+        if (not is_open_air_block(snap[water]) or not is_open_air_block(snap[ceiling])
                 or not all(_wall(snap, p) for p in faces if p not in (lava, ceiling))
                 or not _wall(snap, _up(lava, -1))
-                or not all(_wall(snap, p) or (p in air and _air(snap[p]))
+                or not all(_wall(snap, p) or (p in air and is_open_air_block(snap[p]))
                            for p in _faces(lava) if p != water)):
             continue
         # The official bucket endpoint targets the floor's top when given the air cell.
         x, y, z = water
         if (_fresh_lava(ex, lava) and _reach(ex, st, water, air, fluid=True)
                 and ray_clear_to_point(ex, eye_pos(st), (x + .5, y + .01, z + .5),
-                                       passable=_AIR, reject_waterlogged=True,
+                                       passable=OPEN_AIR, reject_waterlogged=True,
                                        read_block=lambda pos: _read_air(ex, air, pos))):
             return water
     return None
@@ -192,13 +192,13 @@ class _Worksite:
         floors = {_up(p, -1) for p in info['mine_cells']}
         clear = {p for cell in info['mine_cells'] for p in (cell, _up(cell))}
         snap = _read(ex, (*floors, *clear))
-        if not all(_wall(snap, p) for p in floors) or not all(_air(snap[p]) for p in clear):
+        if not all(_wall(snap, p) for p in floors) or not all(is_open_air_block(snap[p]) for p in clear):
             raise Replan('未确认矿内原路全程干燥、承重且净空')
         return st, info
 
     def record_open_cell(self, cell):
         _, info = self.live()
-        if not _air(_enclosed(self.ex, cell, self.air)):
+        if not is_open_air_block(_enclosed(self.ex, cell, self.air)):
             raise Replan('材料移除后未确认封闭的干燥空格')
         if cell not in self.air:
             self.air.add(cell)
@@ -257,7 +257,7 @@ class _Worksite:
         evidence = yield from use_item_on(ex, state, water, 'bucket', stop_on=_STOP)
         _uninterrupted(evidence['receipt'])
         self.live('obsidian')
-        if (not _air(_read(ex, (water,))[water]) or state.count('water_bucket') != full
+        if (not is_open_air_block(_read(ex, (water,))[water]) or state.count('water_bucket') != full
                 or state.count('bucket') != empty):
             raise Replan('未确认凹槽干燥且水桶收回')
         if converted:
@@ -268,7 +268,8 @@ class _Worksite:
     def place_gravel(self, st, cell):
         ex, state = self.ex, self.state
         # A one-high recess off the route remains safe even if the place is the last action.
-        if (overlaps_player_aabb(st['pos'], cell) or not _air(_enclosed(ex, cell, self.air, low_roof=True))
+        if (overlaps_player_aabb(st['pos'], cell)
+                or not is_open_air_block(_enclosed(ex, cell, self.air, low_roof=True))
                 or not _reach(ex, st, cell, self.air)):
             return False
         with track_local_mutation(ex, state, cell, kind='place'):
@@ -281,7 +282,7 @@ class _Worksite:
         return True
 
     def roll_gravel(self, st, info, cells, snap):
-        pockets = [cell for cell in cells if _air(snap[cell])]
+        pockets = [cell for cell in cells if is_open_air_block(snap[cell])]
         if pockets:
             for cell in pockets:
                 if (yield from self.place_gravel(st, cell)):

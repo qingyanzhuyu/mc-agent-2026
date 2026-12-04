@@ -11,7 +11,9 @@ from .base import rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
+from .items import (
+    NAV_FAIL_CODES, OPEN_AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_open_air_block, stack_remaining_durability,
+)
 from .mine_return import _stair_edge, is_in_known_mine, recorded_mine_waypoints
 from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
@@ -33,7 +35,6 @@ from .world_memo import memo_for
 KIND = 'mine'
 MINE_WORK_MIN_FOOD = 18
 _BUILDING_BLOCK = 'cobblestone'
-_AIR = AIR - {'void_air'}
 _STONE_PICK = frozenset({'stone_pickaxe'})
 _REFUGE_PICKS = frozenset(PICKAXE_ORDER)
 _IRON_DESCENT_START_Y = 24
@@ -68,10 +69,6 @@ def _faces(cell):
 def _read(ex, cells, *, masked=()):
     return shelter_blocks(ex.client, cells, dimension='overworld', force=True, needs_state=needs_dry_state,
                           solid_only=masked, reason='矿道封口复核')
-
-
-def _air(block):
-    return bare(block.get('name')) in _AIR
 
 
 def mine_night_site(state, st, *, shaft_only=False):
@@ -315,11 +312,11 @@ def _seal_plan(ex, state, root, rear):
     lateral = ((-dz, dx), (dz, -dx))
     side_floors = tuple((x + a, y - 1, z + b) for a, b in lateral)
     snap = _read(ex, (*column, *sides, *exit_col, *side_floors))
-    height = 3 if _air(snap[column[3]]) else 2
+    height = 3 if is_open_air_block(snap[column[3]]) else 2
     air = column[1:1 + height]
-    if (not all(_air(snap[p]) for p in air) or not _is_solid_stable(snap[column[0]])
+    if (not all(is_open_air_block(snap[p]) for p in air) or not _is_solid_stable(snap[column[0]])
             or not _is_solid_stable(snap[column[1 + height]]) or not _is_solid_stable(snap[exit_col[0]])
-            or not all(_air(snap[p]) for p in exit_col[1:])):
+            or not all(is_open_air_block(snap[p]) for p in exit_col[1:])):
         raise MineSealUnavailable('矿道封口前未确认干燥地板、顶板及原路出口')
     walls = []
     for a, b in ((dx, dz), (-dx, -dz), *lateral):
@@ -329,7 +326,7 @@ def _seal_plan(ex, state, root, rear):
             cell = x + a, h, z + b
             if (_solid_side if is_side else _is_solid_stable)(snap[cell]):
                 continue
-            if not _air(snap[cell]):
+            if not is_open_air_block(snap[cell]):
                 raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
             holes.append(cell)
         walls.append(tuple(holes))
@@ -342,7 +339,7 @@ def _seal_plan(ex, state, root, rear):
     for cell in side_plugs:  # From bottom to top; a lower plug can support the next one.
         below = _up(cell, -1)
         if below not in side_plugs and not _solid_side(snap[below]):
-            if not _air(snap[below]):
+            if not is_open_air_block(snap[below]):
                 raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
             raise MineSealUnavailable(_SIDE_WALL_UNSAFE)
     plugs = front_plugs + side_plugs + rear_plugs
@@ -359,7 +356,7 @@ def _dry_retreat_step(ex, origin, dest):
     if dest[1] > origin[1]:
         clearance += (_up(origin, 2),)
     snap = _read(ex, (floor, *clearance))
-    return _solid_side(snap[floor]) and all(_air(snap[p]) for p in clearance)
+    return _solid_side(snap[floor]) and all(is_open_air_block(snap[p]) for p in clearance)
 
 
 def _seal_retreat(ex, state, st, route, index):
@@ -473,7 +470,7 @@ def seal_mine(ex, state, st):
             is_side = cell in side_plugs
             below = _up(cell, -1)
             blocks = _read(ex, (cell, below) if is_side else (cell,))
-            if not _air(blocks[cell]):
+            if not is_open_air_block(blocks[cell]):
                 raise Replan('计划封堵的开口已变化')
             if is_side and not _solid_side(blocks[below]):
                 raise Replan('侧向封口失去实心支撑')
@@ -489,7 +486,7 @@ def _boundary_open(ex, cell, air):
     snap = _read(ex, (cell, *faces), masked=tuple(p for p in faces if p not in air))
     foreign = any(
         not (_box_solid(snap[p]) or (bare(snap[p].get('name')) in SOLID_SUPPORT and _is_solid_stable(snap[p])))
-        and not (p in air and _air(snap[p])) for p in faces
+        and not (p in air and is_open_air_block(snap[p])) for p in faces
     )
     return snap[cell], foreign
 
@@ -505,7 +502,7 @@ def repair_mine_cut(ex, state, info):
                 or block_cell(st['pos']) not in info['mine_cells']):
             raise Replan('开凿后未确认仍在封口矿段内')
         block, foreign = _boundary_open(ex, cell, info['work_air'])
-        if _air(block) or matches_fluid(block):
+        if is_open_air_block(block) or matches_fluid(block):
             if foreign or matches_fluid(block):
                 yield from _place(ex, state, st, cell)
                 info['breach_plugs'] += (cell,)
@@ -555,14 +552,15 @@ def open_mine_shelter(ex, state, info):
     materials = info['exit_plan'].get('materials', {})
     exit_blocks = _read(ex, (floor, tread, head))
     if (not _is_solid_stable(exit_blocks[floor]) or not all(
-        _air(exit_blocks[p]) or (p in rear and bare(exit_blocks[p].get('name')) == materials.get(p, _BUILDING_BLOCK))
+        is_open_air_block(exit_blocks[p])
+        or (p in rear and bare(exit_blocks[p].get('name')) == materials.get(p, _BUILDING_BLOCK))
         for p in (tread, head)
     )):
         raise Replan('记录的上行出口不再干燥可通行')
     plugs = rear if info.get('retreat') else info['exit_plan']['seal_cells']
     for cell in reversed(plugs):
         block = _read(ex, (cell,))[cell]
-        if _air(block):
+        if is_open_air_block(block):
             continue  # May have been opened before a preemption.
         if bare(block.get('name')) != materials.get(cell, _BUILDING_BLOCK) or is_protected_cell(cell):
             raise Replan('记录的矿道封口材料已变化，不拆未知块')
@@ -581,7 +579,7 @@ def open_mine_shelter(ex, state, info):
         with track_local_mutation(ex, state, cell, kind='dig', dimension='overworld'):
             result = ex.dig(list(cell), tool=pick, collect=False, stop_on=('hurt', 'death'), retries=0)
         yield rec('dig', result, pos=list(cell))
-        if result.get('interrupted_by') or not _air(_read(ex, (cell,))[cell]):
+        if result.get('interrupted_by') or not is_open_air_block(_read(ex, (cell,))[cell]):
             raise Replan('矿道出口拆除未确认')
     memo.record_mine_shelter_exit(scope, root, (), reopened=not info.get('retreat'))
     if info.get('retreat'):
@@ -643,7 +641,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         nonlocal cut_picks
         check_budget()
         yield from ()  # Read-only implementation of the fishbone pick preparation hook.
-        names = {bare(block.get('name')) for block in _read(ex, cuts).values()} - _AIR
+        names = {bare(block.get('name')) for block in _read(ex, cuts).values()} - OPEN_AIR
         if names & DIAMOND_ORES:
             return None  # A corridor cut must not destroy a diamond target.
         state.refresh_inventory(ex.client)
@@ -684,7 +682,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         if (dest[1] != here[1] or abs(dest[0] - here[0]) + abs(dest[2] - here[2]) != 1
                 or any(c in info['exit_plan']['seal_cells'] or c in info['breach_plugs'] for c in clearance)
                 or not dry_footing(ex, dest, SOLID_SUPPORT)
-                or any(foreign or not _air(block)
+                or any(foreign or not is_open_air_block(block)
                        for block, foreign in (_boundary_open(ex, c, work_air) for c in clearance))):
             card_hit('C-1187', '未登记的矿道前格不安全，放弃当前支道')
             raise MineStepUnsafe('cut', '矿道前格未核验封闭')
