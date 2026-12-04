@@ -17,6 +17,7 @@ from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_cast import _cool
+from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
@@ -1437,6 +1438,27 @@ class PortalTests(unittest.TestCase):
     def test_casts_with_one_bucket_and_nearby_lava_pool(self):
         self._cast_and_enter(pool=True)
 
+    def test_casts_locally_when_the_only_recorded_pool_is_underground(self):
+        for pool in (False, True):
+            with self.subTest(pool=pool):
+                self._cast_and_enter(pool=pool, unreachable_pool=True)
+
+    def test_missing_last_lava_bucket_points_to_obsidian_when_no_mine_route(self):
+        existing = _FRAME.ring[:-1]
+        world = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=1, dirt=32),
+                            extra=dict.fromkeys(existing, "obsidian"), observed=existing)
+        world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", (20, -20, 0))
+
+        with self.assertRaisesRegex(EnvBlocked, "地下.*mine_obsidian") as caught:
+            drive(BuildAndEnterPortal(build_only=True), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "portal_lava_sources")
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertNotIn("interact", ex.acts)
+        self.assertEqual(world.get_block(_FRAME.ring[-1])["name"], "air")
+
     def test_blocked_food_supply_stages_cast_portal_then_crosses_after_resupply(self):
         self._cast_and_enter(pool=True, staged=True)
 
@@ -1522,8 +1544,11 @@ class PortalTests(unittest.TestCase):
                         self.assertAlmostEqual(elapsed, 0 if outcome == "wrong_target" else 1.5)
                 world.assert_exhausted()
 
-    def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False):
+    def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False,
+                        unreachable_pool=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
+        if unreachable_pool and not pool:
+            existing = _FRAME.ring[:-1]  # With nine frame blocks, only one carried lava bucket is needed.
         missing = set(_FRAME.ring) - set(existing)
         # Separate sources exercise the original single-bucket molds, not the new direct sill.
         sources = ({(x, 63, z) for x in range(-4, 5, 2) for z in (5, 7)} - {(0, 63, 5)}
@@ -1539,7 +1564,7 @@ class PortalTests(unittest.TestCase):
         floor = world.blocks.copy()
         if positive_entry:
             world.st["pos"] = [0.5, 64, 2.5]
-            world.blocks.update(dict.fromkeys(existing, "obsidian"))
+        world.blocks.update(dict.fromkeys(existing, "obsidian"))
         for pos in sources:
             world.blocks[pos] = "lava"
             world.properties[pos] = {"level": 0}
@@ -1633,8 +1658,11 @@ class PortalTests(unittest.TestCase):
         world.queue("advancements", {"advancements": [
             {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
         ex, state = world.session()
+        if unreachable_pool:
+            memo_for(state).record_seen("lava_source", "lava", (20, -20, 0))
         if pool:
-            memo_for(state).record_landmark("lava_source", (3, 63, 0))
+            if not unreachable_pool:
+                memo_for(state).record_landmark("lava_source", (3, 63, 0))
             memo_for(state).record_landmark("water_source", water)
         if hurt:
             with self.assertRaisesRegex(Replan, "已受伤"):
@@ -2183,6 +2211,32 @@ class PortalTests(unittest.TestCase):
 
 
 class PoolPortalTests(unittest.TestCase):
+    def test_underground_pool_uses_recorded_dry_tread(self):
+        start, bank, source = (0, -19, 0), (1, -19, 0), (4, -20, 0)
+        floor_blocks = {(x, -20, 0): "stone" for x in range(4)}
+        world = NetherWorld(extra={**floor_blocks, source: "lava"})
+        world.st.update(pos=[0.5, -19, 0.5], is_day=True)
+        world.properties[source] = {"level": 0}
+
+        def press(w, *, forward, **keys):
+            self.assertTrue(forward)
+            w.st["pos"] = [1.5, -19, 0.5]
+            return {}
+
+        world.queue("control", press, {})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(start, lowest_pos=bank, route=(start, bank))
+        memo.record_seen("lava_source", "lava", source)
+
+        def approach():
+            self.assertEqual((yield from approach_lava_pool(ex, state, start)), bank)
+
+        drive(approach(), ex)
+        self.assertEqual(ex.acts, ["control", "control"])
+        self.assertEqual(state.pos, [1.5, -19, 0.5])
+        world.assert_exhausted()
+
     def test_far_underground_pool_casts_after_a_partial_footing_waypoint(self):
         frame = Frame((40, -53, 1), "x")
         sills = frame.ring[:2]
@@ -2263,8 +2317,6 @@ class PoolPortalTests(unittest.TestCase):
                 self.assertFalse(memo.is_blocked(anchor, category="landmark"))
 
     def test_blocked_underground_route_cools_the_pool_cluster(self):
-        from mcagent.skills.nether_cast_access import approach_lava_pool
-
         start = (0, -52, 0)
         sills = ((20, -53, 0), (21, -53, 0), (-20, -53, 0))
         ground = {(x, -53, z): "deepslate" for x in range(-23, 24) for z in (-1, 0, 1)}

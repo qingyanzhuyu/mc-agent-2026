@@ -7,6 +7,7 @@ from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
 from .iron_lava import stationary_lava_footing
+from .landmark_nav import LandmarkRouteBlocked
 from .mine_return import ensure_crafting_table_ready
 from .nether_cast import _blocked, cast_supplied
 from .nether_cast_access import approach_lava_pool
@@ -341,8 +342,32 @@ class BuildAndEnterPortal(Skill):
                 if not (yield from _fetch_water(ex, state, "overworld")):
                     raise _blocked("空桶没有可安全舀取的近场水源", "portal_cast_water")
                 card_hit("C-908", "从近场水源装好铸门水桶")
-            start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
-            foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            hurt_at, health = state.last_hurt_at, state.hp
+            route_blocked = None
+            try:
+                start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
+            except LandmarkRouteBlocked as err:
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                        or state.last_hurt_at > hurt_at or state.hp < health
+                        or (state.safety_intent or {}).get("severity") == "urgent"
+                        or not _work_standing(ex, status, force=True)):
+                    raise Replan("岩浆路线受阻后未确认安全铸门站位，交由避险") from err
+                route_blocked = err
+                start = _cell(_pos(status))
+                card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
+            try:
+                foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
+            except EnvBlocked as err:
+                if route_blocked is None or err.missing_predicate != "portal_lava_sources":
+                    raise
+                card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")
+                raise EnvBlocked(
+                    f"{route_blocked}；近场和随身岩浆不足，可用 mine_obsidian 补齐门框",
+                    missing_predicate=err.missing_predicate, searched_volume=err.searched_volume,
+                    wake_on="cell_or_inventory_changed",
+                ) from err
         else:
             plan = _choose_build_plan(ex, state, start)
             foot = plan.entry.foot
