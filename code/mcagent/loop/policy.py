@@ -2641,18 +2641,10 @@ class RulePlanner:
         return max(0, obsidian_cast_missing_buckets(state) * _BUCKET_INGOTS - state.count("iron_ingot"))
 
     def _goal_supplies(self, goal: GoalSpec, state: State):
-        waiting_at_gate = (
-            goal.id == "enter_the_nether" and memo_for(state).has_active_portal(dimension="overworld")
-            and bool(nether_preflight_missing(state))
-        )
-        if not waiting_at_gate and goal.id in PORTAL_CHAIN_GOALS and (count := self._obsidian_cast_iron_need(state)) > 0:
+        if goal.id in PORTAL_CHAIN_GOALS and (count := self._obsidian_cast_iron_need(state)) > 0:
             card_hit("C-1077", f"观测到浇铸缺桶，为补桶冶炼 {count} 块缺少的铁锭")
             yield f"iron_ingot>={state.count('iron_ingot') + count}", SmeltIron.name, {"count": count}
-        for supply in _supplies(goal, state, completed_advs=self.completed_advancements):
-            if waiting_at_gate and supply[1] == MineObsidian.name:
-                card_hit("C-1117", "主世界已有活动门，等待远征物资时不再补采门框")
-                continue
-            yield supply
+        yield from _supplies(goal, state, completed_advs=self.completed_advancements)
 
     def _diagnose_supply(
         self, goal: GoalSpec, requirement: str, name: str, args: dict, state: State,
@@ -2764,9 +2756,9 @@ class RulePlanner:
         args: Optional[Mapping[str, Any]],
         *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
-        """Prepare expedition supplies first; fall back to staging the gate without crossing."""
+        """Enforce overworld pre-flight readiness before entering a Nether portal."""
         eff_args = dict(args or {})
-        if skill_name != "build_and_enter_portal" or eff_args.get("build_only"):
+        if skill_name != "build_and_enter_portal":
             return None, "", eff_args
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
@@ -2826,7 +2818,7 @@ class RulePlanner:
                 if cand is not None:
                     if not probe:
                         card_hit("C-592", "按熟食份数派发下界补粮")
-                    return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份食物", eff_args
+                    return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份熟食", eff_args
 
         if NETHER_BLOCK_REQUIREMENT in missing:
             if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
@@ -2836,16 +2828,6 @@ class RulePlanner:
                     if not probe:
                         card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
                     return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
-
-        if ("build_only" in cls_params and "flint_and_steel" not in missing
-                and is_daytime(state) is True
-                and not memo_for(state).has_active_portal(dimension="overworld")):
-            build_args = {**eff_args, "build_only": True, "strict_preflight": False}
-            cand, _, _ = self._diagnose_skill(skill_name, build_args, state)
-            if cand is not None:
-                if not probe:
-                    card_hit("C-1117", "补齐下界行前物资受阻，先派发主世界建门点火")
-                return cand, "下界行前物资暂缺，先建门点火，不进下界", build_args
 
         return None, "", eff_args
 

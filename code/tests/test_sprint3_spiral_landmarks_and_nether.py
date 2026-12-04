@@ -226,7 +226,7 @@ class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):
         ex, state = w.session()
         missing = nether_preflight_missing(state)
         self.assertEqual(set(missing), {
-            "iron_armor", "shield", "nether_food>=4", "cobblestone>=32", "flint_and_steel",
+            "iron_armor", "shield", "cooked_food>=8", "cobblestone>=32", "flint_and_steel",
         })
         self.assertFalse(nether_preflight_ready(state))
 
