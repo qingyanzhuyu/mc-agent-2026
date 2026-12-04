@@ -175,22 +175,6 @@ def _grounded_cell(ex, status):
     raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
 
 
-def _approach_safe(ex, source, stance, direction, *, force=False):
-    """Conservative two-cell lane for lava collection without moving."""
-    dx, dz = direction
-    x, y, z = stance
-    retreat = (x + dx, y, z + dz)
-    gap = ((x - dx, y, z - dz), (x - dx, y + 1, z - dz))
-    upper = (source[0], source[1] + 1, source[2])
-    probes = (*gap, upper) if y > source[1] else gap
-    snapshot = _stance_snapshot(ex, (stance, retreat), force=force, extra=probes)
-    if y > source[1] and mining_name(ex, upper, force=force, snapshot=snapshot) not in AIR:
-        return False
-    return (_dry_stance(ex, stance, force=force, snapshot=snapshot)
-            and _dry_stance(ex, retreat, force=force, snapshot=snapshot)
-            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in gap))
-
-
 def _stance_needs_props(name):
     # A fluid name already rules out the stance; only potentially dry blocks need state.
     return name not in MINE_FLUIDS and WATERLOGGABLE_OR_SNOW_PROPS(name)
@@ -813,6 +797,7 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
     if lava_before or (opportunistic and not empty_before):
         return
     if expanded_approach:
+        card_hit("C-152", "复核眼距、视线和退路后，从非直线两格或新高差站位装岩浆")
         card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
     try:
         evidence = yield from use_item_on(ex, state, source, "bucket", stop_on=("hurt", "death"))
@@ -903,6 +888,13 @@ class FillLavaBucket(Skill):
             if underground and (pause := _surface_lava_wait(state, status)) is not None:
                 raise pause
             raise Replan(reason)
+        if underground:
+            entries = memo_for(state).query("lava_source", dimension=status["dimension"], origin=status)
+            nearby = (entry.pos for entry in entries if entry.block == "lava"
+                      and eye_to_block_dist(status, entry.pos) <= _BUCKET_EYE_REACH)
+            if (yield from try_fill_mine_lava(ex, state, status, sources=islice(nearby, 12))):
+                card_hit("C-152", "实读地下台账源格，确认干燥承重和视线后就地装桶，跳过宽扫")
+                return
         start = None if underground else _grounded_cell(ex, status)
         choice = None if underground else _remembered_approach(ex, state, status, start)
         while choice is None:
