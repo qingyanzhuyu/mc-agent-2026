@@ -27,6 +27,7 @@ from .copper_furnace import (
     COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
 )
 from .copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
+from .declutter import DropUnconfirmed, drop_junk_in_place
 from .diamond_site import DIAMOND_ORES
 from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _grounded, collect_drops, move_local, scan_entities,
@@ -5466,12 +5467,26 @@ class SmeltIron(Skill):
                 return
             raise Replan(f"检查背包后：{reason}")
         if empty_slot_count(state) == 0 and not self.has_iron_input(state):
-            card_hit("C-739", "开工复核发现背包已满且没有粗铁，停止探采")
-            raise EnvBlocked(
-                "背包已满且没有粗铁可继续冶炼，先腾出一格再探采",
-                missing_predicate="iron_pickup_space", searched_volume="已同步背包",
-                wake_on="inventory_changed",
-            )
+            if not stationary and not state.in_safe_mode:
+                scope, epoch = state.world_scope(), ex._preempt_epoch
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if dry_trip_status(st, state=state, client=ex.client) and _grounded(ex, st):
+                    _check_ore_context(ex, state, epoch, scope)
+                    try:
+                        yield from drop_junk_in_place(ex, state, target_slots=2, aggressive=True)
+                    except DropUnconfirmed:
+                        pass  # The primitive already refreshed the bag; judge by actual free slots.
+            slots = empty_slot_count(state)
+            if slots:
+                card_hit("C-957", f"采铁前紧急清包已腾出 {slots} 格，继续探采")
+            elif slots == 0:
+                card_hit("C-739", "开工复核发现背包已满且没有粗铁，停止探采")
+                card_hit("C-957", "无粗铁且仍满包，短暂退避，不因铜器变动重新派发探采")
+                raise EnvBlocked(
+                    "背包已满且没有粗铁可继续冶炼，先腾出一格再探采",
+                    missing_predicate="iron_pickup_space", searched_volume="已同步背包",
+                    wake_on="cooldown", retry_after_s=30.0,
+                )
         remaining_goal = max(1, target_count - (state.count("iron_ingot") - start_ingots))
         if surface_only:
             if stationary:

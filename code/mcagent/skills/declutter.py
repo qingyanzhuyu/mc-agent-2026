@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import EnvBlocked, Replan
 from .base import Skill, rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import SWORD_ORDER, empty_slot_count
@@ -566,11 +566,23 @@ class DropJunk(Skill):
         return "疑似在原地吸回刚丢的杂物，暂缓重复清包" if pickup_backoff_remaining(state) > 0 else ""
 
     def run(self, ex: Executor, state: State):
-        yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)
+        dropped = False
+        for step in drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS):
+            dropped = dropped or step["op"] == "drop"
+            yield step
         slots = empty_slot_count(state)
         if slots is not None and slots <= PRESSURE_SLOTS:
-            yield from drop_junk_in_place(
+            for step in drop_junk_in_place(
                 ex, state, target_slots=_TARGET_SLOTS, aggressive=True, allow_emergency_bypass=False,
-            )
+            ):
+                dropped = dropped or step["op"] == "drop"
+                yield step
             if (after := empty_slot_count(state)) is not None and after > slots:
                 card_hit("C-1069", f"常规清包后仍背包紧张，紧急配额将空槽从 {slots} 增至 {after}")
+        if not dropped and empty_slot_count(state) == 0:
+            card_hit("C-957", "就地清包未丢弃任何物品且背包仍满，改为冷却挂起")
+            raise EnvBlocked(
+                "背包仍满，当前没有可丢弃的杂物或正在吸回退避",
+                missing_predicate="discardable_junk", searched_volume="已同步背包",
+                wake_on="cooldown", retry_after_s=60.0,
+            )

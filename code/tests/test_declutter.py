@@ -552,15 +552,21 @@ class PickupDispatchTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, "gather_wood", decision.reason)
         self.assertTrue(decision.skill.args["night_start"])
 
-    def test_iron_execution_rechecks_space_before_digging(self):
-        world = self.iron_world()
+    def test_iron_execution_keeps_ore_intact_if_refilled_bag_has_no_safe_junk(self):
+        world = BagWorld(
+            [("stone_pickaxe", 1), ("furnace", 1), ("coal", 1), *(("stone", 64),) * 33],
+            blocks={(0, 63, 0): "stone", (1, 64, 0): "iron_ore"},
+        )
+        world.st.update(is_day=True, time_of_day=6000)
         spare = world.stacks.pop()
         ex, state = world.session()
         decision = RulePlanner(target_goal="smelt_iron").choose(state)
         self.assertIsInstance(decision.skill, SmeltIron)
         world.stacks.append(spare)  # Pickup after planning, before the skill refreshes inventory.
-        with self.assertRaisesRegex(Replan, "背包已满"):
+        with self.assertRaises(EnvBlocked) as caught:
             drive(decision.skill, ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "iron_pickup_space")
+        self.assertEqual(caught.exception.retry_after_s, 30.0)
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.get_block((1, 64, 0))["name"], "iron_ore")
 
@@ -609,7 +615,8 @@ class PickupBackoffTests(unittest.TestCase):
         self.now += 24
         self.assertTrue(DropJunk.blocked(self.state))
         drive(drop_junk_in_place(self.ex, self.state, target_slots=4), self.ex)
-        drive(DropJunk(), self.ex, self.state)  # The emergency-quota fallback must also stay locked.
+        with self.assertRaises(EnvBlocked):  # Ordinary DropJunk's emergency pass must also stay locked.
+            drive(DropJunk(), self.ex, self.state)
         self.assertEqual(self.ex.acts, ["drop"])
 
         self.now += 1
@@ -704,12 +711,16 @@ class PickupBackoffTests(unittest.TestCase):
         self.refill()
         self.assertFalse(DropJunk.blocked(self.state))
 
-    def test_pending_skill_rechecks_live_bag(self):
+    def test_pending_skill_blocks_if_pickup_refills_bag_before_first_drop(self):
         self.refill("granite")
         skill = DropJunk()
         self.assertTrue(skill.can_start(self.state))
         self.world.stacks[0]["name"] = "diorite"  # Pickup after selection, before dispatch.
-        drive(skill, self.ex, self.state)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(skill, self.ex, self.state)
+        self.assertEqual(caught.exception.wake_on, "cooldown")
+        self.assertEqual(caught.exception.retry_after_s, 60.0)
+        self.assertEqual(self.state.inventory["empty_slots"], 0)
         self.assertEqual(self.ex.acts, ["drop"])
         self.assertTrue(DropJunk.blocked(self.state))
 
@@ -717,11 +728,14 @@ class PickupBackoffTests(unittest.TestCase):
         self.refill("granite")
         self.world.st["yaw"] = 0.0
         self.world.blocks[(0, 65, -1)] = "stone"
-        flow = drop_junk_in_place(self.ex, self.state, target_slots=4)
+        flow = DropJunk().run(self.ex, self.state)
         self.assertEqual(next(flow)["op"], "look")
 
         self.world.stacks[1]["name"] = "diorite"  # Live pickup, not yet reflected in State.
-        drive(flow, self.ex)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(flow, self.ex)
+        self.assertEqual(caught.exception.wake_on, "cooldown")
+        self.assertEqual(self.state.inventory["empty_slots"], 0)
 
         self.assertEqual(self.ex.acts, ["drop"])
         self.assertTrue(DropJunk.blocked(self.state))
