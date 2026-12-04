@@ -9,13 +9,11 @@
 from __future__ import annotations
 
 import math
-import os
 import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from functools import cache, partial
-from pathlib import Path
 from threading import Thread
 from typing import Callable, Optional
 
@@ -310,7 +308,6 @@ class MainLoop:
         self._checkpoint_achieved_goals: set[str] = set()
         self._checkpoint_lease_signature: tuple[tuple, ...] = ()
         self._checkpoint_revision = 0
-        self._checkpoint_needs_backup = False
         self._last_roadside_scan_at: float = float(self._clock())
         self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state.st)
         self._last_roadside_scan_dim: Optional[str] = (
@@ -1045,26 +1042,18 @@ class MainLoop:
         path = self.config.checkpoint_path
         if not path:
             return
-        self._checkpoint_needs_backup = True
         try:
             leases = []
             memo = memo_for(self.state)
-            if not memo.load_checkpoint(path, furnace_leases_out=leases, log=self.log):
-                return
-            self._checkpoint_needs_backup = False
-            self._checkpoint_revision = memo.checkpoint_revision
-            if leases:
-                book = lease_book_for(self.state)
-                restored = book.import_leases(leases)
-                if restored:
-                    self._checkpoint_lease_signature = book.checkpoint_signature()
-                    card_hit("C-260", "启动时从检查点恢复熔炉租约")
-                if restored < len(leases):
-                    self.log(f"[loop] 检查点跳过 {len(leases) - restored} 条 ({path}): 无效、过期或重复的熔炉租约")
-                    card_hit("C-1253", "启动时报告未恢复的检查点熔炉租约")
+            if memo.load_checkpoint(path, furnace_leases_out=leases):
+                self._checkpoint_revision = memo.checkpoint_revision
+                if leases:
+                    book = lease_book_for(self.state)
+                    if book.import_leases(leases):
+                        self._checkpoint_lease_signature = book.checkpoint_signature()
+                        card_hit("C-260", "启动时从检查点恢复熔炉租约")
         except Exception as e:
-            self.log(f"[loop] 检查点载入失败 ({path}): {e}")
-            card_hit("C-1253", "报告启动时恢复检查点的异常")
+            self.log(f"[loop] 加载检查点失败 ({path}): {e}")
 
     def _save_checkpoint_if_configured(self, *, only_if_leases_changed: bool = False) -> None:
         path = self.config.checkpoint_path
@@ -1078,19 +1067,6 @@ class MainLoop:
             revision = memo.checkpoint_revision
             if only_if_leases_changed and not changed and revision == self._checkpoint_revision:
                 return
-            if self._checkpoint_needs_backup:
-                target = Path(path)
-                try:
-                    original = target.resolve(strict=True)
-                except FileNotFoundError:
-                    pass  # First start: there is no original to preserve.
-                else:
-                    backup = target.with_name(f"{target.name}.bad-{time.time_ns()}")
-                    # The checkpoint writer uses atomic replacement; the link keeps the original bytes.
-                    os.link(original, backup)
-                    self.log(f"[loop] 损坏检查点已备份: {backup}")
-                    card_hit("C-1253", "保存新检查点前留底未能载入的原文件")
-                self._checkpoint_needs_backup = False
             memo.save_checkpoint(path, furnace_leases=book.export_leases())
             self._checkpoint_revision = revision
             self._checkpoint_lease_signature = signature

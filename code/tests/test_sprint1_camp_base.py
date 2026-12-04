@@ -394,7 +394,7 @@ class WorldMemoCampAndDeathTests(unittest.TestCase):
         self.assertIsNone(self.memo.get_last_death())
         self.assertEqual(self.memo.stations("chest"), [])
 
-    def test_checkpoint_roundtrip_legacy_compatibility_and_row_recovery(self):
+    def test_checkpoint_roundtrip_legacy_compatibility_and_strict_rejection(self):
         self.memo.set_camp(
             [10, 64, 20],
             chest=[11, 64, 20],
@@ -437,7 +437,7 @@ class WorldMemoCampAndDeathTests(unittest.TestCase):
             self.assertIsNone(legacy_memo.get_camp())
             self.assertIsNone(legacy_memo.get_last_death())
 
-            # 损坏的营地或旧版尸体记录不能影响另一维度及其他分区。
+            # 严格拒绝损坏的 camps / last_deaths，且不破坏现有 memo 状态
             base_payload = json.loads(ckpt.read_text(encoding="utf-8"))
             malformed_cases = {
                 "camps_not_dict": {**base_payload, "camps": []},
@@ -455,24 +455,15 @@ class WorldMemoCampAndDeathTests(unittest.TestCase):
                 "death_missing_recorded_at": {**base_payload, "last_deaths": {"overworld": {"pos": [1, 64, 3], "cause": "fall", "lost_items": {}}}},
                 "death_bool_recorded_at": {**base_payload, "last_deaths": {"overworld": {"pos": [1, 64, 3], "cause": "fall", "lost_items": {}, "recorded_at": False}}},
             }
+            snapshot_camp = restored.get_camp(dimension="overworld")
+            snapshot_death = restored.get_last_death(dimension="overworld")
             for name, payload in malformed_cases.items():
                 bad_path = Path(tmp) / f"{name}.json"
-                is_camp_case = name.startswith("camp")
-                if name.startswith("camp_"):
-                    payload["camps"]["the_nether"] = base_payload["camps"]["the_nether"]
-                elif not is_camp_case:
-                    del payload["death_ledger"]
-                    if isinstance(payload["last_deaths"], dict):
-                        payload["last_deaths"]["the_nether"] = base_payload["death_ledger"]["the_nether"][0]
                 bad_path.write_text(json.dumps(payload), encoding="utf-8")
                 with self.subTest(case=name):
-                    self.assertTrue(restored.load_checkpoint(bad_path, log=lambda _: None))
-                    self.assertEqual(restored.get_camp(), None if is_camp_case else self.memo.get_camp())
-                    self.assertEqual(restored.get_last_death(), self.memo.get_last_death() if is_camp_case else None)
-                    self.assertEqual(restored.get_camp(dimension="the_nether"),
-                                     None if name == "camps_not_dict" else self.memo.get_camp(dimension="the_nether"))
-                    self.assertEqual(restored.get_last_death(dimension="the_nether"),
-                                     None if name == "deaths_not_dict" else self.memo.get_last_death(dimension="the_nether"))
+                    self.assertFalse(restored.load_checkpoint(bad_path))
+                    self.assertEqual(restored.get_camp(dimension="overworld"), snapshot_camp)
+                    self.assertEqual(restored.get_last_death(dimension="overworld"), snapshot_death)
 
     def test_j17_zero_coordinates_and_camp_context_summary_fields(self):
         state = _make_state(pos=(0.5, 64.0, 0.5), dimension="overworld")
