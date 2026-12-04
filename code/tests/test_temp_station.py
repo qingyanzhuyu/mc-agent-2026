@@ -5,10 +5,11 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import brake_ledger
 from mcagent.loop.auditor import SoakObserver
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.copper_smelt import SmeltCopper
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.workstations import TempStationUnavailable, _temp_position, temp_station
 from mcagent.skills.world_memo import memo_for
 
@@ -180,6 +181,51 @@ class TempStationTests(unittest.TestCase):
         self.assertEqual(world.items.get("crafting_table"), 1)
         self.assertEqual(world.blocks, blocks)
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_unconfirmed_furnace_reclaim_only_prunes_a_confirmed_missing_station(self):
+        for outcome in ("receipt", "dig_unconfirmed", "still_present", "not_loaded", "interrupted"):
+            with self.subTest(outcome=outcome):
+                world = StationWorld({"furnace": 1, "stone_pickaxe": 1}, blocks={(0, 63, 0): "stone"})
+                ex, state = world.session()
+                cache, memo = voxel_cache_for(state), memo_for(state)
+                placed = []
+                other = (6, 64, 0)
+                memo.record_station("furnace", other)
+
+                def work(cell):
+                    placed.append(cell)
+                    state.set_sealed_shelter({"work_stations": {"furnace": cell, "crafting_table": other}})
+                    yield {"op": "work"}
+
+                def unconfirmed_dig(pos, **kwargs):
+                    cell, = placed
+                    self.assertEqual(tuple(pos), cell)
+                    cache.ingest_find_blocks({"blocks": [{"pos": pos, "name": "furnace"}]}, dimension="overworld")
+                    self.assertEqual(cache.peek_block(cell, dimension="overworld")["name"], "furnace")
+                    if outcome not in ("still_present", "interrupted"):
+                        del world.blocks[cell]
+                    if outcome == "not_loaded":
+                        world.get_block = lambda _: {}
+                    if outcome == "dig_unconfirmed":
+                        raise ApiError("dig_unconfirmed")
+                    return {"ok": False, "removed": False,
+                            **({"interrupted_by": "hurt"} if outcome == "interrupted" else {})}
+
+                flow = temp_station(ex, state, state.st, "furnace", work=work, reuse=False)
+                with patch.object(world, "dig", side_effect=unconfirmed_dig):
+                    if outcome == "interrupted":
+                        with self.assertRaisesRegex(Replan, "回收中断"):
+                            drive(flow, ex)
+                    else:
+                        drive(flow, ex)
+
+                cell, = placed
+                if outcome != "interrupted":
+                    self.assertEqual(cache.peek_block(cell, dimension="overworld"), {})
+                pruned = outcome in ("receipt", "dig_unconfirmed")
+                self.assertEqual(set(memo.stations("furnace")), {other} if pruned else {other, cell})
+                self.assertEqual(state.get_sealed_shelter()["work_stations"],
+                                 {"crafting_table": other} if pruned else {"crafting_table": other, "furnace": cell})
 
     def test_worksite_rejections_do_not_accumulate_area_bans(self):
         world = StationWorld({}, blocks={})

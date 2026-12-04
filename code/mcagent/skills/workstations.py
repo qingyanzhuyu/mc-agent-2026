@@ -870,17 +870,33 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
             card_hit("C-1083", f"改用有余量的 {spare_tool} 回收临时炉")
         tool = spare_tool
     before = state.count(kind)
-    receipt = ex.dig(list(cell), collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
-    interrupted = receipt.get("interrupted_by") or receipt.get("dimension_changed")
+    pos = list(cell)
+    try:
+        receipt = ex.dig(pos, collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
+    except (ApiError, Replan) as exc:
+        code, extra = failure(exc)
+        if code != "dig_unconfirmed" or extra.get("interrupted_by") or _reclaim_interrupted(ex, epoch, exc):
+            raise
+        receipt = {"error_code": code}
+    interrupted = (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                   or state.world_scope() != scope or ex._preempt_epoch != epoch)
     removed = bare(receipt.get("dug")) == kind and not interrupted
-    if removed:
-        voxel_cache_for(state).invalidate(cell, dimension=scope[0])
-        memo_for(state).remove_station(kind, cell, dimension=scope[0], exact=True)
+    missing = False
+    if not interrupted:
+        voxel_cache_for(state).invalidate(cell, dimension=dim)
+        if not removed:
+            actual = bare(_fresh_block(ex, cell).get("name"))
+            interrupted = state.world_scope() != scope or ex._preempt_epoch != epoch
+            missing = bool(actual) and actual != kind and not interrupted
+            if missing:
+                card_hit("C-1086", "临时工位拆除未确认，复查原方块已不存在后清账")
+    if removed or missing:
+        memo.remove_station(kind, cell, dimension=dim, exact=True)
         shelter = state.get_sealed_shelter()
         stations = shelter.get("work_stations", {}) if shelter else {}
         if stations.get(kind) == cell:
             state.set_sealed_shelter({**shelter, "work_stations": {k: p for k, p in stations.items() if k != kind}})
-    yield rec("dig", receipt, pos=list(cell), item=kind, reason="temp_station_reclaim")
+    yield rec("dig", receipt, pos=pos, item=kind, reason="temp_station_reclaim")
     if interrupted:
         raise Replan("临时工位回收中断") from ApiError("interrupted", extra=receipt)
     if removed:
@@ -888,7 +904,7 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
         state.refresh_inventory(ex.client)
         if state.count(kind) <= before and not (yield from _recover_station_drop(
                 ex, state, kind, before, block_cell(now["pos"]), scope, epoch, check=checked_stance)):
-            yield rec("station_drop_pending", pos=list(cell), item=kind, dimension=scope[0])
+            yield rec("station_drop_pending", pos=pos, item=kind, dimension=dim)
 
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,

@@ -21,7 +21,7 @@ from .field import (
     approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
-from .furnace_lease import ensure_plank_fuel, lease_book_for
+from .furnace_lease import ensure_plank_fuel, lease_book_for, smelt_seconds_per_item
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route
@@ -42,7 +42,7 @@ from .t_common import cell_point, find_level_retreat, find_retreat, section_stan
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
-from .workstations import find_known_station, reclaim_field_station
+from .workstations import find_known_station, require_temp_station_clear, temp_station
 
 _OVERWORLD_WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _STEM_WOODS = ("crimson", "warped")
@@ -822,7 +822,6 @@ def _smelt_copper_ingots(ex, state, target_ingots: int, radius: int):
     scan = scan_blocks(ex, state, ("blast_furnace", "furnace"), radius=16, limit=6)
     fpos = None
     station_kind = "furnace"
-    newly_placed = False
     stations = [
         b for b in scan["blocks"] if book.get_lease(b["pos"], dimension=dim) is None
     ] if scan.get("ready") is not False else []
@@ -836,15 +835,12 @@ def _smelt_copper_ingots(ex, state, target_ingots: int, radius: int):
         and book.get_lease(known, dimension=dim) is None
     ):
         fpos = known
-    if fpos is None:
+    temporary = fpos is None
+    if temporary:
         bag_furnace = next((kind for kind in ("blast_furnace", "furnace") if state.count(kind)), None)
-        if bag_furnace and (site := _clear_floor_site(ex, state, 3)) is not None:
-            yield from place_block(ex, state, bag_furnace, site)
-            fpos = site
-            station_kind = bag_furnace
-            newly_placed = True
-    if fpos is None:
-        return
+        if bag_furnace is None:
+            return
+        station_kind = bag_furnace
     yield from ensure_plank_fuel(ex, state, need, allow_lava_bucket=False)
     fuel_choice = _pick_smelt_fuel(state, need)
     if fuel_choice is None:
@@ -852,34 +848,83 @@ def _smelt_copper_ingots(ex, state, target_ingots: int, radius: int):
     fuel_item, fuel_count, batch = fuel_choice
     if batch < need:
         return
-    yield from _approach(ex, state, fpos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
-    target = {"pos": list(fpos)}
-    view = yield from window_view(ex, target)
-    if bare(view.get("window")) not in ("furnace", "blast_furnace"):
-        return
-    if ready_out := window_amount(view, "output", "copper_ingot"):
-        yield from collect_furnace(ex, state, target, item="copper_ingot", count=ready_out, section="output", view=view, inspect_after=False)
-        if state.count("copper_ingot") >= target_ingots:
-            yield from reclaim_field_station(ex, state, station_kind, fpos, newly_placed=newly_placed, furnace_emptied=True)
+
+    def smelt(pos):
+        target = {"pos": list(pos)}
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        origin, hp, hurt_at = tuple(state.pos), state.hp, state.last_hurt_at
+
+        def check_stance():
+            now = state.refresh_status(ex.client, max_age_s=0)
+            if (state.world_scope() != scope or ex._preempt_epoch != epoch or tuple(state.pos) != origin
+                    or not now.get("alive", True) or not now.get("ready", True)
+                    or state.hp < hp or state.last_hurt_at > hurt_at
+                    or (state.safety_intent or {}).get("severity") == "urgent"):
+                raise Replan("铜炉作业被安全调度抢占或站位已变化")
+            if temporary:
+                require_temp_station_clear(now)
+
+        if temporary:
+            check_stance()
+            card_hit("C-1086", f"用已放置的临时 {station_kind} 熔炼涂蜡用铜锭")
+        view = yield from window_view(ex, target)
+        if bare(view.get("window")) not in ("furnace", "blast_furnace"):
             return
-        view = yield from window_view(ex, target)
-    if not window_section(view, "input"):
-        yield from load_furnace(
-            ex, state, target, raw_item="raw_copper", raw_count=need,
-            fuel_item=fuel_item, fuel_count=fuel_count, view=view, output_item="copper_ingot",
-        )
-    for attempt in range(16):
-        if attempt:
-            time.sleep(0.5)
-        view = yield from window_view(ex, target)
         if ready_out := window_amount(view, "output", "copper_ingot"):
-            yield from collect_furnace(ex, state, target, item="copper_ingot", count=ready_out, section="output", view=view, inspect_after=False)
+            yield from collect_furnace(ex, state, target, item="copper_ingot", count=ready_out,
+                                       view=view, inspect_after=False)
             if state.count("copper_ingot") >= target_ingots:
-                yield from reclaim_field_station(ex, state, station_kind, fpos, newly_placed=newly_placed, furnace_emptied=True)
                 return
-        elif not window_section(view, "input"):
-            yield from reclaim_field_station(ex, state, station_kind, fpos, newly_placed=newly_placed, furnace_emptied=True)
-            return
+            view = yield from window_view(ex, target)
+        if not window_section(view, "input"):
+            yield from load_furnace(
+                ex, state, target, raw_item="raw_copper", raw_count=need,
+                fuel_item=fuel_item, fuel_count=fuel_count, view=view, output_item="copper_ingot",
+                check_safety=check_stance if temporary else None,
+            )
+
+        # Give a portable furnace time to empty its whole batch before reclamation.
+        interval = 2.0 if temporary else 0.5
+        polls = math.ceil((need * smelt_seconds_per_item(station_kind) + 5.0) / interval) + 1 if temporary else 16
+        reopened = False
+        for attempt in range(polls):
+            if attempt:
+                time.sleep(interval)
+            if temporary:
+                check_stance()
+            try:
+                view = yield from window_view(ex, target, retries=0)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if (reopened or code != "no_window" or str(exc) != str(exc.__cause__)
+                        or extra.get("interrupted_by") or extra.get("dimension_changed")
+                        or extra.get("cause") in ("hurt", "death", "server_changed")):
+                    raise
+                yield rec("window_view", target=target, error_code=code)
+                check_stance()
+                if bare(observe_block(ex, pos, force=True).get("name")) != station_kind:
+                    raise
+                reopened = True
+                card_hit("C-1086", "铜炉轮询遇 no_window，复核原炉后重开一次")
+                view = yield from window_view(ex, target, retries=0)
+            if temporary:
+                check_stance()
+            if ready_out := window_amount(view, "output", "copper_ingot"):
+                yield from collect_furnace(ex, state, target, item="copper_ingot", count=ready_out,
+                                           view=view, inspect_after=False)
+                if state.count("copper_ingot") >= target_ingots:
+                    return
+            elif not window_section(view, "input"):
+                return
+
+    if temporary:
+        yield from temp_station(
+            ex, state, state.st, station_kind, work=smelt, reuse=False,
+            available=lambda pos: book.get_lease(pos, dimension=dim) is None,
+        )
+    else:
+        yield from _approach(ex, state, fpos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+        yield from smelt(fpos)
 
 
 class _OverworldSkill(Skill):
