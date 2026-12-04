@@ -16,7 +16,6 @@ from ..skills.declutter import select_junk
 from ..skills.iron import iron_shaft_exhausted
 from ..skills.mine_return import recorded_workings
 from ..skills.night_shelter import is_night_shelter_window
-from ..skills.sightline import block_cell
 from ..skills.surface_return import is_underground
 from ..skills.workstations import TempStationUnavailable
 
@@ -222,14 +221,12 @@ class _Ledger:
         self.failures: dict[str, deque[_Failure]] = {}
         self.bans: dict[str, dict[tuple[str, str, Point], float]] = {}
         self.pending: dict[str, Response] = {}
-        self.started_redirect: tuple[Response, Cell, int] | None = None
 
 
 def record_failure(
     state: State, name: str, outcome: str, code: str, message: str, error: BaseException | None,
     *, now: float, safety_return: bool = False, main_path: bool = False,
     args: dict[str, Any] | None = None, client: object | None = None,
-    shaft_redirect: int = 0,
 ) -> Response | None:
     if outcome in _UNCOUNTED:
         return None
@@ -248,11 +245,6 @@ def record_failure(
     ledger = getattr(state, "_brake_ledger", None)
     if ledger is None or ledger.scope != scope:
         state._brake_ledger = ledger = _Ledger(scope)
-    started = ledger.started_redirect
-    if started is not None and started[0].skill == name and started[0].n == shaft_redirect:
-        ledger.started_redirect = None
-    else:
-        started = None
     reason = " ".join(_DYNAMIC_DETAIL.sub("", message).split())[:60]
     if any(term in message for term in _INVENTORY_FULL_MESSAGES):
         code = "inventory_full"
@@ -299,22 +291,11 @@ def record_failure(
         return None
     workings = _mine_workings(state, pos) if name in _MINING_SKILLS else ()
     if workings and n < 5 and not iron_shaft_exhausted(client, state, workings):
-        stuck = False
-        if started is not None and outcome == "env_blocked" and isinstance(error, EnvBlocked):
-            previous, start_cell, diamonds = started
-            if (previous.until > now and previous.shaft_entry == workings[0] and previous.reason == reason
-                    and previous.retry_error is not None
-                    and previous.retry_error.missing_predicate == error.missing_predicate
-                    and (name != "mine_diamond" or state.count("diamond") <= diamonds)):
-                cell = block_cell(pos)
-                stuck = _distance_sq(start_cell, cell) <= 1 and abs(start_cell[1] - cell[1]) <= 1
-        if not stuck:
-            response = Response(name, reason, n, "shaft_redirect", now + _WINDOW_S, pos, args=args,
-                                retry_error=error if isinstance(error, EnvBlocked) else None, shaft_entry=workings[0])
-            ledger.pending["shaft_redirect"] = response
-            card_hit("C-794", "矿井内第三次失败改井底换向续挖")
-            return response
-        card_hit("C-934", "同井同格换向后仍遇相同环境阻塞，跳过再次换向")
+        response = Response(name, reason, n, "shaft_redirect", now + _WINDOW_S, pos, args=args,
+                            retry_error=error if isinstance(error, EnvBlocked) else None, shaft_entry=workings[0])
+        ledger.pending["shaft_redirect"] = response
+        card_hit("C-794", "矿井内第三次失败改井底换向续挖")
+        return response
     if (queued := ledger.pending.get("shaft_redirect")) is not None and queued.skill == name:
         del ledger.pending["shaft_redirect"]
     until = now + (600 if n == 3 else 1200 if n == 4 else 1800)
@@ -346,10 +327,6 @@ def start_redirect(state: State, skill: Skill) -> None:
     if ledger is not None and (response := ledger.pending.get("shaft_redirect")) is not None:
         if response.skill == skill.name and response.n == skill.shaft_redirect:
             del ledger.pending["shaft_redirect"]
-            status = state.st
-            if ledger.scope == _scope(state, status) and (pos := position(status)) is not None and pos[1] is not None:
-                diamonds = state.count("diamond") if skill.name == "mine_diamond" else 0
-                ledger.started_redirect = (response, block_cell(pos), diamonds)
 
 
 def area_banned(name: str, state: State, *, now: float | None = None, safety_return: bool = False) -> bool:

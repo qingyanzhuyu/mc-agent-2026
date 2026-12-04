@@ -128,41 +128,6 @@ class BrakeLedgerTests(unittest.TestCase):
         self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
         self.assertTrue(self.banned(skill.name))
 
-    def test_started_shaft_redirect_escalates_only_without_progress(self):
-        self.registry[_DiamondWork.name] = _DiamondWork
-        for displacement, gained in ((0, 0), (1, 0), (2, 0), (0, 1)):
-            with self.subTest(displacement=displacement, gained=gained):
-                self.state = State()
-                self.inventory(diamond=2)
-                self.move(0, pos=[0.5, -13, 0.5])
-                record_mine_trail(self.state, [(3.5, -10, 0.5), (2.5, -11, 0.5),
-                                               (1.5, -12, 0.5), (0.5, -13, 0.5)],
-                                  scope=self.state.world_scope(), dry_descent=True, surface_entry=True)
-
-                def blocked(**kwargs):
-                    error = EnvBlocked(f"钻石现持 {self.state.count('diamond')}/4，已停在可观察范围内",
-                                       missing_predicate="reachable_diamond", wake_on="chunk_moved",
-                                       searched_volume="原井底")
-                    return self.record(_DiamondWork.name, str(error), code="env_blocked", outcome="env_blocked",
-                                       error=error, main_path=True, **kwargs)
-
-                for _ in range(3):
-                    response = blocked()
-                self.assertEqual(response.action, "shaft_redirect")
-                decision = self.rules._choose_brake_response(self.state)
-                brake_ledger.start_redirect(self.state, decision.skill)
-                self.move(displacement, pos=[displacement + 0.5, -13 + displacement, 0.5])
-                self.inventory(diamond=2 + gained)
-                response = blocked(shaft_redirect=decision.skill.shaft_redirect)
-                self.assertEqual(response.n, 4)
-                if displacement <= 1 and not gained:
-                    self.assertEqual(response.action, "area_ban")
-                    self.assertTrue(self.banned(_DiamondWork.name))
-                    self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
-                else:
-                    self.assertEqual(response.action, "shaft_redirect")
-                    self.assertFalse(self.banned(_DiamondWork.name))
-
     def test_exhausted_current_shaft_skips_redirect_and_relocation_survives_ascent(self):
         self.shaft()
         client = _Client()
