@@ -182,8 +182,9 @@ from .goals import (
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_mine_work import mine_supply_candidates
 from .night_prep import (
-    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep,
-    choose_food_scout, choose_food_survey, choose_hungry_pit_handoff, critical_food_shortage, day_food_handoff_due,
+    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
+    choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
+    critical_food_shortage, day_food_handoff_due,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
@@ -2223,6 +2224,8 @@ class RulePlanner:
         return None
 
     def _choose_brake_response(self, state: State, *, pick_only: bool = False) -> Optional[PlanDecision]:
+        if not pick_only and (scout := choose_dawn_departure_scout(self, state)) is not None:
+            return scout
         while (response := brake_ledger.take_response(state, now=self._clock(), pick_only=pick_only)) is not None:
             if response.remedy is not None:
                 name, args = response.remedy

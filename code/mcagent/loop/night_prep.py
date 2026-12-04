@@ -10,8 +10,8 @@ from ..runtime import Replan, in_dusk_food_window
 from ..skills.base import rec
 from ..skills.field import _drop_name
 from ..skills.night_shelter import (
-    hungry_pit_surface_safe, is_night_shelter_window, night_work_safety, recent_hungry_pit_exit,
-    safe_for_night_work, shelter_hunger_critical,
+    DawnDepartureBlocked, NightShelter, hungry_pit_surface_safe, is_night_shelter_window,
+    night_work_safety, recent_hungry_pit_exit, safe_for_night_work, shelter_hunger_critical,
 )
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.sightline import feet_pos
@@ -148,6 +148,22 @@ def _food_search_blocker(state, st, dim) -> str:
     if waived:
         card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
     return reason or ("urgent_escape" if _is_urgent_escape_hazard(state) else "")
+
+
+def choose_dawn_departure_scout(rules, state):
+    from .policy import PlanDecision
+
+    block = rules.environment_block(NightShelter.goal)
+    if not isinstance(block, DawnDepartureBlocked) or not block.can_scout(state, state.snapshot()):
+        return None
+    # Ordinary exploration cooldown doesn't cover a one-shot departure; keep the brake and safety gates.
+    scout = rules._try_make("scout_island", {}, state, ignore_environment=True, ignore_cooldown=True)
+    if scout is None:
+        return None
+    block.scout_dispatched = True
+    reason = "破晓已拆封但近场出坑受阻，优先派探路脱困"
+    card_hit("C-1325", reason)
+    return PlanDecision(scout, "rule", reason, environment_recovery=True)
 
 
 def try_relocation_skill(rules, state, name, args):

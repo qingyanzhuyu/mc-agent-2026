@@ -10,6 +10,8 @@ from .surface_return import _Guard, _LandingUnavailable, _MissingVoxels, _sky_ob
 _MAX_HOPS = 8
 _OPEN_DISTANCE = 4
 _MAX_ASCENTS = 3
+_DAWN_DETOUR_HOPS = 2
+_DAWN_RUBBLE = frozenset({"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "cobblestone", "stone"})
 
 
 def _local_blocked() -> EnvBlocked:
@@ -21,9 +23,9 @@ def _local_blocked() -> EnvBlocked:
     )
 
 
-def _sky(ex, cell):
+def _sky(ex, cell, *, force=False):
     try:
-        return _sky_obstruction(ex, cell, force=False) is None
+        return _sky_obstruction(ex, cell, force=force) is None
     except _MissingVoxels:
         return None
 
@@ -65,6 +67,44 @@ def _departure_footing(ex, st):
     return None
 
 
+def _dawn_breach(ex, search, here, routes, stock):
+    """Find one cut from the threshold or a short dry detour to an open landing."""
+    for origin, approach in [(here, ()), *((cell, path) for cell, path in routes if len(path) <= _DAWN_DETOUR_HOPS)]:
+        x, y, z = origin
+        for dx, dz in steps.CARDINALS:
+            step = search._level_step(origin, (x + dx, y, z + dz))
+            if step is not None and _dawn_cut_opens_sky(ex, search, stock, step):
+                return approach, step
+        if approach:  # The usual staircase search has already checked the current stance.
+            for step in search.new_stairs(origin, stock):
+                if _dawn_cut_opens_sky(ex, search, stock, step):
+                    return approach, step
+    return None
+
+
+def _dawn_cut_opens_sky(ex, search, stock, step):
+    return (step.pad is None and len(step.cuts) == 1
+            and steps.name(search.blocks[step.cuts[0]]) in _DAWN_RUBBLE
+            and (not step.hard or steps.capable_picks(stock, step.hard))
+            and _sky(ex, step.dest) is True)
+
+
+def _dawn_breach_ready(guard, here, step, expected):
+    # Revalidate both the cut and the landing: the detour may have taken several actions.
+    st, actual = guard.landing()
+    if actual != here:
+        return False
+    cut = step.cuts[0]
+    transition = steps._transition(here, step.dest)
+    blocks = steps.read(guard.ex, (*steps.faces(cut), *transition), force=True)
+    if (steps.fingerprint(blocks[cut]) != steps.fingerprint(expected)
+            or not steps._stable_roof(blocks[steps.above(cut, 1)])
+            or not steps._safe_cut(guard.ex, st, cut, blocks)):
+        return False
+    blocks[cut] = {"name": "air"}
+    return steps._open_transition(here, step.dest, blocks) and _sky(guard.ex, step.dest, force=True) is True
+
+
 def recover_surface_departure(ex, state, *, shelter_exit=False):
     """Return whether we moved to an open departure, or report a confirmed local block.
 
@@ -80,6 +120,7 @@ def recover_surface_departure(ex, state, *, shelter_exit=False):
         return False
 
     moved = False
+    breached = False
     for built in range(_MAX_ASCENTS + 1):
         search = steps.StepSearch(ex, (), (), {}, (), 0, state=state)
         sky = _sky(ex, here)
@@ -129,6 +170,18 @@ def recover_surface_departure(ex, state, *, shelter_exit=False):
             path = tuple(step for step in search.new_stairs(here, stock)
                          if not step.hard or steps.capable_picks(stock, step.hard))[:1]
         if not path:
+            if shelter_exit and not breached and (breach := _dawn_breach(ex, search, here, routes, stock)):
+                approach, step = breach
+                here = yield from _walk(guard, here, approach)
+                try:
+                    ready = _dawn_breach_ready(guard, here, step, search.blocks[step.cuts[0]])
+                except _LandingUnavailable as err:
+                    raise _local_blocked() from err
+                if ready:
+                    card_hit("C-1325", "破晓撤离改走单格破障的露天踏步，重新核验出路")
+                    here = yield from _walk(guard, here, (step,))
+                    moved = breached = True
+                    continue
             break
         card_hit("C-1139", "出发仍受近场地形限制，沿短阶上行或凿阶垫脚")
         here = yield from _walk(guard, here, path)
