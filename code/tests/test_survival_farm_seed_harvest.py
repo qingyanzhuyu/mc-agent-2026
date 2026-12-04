@@ -7,11 +7,12 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.food_forage import food_source_cooling
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
+from mcagent.skills.survival_farm import BreedAnimal, PlantSeed, _gather_wheat
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from test_food_fallback_sources import ShoreKelpWorld
-from test_sprint1_survival_food import FoodWorld
+from test_sprint1_survival_food import FoodWorld, _animal
 
 
 _PATCHES = ((6, 64, 0), (7, 64, 0), (-7, 64, 0), (0, 64, 10), (0, 64, -12))
@@ -57,6 +58,65 @@ def cut_and_pick_up(world, **request):
 
 def no_path():
     return ApiError("path_not_found", "no path")
+
+
+class BreedAnimalMenuTests(unittest.TestCase):
+    def test_breed_menu_offers_only_startable_species(self):
+        for items, expected in (
+            ({"wheat_seeds": 2}, ("auto", "chicken")),
+            ({"wheat": 2}, ("auto", "cow", "sheep")),
+            ({"hay_block": 1}, ("auto", "cow", "sheep")),
+        ):
+            with self.subTest(items=items):
+                world = ScriptedWorld(blocks={(0, 63, 0): "grass_block"}, items=items)
+                world.st.update(dimension="overworld", is_day=True, time_of_day=6000)
+                _, state = world.session()
+
+                reason, params = BreedAnimal.menu_entry(state)
+
+                self.assertEqual(reason, "")
+                choices = params["animal"].choices
+                self.assertEqual(choices, expected)
+                for animal in choices:
+                    self.assertTrue(BreedAnimal(animal=animal).can_start(state), animal)
+
+
+class BreedFlockRescanTests(unittest.TestCase):
+    def test_rescans_from_twelve_blocks_and_only_prunes_an_empty_flock(self):
+        first, second = (16, 64, 0), (26, 64, 0)
+        for cow_present in (False, True):
+            with self.subTest(cow_present=cow_present):
+                world = ScriptedWorld(
+                    blocks=dict.fromkeys(((x, 63, 0) for x in (0, 4, 26)), "stone"),
+                    items={"wheat": 2},
+                )
+                world.st.update(dimension="overworld", is_day=True, time_of_day=6000)
+                cow = _animal("cow", 21, (-7.5, 64, 0.5))
+                scans = []
+
+                def observe_animals(world, *, types, radius):
+                    x = world.st["pos"][0]
+                    scans.append(x)
+                    seen = cow_present and "animal" in types and abs(x - cow["pos"][0]) <= radius
+                    return {"entities": [cow] if seen else []}
+
+                world.queue("advancements", {"ready": True, "advancements": []})
+                world.queue("get_entities", *([observe_animals] * 5))
+                world.queue("move_to", lambda w, **_: arrive(w, pos=(4.5, 64, 0.5)), arrive)
+                ex, state = world.session()
+                memo = memo_for(state)
+                for anchor in (first, second):
+                    memo.record_landmark("sheep_flock", anchor)
+
+                with self.assertRaisesRegex(EnvBlocked, "羊群地标"):
+                    drive(BreedAnimal(animal="sheep"), ex, state)
+
+                self.assertEqual(scans, [0.5, 4.5, 4.5, 26.5, 26.5])
+                self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
+                                 [(16.5, 64, 0.5), (26.5, 64, 0.5)])
+                self.assertEqual(memo.landmarks("sheep_flock"), [first] if cow_present else [])
+                self.assertEqual(memo.is_blocked(first, category="landmark"), not cow_present)
+                self.assertTrue(memo.is_blocked(second, category="landmark", error_code="empty_flock_anchor"))
 
 
 class SeedHarvestTests(unittest.TestCase):

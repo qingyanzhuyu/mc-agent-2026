@@ -739,6 +739,96 @@ class Tier1ResumeTests(unittest.TestCase):
         drive(entry, ex, state)
         self.assertEqual(entry.verify_done(state), "")
 
+    def _refuge_at_dawn(self):
+        world, ex, state = self._night_refuge(set())
+        drive(EnterSpawnShelter(), ex, state)
+        world.st.update(is_day=True, time_of_day=0)
+        state.set_status(world.status())
+        ex.acts.clear()
+        world.walks.clear()
+        return world, ex, state
+
+    def test_dawn_exit_uses_confirmed_one_block_step_down_after_apron_is_dug(self):
+        world, ex, state = self._refuge_at_dawn()
+        _, threshold, outer = _PASSAGE
+        x, y, z = outer
+        lower = (x, y - 1, z)
+        del world.blocks[lower]
+        world.blocks[x, y - 2, z] = "dirt"
+        original_move = world.move_to
+
+        def move(*args, pos=None, **kwargs):
+            if block_cell(pos) == lower:
+                self.assertEqual(block_cell(world.st["pos"]), threshold)
+                # Only the supported descent is permitted; _ExitWorld models level travel.
+                return GridWorld.move_to(world, *args, pos=pos, **kwargs)
+            return original_move(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=move):
+            skill = NightShelter()
+            steps = drive(skill, ex, state)
+        self.assertEqual([block_cell(s["pos"]) for s in steps if s["op"] == "move_to"], [threshold, lower])
+        self.assertEqual(block_cell(state.pos), lower)
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_dawn_exit_rechecks_lower_step_from_threshold(self):
+        world, ex, state = self._refuge_at_dawn()
+        _, threshold, (x, y, z) = _PASSAGE
+        del world.blocks[x, y - 1, z]
+        support = (x, y - 2, z)
+        world.blocks[support] = "dirt"
+        original_move = world.move_to
+
+        def move(*args, pos=None, **kwargs):
+            self.assertEqual(block_cell(pos), threshold)
+            result = original_move(*args, pos=pos, **kwargs)
+            del world.blocks[support]
+            return result
+
+        with patch.object(world, "move_to", side_effect=move), self.assertRaises(EnvBlocked):
+            drive(NightShelter(), ex, state)
+        self.assertEqual(block_cell(state.pos), threshold)
+        self.assertTrue(state.get_sealed_shelter()["opening"])
+
+    def test_unsafe_lower_exit_keeps_plugs_and_defers_dispatch_until_recheck(self):
+        for obstruction in ("void", "water", "low_headroom"):
+            with self.subTest(obstruction=obstruction):
+                self.now = 1000.0
+                world, ex, state = self._refuge_at_dawn()
+                _, threshold, outer = _PASSAGE
+                x, y, z = outer
+                del world.blocks[x, y - 1, z]
+                if obstruction == "water":
+                    world.blocks[x, y - 2, z] = "water"
+                elif obstruction == "low_headroom":
+                    world.blocks[x, y - 2, z] = "dirt"
+                    world.blocks[x, y + 1, z] = "stone"
+                planner = RulePlanner(clock=lambda: self.now)
+
+                def dispatch():
+                    planner.refresh_environment_blocks(state)
+                    return planner._choose_shelter_work(state, state.snapshot(), state.get_sealed_shelter()).skill
+
+                skill = dispatch()
+                self.assertIsInstance(skill, NightShelter)
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill, ex, state)
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(world.blocks[threshold], "dirt")
+                self.assertEqual(ex.acts, [])
+                planner.record_environment_block(skill, blocked.exception, state)
+                self.assertNotIsInstance(dispatch(), NightShelter)
+
+                world.blocks[x, y - 1, z] = "grass_block"
+                world.blocks.pop((x, y + 1, z), None)
+                self.now += blocked.exception.retry_after_s + 1
+                skill = dispatch()
+                self.assertIsInstance(skill, NightShelter)
+                drive(skill, ex, state)
+                self.assertEqual(block_cell(state.pos), outer)
+                self.assertIsNone(state.get_sealed_shelter())
+
     def test_entry_preflight_failures_cool_only_the_failed_center_for_five_minutes(self):
         for dry_passage in (False, True):
             with self.subTest(dry_passage=dry_passage):

@@ -20,7 +20,7 @@ from .field import (
 )
 from .food_forage import _dig_forage
 from .items import AIR, PASSABLE_COVER, STONE_OR_BETTER_PICKS, bare, best_axe
-from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
+from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
 from .mine_return import _table_route_columns, is_underground_in_mine
 from .nav import NavRouteBlocked, overlaps_player_aabb
 from .night_shelter import _bury_full, _can_dig_cell, _dry_shore_route, safe_for_night_work, shelter_at_stance
@@ -42,6 +42,7 @@ _STATION = "enchanting_table"
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _NEAR_RADIUS = 8
 _NEAR_LIMIT = 5
+_KNOWN_TABLE_RADIUS = 16.0
 _REACH = STATION_EYE_REACH
 _CANE_RADIUS = 24
 _COW_RADIUS = 12
@@ -720,12 +721,15 @@ def _can_supply_table(state):
     return state.count(_STATION) >= 1 or (state.count("diamond") >= 2 and state.count("obsidian") >= 4)
 
 
+def known_enchanting_table(state) -> bool:
+    return find_known_station(None, state, _STATION, max_dist=_KNOWN_TABLE_RADIUS, verify=False) is not None
+
+
 def enchant_book_material_needs(state) -> tuple[int, int]:
     """Missing leather and cane, after accounting for the existing enchant recipe and stock."""
     if _enchanted_in_bag(state.inventory):
         return 0, 0
-    table_needed = find_known_station(None, state, _STATION, max_dist=16.0, verify=False) is None
-    plan = _enchant_crafts(state, _enchant_input(state) or "book", make_station=table_needed)
+    plan = _enchant_crafts(state, _enchant_input(state) or "book", make_station=not known_enchanting_table(state))
     missing = dict(plan.missing)
     return missing.get("leather", 0), missing.get("sugar_cane", 0)
 
@@ -891,7 +895,7 @@ class EnchantItem(Skill):
     def blocked(cls, state):
         if _enchanted_in_bag(state.inventory):
             return ""
-        if _enchant_input(state) is None and not _can_supply_table(state):
+        if _enchant_input(state) is None and not (_can_supply_table(state) or known_enchanting_table(state)):
             return "缺少未附魔的书或装备"
         if state.count("lapis_lazuli") < 1:
             return "缺少青金石"
@@ -909,7 +913,8 @@ class EnchantItem(Skill):
         if item != "book":
             consumables += ((item, 1, "borrow"),)
         # Reserve stock already held, not the books or cane this run must find in the field.
-        return consumables + _enchant_crafts(state, item, make_station=_can_supply_table(state)).consumed
+        make_station = _can_supply_table(state) and not known_enchanting_table(state)
+        return consumables + _enchant_crafts(state, item, make_station=make_station).consumed
 
     def run(self, ex, state):
         if _completed(ex, _ADVANCEMENT):
@@ -925,7 +930,7 @@ class EnchantItem(Skill):
                 and state.count("lapis_lazuli") >= 1
                 and (state.snapshot().get("xp_level") or 0) >= 1
                 and state.count("book") == 0
-                and _can_supply_table(state)
+                and (_can_supply_table(state) or known_enchanting_table(state))
             )
             if not can_disenchant_for_book:
                 yield rec("enchantment_evidence", None, held_product=True, advancement_confirmed=False)
@@ -951,7 +956,7 @@ class EnchantItem(Skill):
         if candidates:
             pos = yield from _approach_block(ex, state, candidates[0])
             record_placed_station(state, _STATION, pos)
-        elif (known_pos := find_known_station(ex, state, _STATION, max_dist=16.0)) is not None:
+        elif (known_pos := find_known_station(ex, state, _STATION, max_dist=_KNOWN_TABLE_RADIUS)) is not None:
             status = _site_state(ex, state)
             if _face_reachable(ex, status, known_pos):
                 pos = yield from _approach_block(ex, state, (known_pos, _STATION, None))
@@ -970,16 +975,19 @@ class EnchantItem(Skill):
                             break
                     if pos is not None:
                         break
-        preferred = None
+        stand, preferred = None, None
         craft = _enchant_crafts(state, item, make_station=pos is None)
+        # Farm materials already in the bag take precedence over field book sources.
+        books_needed = int(pos is None and not state.count(_STATION)) + int(item == "book")
+        if craft.missing and state.count("book") < books_needed and (pos is not None or _can_supply_table(state)):
+            stand = state.pos if pos is not None else None
+            yield from acquire_books_without_sugarcane(ex, state, needed=books_needed)
+            inventory = state.refresh_inventory(ex.client)
+            item = _enchantable(inventory) or item
+            craft = _enchant_crafts(state, item, make_station=pos is None)
+            if pos is not None and not craft.missing:
+                card_hit("C-1195", "复用已放置附魔台，补书后只重算待附魔物品")
         if pos is None:
-            # Farm materials already in the bag take precedence over field book sources.
-            books_needed = (1 if state.count(_STATION) == 0 else 0) + (1 if item == "book" else 0)
-            if craft.missing and state.count("book") < books_needed and _can_supply_table(state):
-                yield from acquire_books_without_sugarcane(ex, state, needed=books_needed)
-                inventory = state.refresh_inventory(ex.client)
-                item = _enchantable(inventory) or item
-                craft = _enchant_crafts(state, item)
             if craft.missing:
                 raise EnvBlocked("8 格内未确认可达附魔台，需安全落点和足够配方材料",
                                  missing_predicate="station_ready:enchanting_table",
@@ -988,12 +996,17 @@ class EnchantItem(Skill):
         if craft.steps or craft.missing:
             if not craft.missing and any(product == "book" for product, _ in craft.steps):
                 card_hit("C-623", "用背包纸或甘蔗和皮革合成附魔用书")
-            stand = state.pos if pos is not None else None
+            if pos is not None and stand is None:
+                stand = state.pos
             yield from craft.run(ex, state)
-            if pos is not None:
-                if not _face_reachable(ex, _site_state(ex, state), pos):
+        if stand is not None:
+            status = _site_state(ex, state)
+            if not _face_reachable(ex, status, pos):
+                if math.dist(status["pos"], stand) <= 20:
                     yield from move_local(ex, state, stand, max_distance=20)
-                pos = yield from _approach_block(ex, state, (pos, _STATION, None))
+                else:
+                    yield from walk_to_landmark_anchor(ex, state, status, _cell(stand), label=_STATION, rng=0)
+            pos = yield from _approach_block(ex, state, (pos, _STATION, None))
         if pos is None:
             # 合成可能走向工作台，放置候选须重新观察。
             sites, _ = yield from _require_placement_sites(ex, state, preferred=preferred)

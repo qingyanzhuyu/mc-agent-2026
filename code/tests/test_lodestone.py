@@ -7,11 +7,11 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone
+from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone, lodestone_inputs_ready
 from mcagent.skills.recipes import RECIPES, _ingredient_items, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 
 
 _STONE = (2, 64, 0)
@@ -89,6 +89,42 @@ class LodestoneFurnaceWorld(LodestoneWorld):
 
 
 class LodestoneTests(unittest.TestCase):
+    def test_ready_supply_counts_cutter_recipe_and_smelting_capacity(self):
+        base = {"iron_ingot": 6, "redstone": 1, "crafting_table": 1}
+        for items, ready in (
+            ({"stone": 11}, True),
+            ({"stone": 10}, False),
+            ({"stone": 8, "stonecutter": 1, "iron_ingot": 5}, True),
+            ({"cobblestone": 11, "furnace": 1, "coal": 2}, True),
+            ({"cobblestone": 11, "furnace": 1, "coal": 1}, False),
+            ({"cobblestone": 11, "coal": 2}, False),
+            ({"cobblestone": 19, "coal": 2}, True),
+        ):
+            with self.subTest(items=items):
+                _, state = LodestoneWorld(items=base | items, placed=False).session()
+                self.assertEqual(lodestone_inputs_ready(state, state.st, memo_for(state)), ready)
+
+    def test_nearby_lodestone_needs_a_current_compass_or_its_recipe(self):
+        _, state = LodestoneWorld().session()
+        memo = memo_for(state)
+        memo.record_station("lodestone", _STONE, dimension="the_nether")
+        self.assertFalse(lodestone_inputs_ready(state, state.st, memo))
+        harvest_passive_landmarks(state, blocks=_find(("lodestone", _STONE))["blocks"])
+        self.assertTrue(lodestone_inputs_ready(state, state.st, memo))
+        state.invalidate_inventory()
+        self.assertFalse(lodestone_inputs_ready(state, state.st, memo))
+
+    def test_only_a_normal_furnace_unlocks_a_funded_burn(self):
+        _, state = LodestoneWorld(items={
+            "crafting_table": 1, "iron_ingot": 6, "redstone": 1, "cobblestone": 11, "coal": 2,
+        }, placed=False).session()
+        memo = memo_for(state)
+        memo.record_station("blast_furnace", _STONE)
+        memo.record_station("smoker", _CHEST)
+        self.assertFalse(lodestone_inputs_ready(state, state.st, memo))
+        memo.record_station("furnace", _PLACEMENT)
+        self.assertTrue(lodestone_inputs_ready(state, state.st, memo))
+
     def test_narrow_mine_stair_carves_and_binds_without_plugging_the_exit(self):
         world = LodestoneWorld(items={
             "iron_ingot": 5, "redstone": 1, "chiseled_stone_bricks": 8, "stone_pickaxe": 1,
@@ -207,6 +243,7 @@ class LodestoneTests(unittest.TestCase):
                 ex, state = world.session()
                 if reuse:
                     memo_for(state).record_station("crafting_table", _CHEST)
+                    memo_for(state).record_station("furnace", _STONE)
 
                 self.assertTrue(AttuneLodestone.materials_ready(state))
                 plan = AttuneLodestone.material_plan({}, state)

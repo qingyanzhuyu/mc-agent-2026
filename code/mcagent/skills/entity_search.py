@@ -51,9 +51,9 @@ def search_entities(
     ex, state, types, radius: int, msg: str, pred: str, *, landmarks: str = "", select=None,
     wake_on: str = "chunk_moved", allow_excavate=False, before_travel=None,
     on_scan_miss=None, at_empty_anchor=None, max_distance: float = math.inf,
-    strict_cave_entry: bool = False, on_travel_leg=None,
+    strict_cave_entry: bool = False, on_travel_leg=None, empty_anchor_region=None,
 ):
-    """Use the caller's eligibility filter for every scan; never treat unready as empty."""
+    """Use live scan eligibility; an optional region key shares empty-anchor cooldown."""
     scope = state.world_scope()
     epoch = ex._preempt_epoch
     species = (bare(types),) if isinstance(types, str) else tuple(map(bare, types))
@@ -107,6 +107,8 @@ def search_entities(
         for kind, cell, stale in candidates:
             if cell in tried or memo.is_blocked(cell, dimension=dim, category="landmark"):
                 continue
+            if empty_anchor_region is not None and memo.is_region_blocked(*empty_anchor_region(dim, cell)):
+                continue
             distance = eye_to_block_dist(state.st, cell)
             if distance <= max_distance:
                 available.append((stale, distance, kind, cell))
@@ -157,8 +159,12 @@ def search_entities(
             return rows
         check()
         empty = True
-        memo.mark_unreachable(cell, dimension=dim, category="landmark",
-                              error_code="entity_search_empty", cooldown_s=_EMPTY_COOLDOWN_S)
+        if empty_anchor_region is None:
+            memo.mark_unreachable(cell, dimension=dim, category="landmark",
+                                  error_code="entity_search_empty", cooldown_s=_EMPTY_COOLDOWN_S)
+        else:
+            memo.record_blocked_region(*empty_anchor_region(dim, cell), ttl_s=_EMPTY_COOLDOWN_S)
+            card_hit("C-1205", f"{pred} 在地标 {kind} {cell} 扫空，冷却目标区块")
         card_hit("C-1081", f"{pred} 在地标 {kind} {cell} 扫空，冷却并换下一个")
     if last_route is not None and not empty:
         raise last_route

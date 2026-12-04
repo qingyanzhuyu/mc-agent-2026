@@ -22,7 +22,7 @@ from .items import bare
 from .items import norm_dim as _norm_dim
 from .recipes import craft_recipe
 from .sightline import Cell, Point3, block_cell
-from .windows import _positive_count, _put, _take, window_amount, window_section, window_view
+from .windows import _output_take_scope, _positive_count, _put, _take, window_amount, window_section, window_view
 from .world_memo import _parse_cell, memo_for
 
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
@@ -737,10 +737,38 @@ def collect_leased(
         available = window_amount(view, "output", out_item)
         collected = 0
         if available > 0:
-            _, collected, _ = yield from _take_with_space(
-                ex, state, target, view, "output", out_item, available, check_safety=check_safety,
-                on_recovered=lambda: card_hit("C-735", f"满包清槽后取回熔炉租约产物 {out_item}"),
-            )
+            scope = _output_take_scope(ex, state)
+            try:
+                _, collected, _ = yield from _take_with_space(
+                    ex, state, target, view, "output", out_item, available, check_safety=check_safety,
+                    on_recovered=lambda: card_hit("C-735", f"满包清槽后取回熔炉租约产物 {out_item}"),
+                )
+            except Replan as exc:
+                cause = exc.__cause__
+                if not isinstance(cause, ApiError) or cause.code != "no_output" or str(exc) != str(cause):
+                    raise
+                extra = cause.extra
+                if (scope is None or _output_take_scope(ex, state) != scope
+                        or extra.get("interrupted_by") or extra.get("dimension_changed")
+                        or extra.get("cause") in ("hurt", "death", "server_changed")):
+                    raise
+                yield rec("window_act", target=target, error_code=cause.code, error=extra)
+                if check_safety is not None:
+                    check_safety()
+                if _output_take_scope(ex, state) != scope:
+                    raise
+                fresh = yield from window_view(ex, target, retries=0)
+                sections = fresh["sections"]
+                if (_output_take_scope(ex, state) != scope or fresh.get("interrupted_by")
+                        or fresh.get("dimension_changed") or bare(fresh.get("window")) != lease.station_kind
+                        or sections.get("input") != [] or sections.get("output") != []
+                        or lease.returns_empty_bucket):
+                    raise
+                book.update_after_pickup(lease, count=lease.count, wait_for_bucket=False, batch_done=True)
+                card_hit("C-1199", "熔炉取物报 no_output，复核原料和产物槽皆空后结清租约")
+                # The rejected action dirtied the inventory; reclaim needs current bag space.
+                state.refresh_inventory(ex.client)
+                return 0
         remaining = max(0, lease.count - collected)
         batch_done = remaining == 0 or not window_section(view, "input")
         wait_for_bucket = lease.returns_empty_bucket

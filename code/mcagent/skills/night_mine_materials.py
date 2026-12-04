@@ -1,17 +1,16 @@
 """Work a single verified mine stance, without starting a route or opening its seals."""
-from contextlib import closing
 from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .camp_plan import empty_slot_count, full_without_pickup_stack, is_protected_cell
 from .field import _has_silk_touch
 from .interaction import use_item_on
-from .iron_lava import _fill_source, _lava_source
-from .items import bare, stack_remaining_durability
+from .iron_lava import _lava_source
+from .items import OPEN_AIR, bare, is_open_air_block, stack_remaining_durability
 from .mine_shelter import (
-    _AIR, _air, _faces, _picks, _read, _up, check_mine_seals, mine_shelter_at_stance,
+    _faces, _picks, _read, _up, check_mine_seals, mine_shelter_at_stance,
     mine_work_safe, mine_work_scope,
 )
 from .mining import prepare_mining_pick
@@ -29,7 +28,8 @@ _ITEMS = ('lava_bucket', 'obsidian', 'flint')
 _OBSIDIAN_PICKS = frozenset({'diamond_pickaxe', 'netherite_pickaxe'})
 _STOP = ('hurt', 'death')
 _GRAVEL_TRIES = 8
-_FLINT_RETRY_S = 120.0
+_OPTIONAL_RETRY_S = 120.0
+_OPTIONAL_ITEMS = frozenset(('flint', 'lava_bucket'))
 _RECESS_ROCK = frozenset({'stone', 'deepslate', 'cobblestone', 'cobbled_deepslate',
                           'andesite', 'diorite', 'granite', 'tuff', 'calcite'})
 _SEARCHED_VOLUME = '与当前封闭矿段净空相邻、原地眼距 3.5 格内的材料面或安全凹槽'
@@ -72,7 +72,7 @@ def _frontier(st, air, protected, *, pickup):
 
 
 def _has_hint(state, st, info, item):
-    if item == 'flint' and monotonic() < info.get('flint_retry_at', 0.0):
+    if monotonic() < info.get('material_retry_at', {}).get(item, 0.0):
         return False
     if item == 'lava_bucket' or (item == 'flint' and state.count('gravel')):
         return True  # A bucket needs no prior lava memo in this verified chamber.
@@ -116,7 +116,7 @@ def _read_air(ex, air, cell):
 
 def _reach(ex, st, cell, air, *, fluid=False):
     # Check the center ray for fluid use; a face ray is admissible for a solid cut.
-    return can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=_AIR,
+    return can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=OPEN_AIR,
                            reject_waterlogged=True, face_fallback=not fluid,
                            read_block=lambda pos: _read_air(ex, air, pos))
 
@@ -135,9 +135,9 @@ def _enclosed(ex, cell, air, *, low_roof=False):
     snap = _read(ex, (cell, *faces))
     return snap[cell] if (
         _wall(snap, _up(cell, -1))
-        and any(p in air and _air(snap[p]) for p in faces)
+        and any(p in air and is_open_air_block(snap[p]) for p in faces)
         and (not low_roof or _bury_full(snap[_up(cell)]))
-        and all(_wall(snap, p) or (p in air and _air(snap[p])) for p in faces)
+        and all(_wall(snap, p) or (p in air and is_open_air_block(snap[p])) for p in faces)
     ) else {}
 
 
@@ -155,17 +155,17 @@ def _cast_pair(ex, st, lava, air, protected):
             continue
         faces = _faces(water)
         snap = _read(ex, (water, *faces, *_faces(lava)))
-        if (not _air(snap[water]) or not _air(snap[ceiling])
+        if (not is_open_air_block(snap[water]) or not is_open_air_block(snap[ceiling])
                 or not all(_wall(snap, p) for p in faces if p not in (lava, ceiling))
                 or not _wall(snap, _up(lava, -1))
-                or not all(_wall(snap, p) or (p in air and _air(snap[p]))
+                or not all(_wall(snap, p) or (p in air and is_open_air_block(snap[p]))
                            for p in _faces(lava) if p != water)):
             continue
         # The official bucket endpoint targets the floor's top when given the air cell.
         x, y, z = water
         if (_fresh_lava(ex, lava) and _reach(ex, st, water, air, fluid=True)
                 and ray_clear_to_point(ex, eye_pos(st), (x + .5, y + .01, z + .5),
-                                       passable=_AIR, reject_waterlogged=True,
+                                       passable=OPEN_AIR, reject_waterlogged=True,
                                        read_block=lambda pos: _read_air(ex, air, pos))):
             return water
     return None
@@ -192,13 +192,13 @@ class _Worksite:
         floors = {_up(p, -1) for p in info['mine_cells']}
         clear = {p for cell in info['mine_cells'] for p in (cell, _up(cell))}
         snap = _read(ex, (*floors, *clear))
-        if not all(_wall(snap, p) for p in floors) or not all(_air(snap[p]) for p in clear):
+        if not all(_wall(snap, p) for p in floors) or not all(is_open_air_block(snap[p]) for p in clear):
             raise Replan('未确认矿内原路全程干燥、承重且净空')
         return st, info
 
     def record_open_cell(self, cell):
         _, info = self.live()
-        if not _air(_enclosed(self.ex, cell, self.air)):
+        if not is_open_air_block(_enclosed(self.ex, cell, self.air)):
             raise Replan('材料移除后未确认封闭的干燥空格')
         if cell not in self.air:
             self.air.add(cell)
@@ -215,22 +215,21 @@ class _Worksite:
                 or not _fresh_lava(ex, cell) or not _reach(ex, st, cell, self.air, fluid=True)):
             return False
         lava_before, empty_before = state.count('lava_bucket'), state.count('bucket')
-        if not lava_before:
-            with closing(_fill_source(ex, state, cell)) as fill:
-                for step in fill:
-                    yield step
-                    if step['op'] == 'interact':
-                        _uninterrupted(step['result'])
-        else:
-            # The shared primitive deliberately short-circuits once any lava bucket is owned.
+        try:
             evidence = yield from use_item_on(ex, state, cell, 'bucket', stop_on=_STOP)
+        except Replan as err:
+            if failure(err)[0] != 'cannot_interact':
+                raise
+            self.live('lava_bucket')
+            _fresh_bag(ex, state)
+        else:
             _uninterrupted(evidence['receipt'])
-            if evidence['receipt'].get('changed') is False:
-                raise Replan('未确认装取其它岩浆源格')
-        self.record_open_cell(cell)
-        _fresh_bag(ex, state)
-        if state.count('lava_bucket') != lava_before + 1 or state.count('bucket') != empty_before - 1:
+        now = (state.count('lava_bucket'), state.count('bucket'))
+        if now == (lava_before, empty_before) and _fresh_lava(ex, cell):
+            return False  # An unchanged source can be deferred; never claim a bucket by receipt alone.
+        if now != (lava_before + 1, empty_before - 1):
             raise Replan('未确认空桶转成所需的岩浆桶')
+        self.record_open_cell(cell)
         card_hit('C-986', '原地装取封闭矿段的独立岩浆源')
         return True
 
@@ -257,7 +256,7 @@ class _Worksite:
         evidence = yield from use_item_on(ex, state, water, 'bucket', stop_on=_STOP)
         _uninterrupted(evidence['receipt'])
         self.live('obsidian')
-        if (not _air(_read(ex, (water,))[water]) or state.count('water_bucket') != full
+        if (not is_open_air_block(_read(ex, (water,))[water]) or state.count('water_bucket') != full
                 or state.count('bucket') != empty):
             raise Replan('未确认凹槽干燥且水桶收回')
         if converted:
@@ -268,7 +267,8 @@ class _Worksite:
     def place_gravel(self, st, cell):
         ex, state = self.ex, self.state
         # A one-high recess off the route remains safe even if the place is the last action.
-        if (overlaps_player_aabb(st['pos'], cell) or not _air(_enclosed(ex, cell, self.air, low_roof=True))
+        if (overlaps_player_aabb(st['pos'], cell)
+                or not is_open_air_block(_enclosed(ex, cell, self.air, low_roof=True))
                 or not _reach(ex, st, cell, self.air)):
             return False
         with track_local_mutation(ex, state, cell, kind='place'):
@@ -281,7 +281,7 @@ class _Worksite:
         return True
 
     def roll_gravel(self, st, info, cells, snap):
-        pockets = [cell for cell in cells if _air(snap[cell])]
+        pockets = [cell for cell in cells if is_open_air_block(snap[cell])]
         if pockets:
             for cell in pockets:
                 if (yield from self.place_gravel(st, cell)):
@@ -297,14 +297,6 @@ class _Worksite:
                 return ((yield from self.place_gravel(st, cell))
                         and (yield from self.dig(cell, 'flint', 'gravel')))
         return False
-
-    def flint_miss(self, info):
-        # Keep this observation with the active seal, not just the attempted stance.
-        info['flint_retry_at'] = monotonic() + _FLINT_RETRY_S
-        self.state.set_sealed_shelter(info)
-        card_hit('C-1108', '本封口矿段未能补燧石，挂起 120 秒')
-        return EnvBlocked('封口矿段原地未能补足 flint', missing_predicate='night_mine_flint',
-                          searched_volume=_SEARCHED_VOLUME, wake_on='cooldown', retry_after_s=_FLINT_RETRY_S)
 
     def dig(self, cell, item, material, *, recess=False):
         ex, state = self.ex, self.state
@@ -368,7 +360,7 @@ class _Worksite:
         if recess:
             return True
         for attempt in range(7):
-            _, info = self.live()
+            self.live()
             _fresh_bag(ex, state)
             if state.count(item) > counts[0]:
                 card_hit('C-986', f'未离开封闭落脚格并确认 {item} 入包')
@@ -378,8 +370,8 @@ class _Worksite:
             if attempt < 6:
                 yield rec('wait_mine_material_drop', pos=list(cell), item=item)
                 sleep(.15)
-        if item == 'flint' and not state.count(material):
-            raise self.flint_miss(info)
+        if item == 'flint':
+            return False  # No confirmed pickup; the enclosing bounded probe can defer the material.
         raise Replan(f'目标格已清空，未确认原地拾取 {item} 或 {material}')
 
 
@@ -418,6 +410,7 @@ class NightMineMaterials(Skill):
 
     def run(self, ex, state):
         item, count = self.args['item'], self.args['count']
+        self._deferred = False
         _fresh_bag(ex, state)
         if state.count(item) >= count:
             return
@@ -426,6 +419,8 @@ class NightMineMaterials(Skill):
         self._mine_scope = _stance_scope(self.goal, info, st) if info is not None else None
         if info is None:
             raise Replan('没有仍在其中的已封闭矿段')
+        if not _ready(state, st, info, item):
+            raise Replan('封口矿段安全条件或材料前置已变化')
         work = _Worksite(ex, state, st, info)
         material = {'lava_bucket': 'lava', 'obsidian': 'obsidian', 'flint': 'gravel'}[item]
         for _ in range(_GRAVEL_TRIES if item == 'flint' else count - state.count(item)):
@@ -459,13 +454,23 @@ class NightMineMaterials(Skill):
                 return
             if not progressed:
                 break
-        if item == 'flint':
+        if item in _OPTIONAL_ITEMS:
             _, info = work.live()
-            raise work.flint_miss(info)
+            info['material_retry_at'] = {**info.get('material_retry_at', {}), item: monotonic() + _OPTIONAL_RETRY_S}
+            state.set_sealed_shelter(info)
+            self._deferred = True
+            if item == 'flint':
+                card_hit('C-1108', '本封口矿段未能补燧石，挂起 120 秒')
+            card_hit('C-1229', f'封口矿段缺 {item}，延后补料并让行夜矿')
+            yield rec('night_mine_material_deferred', item=item, retry_after_s=_OPTIONAL_RETRY_S,
+                      searched_volume=_SEARCHED_VOLUME)
+            return
         raise EnvBlocked(f'封口矿段原地未能补足 {item}', missing_predicate=f'night_mine_{item}',
                          searched_volume=_SEARCHED_VOLUME,
                          wake_on='cooldown', retry_after_s=self.cooldown_s)
 
     def verify_done(self, state, before_counts):
         item = self.args['item']
-        return '' if state.count(item) >= self.args['count'] else f'背包未达到 {item} 的目标总数'
+        if self._deferred or state.count(item) >= self.args['count']:
+            return ''
+        return f'背包未达到 {item} 的目标总数'

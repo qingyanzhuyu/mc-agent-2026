@@ -149,10 +149,11 @@ class ObjectiveTierGateTests(unittest.TestCase):
         self.set_items("iron_pickaxe", "stick")
         self.assertIn("extension", self.candidates(ledger=ledger, exclude_goals=POST_IRON_CORE_GOALS))
 
-    def test_focus_goals_can_select_late_targets_on_empty_inventory(self) -> None:
+    def test_focus_bypasses_tech_tiers_but_still_requires_lapis_for_enchanting(self) -> None:
         focused = tuple(sorted(_LATE_GOALS))
         goals = self.candidates(focus_goals=focused)
-        self.assertTrue(_LATE_GOALS <= goals, goals)
+        self.assertTrue((_LATE_GOALS - {"enchant_item"}) <= goals, goals)
+        self.assertNotIn("enchant_item", goals)
         obj, errors = resolve_objective({"goal_id": "obtain_ancient_debris"}, self.state,
                                         focus_goals=focused)
         self.assertIsNotNone(obj, errors)

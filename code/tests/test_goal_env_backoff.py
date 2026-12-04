@@ -1,8 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
 
+from mcagent.loop.goal_environment import record_goal_env_failure
 from mcagent.loop.goals import GoalSpec, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates, resolve_objective
@@ -153,3 +155,38 @@ class GoalEnvBackoffTest(unittest.TestCase):
         )]})
         skill, reason = rules.expand_objective_skill(self.state)
         self.assertIsInstance(skill, CrafterChain, reason)
+
+    def test_crafter_hold_does_not_stall_status_refresh_or_other_objectives(self):
+        crafter = GoalSpec("crafters_crafting_crafters", "合成器链", "T1", 30, CrafterChain.name, stage="graduated")
+        state = self.state
+        blocked = CrafterChain.blocked
+        miss = CrafterChain.missing_environment(state, blocked(state))
+        for _ in range(2):
+            record_goal_env_failure(crafter.id, state, miss)
+
+        checking_parts, published = Event(), Event()
+        next_status = {**state.st, "pos": [1.5, 64, 0.5]}
+
+        def publish_status():
+            checking_parts.wait()
+            state.set_status(next_status)
+            published.set()
+
+        def check_parts(current):
+            checking_parts.set()
+            self.assertTrue(published.wait(5), "材料复核阻止了状态线程发布观测")
+            return blocked(current)
+
+        monitor = Thread(target=publish_status, daemon=True)
+        monitor.start()
+        try:
+            with patch.object(CrafterChain, "blocked", side_effect=check_parts):
+                eligible, suspended = collect_objective_candidates(
+                    state, ledger=(crafter, OTHER), registry=REGISTRY, focus_goals=(crafter.id, OTHER.id),
+                )
+        finally:
+            checking_parts.set()
+            monitor.join(timeout=5)
+        self.assertEqual(state.pos, next_status["pos"])
+        self.assertEqual([goal.goal_id for goal in eligible], [OTHER.id])
+        self.assertIn((crafter.id, "goal_env_backoff"), [(goal.goal_id, goal.missing_predicate) for goal in suspended])

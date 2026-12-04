@@ -163,7 +163,9 @@ def trade_once(
         refresh_inventory(ex, state)
     offers = _merchant_offers(view)
     chosen = _pick_offer(state, offers, preferred)
-    if (check_start is not None and prepare_emerald is not None
+    has_priority_purchase = (chosen is not None and "emerald" in preferred and chosen.reward in preferred
+                             and preferred.index(chosen.reward) < preferred.index("emerald"))
+    if (check_start is not None and prepare_emerald is not None and not has_priority_purchase
             and (chosen is None or chosen.reward != "emerald")):
         sales = [o for o in offers if o.reward == "emerald" and len(o.needed) == 1
                  and next(iter(o.needed)) in ("stick", "wheat", "paper")]

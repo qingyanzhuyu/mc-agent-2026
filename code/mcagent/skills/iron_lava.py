@@ -24,10 +24,11 @@ from .landmark_nav import (
 )
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
 from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
+from .lava_safety import retreat_from_lava
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
-from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
+from .mining import MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS, _thin_snow, matches_fluid
 from .mining_terrain import mining_block, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work
@@ -46,6 +47,7 @@ _MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
 _MAX_BANK_DROP = 4
+_PREFERRED_TUNNEL_DROP = 7  # Three digs per descending column leaves room in the 24-dig budget.
 _MAX_SLOPE_STEPS = 12
 _MAX_SLOPE_PROBES = 64
 _ROUTE_COOLDOWN_S = 300.0
@@ -179,6 +181,16 @@ def _grounded_cell(ex, status):
             else:
                 card_hit("C-933", "格边落地且净空，采用脚框覆盖的唯一干实心承重点")
             return candidate
+        if status["dimension"] == "overworld":
+            # Settled sand is a departure point, not an eligible working bank.
+            if bare(floor["name"]) == "sand":
+                card_hit("C-1217", "已落地的沙岸可作为取浆起点，仍另验装桶实底")
+                return cell
+            if bare(floor["name"]) == "ice" and mining_name(ex, (x, y - 2, z)) in WATER_BLOCKS:
+                card_hit("C-1217", "脚下冰层盖水，挂起取浆并保留岩浆记忆")
+                raise EnvBlocked("当前站在冰盖水面，离开冰面后再取浆",
+                                 missing_predicate="lava_dry_shore", searched_volume="当前脚下两层",
+                                 wake_on="chunk_moved")
     raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
 
 
@@ -734,6 +746,12 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
         yield from _fill_source(ex, state, source, underground=True)
         return True
 
+    if state.count("bucket") > 1 and not state.count("water_bucket"):
+        from .nether_mining import _try_memo_cast_water  # nether_mining also uses this module's lava helpers.
+
+        if (yield from _try_memo_cast_water(ex, state, local_only=True)):
+            card_hit("C-1193", "前往地下岩浆前顺路装水，保留一个空桶装浆")
+
     memo = memo_for(state)
     entries = (memo.query("lava_source", dimension="overworld", origin=state.st)
                if not covered_only and can_depart_for_memo_lava(ex, state, state.st) else ())
@@ -778,19 +796,22 @@ def _covered_lava_source(ex, source):
 
 
 def _covered_lava_slope(ex, start, source):
-    """Find one short dry descent into tunnel range; never dig from the summit."""
+    """Prefer a dry start that leaves dig budget; keep the first in-range fallback."""
     parents = {start: None}
     pending = [(start[1], 0, start)]
+    target = None
     for _ in range(_MAX_SLOPE_PROBES):
         if not pending:
             break
         y, depth, here = heappop(pending)
         if lava_tunnel_range(here, source):
-            route = []
-            while here != start:
-                route.append(here)
-                here = parents[here]
-            return route[::-1]
+            if abs(y - source[1]) <= _PREFERRED_TUNNEL_DROP:
+                if target is not None:
+                    card_hit("C-1200", "找到高差至多 7 格的干燥坡点，跳过高差 8–10 格的开挖点")
+                target = here
+                break
+            if target is None:
+                target = here
         if depth == _MAX_SLOPE_STEPS:
             continue
         x, _, z = here
@@ -804,12 +825,15 @@ def _covered_lava_slope(ex, start, source):
             if _step_clear(ex, here, step, snapshot):
                 parents[step] = here
                 heappush(pending, (step[1], depth + 1, step))
-    return []
+    route = []
+    while target is not None and target != start:
+        route.append(target)
+        target = parents[target]
+    return route[::-1]
 
 
 def _start_covered_lava_from_slope(ex, state, status, start, anchor):
-    x, y, z = anchor
-    if start[1] <= y or lava_tunnel_range((x, start[1], z), anchor) or not _covered_lava_source(ex, anchor):
+    if start[1] - anchor[1] <= _PREFERRED_TUNNEL_DROP or not _covered_lava_source(ex, anchor):
         return False
     scope, epoch, health = state.world_scope(), ex._preempt_epoch, status.get("health", 20)
 
@@ -823,24 +847,43 @@ def _start_covered_lava_from_slope(ex, state, status, start, anchor):
         return False
     yield from _move_down_bank(ex, state, start, route, guard=guard)
     card_hit("C-1131", "到达有顶岩浆下探限额内的干燥低坡")
-    return _covered_lava_source(ex, anchor)
+    return True
 
 
 def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
     """An exposed scan hit can still be under solid rock at a surface-like Y."""
-    if (status["dimension"] != "overworld" or is_night_shelter_window(status) or state.safety_intent
-            or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)
-            or not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0)):
+    if (status["dimension"] != "overworld" or state.safety_intent
+            or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)):
+        return False
+    if is_night_shelter_window(status):
+        # A confirmed roof is a daylight-only approach, not evidence of an impassable pool.
+        if any(start[1] - source[1] > _MAX_BANK_DROP and _covered_lava_source(ex, source)
+               for source in sources):
+            card_hit("C-1217", "抵达有顶岩浆后入夜，待天亮再查坡道，不冷却泉眼")
+            raise EnvBlocked("已确认有顶岩浆源，等待天亮后沿干燥坡道接近",
+                             missing_predicate="safe_landmark_travel", searched_volume="已观测岩浆源上方",
+                             wake_on="day")
+        return False
+    if not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0):
         return False
     covered = [source for source in sources if start[1] - source[1] > _MAX_BANK_DROP
                and lava_tunnel_range(start, source) and _covered_lava_source(ex, source)]
-    if (not covered and anchor is not None
-            and (yield from _start_covered_lava_from_slope(ex, state, status, start, anchor))):
+    covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
+    slope_source = covered[0] if covered else anchor
+    if (slope_source is not None
+            and (yield from _start_covered_lava_from_slope(ex, state, status, start, slope_source))):
         status = state.st
-        covered = [anchor]
+        slope_start = block_cell(status["pos"])
+        covered = [source for source in sources
+                   if lava_tunnel_range(slope_start, source) and _covered_lava_source(ex, source)]
+        covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
+        if covered and covered[0] != slope_source:
+            card_hit("C-1200", "下坡后按新站位复核源格，优先下探更近的岩浆源")
+        if (slope_source not in sources and lava_tunnel_range(slope_start, slope_source)
+                and _covered_lava_source(ex, slope_source)):
+            covered.append(slope_source)
     if not covered:
         return False
-    covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
     card_hit("C-1131", "现场见到浅层有顶岩浆源，复用限额下探巷道而非地表取浆")
     return (yield from _fill_underground(ex, state, covered, covered_only=True))
 
@@ -1074,6 +1117,14 @@ class FillLavaBucket(Skill):
         state.refresh_inventory(ex.client)
         if state.count("lava_bucket"):
             return
+        scope = state.world_scope(), state.connection_epoch
+        yield from self._fill(ex, state)
+        if state.count("lava_bucket") and (state.world_scope(), state.connection_epoch) == scope:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not st.get("on_fire") and (state.world_scope(), state.connection_epoch) == scope:
+                yield from retreat_from_lava(ex, state, st, reason="post_fill_lava", stop_on=("hurt", "death"))
+
+    def _fill(self, ex, state):
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is False:
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")

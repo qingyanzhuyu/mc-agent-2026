@@ -3525,12 +3525,112 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(sum(c[0] == "window_view" for c in world.calls), 27)
         self.assertEqual(self.sleep.call_count, 25)
 
-    def test_busy_furnace_replans_before_mutation(self):
-        world = IronWorld(items={"raw_iron": 3, "coal": 1}, blocks={(2, 64, 0): "furnace"},
-                          views=[view(input_count=1)])
-        with self.assertRaisesRegex(Replan, "input 仍有原料"):
-            self.run_skill(world)
-        self.assertFalse(any(c[0] == "window_act" for c in world.calls))
+    def test_occupied_old_furnace_switches_without_mutation_and_retries_after_cooldown(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        for spare in (False, True):
+            with self.subTest(spare=spare):
+                world = IronWorld(
+                    items={"raw_iron": 1, "coal": 1, "furnace": int(spare)},
+                    blocks={old: "furnace"} if spare else {old: "furnace", other: "furnace"},
+                    views=[view(), view(output=1), view()],
+                )
+                ex, state = world.session()
+                cache = voxel_cache_for(state)
+                read = world.window_view
+                busy = view(input_count=1)
+                busy["sections"]["input"][0]["name"] = "raw_copper"
+                now = 100.0
+
+                def read_station(target, **kwargs):
+                    if tuple(target["pos"]) == old and now == 100.0:
+                        return busy
+                    return read(target, **kwargs)
+
+                working = other
+                with (
+                    patch.object(cache, "_clock", side_effect=lambda: now),
+                    patch.object(world, "window_view", side_effect=read_station) as opens,
+                ):
+                    for now in (100.0, 159.9, 160.0):
+                        if spare and now == 160.0:
+                            world.blocks.pop(working, None)
+                            cache.invalidate(working, dimension=state.world_scope()[0])
+                        world.items.update(raw_iron=1, coal=1)
+                        world.views = [view(), view(output=1), view()]
+                        world.calls.clear()
+                        opens.reset_mock()
+                        drive(SmeltIron(count=1, async_lease=False), ex, state)
+                        targets = [tuple(c.args[0]["pos"]) for c in opens.call_args_list]
+                        loads = [tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"
+                                 and any(row.get("to") == "input" for row in data["ops"])]
+                        placed = [tuple(data["pos"]) for op, data in world.calls if op == "place"]
+                        if spare and now == 100.0:
+                            working, = placed
+                        if now == 160.0:
+                            self.assertEqual(loads, [old])
+                        else:
+                            self.assertEqual(loads, [working])
+                            self.assertEqual(targets.count(old), int(now == 100.0))
+                            self.assertNotIn(old, [tuple(data["target"]["pos"]) for op, data in world.calls
+                                                   if op == "window_act"])
+                self.assertEqual(state.count("iron_ingot"), 3)
+
+    def test_unleased_raw_iron_is_registered_without_loading_second_batch(self):
+        old = (1, 64, 0)
+        for burning in (False, True):
+            with self.subTest(burning=burning):
+                old_batch = view(input_count=1, output=1)
+                old_batch["info"]["burning"] = burning
+                world = IronWorld(items={"raw_iron": 3, "coal": 1}, blocks={old: "furnace"},
+                                  views=[old_batch, view(output=2)])
+                ex, state = world.session()
+                book = lease_book_for(state)
+                with patch.object(book, "_clock", return_value=100.0) as clock:
+                    drive(SmeltIron(count=3, async_lease=False), ex, state)
+                    self.assertEqual(state.count("raw_iron"), 3)
+                    acts = [(action["op"], action.get("to")) for kind, req in world.calls
+                            if kind == "window_act" for action in req["ops"]]
+                    self.assertEqual(acts, [] if burning else [("put", "fuel")])
+                    clock.return_value = book.get_lease(old).ready_at
+                    drive(SmeltIron(collect_only=True), ex, state)
+                self.assertEqual(state.count("iron_ingot"), 2)
+                self.assertIsNone(book.get_lease(old))
+
+    def test_near_iron_unconfirmed_step_returns_and_cools_target(self):
+        target = (7, 40, 0)
+        start = (0.5, 40.0, 0.5)
+        world = IronWorld(items={"stone_pickaxe": 1}, blocks={
+            (0, 39, 0): "stone", (1, 39, 0): "stone", target: "iron_ore",
+        })
+        world.st["pos"] = list(start)
+        ex, state = world.session()
+        skill = SmeltIron()
+        move = world.move_to
+
+        def slip_on_step(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if block_cell(pos) == (1, 40, 0):
+                world.blocks.pop((1, 39, 0))
+                world.st["pos"] = [1.1, 40.0, 0.5]
+            return receipt
+
+        now = 100.0
+        with patch.object(world, "move_to", side_effect=slip_on_step), \
+                patch.object(voxel_cache_for(state), "_clock", side_effect=lambda: now):
+            def cut():
+                return skill._cut_to_near_iron(ex, state, target, start=start,
+                                               epoch=ex._preempt_epoch, scope=state.world_scope())
+
+            steps = drive(cut(), ex)
+            self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "move_to"],
+                             [(1.5, 40., 0.5), start])
+            self.assertEqual(tuple(state.pos), start)
+            self.assertEqual(world.blocks[target], "iron_ore")
+            now = 159.9
+            self.assertEqual(drive(cut(), ex), [])
+            self.assertNotIn(list(target), skill._ore_candidates(ex, state, radius=16))
+            now = 160.0
+            self.assertIn(list(target), skill._ore_candidates(ex, state, radius=16))
 
     def test_deadline_replans(self):
         world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1},
@@ -4297,6 +4397,31 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(2, 64, 0)])
         world.assert_exhausted()
 
+    def test_surface_fill_steps_away_from_remaining_flow_before_handoff(self):
+        world = LavaFixture()
+
+        def collect(fixture, **request):
+            self.assertEqual(request["pos"], list(fixture.source))
+            fixture.items.update(bucket=0, lava_bucket=1)
+            fixture.blocks.pop(fixture.source)
+            fixture.blocks[1, 63, 0] = "flowing_lava"
+            return {"changed": True}
+
+        def retreat(fixture, **keys):
+            self.assertTrue(keys["forward"])
+            self.assertAlmostEqual(keys["yaw"], math.pi / 2)
+            fixture.st["pos"] = [-.5, 64, .5]
+            return {"moved": 1.0}
+
+        world.queue("interact", collect)
+        world.queue("advancements", {"advancements": []})
+        world.queue("control", retreat)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["interact", "control"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(state.pos, [-.5, 64, .5])
+
     def test_scans_past_flowing_outer_ring(self):
         class RimWorld(LavaFixture):
             @staticmethod
@@ -4405,6 +4530,37 @@ class FillLavaBucketTests(unittest.TestCase):
                 self.assertEqual(state.count("lava_bucket"), 1)
                 self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), scans)
                 world.assert_exhausted()
+
+    def test_frozen_ocean_waits_for_departure_then_finds_lava_from_snowy_sand(self):
+        class SnowyBeach(LavaFixture):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if block["name"] == "snow":
+                    block["properties"] = {"layers": 1}
+                return block
+
+        world = SnowyBeach(source=(4, 64, 0), scan=False)
+        world.st.update(pos=[-16.5, 64, 0.5], time_of_day=6000)
+        world.blocks.update({(-17, 63, 0): "ice", (-17, 62, 0): "water",
+                             (0, 63, 0): "sand", (0, 64, 0): "snow", (3, 63, 0): "stone",
+                             (1, 63, 1): "stone"})  # Verified lateral retreat from the working bank.
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("lava_source", "lava", world.source)
+        with self.assertRaises(EnvBlocked) as paused:
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(paused.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(memo.is_blocked(world.source, category="landmark"))
+
+        # The ocean departure skill leaves the player on the beach in another chunk.
+        world.st["pos"] = [0.5, 64, 0.5]
+        self._expect_fill(world)
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(block_cell(state.pos), (1, 64, 0))
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
 
     def test_nearby_cave_memo_is_checked_before_scanning_for_lava(self):
         source = (1, 32, 1)

@@ -8,20 +8,27 @@ from weakref import WeakSet
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
-from .buried_landmark import CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, cached_cave_blocks
+from .buried_landmark import (
+    CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, buried_access_retry_remaining, cached_cave_blocks,
+)
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, standing_cells
-from .landmark_nav import cave_landmark_blocked, goto_known_landmark_or_biome
+from .landmark_nav import (
+    cave_landmark_blocked, goto_known_landmark_or_biome, landmark_route_cooling, select_landmark_anchor,
+)
 from .mine_return import recorded_workings
-from .mine_shaft import CARDINALS, _dig_and_record, horizontal_step, safe_horizontal_cell
+from .mine_shaft import _dig_and_record, horizontal_step, safe_horizontal_cell
 from .mining import (
     MineStepUnsafe, _cut_allowed_picks, _prepare_cut_pick, dry_footing, matches_fluid, mine_step, safe_mine_column,
 )
 from .mining_terrain import mining_blocks
 from .night_shelter import covered_landmark_mine, mine_side_trip_seals, safe_for_night_work
 from .observations import observe_block
-from .sightline import block_cell, block_center, can_reach_block, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
+from .sightline import (
+    block_cell, block_center, can_reach_block, cardinal_neighbors, eye_pos, eye_to_block_dist, eye_to_point_dist,
+    feet_pos, offset_cell, ray_clear_to_point,
+)
 from .surface_return import is_underground, return_pending
 from .t_common import pick_melee
 from .world_memo import SCULK_LANDMARKS, memo_for
@@ -38,6 +45,9 @@ _ALARMED = WeakSet()
 _QUIET = 8
 _CROUCH = 16.5  # Start by 16 blocks, including the half-block vertical center offset.
 _CUT_HOSTILE_BUFFER = 8
+_LANDMARK_APPROACH_RANGE = 96
+_DETOUR_STEPS = 2
+_DETOUR_EXTRA_RANGE = 2.5
 
 
 class _Alarm(Replan):
@@ -46,10 +56,6 @@ class _Alarm(Replan):
 
 class _NoRoute(Replan):
     pass
-
-
-def _offset(cell, dy):
-    return cell[0], cell[1] + dy, cell[2]
 
 
 def _stand(cell):
@@ -63,11 +69,6 @@ def _distance(pos, cell):
 
 def _nearby(origin, cell, radius):
     return abs(origin[1] - cell[1]) <= 16 and math.hypot(origin[0] - cell[0], origin[2] - cell[2]) <= radius
-
-
-def _neighbors(cell, dy=0):
-    x, y, z = cell
-    return ((x + dx, y + dy, z + dz) for dx, dz in CARDINALS)
 
 
 def covered_avoid_ready(state):
@@ -127,6 +128,7 @@ class _Trip:
         self.home = block_cell(state.pos)
         self.route = [self.home]
         self.visited = {self.home}
+        self.detour_steps = 0
         self.protected = set(protected)
         self.cut_allowed = cut_allowed
         self.entry = None
@@ -198,7 +200,7 @@ class _Trip:
             return True
         # Existing stair only: both directions need the lower column's third block.
         low = min((start, end), key=lambda c: c[1])
-        return bare(observe_block(self.ex, _offset(low, 2), force=True).get("name")) in AIR
+        return bare(observe_block(self.ex, offset_cell(low, 2), force=True).get("name")) in AIR
 
     def walk(self, cell):
         st = self.status()
@@ -219,16 +221,50 @@ class _Trip:
                 or not dry_footing(self.ex, cell, _FLOOR)):
             raise Replan("深暗之域未确认安全到达相邻脚格")
 
+    def detour_step(self, here, target, gap, *, pos, follower):
+        remaining = _DETOUR_STEPS - self.detour_steps
+        if not remaining:
+            return None
+        # Look for a dry same-level exit back to forward progress, but take only
+        # the first tread so the next step gets fresh footing and danger checks.
+        frontier = [(here, None)]
+        seen = set()
+        for depth in range(remaining + 1):
+            next_frontier = []
+            for start, first in frontier:
+                clearance = math.dist(pos if first is None else _stand(start), follower) if follower else 0
+                for cell in cardinal_neighbors(start):
+                    if cell in self.visited or cell in seen:
+                        continue
+                    stand = _stand(cell)
+                    distance = _distance(stand, target)
+                    forward = distance < gap
+                    if (distance > gap + _DETOUR_EXTRA_RANGE or (depth == remaining and not forward)
+                            or (first is None and forward)
+                            or (follower and math.dist(stand, follower) < clearance)
+                            or not self.walkable(start, cell)):
+                        continue
+                    if forward:
+                        return first
+                    seen.add(cell)
+                    next_frontier.append((cell, first or cell))
+            frontier = next_frontier
+            if not frontier:
+                break
+        return None
+
     def advance(self, st, target, *, lure=False):
         here = block_cell(st["pos"])
-        directions = (*_neighbors(here), *(_neighbors(here, 1) if target[1] > here[1] else
-                                            _neighbors(here, -1) if target[1] < here[1] else ()))
+        directions = (*cardinal_neighbors(here),
+                      *(cardinal_neighbors(here, dy=1) if target[1] > here[1] else
+                        cardinal_neighbors(here, dy=-1) if target[1] < here[1] else ()))
         gap = _distance(_stand(here), target)
-        options = sorted((c for c in directions if c not in self.visited and _nearby(self.home, c, 48)),
-                         key=lambda c: _distance(_stand(c), target))
+        options = sorted(
+            (c for c in directions if c not in self.visited and _nearby(self.home, c, 48)
+             and _distance(_stand(c), target) < gap),
+            key=lambda c: _distance(_stand(c), target),
+        )
         for cell in options:
-            if _distance(_stand(cell), target) >= gap:
-                break
             if lure and math.dist(_stand(cell), self.mob["pos"]) < math.dist(feet_pos(st), self.mob["pos"]):
                 continue
             if self.needs_sneak(_stand(cell)):
@@ -253,13 +289,23 @@ class _Trip:
                     if exc.stage != "cut" or block_cell(self.status()["pos"]) != here:
                         raise
                     continue
-            self.route.append(cell)
-            self.pending = None
-            if self.entry is None:
-                self.entry = cell
-            self.visited.add(cell)
-            return
-        raise _NoRoute("没有更靠近深暗之域的干燥同层巷道或可逆台阶")
+            self.detour_steps = 0
+            break
+        else:
+            cell = self.detour_step(here, target, gap, pos=feet_pos(st),
+                                    follower=self.mob["pos"] if lure else None)
+            if cell is None:
+                raise _NoRoute("没有更靠近深暗之域的干燥同层巷道或可逆台阶")
+            yield from self.sneak()
+            self.pending = cell
+            yield from self.walk(cell)
+            card_hit("C-1207", "直进受阻，潜行绕过已核验的干燥侧格")
+            self.detour_steps += 1
+        self.route.append(cell)
+        self.pending = None
+        if self.entry is None:
+            self.entry = cell
+        self.visited.add(cell)
 
     def may_cut(self, st, mobs=()):
         distance = (st.get("nearest_hostile") or {}).get("dist")
@@ -268,9 +314,9 @@ class _Trip:
                 and all(math.dist(feet_pos(st), e["pos"]) >= _CUT_HOSTILE_BUFFER for e in mobs))
 
     def cut(self, st, cell):
-        head = _offset(cell, 1)
+        head = offset_cell(cell, 1)
         return (self.may_cut(st)
-                and not {cell, head, _offset(cell, -1)} & self.protected
+                and not {cell, head, offset_cell(cell, -1)} & self.protected
                 and not self.quiet(_stand(self.route[-1]), _stand(cell), block_center(cell), block_center(head))
                 and (self.cut_allowed is None or self.cut_allowed())
                 and sum(self.state.count(b) for b in _SEAL) >= 2
@@ -282,9 +328,9 @@ class _Trip:
         if abs(cell[1] - here[1]) != 1 or abs(cell[0] - here[0]) + abs(cell[2] - here[2]) != 1:
             return False
         # The lower tread needs three clear cells, and the upper tread needs two.
-        cuts = ((_offset(cell, 2), _offset(cell, 1), cell) if down else
-                (_offset(here, 2), cell, _offset(cell, 1)))
-        if (not self.may_cut(st) or any(c in self.protected for c in (*cuts, _offset(cell, -1)))
+        cuts = ((offset_cell(cell, 2), offset_cell(cell, 1), cell) if down else
+                (offset_cell(here, 2), cell, offset_cell(cell, 1)))
+        if (not self.may_cut(st) or any(c in self.protected for c in (*cuts, offset_cell(cell, -1)))
                 or self.quiet(feet_pos(st), _stand(cell), *(block_center(c) for c in cuts))
                 or (self.cut_allowed is not None and not self.cut_allowed())
                 or not dry_footing(self.ex, here, _FLOOR)):
@@ -351,7 +397,7 @@ class _Trip:
 
     def sensor_steps(self, st, target):
         here = block_cell(st["pos"])
-        choices = tuple((a, b) for a in _neighbors(here) for b in _neighbors(a)
+        choices = tuple((a, b) for a in cardinal_neighbors(here) for b in cardinal_neighbors(a)
                         if b != here and all(_distance(_stand(c), target) <= _QUIET
                                              and _nearby(self.home, c, 48) for c in (a, b)))
         if not choices:
@@ -474,7 +520,7 @@ class _Trip:
         for cell in dict.fromkeys(c for c in (self.mouth, self.entry) if c is not None):
             if cell[1] != start[1] or math.dist(cell, start) != 1:
                 continue
-            cells = cell, _offset(cell, 1)
+            cells = cell, offset_cell(cell, 1)
             if set(cells) & self.protected or self.quiet(_stand(start), *(block_center(c) for c in cells)):
                 continue
             blocks = mining_blocks(self.ex, cells, force=True)
@@ -493,9 +539,15 @@ class _Trip:
 def _candidate(state, kind, radius):
     origin = feet_pos(state.st)
     memo = memo_for(state)
-    cells = memo.landmarks(kind)
+    dim = state.world_scope()[0]
+    cells = memo.landmarks(kind, dimension=dim)
     if kind == SENSOR:
-        cells += memo.landmarks("deep_dark") + memo.landmarks(CATALYST)
+        cells += memo.landmarks(CATALYST, dimension=dim)
+        # A cooled biome hint must not mask an available approach farther out.
+        cells.extend(c for c in memo.landmarks("deep_dark", dimension=dim)
+                     if _nearby(origin, c, radius)
+                     and not memo.is_blocked(c, dimension=dim, category="landmark")
+                     and not buried_access_retry_remaining(state, dim, "deep_dark", c))
     return min((c for c in cells if _nearby(origin, c, radius)
                 and (kind != CATALYST or _distance(origin, c) <= radius)),
                key=lambda c: _distance(origin, c), default=None)
@@ -523,14 +575,26 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
             and not state.is_in_sealed_shelter() and is_underground(state)):
         # An isolated deeper anchor is not a local sculk detour. Find or cut its
         # reversible entry using the same approach as a surface departure.
-        if (yield from goto_known_landmark_or_biome(ex, state, "deep_dark", max_distance=radius)):
+        approach_range, only_anchor = radius, None
+        st, memo = state.st, memo_for(state)
+        if not landmark_route_cooling(state, st, "deep_dark", memo):
+            dim = state.world_scope()[0]
+            cooling = {cell for cell in memo.biome_or_landmark_positions("deep_dark", dimension=dim)
+                       if buried_access_retry_remaining(state, dim, "deep_dark", cell)}
+            anchor = select_landmark_anchor(state, st, "deep_dark", max_distance=_LANDMARK_APPROACH_RANGE,
+                                            cave_kind="deep_dark", excluded=cooling, memo=memo)
+            if anchor is not None and eye_to_block_dist(st, anchor[1]) > radius:
+                approach_range, only_anchor = _LANDMARK_APPROACH_RANGE, anchor[1]
+                card_hit("C-1207", "近场无幽匿目标，启用 96 格深暗地标导航")
+        if (yield from goto_known_landmark_or_biome(ex, state, "deep_dark", max_distance=approach_range,
+                                                    only_anchor=only_anchor)):
             card_hit("C-1184", "井下无近场深暗目标，经共用地下通路抵达后复扫")
             _scan_sculk(ex, state, radius)
             target = _candidate(state, SENSOR, radius)
     if target is None:
         raise EnvBlocked("附近无已观察的深暗之域目标", missing_predicate="deep_dark_near_mine",
                          searched_volume=f"水平 {radius} 格、上下 16 格", wake_on="chunk_moved")
-    exit_cells = (_offset(cell, dy) for cell in recorded_workings(state, state.pos) for dy in (-1, 0, 1, 2))
+    exit_cells = (offset_cell(cell, dy) for cell in recorded_workings(state, state.pos) for dy in (-1, 0, 1, 2))
     protected = (*protected, *mine_side_trip_seals(state, state.st))
     trip = _Trip(ex, state, mode=mode, protected=(*protected, *exit_cells), cut_allowed=cut_allowed,
                  deadline=deadline)

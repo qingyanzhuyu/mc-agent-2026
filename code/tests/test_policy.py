@@ -322,6 +322,26 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                 if not empties:
                     self.assertEqual(skill.args["item"], "bucket")
 
+    def test_focused_lava_with_empty_bucket_waits_for_first_source_without_stopping_out(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+        goal = GOAL_MAP["lava_bucket"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+
+        paused = planner.blocked_targets(state, goal.id)[goal.id]
+        self.assertEqual(paused.wake_on, "chunk_moved")
+        self.assertFalse(planner.targets_exhausted(state))
+
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        self.assertNotIn(goal.id, planner.blocked_targets(state, goal.id))
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), goal.skill, reason)
+
+        planner.ep_goal_fails[goal.id] = goal.max_fails_per_ep
+        self.assertTrue(planner.targets_exhausted(state))
+
     def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
         craft = self.select(iron_ingot=3)
         self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
@@ -416,7 +436,7 @@ class PostDiamondPreparationTests(unittest.TestCase):
         from tests.test_diamond_push import see_lava
 
         state, rules = self.setup_plan("form_obsidian", "enchant_item", "enter_the_nether",
-                                       diamond=5, water_bucket=1, lava_bucket=1)
+                                       diamond=5, lapis_lazuli=1, water_bucket=1, lava_bucket=1)
         see_lava(state)
         work = rules._choose_goal_or_fallback(state, None)
         self.assertEqual((work.skill.name, work.skill.args["fill_bucket"], work.skill.args["count"]),

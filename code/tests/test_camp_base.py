@@ -6,12 +6,14 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.camp_access import observe_camp_deposit_access
+from mcagent.skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from mcagent.skills.camp_base import ManageCampChest
-from mcagent.skills.camp_field import pressure_chests
+from mcagent.skills.camp_field import field_stash_blocker, pressure_chests
 from mcagent.skills.sightline import block_center
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_sprint1_camp_base import CampGridWorld
 
@@ -90,6 +92,84 @@ class CampChestTerrainTests(unittest.TestCase):
                 self.assertNotIsInstance(deferred.exception, EnvBlocked)
                 self.assertEqual(ex.acts, [])
                 self.assertIsNone(memo_for(state).get_camp())
+
+
+class CampWithdrawBackoffTests(unittest.TestCase):
+    @staticmethod
+    def scene(chest, blocks, *, origin=(0.5, 64.0, 0.5)):
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(pos=origin, blocks={**blocks, chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        return world, ex, state, ManageCampChest(mode="withdraw")
+
+    @staticmethod
+    def set_position(world, state, x):
+        world.st["pos"] = [x, 64.0, 0.5]
+        state.set_status(world.status())
+
+    def test_no_stand_backs_off_box_even_from_outside_failed_start_area(self):
+        world, ex, state, skill = self.scene((8, 68, 0), {(0, 63, 0): "stone", (-13, 63, 0): "stone"})
+        with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock:
+            self.assertTrue(skill.can_start(state))
+            with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
+                drive(skill, ex, state)
+            self.assertEqual(ex.acts, [])
+            self.assertFalse(skill.can_start(state))
+
+            self.set_position(world, state, -12.5)
+            clock.return_value = 1119
+            self.assertFalse(skill.can_start(state))
+            clock.return_value = 1120
+            self.assertTrue(skill.can_start(state))
+
+    @staticmethod
+    def cooled_approach(*_args, **_kwargs):
+        yield from ()
+        return {"ok": False, "reason": "unreachable_recent"}
+
+    def test_all_stands_on_navigation_cooldown_back_off_only_failed_start_area(self):
+        floor = {(x, 63, 0): "stone" for x in (0, 1, 6, 7, 9, 10, -13)}
+        world, ex, state, skill = self.scene((8, 64, 0), floor)
+        with patch("mcagent.skills.camp_base.move_or_fallback", new=self.cooled_approach):
+            with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
+                drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+
+        self.set_position(world, state, 1.5)
+        self.assertFalse(skill.can_start(state))
+        self.set_position(world, state, -12.5)
+        self.assertTrue(skill.can_start(state))
+
+    def test_second_failed_route_temporarily_backs_off_box_until_fresh_access(self):
+        floor = {(x, 63, 0): "stone" for x in (6, 7, 9, 10, -21, -34, -47)}
+        world, ex, state, skill = self.scene((8, 64, 0), floor, origin=(-20.5, 64.0, 0.5))
+        with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock, patch(
+            "mcagent.skills.camp_base.move_or_fallback", new=self.cooled_approach,
+        ):
+            for x in (-20.5, -33.5):
+                self.set_position(world, state, x)
+                self.assertTrue(skill.can_start(state))
+                with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
+                    drive(ManageCampChest(mode="withdraw"), ex, state)
+
+            self.set_position(world, state, -46.5)
+            self.assertFalse(skill.can_start(state))
+            clock.return_value = 1030
+            self.assertTrue(skill.can_start(state))
+            self.set_position(world, state, -20.5)
+            self.assertFalse(skill.can_start(state))  # The original route backoff outlasts the box backoff.
+
+            # During another short box backoff, verified direct access wakes the box without clearing old routes.
+            self.set_position(world, state, -46.5)
+            with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
+                drive(ManageCampChest(mode="withdraw"), ex, state)
+            self.set_position(world, state, 6.5)
+            self.assertFalse(skill.can_start(state))
+            observe_camp_withdraw_access(ex, state)
+            self.assertTrue(skill.can_start(state))
+            drive(ManageCampChest(mode="withdraw"), ex, state)
+            self.assertEqual(state.count("iron_pickaxe"), 1)
 
 
 class FieldStashWorld(CampGridWorld):
@@ -292,6 +372,46 @@ class FieldStashTests(unittest.TestCase):
         state.set_sealed_shelter({"pos": world.st["pos"], "dim": self.DIM, "cap": (0, 66, 0)})
         self.assertTrue(ManageCampChest(mode="field_stash").can_start(state))
         self.assertEqual(ex.acts, [])
+
+    def test_blocked_mine_stash_falls_back_to_drop_junk_until_stance_changes(self):
+        items = {**self.BAG, "chest": 1}
+        del items["dirt"]
+        world, ex, state, _ = self.scene(items=items)
+        foot, exit_cell = (0, 64, 0), (-1, 64, 0)
+        world.blocks.update({
+            (x, y, z): "stone"
+            for x in range(-1, 2) for z in range(-1, 2) for y in (63, 64, 65, 66)
+            if y in (63, 66) or (x, 64, z) not in (foot, exit_cell)
+        })
+        state.set_sealed_shelter({
+            "kind": "mine", "dim": self.DIM, "scope": state.world_scope(),
+            "mine_cells": (foot, exit_cell),
+        })
+        planner = RulePlanner(ledger=())
+        stash = planner._choose_inventory_storage(state).skill
+        self.assertEqual((stash.name, stash.args["mode"]), ("manage_camp_chest", "field_stash"))
+
+        with self.assertRaisesRegex(EnvBlocked, "附近无保留出口") as blocked:
+            drive(stash, ex, state)
+        error = blocked.exception
+        self.assertEqual(error.missing_predicate, "field_stash_spot")
+        self.assertEqual(error.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(ex.acts, [])
+        self.assertTrue(voxel_cache_for(state).is_unreachable(
+            "field_stash_site", foot, dimension=self.DIM, stance_cell=foot,
+        ))
+        self.assertTrue(field_stash_blocker(state))
+        self.assertFalse(ManageCampChest(mode="field_stash").can_start(state))
+
+        planner.record_environment_block(stash, error, state)
+        self.assertEqual(planner._choose_inventory_storage(state).skill.name, "drop_junk")
+
+        world.st["pos"] = [-0.5, 64.0, 0.5]
+        state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
+        self.assertTrue(ManageCampChest(mode="field_stash").can_start(state))
+        retry = planner._choose_inventory_storage(state).skill
+        self.assertEqual((retry.name, retry.args["mode"]), ("manage_camp_chest", "field_stash"))
 
 
 class DoubleChestWorld(FieldStashWorld):

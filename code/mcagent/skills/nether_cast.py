@@ -13,12 +13,13 @@ from .interaction import use_item_on
 from .items import AIR, bare
 from .nether_cast_access import lava_anchors
 from .mining_terrain import mining_block, mining_name
-from .nether_mining import _water_source, _work_corridor, _work_route_to, _work_standing
+from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
     _neighbors, _pos, _standable, _walk, portal_igniter,
 )
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
+from .water_source import is_water_source
 from .world_memo import is_lava_bucket_source, memo_for
 
 _RADIUS = 12
@@ -171,7 +172,7 @@ def _lava(block):
 
 
 def _water(block):
-    return bare(block.get("name")) == "water" and _water_source(block)
+    return bare(block.get("name")) == "water" and is_water_source(block)
 
 
 def _source_routes(ex, start, sources, status, reserved):

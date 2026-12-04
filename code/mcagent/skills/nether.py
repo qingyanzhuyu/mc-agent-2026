@@ -7,12 +7,13 @@ from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
 from .iron_lava import stationary_lava_footing
+from .landmark_nav import LandmarkRouteBlocked
 from .mine_return import ensure_crafting_table_ready
-from .nether_cast import _blocked, cast_supplied
+from .nether_cast import cast_supplied
 from .nether_cast_access import approach_lava_pool
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
-    _durable_pick, _fetch_water, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
+    _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
     _require_cast_water, _take_available, _work_standing,
 )
 from .nether_portal import (
@@ -75,7 +76,7 @@ class MineObsidian(Skill):
     description = "优先采收现成黑曜石，主世界不足时可从静止岩浆源浇铸"
     params = {
         "count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16),
-        "fill_bucket": Param(bool, "只从近场或已记忆水源装水，不采挖或追踪岩浆", default=False, internal=True),
+        "fill_bucket": Param(bool, "只从近场、台账或露面水源装水，不追踪岩浆", default=False, internal=True),
     }
     goal = "acq:obsidian"
     verified = "live"
@@ -336,13 +337,36 @@ class BuildAndEnterPortal(Skill):
                 if table is not None:
                     yield from craft_recipe(ex, state, "bucket", goal_qty=1, table_pos=table, allow_slot_clear=False)
                     card_hit("C-984", "就地合成第二个桶，水与岩浆分桶")
-            # Fill the water bucket before leaving its known near-field source.
+            # Confirm a water bucket before leaving for the lava pool.
             if not state.count("water_bucket"):
-                if not (yield from _fetch_water(ex, state, "overworld")):
-                    raise _blocked("空桶没有可安全舀取的近场水源", "portal_cast_water")
-                card_hit("C-908", "从近场水源装好铸门水桶")
-            start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
-            foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
+                yield from _require_cast_water(ex, state)
+                card_hit("C-908", "前往岩浆池之前装好铸门水桶")
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            hurt_at, health = state.last_hurt_at, state.hp
+            route_blocked = None
+            try:
+                start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
+            except LandmarkRouteBlocked as err:
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                        or state.last_hurt_at > hurt_at or state.hp < health
+                        or (state.safety_intent or {}).get("severity") == "urgent"
+                        or not _work_standing(ex, status, force=True)):
+                    raise Replan("岩浆路线受阻后未确认安全铸门站位，交由避险") from err
+                route_blocked = err
+                start = _cell(_pos(status))
+                card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
+            try:
+                foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
+            except EnvBlocked as err:
+                if route_blocked is None or err.missing_predicate != "portal_lava_sources":
+                    raise
+                card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")
+                raise EnvBlocked(
+                    f"{route_blocked}；近场和随身岩浆不足，可用 mine_obsidian 补齐门框",
+                    missing_predicate=err.missing_predicate, searched_volume=err.searched_volume,
+                    wake_on="cell_or_inventory_changed",
+                ) from err
         else:
             plan = _choose_build_plan(ex, state, start)
             foot = plan.entry.foot

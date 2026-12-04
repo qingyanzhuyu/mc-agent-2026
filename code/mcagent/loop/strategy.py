@@ -124,6 +124,7 @@ class _SideCoreMiss:
     scope: tuple[str, int, int]
     pos: tuple[float, float]
     predicate: str
+    wake_on: str
     stock: tuple[tuple[str, int], ...]
 
 
@@ -153,7 +154,7 @@ class StrategyOrchestrator:
         self._last_side_core_check = float("-inf")
         self._side_core_attempt: _SideCoreAttempt | None = None
         self._side_core_misses: dict[str, deque[_SideCoreMiss]] = {}
-        self._side_core_chunk_steps: set[str] = set()
+        self._side_core_miss_steps: set[str] = set()
         self._last_post_diamond = False
         self._expansion_inventory: Optional[dict] = None
         self._expansion_counts: Optional[dict[str, int]] = None
@@ -286,11 +287,11 @@ class StrategyOrchestrator:
         if attempt is None:
             return
         step_id = attempt.step.id
-        self._side_core_chunk_steps.discard(step_id)
+        self._side_core_miss_steps.discard(step_id)
         block = self.planner.rules._environment_blocks.get(attempt.skill.attempted_scope)
         if (block is None or block.pending_since < attempt.started_at
                 or (miss := block.pending) is None or miss is attempt.previous_failure
-                or miss.error.wake_on != "chunk_moved" or miss.position is None
+                or miss.error.wake_on not in ("chunk_moved", "cell_or_inventory_changed") or miss.position is None
                 or state.world_scope() != attempt.scope):
             return
         cell, x, z = miss.position
@@ -299,8 +300,9 @@ class StrategyOrchestrator:
         history = self._side_core_misses.setdefault(step_id, deque())
         while history and block.pending_since - history[0].at >= _SIDE_CORE_MISS_WINDOW_S:
             history.popleft()
-        stock = ()
-        if not state.inventory_dirty and state.inventory is not None:
+        wake_on = miss.error.wake_on
+        stock = miss.inventory_baseline
+        if wake_on == "chunk_moved" and not state.inventory_dirty and state.inventory is not None:
             spec = attempt.step.for_state(state)
             expressions = (*spec.prereq_items, *spec.done_items, *spec.held_items,
                            *(expr for expr, _, _ in spec.gather_fallbacks), *absence_kinds(miss.error))
@@ -311,26 +313,37 @@ class StrategyOrchestrator:
             # Virtual predicates may change just by walking into range of a workstation.
             stock = tuple((expr, _material_count(state, expr)) for expr in dict.fromkeys(expressions)
                           if not expr.startswith("@"))
-        history.append(_SideCoreMiss(block.pending_since, attempt.scope, (x, z), miss.error.missing_predicate, stock))
-        self._side_core_chunk_steps.add(step_id)
+        history.append(_SideCoreMiss(block.pending_since, attempt.scope, (x, z),
+                                     miss.error.missing_predicate, wake_on, stock))
+        self._side_core_miss_steps.add(step_id)
 
     def _side_core_commitment_holds(self, step_id: str | None, trip: Objective, state: State, now: float) -> bool:
-        if step_id not in self._side_core_chunk_steps:
+        if step_id not in self._side_core_miss_steps:
             return False
         history = self._side_core_misses[step_id]
         latest = history[-1]
         if now - latest.at >= _SIDE_CORE_MISS_WINDOW_S or state.world_scope() != latest.scope:
+            return False
+        committing = now - trip.started_at < _SIDE_TRIP_MIN_COMMIT_S
+        if latest.wake_on == "cell_or_inventory_changed":
+            # Movement can clear the block, but only a verified gain for this predicate
+            # can cut the commitment short. The regional repeat hold is for chunk wakes.
+            if committing and (state.inventory_dirty or not any(
+                state.count(item) > before for item, before in latest.stock
+            )):
+                card_hit("C-1192", f"支线承诺期内未新增 {latest.predicate} 相关物资，不因换位抢断")
+                return True
             return False
         _, pos = self._retry_location(state)
         repeated = (pos is not None
                     and math.hypot(pos[0] - latest.pos[0], pos[2] - latest.pos[1]) <= _SIDE_CORE_MISS_RADIUS
                     and any(
                         now - miss.at < _SIDE_CORE_MISS_WINDOW_S
-                        and miss.scope == latest.scope and miss.predicate == latest.predicate
+                        and miss.wake_on == latest.wake_on and miss.scope == latest.scope
+                        and miss.predicate == latest.predicate
                         and math.dist(miss.pos, latest.pos) <= _SIDE_CORE_MISS_RADIUS
                         for miss in reversed(history) if miss is not latest
                     ))
-        committing = now - trip.started_at < _SIDE_TRIP_MIN_COMMIT_S
         if not committing and not repeated:
             return False
         gained = not state.inventory_dirty and any(
@@ -991,7 +1004,7 @@ class StrategyOrchestrator:
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
         p = self.planner
         self.sync_external_objective()
-        # Keep the failure evidence before refresh can clear the pending chunk wake.
+        # Keep the failure evidence before refresh can clear a positional wake.
         self._remember_side_core_miss(state)
         self._objective_skill_name = None
         now = self.clock()

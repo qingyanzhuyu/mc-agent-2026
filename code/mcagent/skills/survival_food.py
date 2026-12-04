@@ -174,7 +174,6 @@ HIGH_DENSITY_FOOD_RESTORE = 160
 NEAR_HERD_FOOD_RESTORE = 96
 _BASE_HUNT_ANIMALS = 3
 MAX_HUNT_ANIMALS_PER_RUN = 6
-_HAY_GOAL = "survival:gather_hay"
 WOOL_GATHER_GOAL = "survival:gather_bed_wool"
 
 
@@ -860,6 +859,7 @@ class GatherFood(Skill):
         "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False, internal=True),
     }
     goal = "survival:gather_food"
+    hay_scope = "survival:gather_hay"
     verified = "live"
     cooldown_s = 15.0
     idle_hunt_radius: int | None = None  # Rule-only short hunt; never follow old food landmarks.
@@ -879,7 +879,7 @@ class GatherFood(Skill):
         super().__init__(**args)
         self._target = self.args["target_cooked"] or self.args["target_restore"]
         if self.args["hay_only"]:
-            self.goal = _HAY_GOAL
+            self.goal = self.hay_scope
         elif self.args["for_wool"]:
             self.goal = WOOL_GATHER_GOAL
         self._before_wool = 0
@@ -1509,11 +1509,14 @@ class GatherFood(Skill):
             previous = st
 
         inv = state.refresh_inventory(ex.client)
-        if (w := next((x for x in _WEAPONS if state.count(x) > 0), None)) and bare((inv.get("held") or {}).get("name")) != w:
+        held = bare((inv.get("held") or {}).get("name"))
+        weapon = next((x for x in _WEAPONS if state.count(x) > 0), held)
+        if weapon != held:
             if monotonic() >= deadline:
                 return False, stalls
             check_preempted(ex, state, epoch)
-            yield rec("equip", ex.equip(w, "hand"), item=w, slot="hand")
+            yield rec("equip", ex.equip(weapon, "hand"), item=weapon, slot="hand")
+        remaining_swings = 6 if weapon.endswith("_sword") else 10
         hops = 0
         ever_hit = False
         # Rabbits get one short coordinate approach, never the multi-step live chase.
@@ -1563,9 +1566,11 @@ class GatherFood(Skill):
                     chase = yield from control_chase_and_strike(
                         ex, state, eid, target_name=bare(fresh["name"]), radius=FOOD_SOURCE_SCAN_RADIUS,
                         abort_on_hostile=True, max_chase_dist=_HUNT_CONTROL_RANGE, deadline=deadline,
+                        max_swings=remaining_swings,
                         fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
                         strike_feet_dist=_HUNT_MELEE_RANGE,
                     )
+                    remaining_swings -= chase.swings
                     sidestep_used |= chase.sidestep_used
                     ever_hit |= chase.hits > 0
                     yield rec("food_hunt_control", entity_id=eid, reason=chase.reason, **chase.trace(deadline))
@@ -1597,6 +1602,9 @@ class GatherFood(Skill):
                     if chase.reason != "out_of_range" and not blocked_hop:
                         if chase.reason in ("blocked", "sidestep_failed"):
                             _cool_hunt_prey(state, eid, chase.reason)
+                        elif chase.reason in ("budget", "max_swings", "unconfirmed_damage"):
+                            _cool_hunt_prey(state, eid, chase.reason)
+                            card_hit("C-1233", f"追击耗尽预算或未确认伤害，冷却当前猎物：{chase.reason}")
                         if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
                             stalls = self._hunt_stalls(stalls, before, st)
                         elif chase.reason == "missed" and chase.hits <= 0:
@@ -2008,24 +2016,32 @@ class GatherFood(Skill):
                     if state.inventory_dirty:
                         state.refresh_inventory(ex.client)
                     if full_without_pickup_stack(state, (item,)):
-                        yield from drop_junk_in_place(ex, state, target_slots=1, stop_on=("hurt", "death"))
-                        check_preempted(ex, state, epoch)
-                        if full_without_pickup_stack(state, (item,)):
+                        for aggressive in (False, True):
+                            if aggressive:
+                                card_hit("C-1153", f"常规清包后仍无 {item} 拾取空间，改用紧急配额")
+                            yield from drop_junk_in_place(
+                                ex, state, target_slots=1, aggressive=aggressive,
+                                protected=_EMERGENCY_DROP_FOODS, stop_on=("hurt", "death"),
+                            )
+                            check_preempted(ex, state, epoch)
+                            if monotonic() >= deadline:
+                                return
+                            latest = state.refresh_status(ex.client, max_age_s=0)
+                            self._validate_hunt_stance(ex, state, latest, prior, epoch)
+                            if (not _on_ground(latest) or is_night_shelter_window(latest)
+                                    or (hay_only and not _roadside_hay_ready(state, latest))
+                                    or block_cell(latest["pos"]) != (x, y, z)
+                                    or not can_reach_block(ex, latest, pos, reach=reach)):
+                                raise Replan("清包后已不在安全的近场采食站位")
+                            if not full_without_pickup_stack(state, (item,)):
+                                break
+                        else:
                             card_hit("C-1114", f"发现可采集的 {name} 但背包仍满，挂起而不冷却食源")
                             raise EnvBlocked(
                                 f"背包已满，无法拾取 {item}", missing_predicate="inventory:space",
                                 searched_volume=f"采集点 {cell} 与当前背包", wake_on="inventory_changed",
                             ) from ApiError("inventory_full")
                         card_hit("C-1114", f"采集 {name} 前确认清包已腾出拾取空间")
-                        if monotonic() >= deadline:
-                            return
-                        latest = state.refresh_status(ex.client, max_age_s=0)
-                        self._validate_hunt_stance(ex, state, latest, prior, epoch)
-                        if (not _on_ground(latest) or is_night_shelter_window(latest)
-                                or (hay_only and not _roadside_hay_ready(state, latest))
-                                or block_cell(latest["pos"]) != (x, y, z)
-                                or not can_reach_block(ex, latest, pos, reach=reach)):
-                            raise Replan("清包后已不在安全的近场采食站位")
                     before, ordinary_stock = state.count(item), self._food_stock(state)
                     action = (lambda: ex.dig(pos, collect=True)) if is_hay else (lambda: ex.interact(pos=pos))
                     if (yield from _try_harvest("dig" if is_hay else "interact", action, pos)):

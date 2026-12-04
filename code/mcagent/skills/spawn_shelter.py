@@ -15,14 +15,16 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_dim, state_snap
 from .field import place_block, scan_blocks, settle_local_status
-from .items import AIR, PASSABLE_COVER, bare, is_safe_solid_floor
+from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
 from .mining import matches_fluid
 from .nav import (
     NavRouteBlocked, NoObservedWaypoint, SegmentedRouteLimit, escape_water_to_dry_shore,
     is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
 )
 from .nav_control import available as control_available
-from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, night_work_safety
+from .night_shelter import (
+    ShelterExitBlocked, _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, night_work_safety,
+)
 from .observations import observe_block, refresh_inventory
 from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
@@ -1838,6 +1840,29 @@ def spawn_shelter_seals_intact(ex: "Executor", info: Mapping[str, Any], *, force
     return all(bare(blocks[p].get("name")) == plan["plug"] and _box_solid(blocks[p]) for p in threshold)
 
 
+def _camp_exit_landing(ex: "Executor", outer: Cell, *, allow_step_down: bool) -> Cell | None:
+    floor, _, head = cells = shelter_stance_cells(outer)
+    read = shelter_block_reader(
+        ex, (*cells, pad_support(floor)), force=True, reason="camp_refuge_exit",
+    )
+    if stand_is_dry(read, outer):
+        return outer
+    # A doorway without a door can take a single stair down if there is also
+    # room for the player's head while stepping off the higher threshold.
+    top = read(head)
+    if (allow_step_down and dry_block(top) and is_clear_space(top) and stand_is_dry(read, floor)):
+        return floor
+    return None
+
+
+def _camp_exit_blocked(reason: str) -> ShelterExitBlocked:
+    card_hit("C-1242", f"营地出口暂挂，保留避难记录：{reason}")
+    return ShelterExitBlocked(
+        reason, missing_predicate="camp_refuge_exit_landing",
+        searched_volume="记录的营地门洞与门外落脚列", wake_on="cooldown", retry_after_s=30.0,
+    )
+
+
 def leave_spawn_shelter(ex: "Executor", state: "State", info: Mapping[str, Any], *, prepare: bool):
     plan = info["exit_plan"]
     inner, threshold, outer = passage = plan["passage"]
@@ -1847,12 +1872,16 @@ def leave_spawn_shelter(ex: "Executor", state: "State", info: Mapping[str, Any],
         _check_site_world(state, st, scope)
 
     here = block_cell(_exit_position(ex, state, check))
-    if here == outer:
+    if here == outer or (info.get("opening") and here == info["exit_cells"][-1]):
         return
-    if here not in (inner, threshold) or not _exit_cell_is_dry(ex, outer, reason="camp_refuge_exit"):
-        raise Replan("营地出口没有确认的安全落点")
-    if not info.get("opening"):
-        state.set_sealed_shelter({**info, "opening": True, "dawn_exit": prepare})
+    if here not in (inner, threshold):
+        raise _camp_exit_blocked("角色不在记录的营地门洞或室内起步格")
+    landing = _camp_exit_landing(ex, outer, allow_step_down=not plan["door"])
+    if landing is None:
+        raise _camp_exit_blocked("营地门外没有确认干燥净空及实底的安全落点")
+    if not info.get("opening") or landing != info["exit_cells"][-1]:
+        state.set_sealed_shelter({**info, "exit_cells": (threshold, landing), "opening": True,
+                                  "dawn_exit": info["dawn_exit"] if info.get("opening") else prepare})
     if door := plan["door"]:
         if here == inner:
             yield from _switch_shelter_door(ex, state, threshold, inner, door, opened=True, check=check)
@@ -1873,7 +1902,18 @@ def leave_spawn_shelter(ex: "Executor", state: "State", info: Mapping[str, Any],
             raise Replan("未确认营地临时封口拆除")
         _exit_position(ex, state, check)
     yield from _walk_exit_cell(ex, state, threshold, check=check)
-    yield from _walk_exit_cell(ex, state, outer, check=check)
+    if landing == outer:
+        yield from _walk_exit_cell(ex, state, outer, check=check)
+        return
+    if _camp_exit_landing(ex, outer, allow_step_down=True) != landing:
+        raise _camp_exit_blocked("从门槛复核时，门外下阶落点已变化")
+    card_hit("C-1242", "营地原出口失去承重，从无门门槛走已复核的一格下阶")
+    try:
+        yield from _walk_exit_cell(ex, state, landing, check=check)
+    except (ApiError, Replan) as exc:
+        if not isinstance(exc, ShelterWorkBlocked) and not local_failure(exc, _UNREACHABLE_MOVES):
+            raise
+        raise _camp_exit_blocked("未能从门槛走到已复核的门外下阶") from exc
 
 
 @register

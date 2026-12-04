@@ -1,9 +1,13 @@
 """Offline goal expansion for early iron equipment and the fish-bucket route."""
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 from mcagent.loop.bed_dispatch import choose_spawn_bed_priority
-from mcagent.loop.goals import GOAL_MAP, is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
+from mcagent.loop.goals import (
+    GOAL_MAP, effective_goal_cost, goal_opportunity_available, is_goal_achieved, rank_actionable_goals,
+    survival_readiness_multiplier,
+)
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.objective import Objective, collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
@@ -233,6 +237,125 @@ class PostIronFastTrackTests(unittest.TestCase):
                 self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
+
+    def test_funded_lodestone_bypasses_zero_hit_telemetry_and_dispatches(self):
+        goal = GOAL_MAP["use_lodestone"]
+        telemetry = {goal.id: {"episodes": 20, "hits": 0}}
+        base = {"iron_pickaxe": 1, "diamond_pickaxe": 1, "iron_ingot": 6, "redstone": 1,
+                "crafting_table": 1, "furnace": 1, "coal": 2}
+        planner = self.planner(goal.id, completed=(_IRON_TOOLS,)).for_objective(goal.id)
+        for cobble, ready in ((7, False), (11, True)):
+            with self.subTest(cobble=cobble):
+                _, state = self.world(base | {"cobblestone": cobble}).session()
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 35.0 if ready else 960.0)
+                if ready:
+                    candidates, _ = collect_objective_candidates(
+                        state, ledger=planner.ledger, focus_goals=goal.id, telemetry=telemetry,
+                        completed_advs=(_SMELTED, _IRON_TOOLS), min_verified="live",
+                    )
+                    candidate, = candidates
+                    self.assertEqual(candidate.goal_id, goal.id)
+                    self.assertEqual(candidate.est_remaining_cost_s, 35.0)
+                    step, = rank_actionable_goals(state, (goal,), telemetry=telemetry)
+                    self.assertEqual(step.roi, round(15 / 35, 4))
+                    self.assert_next_skill(planner, state, "attune_lodestone")
+                else:
+                    self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+    def test_near_ready_enchant_keeps_a_bounded_roi_under_zero_hit_telemetry(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 20, "hits": 0}}
+        base = {"diamond_pickaxe": 1, "diamond": 2, "lapis_lazuli": 1}
+        for extra, expected in (
+            ({"book": 1, "obsidian": 4}, 30.0),
+            ({"book": 1}, 75.0),
+            ({}, 95.0),
+        ):
+            with self.subTest(extra=extra):
+                _, state = self.world(base | extra, xp_level=1).session()
+                step, = rank_actionable_goals(state, (goal,), telemetry=telemetry)
+                self.assertEqual(step.path_cost, expected)
+                self.assertEqual(step.roi, round(goal.score / expected, 4))
+
+    def test_enchant_uses_a_held_or_known_station_without_a_diamond_pick(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 3, "hits": 0}}
+        for held in (False, True):
+            with self.subTest(held=held):
+                _, state = self.world({"lapis_lazuli": 1, "enchanting_table": int(held)}, xp_level=1).session()
+                if not held:
+                    memo_for(state).record_station("enchanting_table", (2, 64, 0))
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 75.0)
+
+    def test_enchant_cost_discount_requires_live_supplies_and_xp(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 3, "hits": 0}}
+        base = {"lapis_lazuli": 1, "diamond_pickaxe": 1, "diamond": 2}
+        for extra, xp, dirty in (
+            ({}, 0, False),
+            ({}, 1, True),
+            ({"lapis_lazuli": 0}, 1, False),
+            ({"diamond": 1}, 1, False),
+            ({"diamond_pickaxe": 0}, 1, False),
+        ):
+            with self.subTest(extra=extra, xp=xp, dirty=dirty):
+                _, state = self.world(base | extra, xp_level=xp).session()
+                if dirty:
+                    state.invalidate_inventory()
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 640.0)
+
+    def test_lodestone_starts_from_a_known_boxed_compass_not_random_chests(self):
+        goal = GOAL_MAP["use_lodestone"]
+        planner = self.planner(goal.id, completed=(_IRON_TOOLS,)).for_objective(goal.id)
+        _, state = self.world({"iron_pickaxe": 1, "lodestone": 1}).session()
+        memo = memo_for(state)
+        chest = (2, 64, 0)
+        memo.record_chest(chest, role="camp", items={"stick": 2})
+        self.assertFalse(goal_opportunity_available(goal, state, memo=memo))
+        memo.record_chest(chest, role="camp", items={"compass": 1})
+        self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
+        skill = self.assert_next_skill(planner, state, "manage_camp_chest")
+        self.assertEqual((skill.args["item"], skill.args["count"]), ("compass", 1))
+        memo.invalidate_chest(chest, reason="missing_block")
+        self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+    def test_lodestone_only_keeps_incomplete_ore_budget_in_a_safe_worksite(self):
+        goal = GOAL_MAP["use_lodestone"]
+        for iron, redstone, hostile, available in (
+            (4, 1, None, False), (5, 0, None, False), (5, 1, None, True), (5, 1, {"dist": 3}, False),
+        ):
+            with self.subTest(iron=iron, redstone=redstone, hostile=hostile):
+                _, state = self.world(
+                    {"iron_pickaxe": 1, "iron_ingot": iron, "redstone": redstone}, nearest_hostile=hostile,
+                ).session()
+                self.assertEqual(goal_opportunity_available(goal, state), available)
+
+    def test_betsy_ranks_above_comparable_work_with_target_materials_or_arrow(self):
+        betsy = GOAL_MAP["ol_betsy"]
+        other = replace(GOAL_MAP["plant_seed"], score=15, est_cost_s=110.0)
+        items = {"iron_pickaxe": 1, "iron_sword": 1, "cooked_beef": 6,
+                 "string": 1, "flint": 1, "feather": 1, "stick": 4}
+        for supplies, first in (({}, other.id), ({"hay_block": 1, "redstone": 3}, other.id),
+                                ({"hay_block": 1, "redstone": 4}, betsy.id), ({"arrow": 1}, betsy.id)):
+            with self.subTest(supplies=supplies):
+                _, state = self.world({**items, **supplies}).session()
+                memo_for(state).record_objective_entities(state.world_scope(), [
+                    {"id": 7, "name": "spider", "pos": [4.5, 64, 0.5]},
+                ])
+                ranked = rank_actionable_goals(state, (betsy, other), completed_advs=(_SMELTED, _IRON_TOOLS))
+                self.assertEqual([step.root_goal.id for step in ranked],
+                                 [first, other.id if first == betsy.id else betsy.id])
+
+    def test_funded_target_ranks_above_comparable_work_but_does_not_bypass_weapon_gate(self):
+        bullseye = GOAL_MAP["bullseye"]
+        other = replace(GOAL_MAP["plant_seed"], score=15, est_cost_s=50.0)
+        supplies = {"iron_pickaxe": 1, "iron_sword": 1, "cooked_beef": 6, "hay_block": 1, "redstone": 4}
+        for weapon in ({}, {"crossbow": 1, "arrow": 1}):
+            with self.subTest(weapon=weapon):
+                _, state = self.world({**supplies, **weapon}).session()
+                ranked = rank_actionable_goals(state, (bullseye, other), completed_advs=(_SMELTED, _IRON_TOOLS))
+                self.assertEqual([step.root_goal.id for step in ranked],
+                                 [bullseye.id, other.id] if weapon else [other.id])
 
     def natural_world(self, goal, *, supplies=None, nest=(20, 64, 0), tadpole_pos=(16.5, 64, 0.5),
                       tadpole_health=None, **status):

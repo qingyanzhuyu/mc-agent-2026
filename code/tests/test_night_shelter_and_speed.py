@@ -748,14 +748,24 @@ class NightShelterSkillTests(unittest.TestCase):
         )
         ex, state = w.session()
         sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
-        steps = drive(sk, ex, state)
+        entry_cells = []
+
+        def cycle():
+            for step in sk.run(ex, state):
+                if not entry_cells and step["op"] == "shelter_wait":
+                    entry_cells.append(w.batch_total_cells)
+                yield step
+
+        steps = drive(cycle(), ex, state)
         ops = [s["op"] for s in steps]
         self.assertIn("dig", ops)
         self.assertIn("place", ops)
         self.assertIn("shelter_wait", ops)
         self.assertIn("move_to", ops)
-        # 懒加载批查：平地应远少于旧版 100 格
-        self.assertLessEqual(w.batch_total_cells, 45)
+        # Keep the construction preflight budget; the separate dawn check includes
+        # a vertical sky column when the legacy fixture has no section API.
+        self.assertLessEqual(entry_cells[0], 45)
+        self.assertLessEqual(w.batch_total_cells - entry_cells[0], 360)
         # 退出后 sealed_shelter 必然已清理且验证通过
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
@@ -2134,6 +2144,63 @@ class NightShelterSkillTests(unittest.TestCase):
         drive(NightShelter(poll_interval_s=0), ex, state)
         self.assertEqual(w.st["pos"], [-2.5, 64.0, 0.5])
         self.assertIsNone(state.get_sealed_shelter())
+
+    def _blast_open_shelter_stair(self):
+        blocks = _flat_terrain()
+        del blocks[3, 63, 0]  # The recorded exit is on terrain one block below the entrance.
+        world = _ShelterGridWorld(blocks=blocks, tod_seq=[18000])
+        ex, state = world.session()
+        shelter = NightShelter(max_wait_s=0)
+        drive(shelter, ex, state)
+        info = state.get_sealed_shelter()
+        world.set_dawn(1000)
+        opening = NightShelter()
+        self.assertFalse(opening.step(ex, state))
+        self.assertEqual(opening.last["pos"], info["cap"])
+        opening.abort()
+        # The blast removes both upper treads, leaving a level step and two one-block rises.
+        for x in (1, 2):
+            for y in range(60 + x, 64):
+                del world.blocks[x, y, 0]
+        world.st["pos"] = [0.99, 61.0, 0.5]  # Straddling the lip after the interrupted exit.
+        state.refresh_status(ex.client, max_age_s=0)
+        return world, ex, state
+
+    def test_blast_damaged_stair_walks_to_surface_and_resumes_after_abort(self) -> None:
+        world, ex, state = self._blast_open_shelter_stair()
+        leave = RulePlanner().choose(state).skill
+        self.assertIsInstance(leave, NightShelter)
+        self.assertFalse(leave.step(ex, state))
+        self.assertEqual(world.st["pos"], [1.5, 61.0, 0.5])
+        leave.abort()
+
+        steps = drive(NightShelter(), ex, state)
+        self.assertEqual([(step["op"], step["pos"]) for step in steps], [
+            ("move_to", [2.5, 62.0, 0.5]),
+            ("move_to", [3.5, 63.0, 0.5]),
+            ("move_to", [4.5, 64.0, 0.5]),  # Continue off the original exit tread onto open ground.
+        ])
+        self.assertEqual(world.st["pos"], [4.5, 64.0, 0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_blast_damaged_stair_hands_off_without_walking_onto_unsafe_floor(self) -> None:
+        for later_damage in (False, True):
+            with self.subTest(later_damage=later_damage):
+                world, ex, state = self._blast_open_shelter_stair()
+                leave = NightShelter()
+                if later_damage:
+                    self.assertFalse(leave.step(ex, state))
+                    self.assertEqual(world.st["pos"], [1.5, 61.0, 0.5])
+                    world.blocks[2, 61, 0] = "water"  # Route changed after the first move.
+                else:
+                    world.blocks[1, 60, 0] = "water"  # No safe lowered first tread.
+                before = list(world.st["pos"])
+                calls = len(world.calls)
+                with self.assertRaises(EnvBlocked):
+                    drive(leave, ex, state)
+                self.assertEqual(world.st["pos"], before)
+                self.assertFalse(any(op in ("move_to", "dig", "place") for op, _ in world.calls[calls:]))
+                self.assertIsNone(state.get_sealed_shelter())
 
     def test_spider_approaching_during_exit_triggers_gear_before_surface_dig(self) -> None:
         w, ex, state, sk = self._seal_flat_shelter(items={"shield": 1, "stone_sword": 1})

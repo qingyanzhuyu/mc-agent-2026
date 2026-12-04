@@ -17,8 +17,8 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _escape_covered_water, _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore,
-    open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _observed_roof, _solid_overhead, escape_hazard_step,
+    escape_water_to_shore, open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -1187,6 +1187,33 @@ class TestEscapeWater(unittest.TestCase):
                     if material in ("packed_ice", "blue_ice"):
                         self.assertEqual(call.kwargs["tool"], "hand")  # Keep the equipped pick.
 
+    def test_surface_breaks_ice_overlapping_only_the_edge_of_the_player(self) -> None:
+        feet = (10, 60, 10)
+        roof = (9, 62, 10)
+        pos = (10.22, 60.5, 10.5)
+        blocks = {(x, y, 10): "water" for x in (9, 10) for y in range(57, 63)}
+        blocks[roof] = "ice"
+        world = EscapeWorld(pos=pos, blocks=blocks, in_water=True, submerged=True)
+        world.st.update(on_ground=False, oxygen=8)
+
+        def surface(req):
+            self.assertTrue(req.get("jump"))
+            self.assertEqual(world.blocks.get(roof), "water")
+            world.st.update(pos=[pos[0], 62.0, pos[2]], submerged=False)
+
+        world.on_dig = lambda cell: world.blocks.update({tuple(cell): "water"})
+        world.on_control = surface
+        ex, state = world.session()
+        self.assertEqual(_observed_roof(ex.client, voxel_cache_for(state), "overworld", feet, pos), roof)
+        skill = EmergencyEscape(intent="surface")
+
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([step["pos"] for step in steps if step and step["op"] == "dig"], [list(roof)])
+        self.assertEqual(ex.acts, ["dig", "control"])
+        self.assertFalse(state.st["submerged"])
+        self.assertEqual(skill.verify_done(state), "")
+
     def test_frozen_roof_respects_tool_oxygen_and_dig_safety(self) -> None:
         for roof, upper, held, oxygen, protected in (
             ("packed_ice", (), None, 20, None),
@@ -2109,97 +2136,6 @@ class TestEscapeWater(unittest.TestCase):
         self.assertIs(state.st["in_water"], False)
         self.assertIs(state.st["submerged"], False)
 
-    def test_hazard_douse_with_water_bucket_equips_and_uses_item(self) -> None:
-        world = EscapeWorld(
-            pos=(0.5, 64.0, 0.5),
-            items={"water_bucket": 1},
-            on_fire=True,
-            held={"name": "wooden_pickaxe", "count": 1},
-        )
-        world.on_use_item = lambda item: world.st.update({"on_fire": False, "in_lava": False})
-        ex, state = world.session()
-
-        ok, steps = _drive_result(escape_hazard_step(ex, state, "douse"), ex)
-
-        self.assertTrue(ok)
-        self.assertEqual(ex.acts, ["equip", "use_item"])
-        self.assertEqual([s["op"] for s in steps], ["equip", "use_item"])
-
-    def test_douse_reaches_water_beyond_eight_blocks(self) -> None:
-        world = EscapeWorld(on_fire=True)
-        ex, state = world.session()
-        water = {"name": "water", "pos": [12, 64, 0]}
-
-        def find_water(*, types, radius, limit):
-            return {"blocks": [water] if "water" in types and radius >= 12 else []}
-
-        def move_into_water(pos):
-            if pos == [12.5, 64.0, 0.5] and world.move_requests[-1]["rng"] < 1:
-                world.st.update(on_fire=False, in_water=True)
-
-        world.on_move = move_into_water
-        with patch.object(world, "find_blocks", side_effect=find_water):
-            steps = drive(EmergencyEscape(intent="douse"), ex, state)
-        self.assertEqual([step["pos"] for step in steps], [[12.5, 64.0, 0.5]])
-        self.assertFalse(state.st["on_fire"])
-
-    def test_douse_replans_when_water_move_does_not_extinguish_fire(self) -> None:
-        world = EscapeWorld(on_fire=True, blocks={(1, 63, 0): "stone"})
-        world.find_blocks_reply = {"blocks": [{"name": "water", "pos": [4, 64, 0]}]}
-        ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "仍处于着火"):
-            drive(EmergencyEscape(intent="douse"), ex, state)
-        self.assertEqual(world.move_requests[0]["pos"], [4.5, 64.0, 0.5])
-
-    def test_hazard_douse_with_nearby_water_and_step_away_fallback(self) -> None:
-        # Case 1: 着火且无水桶 -> find_blocks 找到附近水源并 move_to
-        world1 = EscapeWorld(pos=(0.5, 64.0, 0.5), on_fire=True)
-        world1.find_blocks_reply = {"blocks": [{"name": "water", "pos": [4, 64, 0]}]}
-        world1.on_move = lambda _: world1.st.update({"on_fire": False})
-        ex1, state1 = world1.session()
-
-        ok1, steps1 = _drive_result(escape_hazard_step(ex1, state1, "douse"), ex1)
-
-        self.assertTrue(ok1)
-        self.assertEqual(ex1.acts, ["move_to"])
-        self.assertEqual(steps1[0]["pos"], [4.5, 64.0, 0.5])
-
-        # Case 2: 在岩浆中且无水桶 -> 立刻沿干岸方向原生疾跑跳出岩浆（禁止被慢速 move_to 卡死烧死）
-        blocks_lava = {
-            (0, 63, 0): "stone",
-            (0, 64, 0): "lava",
-            (1, 63, 0): "stone",
-            (1, 64, 0): "air",
-            (1, 65, 0): "air",
-        }
-        world2 = EscapeWorld(pos=(0.5, 64.0, 0.5), blocks=blocks_lava, in_lava=True, on_fire=True)
-        world2.on_control = lambda _: world2.st.update({"in_lava": False, "on_fire": False})
-        ex2, state2 = world2.session()
-
-        ok2, _ = _drive_result(escape_hazard_step(ex2, state2, "escape_lava"), ex2)
-
-        self.assertTrue(ok2)
-        self.assertEqual(ex2.acts, ["control"])
-        self.assertTrue(world2.control_requests[0]["jump"])
-        self.assertTrue(world2.control_requests[0]["sprint"])
-        # 干岸在 +X，Mineflayer yaw = atan2(-1, 0) = -pi/2
-        self.assertAlmostEqual(world2.control_requests[0]["yaw"], -math.pi / 2, places=4)
-
-        # Case 3: 仅着火（不在岩浆中）且附近无水源时 move_to 失败，退回 control(back=True, jump=True, ms=600)
-        world3 = EscapeWorld(pos=(0.5, 64.0, 0.5), blocks=blocks_lava, in_lava=False, on_fire=True)
-        world3.on_move = lambda _: (_ for _ in ()).throw(ApiError("path_not_found", "blocked"))
-        world3.on_control = lambda _: world3.st.update({"in_lava": False, "on_fire": False})
-        ex3, state3 = world3.session()
-
-        ok3, steps3 = _drive_result(escape_hazard_step(ex3, state3, "douse"), ex3)
-
-        self.assertTrue(ok3)
-        self.assertEqual(ex3.acts, ["move_to", "control"])
-        self.assertEqual(steps3[0]["error_code"], "path_not_found")
-        self.assertTrue(world3.control_requests[0]["back"])
-        self.assertTrue(world3.control_requests[0]["jump"])
-        self.assertEqual(world3.control_requests[0]["ms"], 600)
-
     def test_hazard_flee_move_away_and_sprint_fallback(self) -> None:
         # Case 1: 正常向远离僵尸方向 move_to
         world1 = EscapeWorld(
@@ -2266,60 +2202,6 @@ class TestWaterSafetyDispatch(unittest.TestCase):
         self.assertTrue(choice.safety_escape)
         self.assertIsInstance(choice.skill, EmergencyEscape)
         self.assertEqual(choice.skill.args["intent"], intent)
-
-    def test_passive_douse_without_water_defers_redispatch_but_not_new_hazards(self) -> None:
-        world = EscapeWorld(on_fire=True, blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"})
-        world.st.update(is_day=True)
-        ex, state = world.session()
-        planner = CampaignPlanner(ledger=(), read_block=world.get_block)
-        with patch("mcagent.skills.escape.time.monotonic", return_value=100.0) as clock:
-            decision = planner.select(state, [])
-            self.assert_escape(decision, "douse")
-            with self.assertRaisesRegex(Replan, "仍处于着火"):
-                drive(decision.skill, ex, state)
-            self.assertEqual(ex.acts, [])
-            for intent in (None, {"kind": "douse", "severity": "soft"}):
-                state.set_safety_intent(intent)
-                self.assertFalse(planner.select(state, []).safety_escape)
-                self.assertFalse(EmergencyEscape(intent="douse").can_start(state))
-
-            world.items["water_bucket"] = 1
-            state.set_inventory(world.inventory())
-            self.assert_escape(planner.select(state, []), "douse")
-            world.items.clear()
-            state.set_inventory(world.inventory())
-            world.st["in_lava"] = True
-            state.set_status(world.status())
-            self.assert_escape(planner.select(state, []), "douse")
-            world.st["in_lava"] = False
-            state.set_status(world.status())
-            state.note_fire_cell((0, 64, 0), "overworld", "fire")
-            self.assert_escape(planner.select(state, []), "douse")
-            state.note_fire_cell((0, 64, 0), "overworld", "air")
-            world.st["pos"] = [1.5, 64.0, 0.5]
-            state.set_status(world.status())
-            self.assert_escape(planner.select(state, []), "douse")
-            world.st["pos"] = [0.5, 64.0, 0.5]
-            state.set_status(world.status())
-            clock.return_value = 103.999
-            self.assertFalse(planner.select(state, []).safety_escape)
-            clock.return_value = 104.0
-            self.assert_escape(planner.select(state, []), "douse")
-
-    def test_passive_douse_backoff_does_not_cross_world_scope(self) -> None:
-        for status_change in ({"dimension": "the_nether"}, {"last_death": {"t": 1234}}):
-            with self.subTest(status_change=status_change):
-                world = EscapeWorld(on_fire=True, blocks={(0, 63, 0): "stone"})
-                world.st.update(is_day=True, dimension="overworld")
-                ex, state = world.session()
-                planner = CampaignPlanner(ledger=(), read_block=world.get_block)
-                with patch("mcagent.skills.escape.time.monotonic", return_value=100.0):
-                    with self.assertRaises(Replan):
-                        drive(EmergencyEscape(intent="douse"), ex, state)
-                    self.assertFalse(planner.select(state, []).safety_escape)
-                    world.st.update(status_change)
-                    state.set_status(world.status())
-                    self.assert_escape(planner.select(state, []), "douse")
 
     def test_oxygen_surface_requires_submersion_or_observed_water_at_the_head(self) -> None:
         head = (-1, 56, -1)  # Floor of y+1.6, not y+1.62 or a truncation of negative x/z.

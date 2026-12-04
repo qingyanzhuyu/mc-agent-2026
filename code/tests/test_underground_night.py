@@ -17,6 +17,8 @@ from mcagent.skills.iron import SmeltIron, SmeltSafetyInterrupted, _TripRetreat,
 from mcagent.skills.iron_trip import check_trip_worksite
 from mcagent.skills.mine_return import recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shelter import can_seal_mine, mine_enclosed_branch, mine_night_site, mine_shelter_retreat
+from mcagent.skills.night_mine_branch import NightMineBranch
+from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -433,6 +435,90 @@ class UndergroundNightTests(unittest.TestCase):
                 self.assertFalse(state.is_in_sealed_shelter())
                 self.assertEqual(state.pos, [0.5, float(y), 0.5])
 
+    def sealed_fishbone(self):
+        world = MineWorld(y=19)
+        y = world.y
+        root = (0, y, 0)
+        plugs = ((-1, y, 0), (-1, y + 1, 0), (2, y, 0), (2, y + 1, 0))
+        world.blocks.update(dict.fromkeys(plugs, 'cobblestone'))
+        parents = {root: None}
+        for direction in (1, -1):
+            for step in range(1, 6):
+                z = direction * step
+                parents[0, y, z] = (0, y, z - direction)
+                del world.blocks[0, y, z], world.blocks[0, y + 1, z]
+        ex, state = world.underground_session()
+        info = {
+            'kind': 'mine', 'dim': 'overworld', 'scope': state.world_scope(), 'pos': root, 'cap': plugs[1],
+            'mine_cells': parents, 'work_air': tuple((x, h + dy, z) for x, h, z in parents for dy in (0, 1)),
+            'exit_cells': ((-2, y, 0),), 'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': plugs},
+            'breach_plugs': (), 'heading': (1, 0),
+        }
+        state.set_sealed_shelter(info)
+        return world, ex, state, info
+
+    def test_sealed_fishbone_stops_at_unverified_spine_air_without_rewalking(self):
+        for level_only in (False, True):
+            for verified_offsets in ((), (0,), (1,)):
+                with self.subTest(level_only=level_only, verified_offsets=verified_offsets):
+                    world, ex, state, info = self.sealed_fishbone()
+                    y = world.y
+                    # A single foreign air pocket prevents C-1187 from admitting the missing clearance.
+                    del world.blocks[1, y + 2, 0]
+                    info['work_air'] += tuple((1, y + dy, 0) for dy in verified_offsets)
+                    state.set_sealed_shelter(info)
+                    self.assertTrue(SmeltIron().can_start(state))
+                    self.assertTrue(NightMineBranch().can_start(state))
+                    result = []
+
+                    def work():
+                        result.append((yield from mine_enclosed_branch(
+                            ex, state, info, ores={'iron_ore'}, picks=frozenset({'stone_pickaxe'}),
+                            level_only=level_only,
+                        )))
+
+                    drive(work(), ex)
+
+                    self.assertEqual(result, [False])
+                    self.assertEqual(actions(world), [
+                        ('move_to', (0.5, float(y), z + 0.5))
+                        for z in (1, 2, 3, 4, 5, 0, -1, -2, -3, -4, -5, 0)
+                    ])
+                    self.assertTrue(state.is_in_sealed_shelter())
+                    self.assertFalse(SmeltIron().can_start(state))
+                    self.assertFalse(NightMineBranch().can_start(state))
+
+    def test_sealed_fishbone_stops_before_returning_to_unverified_spine(self):
+        world, ex, state, info = self.sealed_fishbone()
+        y = world.y
+        info['work_air'] = tuple(cell for cell in info['work_air'] if cell != (0, y + 1, 0))
+        state.set_sealed_shelter(info)
+
+        drive(mine_enclosed_branch(ex, state, info, ores={'iron_ore'},
+                                   picks=frozenset({'stone_pickaxe'}), level_only=True), ex)
+
+        self.assertEqual(actions(world), [
+            ('move_to', (0.5, float(y), z + 0.5)) for z in range(1, 6)
+        ])
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertFalse(NightMineBranch().can_start(state))
+
+    def test_sealed_fishbone_still_replans_if_night_work_ends_before_return(self):
+        world, ex, state, info = self.sealed_fishbone()
+        y = world.y
+
+        def work():
+            for step in mine_enclosed_branch(ex, state, info, ores={'iron_ore'},
+                                             picks=frozenset({'stone_pickaxe'}), level_only=True):
+                if step['op'] == 'move_to' and step['pos'][2] == 5.5:
+                    world.st.update(is_day=True, time_of_day=0)
+                yield step
+
+        with self.assertRaisesRegex(Replan, '矿道移动前封口作业条件已失效'):
+            drive(work(), ex)
+        self.assertEqual(world.st['pos'], [0.5, float(y), 5.5])
+        self.assertFalse(state.get_sealed_shelter().get('mining_exhausted'))
+
     def test_sealed_mine_descends_to_ore_and_retraces_to_root_at_dawn(self):
         for y, target, pick, ore, drop, skill_cls in (
                 (61, 16, 'copper_pickaxe', 'iron_ore', 'raw_iron', SmeltIron),
@@ -719,6 +805,63 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertEqual(world.calls, [])
         self.assertIs(book.get_lease(station), lease)
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_sealed_mine_wakes_to_take_field_iron_from_inside_wall(self):
+        world = MineWorld(y=17)
+        world.items.pop('bread')
+        world.st.update(health=13.2, food=13)
+        station = (0, world.y, -1)
+        world.blocks[station] = 'furnace'
+        ex, state, planner = self.seal(world)
+        book = lease_book_for(state)
+        now = monotonic()
+        lease = book.register_lease(station, input_item='raw_iron', count=1,
+                                    consumer=SmeltIron.name, ready_at=now + 2)
+        self.assertNotIn('furnace', state.get_sealed_shelter().get('work_stations', {}))
+        self.assertNotEqual(planner.choose(state).skill.name, 'smelt_shelter_iron')
+        wait = NightShelter(max_wait_s=4)
+        wait.work_ready = planner._shelter_work_ready
+        world.calls.clear()
+
+        def take_iron(world, *, target, ops, stop_on):
+            self.assertEqual(target, {'pos': list(station)})
+            self.assertEqual(ops, [{'op': 'take', 'from': 'output', 'item': 'iron_ingot', 'count': 1}])
+            world.items['iron_ingot'] = 1
+            return {'done': [{'op': 'take', 'took': {'iron_ingot': 1}, 'from': 'output'}]}
+
+        world.queue('window_view', {'window': 'furnace', 'sections': {
+            'input': [], 'fuel': [], 'output': [{'name': 'iron_ingot', 'count': 1}],
+        }})
+        world.queue('window_act', take_iron)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch('mcagent.skills.night_shelter.time.monotonic', lambda: now), \
+                patch('mcagent.skills.shelter_work.monotonic', lambda: now), \
+                patch('mcagent.skills.night_shelter.time.sleep', sleep):
+            drive(wait._wait_inside(ex, state), ex, state, max_steps=5)
+            self.assertEqual(now, lease.ready_at)
+            skill = planner.choose(state).skill
+            self.assertEqual(skill.name, 'smelt_shelter_iron')
+            drive(skill, ex, state)
+        self.assertEqual(state.count('iron_ingot'), 1)
+        self.assertIsNone(book.get_lease(station))
+        self.assertEqual(actions(world), [])
+        self.assertTrue(state.is_in_sealed_shelter())
+        world.assert_exhausted()
+
+    def test_sealed_mine_does_not_try_adjacent_lease_behind_plug(self):
+        world = MineWorld()
+        ex, state, planner = self.seal(world)
+        station = (2, world.y, 0)
+        world.blocks[station] = 'furnace'
+        book = lease_book_for(state)
+        lease = book.register_lease(station, input_item='raw_iron', count=1,
+                                    consumer=SmeltIron.name, ready_at=0)
+        self.assertNotEqual(planner.choose(state).skill.name, 'smelt_shelter_iron')
+        self.assertIs(book.get_lease(station), lease)
 
     def test_sealed_mine_eats_before_cutting_or_waits_if_rations_are_gone(self):
         world = MineWorld()

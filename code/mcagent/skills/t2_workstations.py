@@ -21,7 +21,7 @@ from .landmark_nav import goto_known_landmark_or_biome
 from .nav import NavRouteBlocked, UnsafeSegmentedRoute, move_segmented
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback, within_dry_segment_retry
-from .recipes import RECIPES, craft_bag_counts, craft_item_verified, craft_recipe, has_craft_materials
+from .recipes import RECIPES, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
@@ -31,7 +31,7 @@ from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
 from .village_run import (
     VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR,
-    VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
+    VillageDeparturePaused, VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
 )
 from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
 from .world_memo import memo_for
@@ -43,6 +43,7 @@ _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _BREW_INGREDIENTS = {"mundane": "redstone", "weakness": "fermented_spider_eye", "weakness_splash": "fermented_spider_eye"}
 _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_LABEL = "村民或流浪商人"
+_RANGED_TRADE_ITEMS = ("crossbow", "bow", "arrow", "fishing_rod")
 _MERCHANT_RECHECK_RADIUS = 8
 _MERCHANT_RETRY_S = 45.0
 _MERCHANT_NO_WINDOW_RETRY_S = 120.0
@@ -113,10 +114,7 @@ def _find_station_nearby(ex, state, station: str, radius: int, *, skill_name: st
     return None
 
 
-def _ensure_station_tracked(
-    ex, state, station: str, radius: int, *, skill_name: str = "",
-    landmark: str | None = None, reserve_item: str | None = None,
-):
+def _ensure_station_tracked(ex, state, station: str, radius: int, *, skill_name: str = "", landmark: Optional[str] = None):
     if (found := (yield from _find_station_nearby(ex, state, station, radius, skill_name=skill_name))) is not None:
         return found, False
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -135,28 +133,9 @@ def _ensure_station_tracked(
         )):
             return list(known), False
         status = state.st
-    inv = refresh_inventory(ex, state)
-    if state.count(station) == 0 and station in ("smithing_table", "brewing_stand"):
-        stock = craft_bag_counts(state, inv)
-        if reserve_item and stock.get(reserve_item, 0) > 0:
-            stock[reserve_item] -= 1
-        if has_craft_materials(station, stock):
-            try:
-                table, portable = yield from _ensure_station_tracked(
-                    ex, state, "crafting_table", min(radius, 16), skill_name=skill_name,
-                )
-            except EnvBlocked as exc:
-                if not landmark or exc.missing_predicate != "station_ready:crafting_table":
-                    raise
-            else:
-                yield from craft_recipe(ex, state, station, table_pos=table)
-                card_hit("C-652", f"缺少现成工作站，就地合成 {station}")
-                yield from reclaim_field_station(
-                    ex, state, "crafting_table", table, newly_placed=portable, portable_table=True,
-                )
+    refresh_inventory(ex, state)
+    status = state.refresh_status(ex.client, max_age_s=0)
     if state.count(station) >= 1:
-        status = state.refresh_status(ex.client, max_age_s=0)
-        dim = str(status.get("dimension") or "overworld")
         px, py, pz = _cell(status.get("pos"))
         for dx, dz in _ADJACENT:
             cand = (px + dx, py, pz + dz)
@@ -383,10 +362,14 @@ class TradeVillager(Skill):
             cooled_local = None
 
         def before_travel(st):
-            if state.world_scope() != scope or not safe_village_run(state, st):
-                raise Replan(VILLAGE_RUN_BLOCKED)
+            if state.world_scope() != scope:
+                raise Replan("赴村途中世界已变化")
+            if not safe_village_run(state, st):
+                card_hit("C-1214", "赴村安全条件暂未满足，挂起交易而非计失败")
+                raise VillageDeparturePaused(st)
             if not _grounded(ex, st, force=True):
-                raise Replan("赴村前未确认脚下干燥承重")
+                card_hit("C-1214", "赴村未确认干燥承重，挂起交易而非计失败")
+                raise VillageDeparturePaused(st, "赴村前未确认脚下干燥承重")
 
         marked_departure = False
 
@@ -526,7 +509,15 @@ class TradeVillager(Skill):
                     if not _merchant_visible(ex, st, current):
                         yield from _approach_merchant(ex, state, current, local_radius, scope, guard=guard)
 
-                transaction = trade_once(ex, state, eid, preferred_items=("emerald",) if village else (),
+                preferred = missing_ranged = ()
+                if village:
+                    state.refresh_inventory(ex.client)
+                    funded = state.count("emerald") > 0
+                    if funded or local_visit is not None:
+                        missing_ranged = tuple(item for item in _RANGED_TRADE_ITEMS if not state.count(item))
+                    # The fresh quote decides whether the emerald stack covers a purchase.
+                    preferred = (*missing_ranged, "emerald") if funded else ("emerald", *missing_ranged)
+                transaction = trade_once(ex, state, eid, preferred_items=preferred,
                                          check_start=check_start, prepare_emerald=prepare if local_visit else None)
                 result = yield from (run.within_budget(transaction) if run is not None else transaction)
                 if result is None:
@@ -548,6 +539,8 @@ class TradeVillager(Skill):
                 card_hit("C-988", "进村交易一笔")
             if village and "emerald" in result["got"]:
                 card_hit("C-258", "核实村庄交易换得绿宝石")
+            if any(item in result["got"] for item in missing_ranged):
+                card_hit("C-1208", "村民报价可支付，核实缺少的弓弩、箭或钓竿入包")
             yield rec("trade_evidence", result, entity_id=eid, option=result["option"])
             break
 
@@ -603,18 +596,7 @@ class TrimArmor(Skill):
         template, armor, material = _trim_inputs(state)
         if not (template and armor and material):
             raise Replan(self.blocked(state) or "缺少纹饰锻造所需材料")
-        # 合台可能耗尽铁锭；没有替代矿物时必须留下最后一枚作纹饰。
-        iron_only = material == "iron_ingot" and not any(
-            state.count(m) for m in _TRIM_MATERIALS if m != material
-        )
-        pos, newly_placed = yield from _ensure_station_tracked(
-            ex, state, "smithing_table", self.args["radius"], skill_name=self.name,
-            reserve_item="iron_ingot" if iron_only else None,
-        )
-        if state.count(material) < 1:
-            _, _, material = _trim_inputs(state)
-            if material is None:
-                raise Replan("合台后背包缺少可用的纹饰矿物材料")
+        pos, newly_placed = yield from _ensure_station_tracked(ex, state, "smithing_table", self.args["radius"], skill_name=self.name)
         res = yield from smith_once(ex, state, pos, template=template, base=armor, addition=material, expected_output=armor)
         self._smith_result = res
         yield rec("trim_armor_evidence", res, template=template, armor=armor, material=material)
@@ -713,16 +695,7 @@ class BrewPotion(Skill):
             already_weak = _has_weakness_potion(state.inventory)
             if state.count("potion") < 1 or state.count("gunpowder") < 1 or (not already_weak and state.count("fermented_spider_eye") < 1):
                 raise Replan("缺少酿造 weakness_splash 所需的 potion、fermented_spider_eye 或 gunpowder")
-        elif state.count("potion") < 1 or state.count(ing) < 1:
-            raise Replan(f"缺少酿造 {recipe} 所需的 potion 或 {ing}")
-        pos, newly_placed = yield from _ensure_station_tracked(
-            ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village",
-            reserve_item="blaze_rod" if state.count("blaze_powder") == 0 else None,
-        )
-        if state.count("blaze_powder") == 0 and state.count("blaze_rod") >= 1:
-            yield from craft_recipe(ex, state, "blaze_powder", goal_qty=2)
-            card_hit("C-652", "背包无烈焰粉，用烈焰棒合成酿造燃料")
-        if recipe == "weakness_splash":
+            pos, newly_placed = yield from _ensure_station_tracked(ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village")
             if not already_weak:
                 yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="fermented_spider_eye", **kw)
                 refresh_inventory(ex, state)
@@ -736,6 +709,9 @@ class BrewPotion(Skill):
             yield rec("brew_potion_evidence", res, recipe=recipe, output=res["output"], potion=res.get("potion"))
             yield from reclaim_field_station(ex, state, "brewing_stand", pos, newly_placed=newly_placed)
             return
+        if state.count("potion") < 1 or state.count(ing) < 1:
+            raise Replan(f"缺少酿造 {recipe} 所需的 potion 或 {ing}")
+        pos, newly_placed = yield from _ensure_station_tracked(ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village")
         res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient=ing, **kw)
         if recipe == "weakness":
             refresh_inventory(ex, state)

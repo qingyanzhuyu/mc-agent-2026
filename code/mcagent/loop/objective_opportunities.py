@@ -7,15 +7,17 @@ from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import _sherd_count
+from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
 )
-from ..skills.enchant import _enchant_crafts, _enchant_input
+from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
+from ..skills.enchant_lapis import enchant_lapis_ores
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
-from ..skills.lodestone import AttuneLodestone
+from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
 from ..skills.mine_return import _ceiling_cells, is_in_known_mine
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
@@ -36,7 +38,7 @@ from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
-    diamond_milestone_reached, side_landmark_travel,
+    diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -267,13 +269,61 @@ def _natural_opportunity_ready(goal_id, state, status, memo):
     return False
 
 
+_XP_ORES = ("coal_ore", "lapis_ore", "redstone_ore", "diamond_ore", "emerald_ore", "quartz_ore")
+
+
+def enchant_preparation_ready(state: State, status: Mapping[str, Any]) -> bool:
+    return not state.inventory_dirty and state.count("lapis_lazuli") >= 1 and (
+        (status.get("xp_level") or 0) >= 1 or bool(status.get("pos") and query_harvestable_memo_ores(
+            state, _XP_ORES, origin=status,
+        ))
+    )
+
+
+def enchant_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> str:
+    if enchant_preparation_ready(state, status):
+        return ""
+    if state.inventory_dirty:
+        return "附魔前需核对背包"
+    if state.count("lapis_lazuli"):
+        return "没有附魔经验且附近未观察到可采的经验矿"
+    if (memo.has_chest_stock(dimension=state.world_scope()[0])
+            and next(withdraw_requests(state, {"lapis_lazuli": 1}), None)):
+        card_hit("C-1236", "缺青金石时保留已知箱存补料链")
+        return ""
+    if ((status.get("xp_level") or 0) >= 1
+            and (diamond_pick_available(state) or state.count("diamond") >= 2)
+            and enchant_lapis_ores(state, status)):
+        card_hit("C-1236", "钻石阶段已有经验和近场可采青金石，开放顺采前置")
+        return ""
+    return "没有青金石或可取用的已知青金石库存"
+
+
 def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
-    """Enough in-bag supplies for both the station and the enchantment."""
+    """Enough supplies to enchant using a nearby or newly crafted station."""
     if state.inventory_dirty or not state.count("lapis_lazuli") or (status.get("xp_level") or 0) < 1:
         return False
     item = _enchant_input(state)
     # If a book is the target, it must be available after any table recipe consumes one.
-    return item is not None and not _enchant_crafts(state, item).missing
+    return item is not None and not _enchant_crafts(state, item, make_station=not known_enchanting_table(state)).missing
+
+
+def lodestone_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> str:
+    if state.inventory_dirty:
+        return "绑定磁石前需核对背包"
+    if lodestone_inputs_ready(state, status, memo):
+        return ""
+    if (state.count("redstone") >= 1 and state.count("iron_ingot") >= 5
+            and _ready_score_site(state, status)):
+        return ""  # A safe iron/redstone budget is an opportunity, not a ready-to-bind recipe.
+    if lodestone_chest_supply(state, status, memo):
+        return ""
+    return "磁石缺铁锭、红石或石材，且没有可用的已成磁石与指南针"
+
+
+def _ready_score_site(state: State, status: Mapping[str, Any]) -> bool:
+    return (not state.safety_intent and status.get("ready") is True and status.get("on_ground") is True
+            and not status.get("is_sleeping") and safe_for_night_work(state, status, clear_dist=8, min_hp=10))
 
 
 def immediate_opportunity_ready(
@@ -300,12 +350,10 @@ def immediate_opportunity_ready(
     if goal_id in NATURAL_OPPORTUNITY_GOALS:
         return _natural_opportunity_ready(goal_id, state, status, memo)
     if goal_id in READY_SCORE_OPPORTUNITY_GOALS:
-        if (state.inventory_dirty or state.safety_intent or status.get("ready") is not True
-                or status.get("on_ground") is not True or status.get("is_sleeping")
-                or not safe_for_night_work(state, status, clear_dist=8, min_hp=10)):
+        if state.inventory_dirty or not _ready_score_site(state, status):
             return False
         if goal_id == "use_lodestone":
-            return AttuneLodestone.materials_ready(state)
+            return lodestone_inputs_ready(state, status, memo)
         if goal_id == "crafters_crafting_crafters":
             return not CrafterChain.blocked(state)
         return enchant_inputs_ready(state, status)
@@ -404,15 +452,11 @@ def local_opportunity_reason(
             return "尚未登记走通的试炼密室入口；待确认入口、发现考古点或备齐四片陶片后再做"
         return ""
 
+    if goal.id == "enchant_item":
+        return enchant_goal_blocker(state, status, memo)
+
     if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
-        if state.count("compass") or state.count("lodestone") or state.count("redstone"):
-            return ""
-        if not query_harvestable_memo_ores(
-            state, ("redstone_ore",), dimension=state.world_scope()[0], origin=status,
-        ):
-            card_hit("C-460", "缺指南针和可采红石，挂起 use_lodestone")
-            return "尚未获取红石或指南针，待深矿采得红石后再绑定磁石"
-        return ""
+        return lodestone_goal_blocker(state, status, memo)
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
         if state.ready and (blocked := CrafterChain.blocked(state)):
             if record_env_miss and not state.inventory_dirty:

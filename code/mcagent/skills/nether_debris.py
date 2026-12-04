@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from itertools import chain
+from math import dist
 from time import monotonic, sleep
 
 from ..cardhit import card_hit
@@ -9,7 +10,8 @@ from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .items import AIR, bare, stack_remaining_durability
 from .mine_return import record_mine_trail, recorded_mine_waypoints
-from .mining_terrain import mining_names
+from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_names
+from .nether_site import PORTAL
 from .observations import refresh_inventory
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, ore_category, record_ore_observations
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, foot_center
@@ -61,19 +63,15 @@ def debris_pick(inventory: dict) -> str | None:
 
 
 class _Excavation:
-    def __init__(self, ex, state, start: Cell, count: int):
-        self.ex, self.state, self.count = ex, state, count
+    def __init__(self, ex, state, path: list[Cell], *, count: int = 0, min_hp: int = MIN_DEBRIS_HP):
+        self.ex, self.state, self.count, self.min_hp = ex, state, count, min_hp
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
-        self.path = [start]
-        self.visited = {start}
-        self.reserved = {_above(block_cell(wp), -1) for trail in recorded_mine_waypoints(state) for wp in trail}
-        self.reserved.add(_above(start, -1))
-        self.cut_debris = 0
+        self.path = path
 
     def _status(self, expected: Cell | None = None) -> dict:
         st = self.state.refresh_status(self.ex.client, max_age_s=0)
         if (self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch
-                or not st.get("ready") or st.get("alive") is False or self.state.hp < MIN_DEBRIS_HP
+                or not st.get("ready") or st.get("alive") is False or self.state.hp < self.min_hp
                 or self.state.in_safe_mode or (self.state.safety_intent or {}).get("severity") == "urgent"
                 or any(st.get(key) for key in ("on_fire", "in_lava", "in_water", "submerged", "in_vehicle"))):
             raise Replan("下界采掘环境、生命值或避险状态变化")
@@ -84,7 +82,7 @@ class _Excavation:
 
     def _names(self, cells):
         # The mask supplies opaque geometry only, never a dig target or ore identity (§3.4.1).
-        return mining_names(self.ex, cells, state=self.state, opaque=True)
+        return mining_names(self.ex, cells, state=self.state, opaque=True, max_age_s=MINING_PROBE_MAX_AGE_S)
 
     def _reveal(self, names, cell: Cell):
         # A cut can expose a previously masked face, even on a legacy cached reader.
@@ -132,9 +130,12 @@ class _Excavation:
             self.cut_debris += name == _DEBRIS
         return True
 
-    def _walk(self, dest: Cell, volume: tuple[Cell, ...]):
+    def _walk(self, dest: Cell, volume: tuple[Cell, ...], *, retrace: bool = False):
         src = self.path[-1]
-        self._status(src)
+        height = dest[1] - src[1]
+        if abs(dest[0] - src[0]) + abs(dest[2] - src[2]) != 1 or height not in (-1, 0, 1):
+            return False
+        before = self._status(src)
         floors = (_above(src, -1), _above(dest, -1))
         shell = set(chain(volume, floors, *map(_faces, volume)))
         names = self._names(shell)
@@ -145,17 +146,32 @@ class _Excavation:
             return False
         pos = foot_center(dest)
         receipt = self.ex.move_to(pos=pos, rng=0, timeout=4, retries=0, stop_on=_STOP_ON)
-        yield rec("move_to", receipt, pos=pos, reason="nether_debris_step")
-        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-            raise Replan("下界采掘移动中断")
-        deadline = monotonic() + 0.32
-        st = self._status()
-        while (not st.get("on_ground") and block_cell(st["pos"])[::2] == dest[::2]
-               and monotonic() < deadline):
-            sleep(0.08)
+        step = rec("move_to", receipt, pos=pos, reason="nether_debris_step")
+        try:
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("下界采掘移动中断")
+            deadline = monotonic() + 0.32
             st = self._status()
-        if st.get("on_ground") is not True or block_cell(st["pos"]) != dest:
-            raise Replan("下界采掘移动未落在已验证的目标格")
+            while (not st.get("on_ground") and block_cell(st["pos"])[::2] == dest[::2]
+                   and monotonic() < deadline):
+                sleep(0.08)
+                st = self._status()
+            if (st.get("on_ground") is not True or block_cell(st["pos"]) != dest
+                    or st.get("health", 20) < before.get("health", 20)):
+                raise Replan("下界采掘移动未安全落在已验证的目标格")
+        except Replan:
+            yield step
+            raise
+        # A budget stop can close the generator at this yield. Keep the confirmed tread.
+        if retrace:
+            self.path.pop()
+        else:
+            self.path.append(dest)
+        try:
+            yield step
+        except GeneratorExit:
+            card_hit("C-607", "技能在移动后中止，落脚格已核验")
+            raise
         return True
 
     def _confirm_pickup(self, dest: Cell, before: int):
@@ -200,7 +216,6 @@ class _Excavation:
             covered = names[roof] not in _AIR
         if not (yield from self._walk(dest, volume)):
             return False
-        self.path.append(dest)
         self.visited.add(dest)
         self.reserved.add(floor)
         if self.cut_debris > cut_before:
@@ -212,9 +227,8 @@ class _Excavation:
         volume = ((x, y, z), (x, y + 1, z))
         if y > self.path[-1][1]:
             volume += (_above(self.path[-1], 2),)  # clearance for the reverse jump
-        if not (yield from self._walk(dest, volume)):
+        if not (yield from self._walk(dest, volume, retrace=True)):
             raise Replan("下界采掘回撤路径已变化")
-        self.path.pop()
 
     def _scan(self):
         """Scan exposed ore; a short cut-in can follow either axis toward a sighting."""
@@ -277,6 +291,11 @@ class _Excavation:
         return None
 
     def explore(self, stair_limit: int):
+        start = self.path[0]
+        self.visited = {start}
+        self.reserved = {_above(block_cell(wp), -1) for trail in recorded_mine_waypoints(self.state) for wp in trail}
+        self.reserved.add(_above(start, -1))
+        self.cut_debris = 0
         heading = _DIRECTIONS[0]
         # Backtracking consumes the same budget as forward motion, so dead ends can't loop.
         for dy, budget in ((-1, stair_limit), (0, _TUNNEL_STEPS)):
@@ -292,6 +311,9 @@ class _Excavation:
                     heading, retreats = direction, 0
                     if dy == 0:
                         card_hit("C-607", "抵达富集层后沿安全巷道水平推进")
+                elif dy == -1 and self.path[-1][1] == _TARGET_Y + 1:
+                    card_hit("C-607", "末级阶梯不可开凿，改在 Y=16 水平掘进")
+                    break
                 elif (retreats < 2 and len(self.path) > 1
                       and (dy == -1 or self.path[-2][1] == self.path[-1][1])):
                     yield from self._retrace_one()
@@ -299,10 +321,39 @@ class _Excavation:
                     card_hit("C-607", "前方与侧路受阻，沿确认巷道退格再侧切")
                 else:
                     break
-            if self.path[-1][1] > _TARGET_Y:
+            if self.path[-1][1] > _TARGET_Y + 1:
                 break
         if self.state.count(_DEBRIS) < self.count:
             yield from self._scan()
+
+
+def retrace_debris_exit(ex, state, anchors, *, radius: int):
+    """Walk an exact, same-life mining trail back towards an observed portal."""
+    if not anchors:
+        return False
+    here = block_cell(state.pos)
+    current_gap = min(dist(here, anchor) for anchor in anchors)
+    best = None
+    for waypoints in recorded_mine_waypoints(state):
+        root = block_cell(waypoints[0])
+        root_gap = min(dist(root, anchor) for anchor in anchors)
+        if root_gap >= current_gap or root_gap > radius:
+            continue
+        path = []
+        for wp in waypoints:
+            path.append(block_cell(wp))
+            if path[-1] == here:
+                if len(path) > 1 and (best is None or (root_gap, len(path)) < (best[0], len(best[1]))):
+                    best = root_gap, path
+                break
+    if best is None:
+        return False
+    mine = _Excavation(ex, state, best[1], min_hp=0)
+    yield from mine._retrace_one()
+    card_hit("C-607", "返门优先沿已验证的残骸矿道逐格回撤")
+    while len(mine.path) > 1:
+        yield from mine._retrace_one()
+    return True
 
 
 def excavate_debris(ex, state, st: dict, *, count: int, max_steps: int):
@@ -310,11 +361,25 @@ def excavate_debris(ex, state, st: dict, *, count: int, max_steps: int):
     if state.count(_DEBRIS) >= count:
         return
     start = block_cell(st["pos"])
-    mine = _Excavation(ex, state, start, count)
+    mine = _Excavation(ex, state, [start], count=count)
     mine._status(start)
     mine._pick()
-    if mine._names((_above(start, -1),)).get(_above(start, -1)) not in _SUPPORT:
+    floor = _above(start, -1)
+    footing = mine._names((start, floor))
+    if footing.get(floor) not in _SUPPORT:
         raise Replan("下界采掘起点未确认实心支撑")
+    if footing.get(start) == PORTAL:
+        x, y, z = start
+        for dx, dz in _DIRECTIONS:
+            side = (x + dx, y, z + dz)
+            if (yield from mine._walk(side, (side, _above(side, 1)))):
+                # The return skill owns the final step into the active portal.
+                mine.path.pop(0)
+                start = side
+                card_hit("C-607", "从活动门退到经核验的干地，作为采掘与返门轨迹起点")
+                break
+        else:
+            raise Replan("活动下界门旁未确认干燥采掘起点")
     stair_limit = max(max_steps, start[1] - _TARGET_Y + 8)
     if stair_limit > max_steps:
         card_hit("C-607", "按当前高度扩展下探步数预算")

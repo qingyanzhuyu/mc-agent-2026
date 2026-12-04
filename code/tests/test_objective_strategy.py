@@ -756,6 +756,61 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         self.assertIsNotNone(d_second.skill)
         self.assertEqual(d_second.skill.name, "emergency_camp")
 
+    def test_cell_wake_resumes_core_only_after_missing_item_gain_or_commitment_expiry(self) -> None:
+        for acquire_water in (False, True):
+            with self.subTest(acquire_water=acquire_water):
+                state = self._fresh_state(dimension="overworld", on_ground=True, armor_points=9)
+                items = [
+                    {"name": name, "count": count} for name, count in (
+                        ("diamond_pickaxe", 1), ("iron_pickaxe", 1), ("diamond", 8), ("shield", 1),
+                        ("cooked_beef", 12), ("copper_block", 1), ("shears", 1), ("campfire", 1),
+                        ("bucket", 1),
+                    )
+                ]
+                state.set_inventory({"items": items})
+                memo_for(state).record_landmark("bee_nest", (120, 64, 0))
+                memo_for(state).record_seen("lava_source", "lava", (12, 63, 0))
+                planner = CampaignPlanner(
+                    ledger=(GOAL_MAP["form_obsidian"], GOAL_MAP["wax_on"]), clock=self.clock,
+                )
+                planner.rules.completed_advancements.update({
+                    "minecraft:story/mine_diamond", "minecraft:story/iron_tools",
+                    "minecraft:story/smelt_iron", "minecraft:story/shiny_gear",
+                })
+                core = planner.select(state, [])
+                self.assertEqual(core.skill.name, "mine_obsidian")
+                self.assertTrue(core.skill.args["fill_bucket"])
+                planner.record_environment_block(core.skill, EnvBlocked(
+                    "浇铸需要水桶", missing_predicate="water_bucket",
+                    searched_volume="近场与水源台账", wake_on="cell_or_inventory_changed",
+                ), state)
+                wax = planner.select(state, [])
+                self.assertEqual(wax.skill.name, "harvest_honey_wax")
+                self.assertEqual(wax.objective.goal_id, "wax_on")
+
+                # Walk far enough to wake the block without even leaving the original chunk.
+                self.clock.advance(7)
+                state.set_status({**state.st, "pos": [8.5, 64.0, 0.5]})
+                state.set_inventory({"items": [*items, {"name": "dirt", "count": 1}]})
+                self.assertIsNone(planner.side_trip_interrupt(state, wax))
+                self.assertIs(planner.select(state, []).objective, wax.objective)
+
+                if acquire_water:
+                    self.clock.advance(5)
+                    state.set_inventory({"items": [*items, {"name": "water_bucket", "count": 1}]})
+                    state.invalidate_inventory()
+                    self.assertIsNone(planner.side_trip_interrupt(state, wax))
+                    self.clock.advance(5)
+                    state.set_inventory({"items": [*items, {"name": "water_bucket", "count": 1}]})
+                else:
+                    self.clock.advance(52)
+                    self.assertIs(planner.select(state, []).objective, wax.objective)
+                    self.clock.advance(1)
+
+                resumed = planner.select(state, [])
+                self.assertEqual(resumed.objective_trigger, "side_trip_core_resumed")
+                self.assertEqual(resumed.objective.goal_id, "form_obsidian")
+
     def test_async_skill_fallback_cannot_redispatch_environment_blocked_recipe(self) -> None:
         state = self._fresh_state(pos=[0.5, 20.0, 0.5])
         state.set_inventory({"items": [

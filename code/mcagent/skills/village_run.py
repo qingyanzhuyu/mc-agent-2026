@@ -76,6 +76,26 @@ def village_plan_ready(state, st, anchor):
             or (eye_to_block_dist(st, anchor) <= VILLAGE_HANDOFF and is_underground(state)))
 
 
+class VillageDeparturePaused(EnvBlocked):
+    """The departure gate is temporary; neither the merchant nor the route failed."""
+
+    def __init__(self, st, message=VILLAGE_RUN_BLOCKED):
+        # /status can still report night after the shelter window closes.
+        needs_daylight = st.get("is_day") is False
+        super().__init__(message, missing_predicate="safe_village_departure",
+                         searched_volume="当前赴村落脚点和日照",
+                         wake_on="day" if needs_daylight else "cooldown",
+                         retry_after_s=0.0 if needs_daylight else 15.0)
+
+
+def village_departure_hold(state):
+    st = state.st
+    if (anchor := village_run_anchor(state, st)) is not None and not village_plan_ready(state, st, anchor):
+        card_hit("C-1214", "保留有已知村庄但暂不能安全出发的定向交易")
+        return VillageDeparturePaused(st)
+    return None
+
+
 def village_escort_ready(state, st, memo=None):
     """Keep C-978's supplied short escort; other eligible visits use the land route."""
     distance = village_lead_distance(state, st, memo)

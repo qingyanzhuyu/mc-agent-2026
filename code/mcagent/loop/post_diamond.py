@@ -1,6 +1,7 @@
 """Deterministic recovery when no ranked scoring step can be dispatched."""
 from ..cardhit import card_hit
 from ..skills.diamond import _already_has_gear
+from ..skills.enchant import known_enchanting_table
 from ..skills.iron import SmeltIron, has_ready_iron_lease
 from ..skills.night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import bucket_kit_priority
@@ -13,7 +14,7 @@ from .goals import (
     PORTAL_OBSIDIAN_COUNT, _BUCKET_INGOTS, is_goal_achieved, is_goal_stopped_out,
     obsidian_pick_ready, portal_frame_supplied,
 )
-from .objective_opportunities import enchant_inputs_ready
+from .objective_opportunities import enchant_inputs_ready, enchant_preparation_ready
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 
 _SURVEY_RETRY_S = 240.0
@@ -51,7 +52,8 @@ def _preparation(rules, state, *, lava_survey_ready):
     enchant = _pending(rules, state, "enchant_item")
     portal = _pending(rules, state, "enter_the_nether")
     portal_stock = portal and not memo.has_active_portal(dimension="overworld")
-    needs_table = enchant and not state.count("enchanting_table")
+    enchant_ready = enchant is not None and enchant_preparation_ready(state, state.st)
+    needs_table = enchant_ready and not (state.count("enchanting_table") or known_enchanting_table(state))
     stock = state.count("obsidian")
     count = 4 if needs_table and stock < 4 else 1 if obsidian and not stock else 0
     needs_portal_stock = portal_stock and stock < PORTAL_OBSIDIAN_COUNT
@@ -77,6 +79,7 @@ def _preparation(rules, state, *, lava_survey_ready):
     if enchant:
         if not state.count("lapis_lazuli") and is_underground(state):
             yield "night_mine_branch", {"item": "lapis_lazuli"}, enchant, "d: 矿道内补青金石"
+    if enchant_ready:
         yield "gather_enchant_book_material", {}, enchant, "d: 按实测线索补制书原料"
         if enchant_inputs_ready(state, state.st):
             yield enchant.skill, enchant.args_dict, enchant, "d: 备齐附魔台并附魔一次"

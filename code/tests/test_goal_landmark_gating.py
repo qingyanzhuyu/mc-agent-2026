@@ -521,6 +521,67 @@ class _TrialWorld(GridWorld):
         ][:limit]}
 
 
+class ArchaeologyLandmarkCooldownTests(unittest.TestCase):
+    def test_both_skills_share_failed_ruin_routes_across_chunks(self):
+        cells = ((64, 50, 0), (66, 51, 0), (96, 50, 0))
+        for first, second in ((make("brush_archaeology"), DecoratedPotSherds()),
+                              (DecoratedPotSherds(), make("brush_archaeology"))):
+            with self.subTest(first=first.name):
+                world = _TrialWorld(
+                    blocks={
+                        **{cell: "suspicious_gravel" for cell in cells},
+                        **{(x, y + 1, z): "water" for x, y, z in cells},
+                        (0, 63, 0): "stone",
+                        (17, 63, 0): "stone",
+                    },
+                    items={"brush": 1, "iron_pickaxe": 1},
+                )
+                world.st.update(dimension="overworld", is_day=True)
+                ex, state = world.session()
+                memo = memo_for(state)
+                for kind, cell in zip(("archaeology", "warm_ocean_ruins", "warm_ocean_ruins"), cells):
+                    memo.record_landmark(kind, cell)
+                now = 1000.0
+                campaign = CampaignPlanner(mode="campaign", strategy="rule", clock=lambda: now)
+                planner = campaign.rules
+
+                def attempt(skill):
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(skill, ex, state)
+                    error = caught.exception
+                    self.assertEqual(error.missing_predicate, "reachable_landmark:archaeology|warm_ocean_ruins")
+                    self.assertEqual((error.wake_on, error.retry_after_s), ("cooldown", 120))
+                    return error
+
+                with (patch.object(memo, "_clock", side_effect=lambda: now),
+                      patch.object(landmark_nav.nav, "_stand_waypoint",
+                                   wraps=landmark_nav.nav._stand_waypoint) as waypoint):
+                    error = attempt(first)
+                    self.assertEqual(waypoint.call_count, 2)  # Two clusters, not three fingerprints.
+                    with patch.object(campaign._strategy, "records_side_attempt", return_value=True):
+                        campaign.record_environment_block(first, error, state)
+
+                    now += 5
+                    world.st["pos"] = [17.5, 64.0, 0.5]
+                    state.set_status(world.status())
+                    planner.refresh_environment_blocks(state)
+                    self.assertIs(planner.environment_block(first.attempted_scope), error)
+                    attempt(second)
+                    self.assertEqual(waypoint.call_count, 2)
+                    self.assertEqual(ex.acts, [])
+
+                    now = 1299.0
+                    for cell in cells:
+                        self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="route_blocked"))
+                    now = 1300.0
+                    for cell in cells:
+                        self.assertFalse(memo.is_blocked(cell, category="landmark"))
+                    planner.refresh_environment_blocks(state)
+                    self.assertIsNone(planner.environment_block(first.attempted_scope))
+                    attempt(make(first.name))
+                    self.assertEqual(waypoint.call_count, 4)
+
+
 class TrialLandmarkCooldownTests(unittest.TestCase):
     cell = (-12808, -3, 25705)
 
@@ -541,9 +602,10 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         })
         return [x + 0.5, float(y + 1), z + 1.5]
 
-    def _assert_parked(self, error):
+    def _assert_parked(self, error, *, wake_on="chunk_moved"):
         self.assertEqual(error.missing_predicate, "reachable_landmark:trial_chambers")
-        self.assertEqual(error.wake_on, "chunk_moved")
+        self.assertEqual(error.wake_on, wake_on)
+        self.assertEqual(error.retry_after_s, 120 if wake_on == "cooldown" else 0)
 
     def test_buried_access_retries_back_off_for_the_same_anchor_only(self):
         world, ex, state, memo = self._session()
@@ -771,12 +833,14 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
                 with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(first, ex, state)
-                    self._assert_parked(caught.exception)
+                    self._assert_parked(caught.exception,
+                                        wake_on="cooldown" if isinstance(first, DecoratedPotSherds) else "chunk_moved")
                     self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
                     self.assertEqual(move.call_args.kwargs["pos"], entry)
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(second, ex, state)
-                    self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                    self._assert_parked(caught.exception,
+                                        wake_on="cooldown" if isinstance(second, DecoratedPotSherds) else "chunk_moved")
                     move.assert_called_once()
                     self.assertEqual(ex.acts, ["move_to"])
 
@@ -791,6 +855,7 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
                 with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(skill, ex, state)
-                self._assert_parked(caught.exception)
+                self._assert_parked(caught.exception,
+                                    wake_on="cooldown" if isinstance(skill, DecoratedPotSherds) else "chunk_moved")
                 self.assertEqual([call.kwargs["pos"] for call in move.call_args_list], entries)
                 self.assertTrue(memo.is_blocked(other, category="landmark", error_code="route_blocked"))

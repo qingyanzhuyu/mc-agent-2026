@@ -13,7 +13,8 @@ from ..runtime import Executor, Replan, State
 from . import nav_control
 from .base import failure, rec
 from .items import (
-    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, pick_placeable, total_placeable,
+    NAV_FAIL_CODES, OPEN_AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_open_air_block,
+    pick_placeable, total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid
 from .nav import overlaps_player_aabb
@@ -25,12 +26,8 @@ from .terrain_scan import OCCLUDED, section_block, section_names
 _FALLING = frozenset({"sand", "red_sand", "gravel"})
 _SOFT = _FALLING | {"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "clay", "mud", "snow_block"}
 _HARD = {"terracotta", "stone", "andesite", "diorite", "granite", "tuff", "sandstone", "red_sandstone"}
-_SNOW_LAYERS = {"snow", "snow_layer"}
-_COVER = PASSABLE_COVER | _SNOW_LAYERS | {"cobweb"}
-_SUPPORT = SOLID_SUPPORT.union(PLACEABLE_BLOCKS, _SOFT, _HARD, _SNOW_LAYERS, {
-    "moss_block", "pale_moss_block", "bedrock", "soul_sand", "dirt_path", "farmland", "honey_block",
-})
-_AIR = AIR - {"void_air"}
+_COVER = PASSABLE_COVER | {"snow", "snow_layer", "cobweb"}
+_SUPPORT = SOLID_SUPPORT.union(PLACEABLE_BLOCKS, _SOFT, _HARD, {"moss_block", "pale_moss_block", "bedrock"})
 _STOP_ON = ("hurt", "death")
 _MOVE_FAILURES = (*NAV_FAIL_CODES, "timeout", "read_timeout")
 SCOUT_EXIT_LIMIT = 3
@@ -58,24 +55,17 @@ def scout_pit_recovery_available(state: State, cell: Cell) -> bool:
     return not (site and site.pit_opening_tried) and bool(best_pickaxe(state) or total_placeable(state))
 
 
-def _air(block: dict) -> bool:
-    return bare(block.get("name")) in _AIR and not matches_fluid(block)
-
-
 def _floor_name(name: str) -> bool:
     return name in _SUPPORT or name.endswith(("_terracotta", "_log", "_leaves"))
 
 
 def _solid_floor(block: dict) -> bool:
-    name = bare(block.get("name"))
-    return (not matches_fluid(block) and _floor_name(name)
-            and (name not in _SNOW_LAYERS or (block.get("properties") or {}).get("layers") in (7, 8, "7", "8")))
+    return not matches_fluid(block) and _floor_name(bare(block.get("name")))
 
 
 def _logical_feet_cell(read: Callable[[Cell], dict | None], pos: list[float]) -> Cell:
-    """Project feet resting inside the top of a dry support into the air cell above."""
-    cell = block_cell(pos)
-    x, y, z = cell
+    """Project feet resting in the top of dry support into the stance above it."""
+    x, y, z = cell = block_cell(pos)
     if 0.70 <= pos[1] - y < 1.0 and (block := read(cell)) and _solid_floor(block):
         return x, y + 1, z
     return cell
@@ -90,7 +80,7 @@ def _cut_tier(name: str, *, pit: bool, allow_cover: bool) -> int | None:
 
 
 def _cut_cost(block: dict, *, pit: bool, allow_cover: bool) -> int | None:
-    if _air(block):
+    if is_open_air_block(block, is_wet=matches_fluid):
         return 0
     tier = _cut_tier(bare(block.get("name")), pit=pit, allow_cover=allow_cover)
     hardness = block.get("hardness")
@@ -126,13 +116,12 @@ def _dry_stance(st: dict) -> bool:
 class _LocalExit:
     def __init__(self, ex: Executor, state: State, st: dict, protected: Callable[[Cell], bool], *, confirmed_pit: bool):
         self.ex, self.state, self.st, self.protected = ex, state, st, protected
-        self.raw_start = block_cell(st["pos"])
+        self.start = block_cell(st["pos"])
         self.scope = state.world_scope()
         self.confirmed_pit = confirmed_pit
         self.seen: dict[Cell, dict] = {}
         self.names: dict[Cell, str] | None = None
         self.headings: list[int] = []
-        self.start = _logical_feet_cell(self._read_point, st["pos"])
 
     def prefetch(self, cells=None) -> dict[Cell, str]:
         if self.names is None:
@@ -148,24 +137,19 @@ class _LocalExit:
         if cell not in self.seen:
             if not require_dig and (block := section_block(self.prefetch(), cell, need_props=True, opaque=False)):
                 return block
-            return self._read_point(cell)
-        return self.seen[cell]
-
-    def _read_point(self, cell: Cell) -> dict:
-        if cell not in self.seen:
             self.seen[cell] = observe_block(self.ex, cell, force=True)
         return self.seen[cell]
 
     def air(self, cell: Cell) -> bool:
         if cell not in self.seen and (name := self.known_name(cell)):
-            return name in _AIR
-        return _air(self.read(cell))
+            return name in OPEN_AIR
+        return is_open_air_block(self.read(cell), is_wet=matches_fluid)
 
     def cut_cost(self, cell: Cell, *, pit: bool) -> int | None:
         # A repeated landing can be blocked by either rock or vegetation/snow.
         allow_cover = not pit or self.confirmed_pit
         if cell not in self.seen and (name := self.known_name(cell)):
-            if name in _AIR:
+            if name in OPEN_AIR:
                 return 0
             if name != OCCLUDED and _cut_tier(name, pit=pit, allow_cover=allow_cover) is None:
                 return None
@@ -228,7 +212,7 @@ class _LocalExit:
 
     def same_stance(self) -> bool:
         return (_dry_stance(self.st) and self.state.world_scope() == self.scope
-                and _logical_feet_cell(self._read_point, self.st["pos"]) == self.start
+                and block_cell(self.st["pos"]) == self.start
                 and not (self.state.safety_intent or self.state.active_escape_intent))
 
     def landed(self, min_y: int) -> bool:
@@ -236,18 +220,12 @@ class _LocalExit:
         if (not _dry_stance(self.st) or self.state.world_scope() != self.scope
                 or self.state.safety_intent or self.state.active_escape_intent):
             return False
-        pos = self.st["pos"]
-        cell = _logical_feet_cell(self._read_point, pos)
+        cell = block_cell(self.st["pos"])
         if cell == self.start or cell[1] < min_y:
             return False
         floor = (cell[0], cell[1] - 1, cell[2])
         self.prefetch(_floor_cells(floor))
-        raw = block_cell(pos)
-        if not self.floor(floor) or scout_trapped(self.state, raw):
-            return False
-        if cell != raw:
-            card_hit("C-932", "以矮承重块上方的逻辑脚格确认脱困落地")
-        return True
+        return self.floor(floor) and not scout_trapped(self.state, cell)
 
     def action(self, op: str, perform: Callable[[], dict], *, recoverable, reason: str, **fields) -> Flow:
         self.seen.clear()
@@ -348,7 +326,7 @@ class _LocalExit:
         px, py, pz = self.st["pos"]
         dx, dz = CARDINALS[heading]
         # Status rounds to 0.1; a centered lane keeps the 0.6-wide body inside the sampled column.
-        if abs(py - y) > 0.18 or abs((pz - z if dx else px - x) - 0.5) > 0.15 or (self.st.get("speed") or 0) > 0.1:
+        if py != y or abs((pz - z if dx else px - x) - 0.5) > 0.15 or (self.st.get("speed") or 0) > 0.1:
             return False
         if not all(self.air((x, y + dy, z)) for dy in (0, 1, 2)):
             return False
@@ -373,8 +351,6 @@ class _LocalExit:
         else:
             card_hit("C-378", "仅短距离跑道已确认，按键登阶")
         keys = dict(forward=True, jump=True, yaw=math.atan2(-dx, -dz), ms=ms, stop_on=_STOP_ON)
-        if self.st["pos"][1] != self.start[1]:
-            card_hit("C-932", "放宽脚高容差后沿已核验的跑道前跳")
         yield from self.action("control", partial(self.ex.control, **keys), reason="scout_physical_jump",
                                recoverable=(*_MOVE_FAILURES, "unsupported_api"), **keys)
         return self.landed(self.start[1] + 1)
@@ -450,11 +426,10 @@ def scout_local_exit(
         return False
     route = _LocalExit(ex, state, st, protected, confirmed_pit=confirmed_pit)
     sites = _ATTEMPTS.setdefault(state, {})
-    # Dispatch and its attempt queries still identify the site by the raw status cell.
-    key = (route.scope, route.raw_start)
+    key = (route.scope, route.start)
     site = sites.get(key)
     if confirmed_pit:
-        if not scout_pit_recovery_available(state, route.raw_start):
+        if not scout_pit_recovery_available(state, route.start):
             return False
     elif site is not None and site.failures >= SCOUT_EXIT_LIMIT:
         return False
@@ -467,8 +442,6 @@ def scout_local_exit(
     route.headings = headings
     if not route.floor((x, y - 1, z)):
         return False
-    if route.start != route.raw_start:
-        card_hit("C-932", "将矮承重块内的脚底坐标上移到逻辑脚格")
     refresh_inventory(ex, state)
     if confirmed_pit:
         escaped = yield from route.pit(headings, site.headings)
@@ -480,11 +453,9 @@ def scout_local_exit(
             del sites[key]
         return escaped
     enclosed = all(route.floor((x + dx, y, z + dz)) for dx, dz in CARDINALS)
+    if enclosed and best_pickaxe(state):
+        return False  # The regular mining staircase handles equipped exits.
     if enclosed:
-        if best_pickaxe(state):
-            if route.start == route.raw_start:
-                return False  # The regular mining staircase handles equipped full-block exits.
-            card_hit("C-932", "持镐从矮承重块起步，保留已核验的近场凹坑出口")
         escaped = yield from route.pit(headings, site.headings)
     else:
         escaped = yield from route.slope(headings, site.headings, may_walk=may_walk)

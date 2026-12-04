@@ -1,26 +1,29 @@
-"""Dry travel along the primary shaft and recorded mine branches, not excavation."""
+"""Verified travel and one-column approach cuts for underground lava."""
 from __future__ import annotations
 
 from collections import deque
 from heapq import heappop, heappush
 from itertools import pairwise
+from time import sleep
 from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan, safety_proximity_hostile
 from . import nav_control
-from .base import failure
+from .base import failure, rec
 from .field import settle_local_status
-from .items import NAV_FAIL_CODES, bare
+from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, bare
 from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
-from .lava_tunnel import lava_tunnel_range, lava_underground
+from .lava_tunnel import _dry, lava_tunnel_range, lava_underground
 from .mine_return import iron_reentry_stance_safe, recorded_mine_waypoints
-from .mine_shaft import saved_shaft_route, shaft_waypoints
-from .mining import CARDINALS
-from .nav import NavRouteBlocked
-from .ore_ledger import _dry_edge, _interrupted
-from .sightline import block_cell, eye_to_block_dist, feet_pos
+from .mine_shaft import _cut_reachable, _dig_and_record, _horizontal_cells, saved_shaft_route, shaft_waypoints
+from .mining import CARDINALS, _cut_allowed_picks, _prepare_cut_pick, _require_mining_pick, dry_footing, matches_fluid
+from .mining_terrain import mining_block, mining_blocks
+from .nav import NavRouteBlocked, overlaps_player_aabb
+from .ore_ledger import _allowed_lava_source, _dry_edge, _edge_geometry, _interrupted, _neighbors
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .voxel_cache import get_block_snapshot, track_local_mutation
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -35,11 +38,148 @@ _MOVE_MISS = frozenset(NAV_FAIL_CODES) | {"timeout", "read_timeout"}
 _JOIN_STEPS = 24
 _JOIN_EXPANSIONS = 96
 _ROUTE_STEPS = 384
+_DRY_AIR = AIR - {"void_air"}
+_PLUG_ITEMS = ("cobblestone", "cobbled_deepslate")
+_FLOWING_NAMES = {"lava", "flowing_lava", "water", "flowing_water"}
+_PLUG_MISS = _MOVE_MISS | {"no_support", "no_los", "los_blocked", "out_of_reach", "protected_region", "blocked_by_self"}
+
+
+class LavaTreadBlocked(Replan):
+    """A verified dry landing from which a caller can bypass a stalled edge."""
+
+    def __init__(self, here: Cell, step: Cell, retreat: set[Cell]):
+        super().__init__(f"复走矿道两次未到达踏格 {step}")
+        self.edge = here, step
+        self.retreat = retreat
 
 
 def _center(cell):
     x, y, z = cell
     return x + 0.5, float(y), z + 0.5
+
+
+def dry_lava_retreat(ex, here, previous, *, allowed_sources=()):
+    return _dry_edge(ex, _center(here), _center(previous), {}, force=True, single_step=True,
+                     allowed_lava_sources=allowed_sources) is not None
+
+
+def lava_cut_plan(ex, here, step, *, allowed_sources=()):
+    """Inspect one flat cut or an uphill bank; None never authorizes an edit."""
+    roof = None
+    if here[1] == step[1]:
+        column, fringe = _horizontal_cells(step)
+        floor, feet, head, roof = column
+        floors, body, shell = {floor}, (head, feet), set(fringe) - set(column)
+        shell.add(roof)
+    else:
+        swept, floors, shell = _edge_geometry(_center(here), _center(step), single_step=True)
+        body = sorted(swept, key=lambda p: (-p[1], p[::2] != here[::2]))
+    blocks = mining_blocks(ex, (*floors, *body, *shell), force=True)
+    if any(bare(blocks.get(p, {}).get("name")) not in SOLID_SUPPORT or not _dry(blocks[p]) for p in floors):
+        return None
+    cuts, flows = [], []
+    for p in body:
+        block = blocks.get(p) or {}
+        name = bare(block.get("name"))
+        if matches_fluid(block):
+            flows.append(p)
+        elif name not in _DRY_AIR:
+            if not _dry(block) or name not in SOLID_SUPPORT or block.get("diggable") is False:
+                return None
+            cuts.append(p)
+    for p in sorted(shell):
+        block = blocks.get(p) or {}
+        if matches_fluid(block):
+            if p != roof and p not in body and p not in floors and _allowed_lava_source(ex, p, block, allowed_sources):
+                card_hit("C-1244", "岩浆开凿只豁免位于通路外壳的目标静止源格")
+                continue
+            flows.append(p)
+        elif not _dry(block) or (p == roof and bare(block.get("name")) not in SOLID_SUPPORT
+                                 and bare(block.get("name")) not in _DRY_AIR):
+            return None
+    return cuts, flows
+
+
+def seal_tunnel_flow(ex, state, here, cell, check):
+    """Plug only a positively identified flow from the dry side; never cut the plug."""
+    status = state.refresh_status(ex.client, max_age_s=0)
+    check(status, here)
+    block = get_block_snapshot(ex.client, cell, force=True)
+    name = bare(block.get("name"))
+    level = str((block.get("properties") or {}).get("level", ""))
+    if (name not in _FLOWING_NAMES or not level.isdecimal() or int(level) == 0
+            or overlaps_player_aabb(status["pos"], cell)
+            or not dry_footing(ex, here, SOLID_SUPPORT)
+            or not can_reach_block(ex, status, cell, passable=_DRY_AIR, reject_waterlogged=True)):
+        return False
+    x, y, z = cell
+    # As with in-place bucket work, don't dam lava dangling over open space.
+    anchors = ((x, y - 1, z),) if name in ("lava", "flowing_lava") else _neighbors(cell)
+    if not any(_dry(b) and bare(b.get("name")) in SOLID_SUPPORT
+               for b in mining_blocks(ex, anchors, force=True).values()):
+        return False
+    state.refresh_inventory(ex.client)
+    item = next((name for name in _PLUG_ITEMS if state.count(name)), None)
+    if item is None:
+        return False
+    check(state.refresh_status(ex.client, max_age_s=0), here)
+    try:
+        with track_local_mutation(ex, state, cell, kind="fluid"):
+            result = ex.place(item, list(cell), stop_on=_STOP_ON, retries=0)
+    except Replan as err:
+        code, detail = failure(err)
+        if code not in _PLUG_MISS or _interrupted(err, code, detail):
+            raise
+        yield rec("place", pos=cell, item=item, error_code=code)
+        return False
+    yield rec("place", result, pos=cell, item=item, reason="lava_tunnel_flow")
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("地下岩浆封堵被中断或切换维度")
+    check(state.refresh_status(ex.client, max_age_s=0), here)
+    if bare(mining_block(ex, cell, force=True).get("name")) != item:
+        return False
+    card_hit("C-1220", "在干燥矿道上封住横巷流体后复核落点")
+    return True
+
+
+def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, check, *, allowed_sources=()):
+    """Rise onto a retained rock sill, leaving a dry, swept step back down."""
+    for cell in cuts:
+        before_action(state.refresh_status(ex.client, max_age_s=0), cell)
+        name = bare(mining_block(ex, cell, force=True).get("name"))
+        picks = _cut_allowed_picks(state, name, cell, allowed, state.st)
+        tool, receipt = yield from _prepare_cut_pick(ex, state, name, picks, guarded=True)
+        status = state.refresh_status(ex.client, max_age_s=0)
+        before_action(status, cell)
+        plan = lava_cut_plan(ex, here, step, allowed_sources=allowed_sources)
+        block = get_block_snapshot(ex.client, cell, force=True)
+        if (plan is None or plan[1] or cell not in plan[0] or bare(block.get("name")) != name
+                or block.get("diggable") is False or block.get("harvest_tool_ok") is False
+                or not dry_footing(ex, here, SOLID_SUPPORT) or not _cut_reachable(ex, status, cell)):
+            return False
+        _require_mining_pick(ex, state, status, picks, receipt)
+        if (yield from _dig_and_record(ex, state, list(cell), collect=False, dim=state.world_scope()[0],
+                                       tool=tool, guarded_picks=picks)) is not None:
+            return False
+        check(state.refresh_status(ex.client, max_age_s=0), here)
+        if bare(mining_block(ex, cell, force=True).get("name")) not in _DRY_AIR:
+            return False
+    if not dry_lava_retreat(ex, step, here, allowed_sources=allowed_sources):
+        return False
+    before_action(state.refresh_status(ex.client, max_age_s=0), None)
+    result = ex.move_to(pos=list(_center(step)), rng=0, timeout=3.0, retries=0, stop_on=_STOP_ON)
+    yield rec("move_to", result, pos=step)
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("地下岩浆登岸被中断或切换维度")
+    status = settle_local_status(ex, state)
+    if block_cell(status["pos"]) == here:
+        check(status, here)
+        return False
+    check(status, step)
+    if not dry_lava_retreat(ex, step, here, allowed_sources=allowed_sources):
+        raise Replan("地下岩浆登岸后未确认干燥退路")
+    card_hit("C-1220", "登上保留岩坎，从岩浆上方接近源格")
+    return True
 
 
 def _steps_lower_bound(a, b):
@@ -140,6 +280,7 @@ def walk_recorded_lava_route(
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
     approach_y: int | None = None, check_status: Callable[[dict], None] | None = None,
     join_cache: _JoinCache | None = None,
+    report_stall: bool = False,
 ) -> Generator[dict, None, bool]:
     """Reach the closest usable recorded tread in the local work envelope.
 
@@ -149,6 +290,7 @@ def walk_recorded_lava_route(
     With no source, reverse the shaft to its recorded entrance without digging.
     With approach_y, prefer a tread closer to that depth even outside the short tunnel envelope.
     Candidate loops may share a join cache for this trip, never across skills.
+    With report_stall, a twice-missed tread hands off a local bypass, not a new shaft entry.
     """
     scope, epoch = state.world_scope(), ex._preempt_epoch
     if scope[0] != "overworld" or not nav_control.available(ex):
@@ -181,16 +323,20 @@ def walk_recorded_lava_route(
     if not endpoints:
         return False
 
-    health, hurt_at = state.hp, state.last_hurt_at
+    health, hurt_at, connection = state.hp, state.last_hurt_at, state.connection_epoch
 
     def check_context():
-        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt_at
+        if (state.world_scope() != scope or state.connection_epoch != connection
+                or ex._preempt_epoch != epoch or state.last_hurt_at > hurt_at
                 or state.hp < health or (state.safety_intent or {}).get("severity") == "urgent"):
             raise Replan("复走矿道被安全层中断或世界状态变化")
 
-    def standing(*, settle=False):
+    def standing(*, settle=False, resync=False):
         check_context()
-        status = settle_local_status(ex, state) if settle else state.refresh_status(ex.client, max_age_s=0)
+        if resync:
+            status = state.refresh_status(ex.client, max_age_s=0, force_network=True)
+        else:
+            status = settle_local_status(ex, state) if settle else state.refresh_status(ex.client, max_age_s=0)
         check_context()
         if not iron_reentry_stance_safe(status):
             checked = lava_work_threat_status(state, status)
@@ -224,33 +370,84 @@ def walk_recorded_lava_route(
             if result.get("interrupted_by") or result.get("dimension_changed"):
                 raise Replan("复走矿道动作中断或切换维度")
 
-    def walk_edge(here, step):
-        status, actual = standing()
-        if actual != here:
-            raise Replan("复走矿道前偏离已确认踏格")
-        # The tread geometry certifies the stair. Guarded controls additionally
-        # check the swept volume from the actual, possibly off-center stance.
-        origin = feet_pos(status) if here[1] == step[1] else _center(here)
-        safe = _dry_edge(ex, origin, _center(step), {}, force=True, single_step=True)
+    misses = {}
+    traversed = set() if report_stall else None
+
+    def landed(pos):
+        dry = _dry_edge(ex, pos, pos, {}, force=True) is not None
         check_context()
-        if safe is None:
-            return None
-        # move_to is not safe here: some gateways let its pathfinder dig.
+        return dry
+
+    def move(step, **kwargs):
         try:
-            yield from checked_actions(
-                nav_control.control_step_to(ex, state, _center(step), max_steps=2, stop_on=stop_on)
-            )
+            yield from checked_actions(nav_control.control_step_to(
+                ex, state, _center(step), max_steps=2, stop_on=stop_on, **kwargs,
+            ))
         except (ApiError, Replan) as err:
             code, detail = failure(err)
             if code not in _MOVE_MISS or _interrupted(err, code, detail):
                 raise
-        status, actual = standing(settle=True)
-        if actual == here:
-            return None
-        if actual != step or _dry_edge(ex, _center(step), _center(step), {}, force=True) is None:
-            raise Replan("复走矿道未到达预定干燥踏格")
-        check_context()
-        return status
+
+    def walk_edge(here, step):
+        if traversed is not None:
+            traversed.add(here)
+        status, actual = standing()
+        if actual != here:
+            raise Replan("复走矿道前偏离已确认踏格")
+        perched = False
+        for attempt in range(2):
+            # Certify the tread geometry; guarded controls also check the actual sweep.
+            origin = feet_pos(status) if here[1] == step[1] else _center(here)
+            if _dry_edge(ex, origin, _center(step), {}, force=True, single_step=True) is None:
+                if perched:
+                    raise Replan("复走矿道擦边后原台阶不再安全")
+                return None
+            check_context()
+            if attempt:
+                card_hit("C-1218", "重同步并复查踏格后补走一次")
+            # move_to is not safe here: some gateways let its pathfinder dig.
+            yield from move(step, **({"descent_from": here} if perched else {}))
+            status, actual = standing(settle=True)
+            if actual == step and landed(_center(step)):
+                misses.pop(step, None)
+                return status, step
+
+            # A server position correction can arrive after the control receipt (§3.1).
+            sleep(0.3)
+            status, actual = standing(resync=True)
+            if actual == step and landed(_center(step)):
+                card_hit("C-1218", "延迟位置复核确认已落到目标踏格，继续复走")
+                misses.pop(step, None)
+                return status, step
+            perched = step[1] == here[1] - 1 and actual == (step[0], here[1], step[2])
+            if not perched and (min(_steps_lower_bound(actual, c) for c in (here, step)) > 1
+                                or not landed(feet_pos(status))):
+                raise Replan("复走矿道偏移后未确认邻近干燥踏格")
+            misses[step] = misses.get(step, 0) + 1
+            if misses[step] >= 2:
+                if perched:
+                    # Recover the higher support before letting the caller cut.
+                    if _dry_edge(ex, _center(here), _center(step), {}, force=True, single_step=True) is None:
+                        raise Replan("复走矿道擦边后原台阶不再安全")
+                    yield from move(here)
+                    status, actual = standing(settle=True)
+                    if actual != here or not landed(feet_pos(status)):
+                        raise Replan("复走矿道擦边后未能退回已核验踏格")
+                if report_stall:
+                    if actual not in traversed:
+                        origin = feet_pos(status) if actual[1] == here[1] else _center(actual)
+                        if _dry_edge(ex, origin, _center(here), {}, force=True, single_step=True) is None:
+                            raise Replan("复走矿道偏移后未确认旁路起点的退路")
+                        check_context()
+                    card_hit("C-1218", f"踏格 {step} 两次未到，标坏边并从 {actual} 尝试旁路")
+                    raise LavaTreadBlocked(here, step, traversed.union(graph))
+                if actual != here:
+                    raise Replan("复走矿道两次未到且偏离原踏格")
+                return None
+            if not perched and actual != here:
+                card_hit("C-1218", f"重同步落在邻格 {actual}，从实测位置重新接走")
+                return status, actual
+        return None
 
     def waypoint(status, cell):
         if on_waypoint is not None:
@@ -260,11 +457,33 @@ def walk_recorded_lava_route(
                 raise Replan("矿道顺手采集后未确认原踏格安全")
             check_context()
 
+    remaining = _ROUTE_STEPS
+
+    def walk_join(status, here, join, goals):
+        nonlocal remaining
+        while join is not None:
+            for step in join:
+                if not remaining:
+                    return None
+                remaining -= 1
+                landing = yield from walk_edge(here, step)
+                if landing is None:
+                    return None
+                status, here = landing
+                if here != step:
+                    # Do not reuse a speculative join from before the correction.
+                    join = _join_path(ex, feet_pos(status), goals, check_context)
+                    break
+            else:
+                return status, here
+        return None
+
     status, here = standing()
     if here not in component:
         # Surface starts must approach the actual entrance. Underground we can
         # rejoin the same shaft network at a nearby, verified side tread.
-        join = plan_join(status, here, entry_only=entry is not None and here[1] >= entry[1])
+        entry_only = entry is not None and here[1] >= entry[1]
+        join = plan_join(status, here, entry_only=entry_only)
         if (join is None and source is not None and entry is not None
                 and _steps_lower_bound(here, entry) > _JOIN_STEPS
                 and not lava_underground(state, ex)
@@ -277,6 +496,7 @@ def walk_recorded_lava_route(
             except (LandmarkRouteBlocked, NavRouteBlocked):
                 return False
             status, here = standing()
+            entry_only = True
             join = [] if here == entry else plan_join(status, here, entry_only=True)
             if join is None:
                 return False
@@ -284,16 +504,14 @@ def walk_recorded_lava_route(
         check_context()
         if join is None:
             return False
-        for step in join:
-            status = yield from walk_edge(here, step)
-            if status is None:
-                return False
-            here = step
+        landing = yield from walk_join(status, here, join, (entry,) if entry_only else component)
+        if landing is None:
+            return False
+        status, here = landing
         if len(join) > 6:
             card_hit("C-1077", f"复核并走过 {len(join)} 个干燥踏格后接回主井")
         yield from waypoint(status, here)
 
-    remaining = _ROUTE_STEPS
     hit = False
     while True:
         parents = _reachable(graph, here)
@@ -305,14 +523,22 @@ def walk_recorded_lava_route(
             if remaining == 0:
                 return False
             remaining -= 1
-            status = yield from walk_edge(here, step)
-            if status is None:
+            landing = yield from walk_edge(here, step)
+            if landing is None:
                 # A stale blocked edge does not invalidate the source or the
                 # other recorded paths to useful landings.
                 del graph[here][step]
                 del graph[step][here]
                 break
-            here = step
+            status, here = landing
+            if here != step:
+                if here not in graph:
+                    join = _join_path(ex, feet_pos(status), parents, check_context)
+                    landing = yield from walk_join(status, here, join, parents)
+                    if landing is None:
+                        return False
+                    status, here = landing
+                break
             if source is not None and not hit:
                 card_hit("C-1077", "沿鲜查的主井及旧矿道踏格接近已记忆水源或岩浆")
                 if approach_y is not None:

@@ -1,9 +1,11 @@
 """Order mining supplies by unresolved scoring goals, without expanding surface tasks."""
+from ..skills.enchant import known_enchanting_table
 from ..skills.mine_shelter import KIND as MINE_SHELTER
 from ..skills.night_mine_branch import NightMineBranch
 from ..skills.pick_budget import BUCKET_KIT_SIZE, bucket_kit_count, iron_pick_replacement_urgent
 from ..skills.t4_quick_exploits import _crafter_plan
 from .goals import _BUCKET_INGOTS, is_goal_achieved, is_goal_stopped_out
+from .objective_opportunities import enchant_preparation_ready
 
 _MATERIAL = 'night_mine_materials'
 _BRANCH = NightMineBranch.name
@@ -37,10 +39,12 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
                 and not (state.count('flint') or state.count('flint_and_steel'))):
             yield 'enter_the_nether', _MATERIAL, {'item': 'flint'}
     enchant = _pending(rules, state, 'enchant_item')
+    enchant_needs_obsidian = (enchant and state.count('obsidian') < 4 and not state.count('enchanting_table')
+                             and enchant_preparation_ready(state, state.st) and not known_enchanting_table(state))
     if enchant:
         if not state.count('lapis_lazuli'):
             yield 'enchant_item', _BRANCH, {'item': 'lapis_lazuli'}
-        if sealed and state.count('obsidian') < 4 and not state.count('enchanting_table'):
+        if sealed and enchant_needs_obsidian:
             yield 'enchant_item', _MATERIAL, {'item': 'obsidian', 'count': 4}
     if (not score_chain_only and _pending(rules, state, 'crafters_crafting_crafters')
             and any(item == 'redstone' for item, _ in _crafter_plan(state).missing)):
@@ -49,7 +53,7 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
     raw = state.count('raw_iron') + 9 * state.count('raw_iron_block')
     ingots = state.count('iron_ingot')
     if score_chain_only:
-        bucket_goal = 'lava_bucket' if lava else 'form_obsidian' if obsidian else 'enchant_item' if enchant else None
+        bucket_goal = 'lava_bucket' if lava else 'form_obsidian' if obsidian else 'enchant_item' if enchant_needs_obsidian else None
         if bucket_goal and not iron_pick_replacement_urgent(state):
             missing = BUCKET_KIT_SIZE - bucket_kit_count(state)
             if missing > 0 and ingots + raw < missing * _BUCKET_INGOTS:
@@ -62,7 +66,7 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
         needed = 4 * (not state.count('compass')) + (not state.count('lodestone'))
         if ingots + raw < needed:
             yield 'use_lodestone', _BRANCH, {'item': 'raw_iron'}
-    if ((lava or obsidian or enchant) and sum(state.count(item) for item in _BUCKETS) == 1
+    if ((lava or obsidian or enchant_needs_obsidian) and sum(state.count(item) for item in _BUCKETS) == 1
             and ingots + raw < 3):
         yield 'lava_bucket' if lava else 'form_obsidian' if obsidian else 'enchant_item', _BRANCH, {'item': 'raw_iron'}
     yield None, _BRANCH, {'item': 'prospect'}

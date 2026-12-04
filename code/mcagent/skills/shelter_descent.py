@@ -13,10 +13,10 @@ from .mining_terrain import mining_blocks, mining_name
 from .night_shelter import _bury_full, _is_solid_stable, is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from .observations import observe_block
 from .shelter_work import (
-    _mining_site, _neighbors, _room, require_exit_pick_reserve, require_shelter_worksite,
+    _mining_site, _room, require_exit_pick_reserve, require_shelter_worksite,
     shelter_descent_ready, shelter_seals_intact,
 )
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, face_neighbors
 from .voxel_cache import track_local_mutation
 
 COVERED_MINING_STAIR = "covered_mining_stair"
@@ -66,13 +66,14 @@ class CoveredMining:
         x, y, z = block_cell(info["pos"])
         self.reserved.add((x, y - 1, z))
 
-    def check_stance(self):
+    def check_stance(self, *, verified_tread=None):
         st = self.state.refresh_status(self.ex.client, max_age_s=0)
         if (self.ex._preempt_epoch != self.epoch or self.scope != self.state.world_scope()
                 or (self.state.safety_intent or {}).get("severity") == "urgent"
                 or not st.get("pos") or st.get("on_ground") is not True or not is_night_shelter_window(st)
                 or not safe_for_night_work(self.state, st, clear_dist=12.0,
-                                           min_hp=14.0 if self.from_shelter else 10.0, client=self.ex.client)):
+                                           min_hp=14.0 if self.from_shelter else 10.0, client=self.ex.client,
+                                           verified_tread=verified_tread)):
             raise Replan("夜间覆盖矿道站位不安全，停止作业")
         if not dry_footing(self.ex, block_cell(st["pos"]), _FOOTING):
             raise Replan("夜间覆盖矿道未确认脚下干燥承重与净空")
@@ -92,7 +93,7 @@ class CoveredMining:
         x, y, z = origin
         if any(c == (x, y - 1, z) or c in self.reserved or is_protected_cell(c) for c in cuts):
             return None
-        boundary = {n for c in cuts for n in _neighbors(c)}.difference(cuts)
+        boundary = {n for c in cuts for n in face_neighbors(c)}.difference(cuts)
         blocks = mining_blocks(self.ex, (*cuts, *sorted(boundary)), state=self.state, force=True)
         roof = None
         if stair or level:
@@ -188,7 +189,7 @@ class CoveredMining:
             if committed or err.stage != "cut" or block_cell(self.check_stance()["pos"]) != origin:
                 raise
             return False
-        if dest is None or block_cell(self.check_stance()["pos"]) != landing:
+        if dest is None or block_cell(self.check_stance(verified_tread=landing)["pos"]) != landing:
             raise Replan("未确认覆盖矿道的落脚点")
         record_mine_trail(self.state, [st["pos"], dest], scope=self.scope, extend=True,
                           shelter=self.info is not None)

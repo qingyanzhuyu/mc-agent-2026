@@ -23,6 +23,8 @@ from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
+from ..skills.enchant import known_enchanting_table
+from ..skills.enchant_lapis import GatherEnchantLapis
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
@@ -62,7 +64,8 @@ from .diamond_push import (
     QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
-    diamond_milestone_reached, diamond_pick_available, iron_armor_earned, post_iron_core_active, post_iron_core_priority,
+    diamond_milestone_reached, diamond_pick_available, diamond_pick_earned, iron_armor_earned,
+    post_iron_core_active, post_iron_core_priority,
     side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
 )
@@ -71,8 +74,9 @@ from .gear_rebuild import (
 )
 from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
-    bullseye_opportunity_ready, enchant_inputs_ready, has_ominous_bottle_source, immediate_opportunity_ready,
-    nearby_hostile_observed, sniper_opportunity_ready,
+    bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
+    immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
+    sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
@@ -93,6 +97,8 @@ _IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
 _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 _WAX_ON_READY = "@wax_on_ready"
+_ENCHANT_LAPIS_INPUT = "lapis_lazuli>=1"
+_ENCHANT_LAPIS_SUPPLY = (_ENCHANT_LAPIS_INPUT, GatherEnchantLapis.name, ())
 PORTAL_CHAIN_GOALS = frozenset(("form_obsidian", "enter_the_nether"))
 PORTAL_ARMOR_RETRY_S = 60.0
 PORTAL_OBSIDIAN_COUNT = 10
@@ -193,8 +199,12 @@ class GoalSpec:
         if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
                 and mine_pick_prep_item(state) is None):
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
-        if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
-            return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "enchant_item" and not state.inventory_dirty and (
+            state.count("enchanting_table") or known_enchanting_table(state)
+            or (state.count("diamond") >= 2 and (state.count("obsidian") >= 4 or diamond_pick_available(state)))
+            or (not state.count("lapis_lazuli") and (state.count("diamond") >= 2 or diamond_pick_available(state)))
+        ):
+            return ()  # Existing supplies or lapis-only preparation need no mining advancement.
         if self.id == "lava_bucket" and state.count("bucket"):
             return tuple(pid for pid in self.prereq_goals if pid != "iron_tools")
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
@@ -254,11 +264,11 @@ class GoalSpec:
             return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
                            gather_fallbacks=(*water_prep, obsidian_fallback, *ignition_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
-            if state.count("enchanting_table"):
-                return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
             if not state.count("lapis_lazuli"):
-                # Diamond prospecting supplies lapis; don't send a lapis-less enchanter after table inputs.
-                return replace(self, gather_fallbacks=())
+                # Confirm lapis before spending the time and diamonds on a new station.
+                return replace(self, prereq_items=(_ENCHANT_LAPIS_INPUT,), gather_fallbacks=(_ENCHANT_LAPIS_SUPPLY,))
+            if state.count("enchanting_table") or known_enchanting_table(state):
+                return replace(self, prereq_items=(_ENCHANT_LAPIS_INPUT,), gather_fallbacks=())
         if self.id != FULL_DIAMOND_ARMOR or (item := next_diamond_armor(state)) is None:
             return self
         args = (("item", item),)
@@ -910,10 +920,11 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=30,
         skill="enchant_item",
-        prereq_goals=("prep_wood", "mine_diamond", "form_obsidian"),
-        prereq_items=("lapis_lazuli>=1", "obsidian>=4", "diamond>=2"),
+        prereq_goals=("mine_diamond",),
+        prereq_items=(_ENCHANT_LAPIS_INPUT, "obsidian>=4", "diamond>=2"),
         gather_when_blocked=True,
         gather_fallbacks=(
+            _ENCHANT_LAPIS_SUPPLY,
             ("obsidian>=4", "mine_obsidian", (("count", 4),)),
             ("diamond>=2", "mine_diamond", (("count", 4),)),
         ),
@@ -2669,6 +2680,18 @@ def goal_opportunity_available(
         return True
     if goal.id == "sniper_duel":
         return sniper_opportunity_ready(goal, state, state.snapshot(), memo if memo is not None else memo_for(state))
+    if goal.id == "enchant_item":
+        if enchant_goal_blocker(state, state.st, memo if memo is not None else memo_for(state)):
+            return False
+        if ("minecraft:story/form_obsidian" not in completed_advs and state.count("lapis_lazuli")
+                and (diamond_milestone_reached(state, completed_advs) or not goal.active_prereqs(state))):
+            card_hit("C-1195", "已有钻石或可复用附魔台，不等冰桶挑战即开放附魔目标")
+        return True
+    if goal.id == "use_lodestone":
+        if lodestone_goal_blocker(state, state.st, memo if memo is not None else memo_for(state)):
+            card_hit("C-1228", "无磁石兑现条件或安全铁红石预算，跳过盲派")
+            return False
+        return True
     if goal.id == "summon_iron_golem":
         if not golem_opportunity_ready(state, completed_advs, memo=memo):
             return False  # This opportunity never expands into a mining/smelting prerequisite.
@@ -3138,6 +3161,20 @@ def effective_goal_cost(
             return goal.est_cost_s if check_item_expr(state, "@bed_wood>=3") else 24.0
         if same_color_wool_count(state) and wool_opportunity(state, state.snapshot()):
             return 28.0
+    if (goal.id == "enchant_item" and state is not None and not state.inventory_dirty
+            and state.count("lapis_lazuli") >= 1 and (state.st.get("xp_level") or 0) >= 1):
+        if enchant_inputs_ready(state, state.st):
+            card_hit("C-1195", "附魔台与附魔材料齐备，排序只计制作和附魔耗时")
+            return 30.0
+        has_table = state.count("enchanting_table") > 0 or known_enchanting_table(state)
+        if has_table or (diamond_pick_available(state)
+                         and (state.count("obsidian") >= 4 or state.count("diamond") >= 2)):
+            cost = 75.0 if has_table or state.count("book") else 95.0
+            card_hit("C-1236", f"附魔准齐备按 {cost:.0f} 秒估值，不计历史未命中惩罚")
+            return cost
+    if goal.id == "use_lodestone" and state is not None and lodestone_inputs_ready(state, state.st, memo_for(state)):
+        card_hit("C-1228", "磁石与指南针已齐料，估值按 35 秒且不计历史未命中惩罚")
+        return 35.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     if goal.id == "bullseye":
@@ -3634,23 +3671,23 @@ def survival_readiness_multiplier(
     if betsy_ready:
         card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
         mult *= 3.5
+    if (dim == "overworld" and step_goal.id == root_goal.id and not state.inventory_dirty
+            and root_goal.id in ("ol_betsy", "bullseye")):
+        target_stock = state.count("target") or (state.count("hay_block") >= 1 and state.count("redstone") >= 4)
+        if target_stock or (root_goal.id == "ol_betsy" and state.count("arrow")):
+            card_hit("C-1208", f"有标靶备料或弩射有箭，{root_goal.id} 的当前步骤排序乘 2")
+            mult *= 2.0
     if (step_goal.id == root_goal.id == "charge_respawn_anchor"
             and dim in ("nether", "the_nether") and state.count("crying_obsidian") >= 6):
         card_hit("C-618", "下界已有六块哭泣黑曜石，直接充能目标提权")
         mult *= 2.5
 
-    if (
-        root_goal.id == "enchant_item"
-        and state.count("lapis_lazuli") >= 1
-        and (st.get("xp_level") or 0) >= 1
-        and ("minecraft:story/form_obsidian" in completed_advs
-             or state.count("obsidian") >= 4 or state.count("enchanting_table") >= 1)
-    ):
-        card_hit("C-623", "青金石、经验与黑曜石进度满足条件，附魔目标排序乘 2.5")
+    if step_goal.id == root_goal.id == "enchant_item" and enchant_inputs_ready(state, st):
+        card_hit("C-1195", "实际附魔配方和经验齐备，排序乘 2.5")
         mult *= 2.5
 
     if dim == "overworld" and step_goal.id == root_goal.id:
-        if root_goal.id == "use_lodestone" and REGISTRY["attune_lodestone"].materials_ready(state):
+        if root_goal.id == "use_lodestone" and lodestone_inputs_ready(state, st, resolved_memo):
             card_hit("C-622", "磁石与指南针齐料，磁石目标提权 2.5 倍")
             mult *= 2.5
         elif root_goal.id == "crafters_crafting_crafters" and not REGISTRY["crafter_chain"].blocked(state):
@@ -3773,6 +3810,10 @@ def rank_actionable_goals(
                 return allow_node(node)
             # Chains have already passed the diamond and surplus-material opportunity gate.
             if node.id == "summon_iron_golem":
+                return allow_node(node)
+            if (node.id == "enchant_item" and not node.active_prereqs(state)
+                    and immediate_opportunity_ready(node.id, state, state.st, resolved_memo)):
+                card_hit("C-1195", "首铁前已能直接附魔，不展开科技准备链")
                 return allow_node(node)
             if (node.id == "tame_an_animal" and not state.inventory_dirty
                     and immediate_opportunity_ready(node.id, state, state.st, resolved_memo)
@@ -3940,6 +3981,14 @@ def rank_actionable_goals(
         if g.id == step.step_goal.id == "leash_all_frog_variants" and "minecraft:story/enter_the_end" not in completed_advs:
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
+
+    if (rebuild_goal == "prep_diamond_pickaxe" and not diamond_pick_earned(completed_advs, backoff_memo)
+            and not iron_pick_replacement_urgent(state)
+            and any(prio[0] and step.root_goal.id == step.step_goal.id == "enchant_item"
+                    for prio, step in raw_candidates)
+            and immediate_opportunity_ready("enchant_item", state, state.st, backoff_memo)):
+        card_hit("C-1195", "当前铁镐够用且附魔已就绪，首次钻镐不享受重建优先权")
+        rebuild_goal = None
 
     # Before the post-diamond milestone, preserve the existing portal tie-break.
     portal_before_armor = False

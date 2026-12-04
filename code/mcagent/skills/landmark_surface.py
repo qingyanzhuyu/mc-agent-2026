@@ -6,13 +6,12 @@ from ..client import ApiError
 from ..runtime import Replan
 from . import nav
 from .base import rec
-from .items import AIR, SkillTerrain, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
+from .items import SkillTerrain, bare, best_pickaxe, is_clear_space, is_open_air_block, pick_placeable, total_placeable
 from .observations import observe_block
 from .reach_check import _protected
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, foot_center
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, foot_center, offset_cell
 from .voxel_cache import voxel_cache_for
 
-_OPEN = AIR - {"void_air"}
 _WATER = {"water", "flowing_water"}
 _SOIL = frozenset({"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "clay", "moss_block"})
 _ROCK = frozenset({"stone", "cobblestone", "andesite", "diorite", "granite", "tuff", "deepslate"})
@@ -23,8 +22,6 @@ class SurfaceRepairMiss(nav.NavRouteBlocked):
     """No bounded repair, or a repair whose outcome could not be verified."""
 
 
-def _air(block):
-    return bare(block.get("name")) in _OPEN and not nav._wet_block(block)
 def _clear(block):
     return is_clear_space(block) and bare(block.get("name")) != "void_air" and not nav._wet_block(block)
 
@@ -34,49 +31,46 @@ def _solid(block):
             and not nav._wet_block(block))
 
 
-def _offset(cell, dy):
-    x, y, z = cell
-    return x, y + dy, z
-
-
 def _stand(read, cell):
-    return _solid(read(_offset(cell, -1))) and all(_clear(read(_offset(cell, dy))) for dy in (0, 1))
+    return _solid(read(offset_cell(cell, -1))) and all(_clear(read(offset_cell(cell, dy))) for dy in (0, 1))
 
 
 def _climb(read, origin, front, protected):
-    if not (_solid(read(front)) and _solid(read(_offset(front, 1))) and _stand(read, _offset(front, 2))):
+    if not (_solid(read(front)) and _solid(read(offset_cell(front, 1))) and _stand(read, offset_cell(front, 2))):
         return None
-    top = _offset(front, 2)
-    upper_pad = _offset(origin, 1)
-    if not (_air(read(upper_pad)) and all(_clear(read(_offset(origin, dy))) for dy in (2, 3))):
+    top = offset_cell(front, 2)
+    upper_pad = offset_cell(origin, 1)
+    if not (is_open_air_block(read(upper_pad), is_wet=nav._wet_block)
+            and all(_clear(read(offset_cell(origin, dy))) for dy in (2, 3))):
         return None
     x, y, z = origin
     for dx, dz in nav._CARDINAL_DIRS:
         side = (x + dx, y, z + dz)
-        if (side != front and _stand(read, side) and _air(read(side)) and _clear(read(_offset(side, 2)))
+        if (side != front and _stand(read, side) and is_open_air_block(read(side), is_wet=nav._wet_block)
+                and _clear(read(offset_cell(side, 2)))
                 and not any(protected(p) for p in (side, upper_pad))):
-            return (("place", side), ("move", _offset(side, 1)), ("place", upper_pad),
-                    ("move", _offset(origin, 2)), ("move", top))
+            return (("place", side), ("move", offset_cell(side, 1)), ("place", upper_pad),
+                    ("move", offset_cell(origin, 2)), ("move", top))
     return None
 
 
 def _bridge(read, line, available, protected):
     actions = []
     for i, cell in enumerate(line):
-        floor = _offset(cell, -1)
+        floor = offset_cell(cell, -1)
         if i and _stand(read, cell):
             return (*actions, ("move", cell))
         if i >= min(2, available) or protected(floor):
             break
-        if not (all(_air(read(_offset(cell, dy))) for dy in (0, 1))
-                and (_air(read(floor)) or bare(read(floor).get("name")) in _WATER)):
+        if not (all(is_open_air_block(read(offset_cell(cell, dy)), is_wet=nav._wet_block) for dy in (0, 1))
+                and (is_open_air_block(read(floor), is_wet=nav._wet_block) or bare(read(floor).get("name")) in _WATER)):
             break
         # Do not extend over open sea or a cliff: each missing tread has a shallow bed.
         for depth in (2, 3):
-            below = read(_offset(cell, -depth))
+            below = read(offset_cell(cell, -depth))
             if _solid(below):
                 break
-            if not (_air(below) or bare(below.get("name")) in _WATER):
+            if not (is_open_air_block(below, is_wet=nav._wet_block) or bare(below.get("name")) in _WATER):
                 return None
         else:
             break
@@ -105,9 +99,9 @@ def _breach(read, line, materials, protected):
     for i, cell in enumerate(line):
         if i and _stand(read, cell):
             return (*actions, ("move", cell))
-        if i == 3 or not _solid(read(_offset(cell, -1))):
+        if i == 3 or not _solid(read(offset_cell(cell, -1))):
             break
-        blocked = [p for dy in (1, 0) if not _clear(read(p := _offset(cell, dy)))]
+        blocked = [p for dy in (1, 0) if not _clear(read(p := offset_cell(cell, dy)))]
         cuts += len(blocked)
         if not blocked or cuts > 3 or not all(_cuttable(read, p, materials, protected) for p in blocked):
             break
@@ -159,7 +153,7 @@ def repair_surface_leg(ex, state, st, dest, *, check):
         if block_cell(st["pos"]) != current or st.get("on_ground") is not True or not _stand(read, current):
             raise SurfaceRepairMiss(f"修路时未站稳在已核验格 {current}")
         if action == "move":
-            if not _stand(read, cell) or (cell[1] > current[1] and not _clear(read(_offset(current, 2)))):
+            if not _stand(read, cell) or (cell[1] > current[1] and not _clear(read(offset_cell(current, 2)))):
                 raise SurfaceRepairMiss(f"修路落点已失去承重或净空 {cell}")
             pos = list(foot_center(cell))
             result = ex.move_to(pos=pos, rng=0, timeout=4, retries=0, stop_on=_STOP)
@@ -174,12 +168,13 @@ def repair_surface_leg(ex, state, st, dest, *, check):
             args = {"pos": list(cell)}
         else:
             bx, by, bz = cell
-            anchors = (_offset(cell, -1), *((bx + dx, by, bz + dz) for dx, dz in nav._CARDINAL_DIRS))
+            anchors = (offset_cell(cell, -1), *((bx + dx, by, bz + dz) for dx, dz in nav._CARDINAL_DIRS))
             slot = read(cell)
             if (protected(cell) or nav.overlaps_player_aabb(st["pos"], cell)
                     or not any(_solid(read(p)) for p in anchors)
                     or eye_to_block_dist(st, cell) > nav.PLACE_REACH
-                    or not (_air(slot) or (action == "bridge" and bare(slot.get("name")) in _WATER))):
+                    or not (is_open_air_block(slot, is_wet=nav._wet_block)
+                            or (action == "bridge" and bare(slot.get("name")) in _WATER))):
                 raise SurfaceRepairMiss(f"垫块格已变化或不可达 {cell}")
             item = pick_placeable(state)
             sneak = action == "bridge" and not st.get("sneaking")

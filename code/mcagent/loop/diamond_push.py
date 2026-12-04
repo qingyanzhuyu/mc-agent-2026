@@ -28,7 +28,7 @@ from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, BiomeQuickAction, CatchAquaticMob, SummonIronGolem,
-    fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
+    fishing_bucket_ready, fishing_stance_safe, fishing_water_anchor_seen, live_fish, observed_taming_target,
 )
 from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest
 from ..skills.world_memo import memo_for
@@ -320,7 +320,8 @@ def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISH
         return "缺少当前位置，无法确认附近有可捞的鱼"
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
     radius = min(radius, TACTICAL_FISHING_RADIUS)
-    if not any(live_fish(row) and math.dist(origin, row["pos"]) <= radius for row in rows):
+    live = any(live_fish(row) and math.dist(origin, row["pos"]) <= radius for row in rows)
+    if not live and not fishing_water_anchor_seen(state, st, memo):
         return "附近没有观察到可捞的鱼"
     if not fishing_stance_safe(state, st):
         return "捞鱼需要主世界白天的安全干岸站位（生命至少 12）"
@@ -328,6 +329,8 @@ def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISH
         return "捞鱼须先备齐铁级镐"
     if not fishing_bucket_ready(state, st, memo):
         return "捞鱼缺桶，且无法保留备镐铁料并就地造桶"
+    if not live:
+        card_hit("C-1205", "近期未见活鱼，按 96 格内未冷却水域线索放行战术捞鱼")
     return ""
 
 

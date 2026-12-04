@@ -606,6 +606,74 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         self.assertIn("dried_ghast", nether["types"])
         self.assertNotIn("terracotta", nether["types"])
 
+    def test_empty_bucket_radar_preserves_other_discoveries_and_records_deep_water(self):
+        clock = _FakeClock()
+        source = (26, -35, 10)
+        world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
+            {"name": "water", "pos": source, "properties": {"level": 0}},
+            {"name": "water", "pos": (25, -35, 10), "properties": {"level": 1}},
+            {"name": "water", "pos": (59, -35, 10), "properties": {"level": 0}},
+            {"name": "sculk_shrieker", "pos": (60, -37, 10)},
+            {"name": "birch_log", "pos": (70, -35, 10)},
+        ]})
+        world.pos = (10.5, -35.0, 10.5)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+
+        loop._maybe_radar_scan()
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+
+        rare, secondary, water = world.find_blocks_calls
+        self.assertEqual([(call["radius"], call["limit"]) for call in (rare, secondary)],
+                         [(128, 64), (128, 64)])
+        self.assertIn("sculk_shrieker", rare["types"])
+        self.assertIn("birch_log", secondary["types"])
+        self.assertNotIn("water", rare["types"] + secondary["types"])
+        self.assertEqual(water, {"types": ["water"], "radius": 48, "limit": 48})
+        memo = memo_for(state)
+        self.assertEqual({entry.pos for entry in memo.query("water")}, {source})
+        self.assertEqual(memo.landmarks("deep_dark"), [(60, -37, 10)])
+        self.assertEqual(memo.landmarks("birch_forest"), [(70, -35, 10)])
+
+    def test_water_radar_requires_an_empty_bucket_in_the_overworld(self):
+        for dimension, item, expected_lanes in (
+            ("overworld", "water_bucket", 2),
+            ("the_nether", "bucket", 1),
+        ):
+            with self.subTest(dimension=dimension, item=item):
+                clock = _FakeClock()
+                world = _MockRoadsideWorld(clock=clock, dimension=dimension)
+                loop, state, _ = self._make_loop(world, clock=clock)
+                state.set_inventory({"items": [{"name": item, "count": 1}]})
+                loop._maybe_radar_scan()
+                loop._radar_pending.result(timeout=2)
+                loop._maybe_radar_scan()
+
+                self.assertEqual(len(world.find_blocks_calls), expected_lanes)
+                self.assertTrue(all("water" not in call["types"] for call in world.find_blocks_calls))
+
+    def test_water_radar_skips_dispatch_if_bucket_was_filled_during_structure_scan(self):
+        clock = _FakeClock()
+        world = _MockRoadsideWorld(clock=clock)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+        find = world.find_blocks
+
+        def fill_bucket(**kwargs):
+            payload = find(**kwargs)
+            if len(world.find_blocks_calls) == 1:
+                state.set_inventory({"items": [{"name": "water_bucket", "count": 1}]})
+            return payload
+
+        with patch.object(world, "find_blocks", side_effect=fill_bucket):
+            loop._maybe_radar_scan()
+            loop._radar_pending.result(timeout=2)
+            loop._maybe_radar_scan()
+
+        self.assertEqual(len(world.find_blocks_calls), 2)
+        self.assertTrue(all("water" not in call["types"] for call in world.find_blocks_calls))
+
     def test_radar_rescans_the_same_column_at_mining_depths(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [

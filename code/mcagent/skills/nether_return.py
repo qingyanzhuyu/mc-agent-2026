@@ -12,6 +12,7 @@ from .base import Skill, rec
 from .camp_plan import EDIBLE_FOODS, compute_withdraw_plan, restart_kit_for
 from .field import scan_blocks
 from .items import AIR, STONE_OR_BETTER_PICKS, best_pickaxe
+from .nether_debris import retrace_debris_exit
 from .nether_portal import _entry_options
 from .nether_site import (
     PORTAL, SOLID, _above, _cell, _center, _dimension, _hazard, _name, _neighbors, _pos, _standable, _standing, _walk,
@@ -89,6 +90,7 @@ def _visible_portal_feet(ex, blocks):
 def _approach_portal(ex, state):
     memo = memo_for(state)
     tried_stands = set()
+    used_mine_trail = False
     for hop in range(_MAX_HOPS + 1):
         st = state.refresh_status(ex.client, max_age_s=0)
         if _dimension(st) != "nether" or not _standing(ex, st, through_portal=True):
@@ -100,8 +102,9 @@ def _approach_portal(ex, state):
             raise Replan("下界返门扫描期间世界未就绪或维度已变")
         feet = _visible_portal_feet(ex, scan["blocks"])
         anchor = None
+        anchors = ()
         if not feet:
-            anchors = (pos for dim in _NETHER_KEYS for pos in memo.active_portals(dimension=dim))
+            anchors = tuple(pos for dim in _NETHER_KEYS for pos in memo.active_portals(dimension=dim))
             anchor = min(anchors, key=lambda cell: eye_to_block_dist(st, cell), default=None)
             if anchor is not None and dist(cur, _center(anchor)) <= _HOP_RANGE:
                 feet = _visible_portal_feet(ex, ({"pos": p} for p in (anchor, *_neighbors(anchor))))
@@ -110,6 +113,10 @@ def _approach_portal(ex, state):
         if entry is not None:
             yield from _walk(ex, state, entry.route, "nether")
             return entry.foot
+        if not used_mine_trail:
+            used_mine_trail = yield from retrace_debris_exit(ex, state, tuple(feet) or anchors, radius=_SCAN_RADIUS)
+            if used_mine_trail:
+                continue  # Re-scan from the known mine entrance before approaching the portal.
         if hop == _MAX_HOPS:
             break
 

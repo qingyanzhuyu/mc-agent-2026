@@ -320,10 +320,10 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     self.assertEqual(skill.args["count"], 4)
                     self.assertIn("为目标 enchant_item 补齐", why)
 
-    def test_enchant_readiness_requires_lapis_experience_and_obsidian_progress(self):
+    def test_enchant_readiness_requires_lapis_experience_and_actual_table_supplies(self):
         goal = GOAL_MAP["enchant_item"]
         for xp, lapis, obsidian, table, formed, multiplier in (
-            (1, 1, 0, 0, True, 2.5),
+            (1, 1, 0, 0, True, 1.0),
             (1, 1, 4, 0, False, 2.5),
             (1, 1, 0, 1, False, 2.5),
             (1, 1, 3, 0, False, 1.0),
@@ -335,7 +335,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state.set_status({**state.st, "xp_level": xp})
                 state.set_inventory({"items": [
                     {"name": name, "count": count}
-                    for name, count in (("lapis_lazuli", lapis), ("obsidian", obsidian), ("enchanting_table", table))
+                    for name, count in (("lapis_lazuli", lapis), ("obsidian", obsidian), ("enchanting_table", table),
+                                        ("diamond", 2), ("book", 1), ("iron_pickaxe", 1))
                     if count
                 ]})
                 completed = {"minecraft:story/form_obsidian"} if formed else set()
@@ -381,11 +382,14 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
     def test_redstone_goals_rank_iron_tools_before_the_direct_step(self):
         state = self._empty_state()
         completed = {"minecraft:story/smelt_iron"}
-        for goal_id, cost in (("use_lodestone", 240.0), ("crafters_crafting_crafters", 300.0)):
+        for goal_id, cost in (("use_lodestone", 35.0), ("crafters_crafting_crafters", 300.0)):
             active = resolve_active_goals(GOALS, target_goal=goal_id)
             for pick, chain in (("stone_pickaxe", ["iron_tools", goal_id]), ("diamond_pickaxe", [goal_id])):
                 with self.subTest(goal=goal_id, pick=pick):
-                    state.set_inventory({"items": [{"name": pick, "count": 1}]})
+                    stock = [{"name": pick, "count": 1}]
+                    if goal_id == "use_lodestone":
+                        stock.extend({"name": name, "count": 1} for name in ("compass", "lodestone"))
+                    state.set_inventory({"items": stock})
                     step = rank_actionable_goals(state, active, completed_advs=completed, target_goal=goal_id)[0]
                     self.assertEqual([node.id for node in step.chain], chain)
                     if pick == "diamond_pickaxe":

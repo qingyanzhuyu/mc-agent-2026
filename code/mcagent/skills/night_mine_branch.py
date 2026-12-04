@@ -3,19 +3,21 @@ from time import monotonic
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, is_mine_night_window
+from . import nav_control
 from .base import Param, Skill
 from .camp_plan import full_without_pickup_stack
 from .items import STONE_OR_BETTER_PICKS, bare
-from .mine_return import is_in_known_mine
+from .mine_return import _dry_reentry_cells, is_in_known_mine
 from .mine_shelter import (
     _boundary_open, _picks, _up, mine_enclosed_branch, mine_shelter_at_stance,
     mine_work_ready,
 )
-from .mining import SOLID_SUPPORT, dry_footing
-from .night_shelter import safe_for_night_work
+from .mining import CARDINALS, SOLID_SUPPORT, dry_footing
+from .mining_terrain import mining_blocks
+from .night_shelter import _is_solid_stable, safe_for_night_work
 from .ore_ledger import mine_reachable_ores_and_record
 from .registry import register
-from .sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist, foot_center
 from .surface_return import return_pending
 from .voxel_cache import voxel_cache_for
 
@@ -32,6 +34,63 @@ _ADVANCED = ('lapis_lazuli', 'redstone', 'diamond')
 _BRANCH_CUT_DEADLINE_S = 155.0
 _DAY_SCAN_RADIUS = 5
 NEARBY_BRANCH_ORE = 'nearby_branch_ore'
+COVERED_MINE_STAIR = 'covered_mine_stair'
+_UNCOVERED_STAIR = '白天顺采也需要已确认的干燥覆盖矿梯'
+_UNCOVERED_STAIR_COOLDOWN_S = 30.0
+
+
+def _stair_block():
+    return EnvBlocked(
+        _UNCOVERED_STAIR, missing_predicate=COVERED_MINE_STAIR,
+        searched_volume='源脚格与紧邻的已记录干燥矿梯', wake_on='cell_or_inventory_changed',
+    )
+
+
+def covered_mine_stair_cooling(state, st):
+    return ((pos := st.get('pos')) is not None and state.world_scope()[0] == 'overworld'
+            and voxel_cache_for(state).is_unreachable(COVERED_MINE_STAIR, pos))
+
+
+def _has_cover(ex, state, cell):
+    roof = _up(cell, 2)
+    block = mining_blocks(ex, (roof,), state=state, force=True).get(roof, {})
+    return bare(block.get('name')) in SOLID_SUPPORT and _is_solid_stable(block)
+
+
+def _step_under_cover(ex, state, st, origin):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    health, hurt_at = st['health'], state.last_hurt_at
+
+    def checked_status():
+        live = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or live['health'] < health or state.last_hurt_at > hurt_at or _source(state, live) is not live):
+            raise Replan('顺采换位期间安全条件或会话已变化')
+        return live
+
+    x, y, z = origin
+    # A lower tread with a roof exactly two blocks up would block entry at head height.
+    for dy in (0, 1):
+        for dx, dz in CARDINALS:
+            target = (x + dx, y + dy, z + dz)
+            dest = foot_center(target)
+            if (not is_in_known_mine(state, dest, require_record=True)
+                    or not _has_cover(ex, state, target)
+                    or not _dry_reentry_cells(ex, target, (origin,))):
+                continue
+            if block_cell(checked_status()['pos']) != origin:
+                raise Replan('顺采换位前已离开原矿梯格')
+            yield from nav_control.control_step_to(ex, state, dest, max_steps=2,
+                                                   stop_on=lambda: ('hurt', 'death'))
+            live = checked_status()
+            landed = block_cell(live['pos'])
+            if landed == origin:
+                continue
+            if landed != target or not dry_footing(ex, target, SOLID_SUPPORT) or not _has_cover(ex, state, target):
+                raise Replan('顺采换位后未确认预定的干燥覆盖矿梯')
+            card_hit('C-1224', '白天露天矿梯移至已复核的紧邻覆盖踏格')
+            return live
+    return None
 
 
 def _source(state, st):
@@ -96,7 +155,11 @@ class NightMineBranch(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return '' if _source(state, state.st) is not None else '需要安全的封口矿道或白天已记录的矿梯'
+        st = state.st
+        info = _source(state, st)
+        if info is st and covered_mine_stair_cooling(state, st):
+            return _UNCOVERED_STAIR
+        return '' if info is not None else '需要安全的封口矿道或白天已记录的矿梯'
 
     @classmethod
     def failure_scope(cls, goal, state):
@@ -126,6 +189,8 @@ class NightMineBranch(Skill):
         st = state.st
         if (info := _source(state, st)) is None:
             return False
+        if info is st and covered_mine_stair_cooling(state, st):
+            return False
         drops, picks = self._supplies(state, info, self.args['item'])
         if not _supplies_ready(state, st, info, drops, picks):
             return False
@@ -150,10 +215,21 @@ class NightMineBranch(Skill):
         self._attempted_scope = self.failure_scope(self.goal, state)
         if info is st:
             origin = block_cell(st['pos'])
+            if covered_mine_stair_cooling(state, st):
+                raise _stair_block()
+            dry = dry_footing(ex, origin, SOLID_SUPPORT)
+            if not dry or not _has_cover(ex, state, origin):
+                moved = (yield from _step_under_cover(ex, state, st, origin)) if dry else None
+                if moved is None:
+                    voxel_cache_for(state).mark_unreachable(
+                        COVERED_MINE_STAIR, origin, ttl_s=_UNCOVERED_STAIR_COOLDOWN_S,
+                    )
+                    card_hit('C-1224', '白天源脚格无可确认的紧邻覆盖踏格，同格冷却 30 秒')
+                    raise _stair_block()
+                st = moved
+                origin = block_cell(st['pos'])
+                self._attempted_scope = self.failure_scope(self.goal, state)
             air = (origin, _up(origin))
-            ceiling, _ = _boundary_open(ex, _up(origin, 2), air)
-            if ceiling.get('name') not in SOLID_SUPPORT or not dry_footing(ex, origin, SOLID_SUPPORT):
-                raise Replan('白天顺采也需要已确认的干燥覆盖矿梯')
 
             scope = state.world_scope()
             found = ex.client.find_blocks(types=sorted(ores), radius=_DAY_SCAN_RADIUS, limit=24)

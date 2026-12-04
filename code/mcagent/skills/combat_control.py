@@ -38,6 +38,7 @@ class ChaseResult:
     move_steps: int = 0
     hits: int = 0
     sidestep_used: bool = False
+    swings: int = 0
 
     @property
     def killed(self) -> bool:
@@ -370,7 +371,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
     )
     start = state.snapshot()
     world, epoch, hp = world_stamp(start), ex._preempt_epoch, start.get("health", 20)
-    steps = swings = misses = air_polls = 0
+    steps = misses = air_polls = stationary_hits = 0
+    last_strike = None
     crit = hit_pos = side_dest = None
     side_until = ready_at = 0.0
     snapshot_used = False
@@ -407,13 +409,27 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             return "dead"
         if not dead and pos is None:
             return "lost" if grounded else "unsafe_stance"
+        if last_strike is not None and not dead:
+            strike_feet, strike_pos, strike_hp = last_strike
+            target_hp = target.get("health")
+            damage = type(target_hp) in (int, float) and type(strike_hp) in (int, float) and target_hp < strike_hp
+            if damage or math.dist(feet, strike_feet) >= 0.05 or math.dist(pos, strike_pos) >= 0.05:
+                stationary_hits = 0
+                last_strike = None
+            elif grounded and stationary_hits >= 6:
+                card_hit("C-1233", "连续六次原地命中后猎物仍存活且无伤害或位移证据")
+                return "unconfirmed_damage"
+        swing_limit = max_swings is not None and result.swings >= max_swings
+        if grounded and passive and swing_limit:
+            card_hit("C-1233", f"猎物仍存活，达到 {max_swings} 次挥砍上限")
+            return "max_swings"
         if not passive and st.get("health", 20) <= state.config.hp_crit:
             return "low_health"
         if now >= deadline:
             return "budget" if grounded else "unsafe_stance"
         if grounded and legacy and not fallback:
             return "unsupported_api"
-        if grounded and ((max_swings is not None and swings >= max_swings) or misses >= 2):
+        if grounded and (swing_limit or misses >= 2):
             return "missed" if misses else "hit"
         if grounded and steps >= max_steps:
             return "budget"
@@ -426,6 +442,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                 return "snapshot_failed"
             snapshot_used, hit_pos = True, None
             steps += 1
+            stationary_hits = 0
+            last_strike = None
             continue
         if legacy and grounded:
             timeout_ms = int(min(2.5 if passive else 8.0, deadline - now) * 1000)
@@ -526,6 +544,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                         return "sidestep_failed"
                     steps += 1
                     hit_pos = None
+                    stationary_hits = 0
+                    last_strike = None
                     continue
                 crit = None
                 keys, reason = {"forward": True, "sprint": True, "jump": jump, "ms": 300}, "combat_chase"
@@ -579,11 +599,17 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             _read(ex, crit[2], crit[1])
         if striking:
             crit = None
-            swings += 1
+            result.swings += 1
             ready_at = hit_at + swing_cooldown_s(reply)
             if hit_id == eid:
                 hit_pos, misses = pos, 0
+                if passive:
+                    stationary_hits += 1
+                    last_strike = feet, pos, target.get("health")
             elif hit_id is not None:
                 return "intercepted"
             else:
                 misses += 1
+        if not striking or hit_id != eid:
+            stationary_hits = 0
+            last_strike = None

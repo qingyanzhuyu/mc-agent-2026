@@ -95,6 +95,25 @@ def block_cell(pos: Any) -> Cell:
     return (math.floor(x), math.floor(y), math.floor(z))
 
 
+def offset_cell(cell: Cell, dy: int) -> Cell:
+    """Translate a cell vertically without changing its horizontal coordinates."""
+    x, y, z = cell
+    return x, y + dy, z
+
+
+def cardinal_neighbors(cell: Cell, *, dy: int = 0) -> tuple[Cell, Cell, Cell, Cell]:
+    """Return horizontal neighbors at Y + dy in +X, -X, +Z, -Z order."""
+    x, y, z = cell
+    y += dy
+    return (x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1)  # card_hit: 无（C-1210 仅收拢等价邻格枚举）
+
+
+def face_neighbors(cell: Cell) -> tuple[Cell, Cell, Cell, Cell, Cell, Cell]:
+    """Return all six face neighbors in -X, +X, -Y, +Y, -Z, +Z order."""
+    x, y, z = cell
+    return (x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1)
+
+
 def block_center(pos: Any) -> Point3:
     """返回方块几何中心 `(bx + 0.5, by + 0.5, bz + 0.5)`，消除角点正负轴不对称偏差。"""
     bx, by, bz = block_cell(pos)

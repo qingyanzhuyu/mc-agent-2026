@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
+from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result, take_flee_fallback_reason
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
 from mcagent.skills.base import Param, Skill, _COOLDOWN, rec
@@ -86,15 +86,16 @@ class FleeStuckFightBackTests(unittest.TestCase):
         start = tuple(state.pos)
         world.st["pos"][0] -= moved
         state.set_status(world.status())
-        record_flee_result(state, flee_retry_scope(state), start, STALLED)
+        record_flee_result(state, flee_retry_scope(state), start, "动作受击中断", hurt_interrupted=True)
 
-    def loop(self, world, ex, state, planner, *, max_steps, relog=False):
-        return MainLoop(world, state, ex, planner, log=lambda *_: None, clock=lambda: 0.0,
+    def loop(self, world, ex, state, planner, *, max_steps, relog=False, clock=lambda: 0.0,
+             cooldown_cap=0.0, log=lambda *_: None):
+        return MainLoop(world, state, ex, planner, log=log, clock=clock,
                         config=LoopConfig(enable_monitor=False, enable_mob_relog=relog, enable_roadside_scan=False,
-                                          max_steps=max_steps, idle_sleep_s=0.0, failure_cooldown_cap_s=0.0))
+                                          max_steps=max_steps, idle_sleep_s=0.0, failure_cooldown_cap_s=cooldown_cap))
 
-    def test_two_fast_retreat_failures_equip_and_strike_without_chasing(self):
-        world, ex, state, planner = self.setup_session(items={"wooden_sword": 1, "iron_sword": 1})
+    def test_first_verified_retreat_stall_equips_and_strikes_in_the_same_dispatch(self):
+        world, ex, state, _ = self.setup_session(items={"wooden_sword": 1, "iron_sword": 1})
 
         def stuck(ex, state, intent):
             pos = list(state.pos)
@@ -104,12 +105,110 @@ class FleeStuckFightBackTests(unittest.TestCase):
             return False
 
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=stuck):
-            self.loop(world, ex, state, planner, max_steps=5).run()
-        self.assertEqual(ex.acts, ["move_to", "move_to", "equip", "attack", "move_to"])
+            drive(EmergencyEscape(intent="flee"), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "equip", "attack", "move_to"])
         self.assertIn(("equip", {"item": "iron_sword", "slot": "hand"}), world.calls)
         hit, = [args for action, args in world.calls if action == "attack"]
         self.assertEqual((hit["entity_id"], hit["max_hits"], hit["chase"]), (7, 1, False))
-        self.assertAlmostEqual(state.pos[0], -0.2)
+        self.assertAlmostEqual(state.pos[0], -0.1)
+
+    @staticmethod
+    def stationary_retreat(ex, state, intent):
+        yield rec("move_to", ex.move_to(pos=list(state.pos), rng=0))
+        state.refresh_status(ex.client, max_age_s=0)
+        return False
+
+    def test_first_stall_without_a_weapon_can_pillar_in_the_same_dispatch(self):
+        world, ex, state, _ = self.setup_session(items={"cobblestone": 1})
+        skill = EmergencyEscape(intent="flee")
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=self.stationary_retreat):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to", "place"])
+        self.assertEqual((state.pos[1], world.blocks[0, 64, 0]), (65.0, "cobblestone"))
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_flee_stall_does_not_trigger_defense_on_a_player_creeper_or_physical_hazard(self):
+        for kind in ("player", "creeper", "fire"):
+            with self.subTest(kind=kind):
+                world, ex, state, _ = self.setup_session(
+                    mob="creeper" if kind == "creeper" else "zombie",
+                    items={"iron_sword": 1, "cobblestone": 1},
+                )
+                if kind == "player":
+                    world.mob["type"] = "player"
+
+                def retreat(ex, state, intent):
+                    yield from self.stationary_retreat(ex, state, intent)
+                    if kind == "fire":
+                        world.st["on_fire"] = True
+                        state.refresh_status(ex.client, max_age_s=0)
+                    return False
+
+                state.set_status(world.status())
+                with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                           return_value=retreat):
+                    with self.assertRaisesRegex(Replan, "水平位移不足"):
+                        drive(EmergencyEscape(intent="flee"), ex, state)
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_actual_path_failure_allows_defense_but_preemption_does_not(self):
+        for preempted in (False, True):
+            with self.subTest(preempted=preempted):
+                _, ex, state, _ = self.setup_session(items={"iron_sword": 1})
+
+                def no_path(ex, state, intent):
+                    yield from self.stationary_retreat(ex, state, intent)
+                    cause = ApiError("path_not_found", "无路")
+                    if preempted:
+                        raise Replan("动作被安全层抢占") from cause
+                    raise cause
+
+                with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=no_path):
+                    if preempted:
+                        with self.assertRaisesRegex(Replan, "抢占"):
+                            drive(EmergencyEscape(intent="flee"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                    else:
+                        drive(EmergencyEscape(intent="flee"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to", "equip", "attack", "move_to"])
+
+    def test_third_matching_failure_switches_to_scout_even_when_retreats_are_slow(self):
+        world, ex, state, planner = self.setup_session()
+        now = 0.0
+        logs = []
+
+        def stalled(ex, state, intent):
+            nonlocal now
+            yield from self.stationary_retreat(ex, state, intent)
+            now += 2.0
+            return False
+
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=stalled), \
+                patch("mcagent.loop.flee_retry.time") as retry_clock, \
+                patch("mcagent.loop.flee_retry.card_hit") as hits:
+            retry_clock.monotonic.side_effect = lambda: now
+            result = self.loop(world, ex, state, planner, max_steps=4, clock=lambda: now,
+                               cooldown_cap=1.0, log=logs.append).run()
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(ex.acts, ["move_to"] * 4)
+        self.assertEqual(state.pos, [1.5, 64.0, 1.5])  # Fourth dispatch is ScoutFallback, not a retreat.
+        hits.assert_called_once()
+        self.assertEqual(hits.call_args.args[0], "C-1230")
+        self.assertIn(STALLED, hits.call_args.args[1])
+        self.assertTrue(any("scout_island" in line and "贴身撤退同因 10 秒内连败三次" in line
+                            and STALLED in line for line in logs))
+
+    def test_streak_requires_three_consecutive_matching_failures_in_a_rolling_window(self):
+        _, _, state, _ = self.setup_session()
+        scope, start = flee_retry_scope(state), tuple(state.pos)
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now, reason in ((0, STALLED), (1, STALLED), (2, "path_not_found"),
+                                (3, STALLED), (12, STALLED), (13, STALLED), (14, STALLED)):
+                with self.subTest(now=now):
+                    clock.monotonic.return_value = now
+                    record_flee_result(state, scope, start, reason, fast=True)
+                    self.assertEqual(bool(take_flee_fallback_reason(state)), now == 14)
+            self.assertFalse(take_flee_fallback_reason(state))
 
     def test_ready_counterattack_runs_before_relog(self):
         world, ex, state, planner = self.setup_session(items={"iron_sword": 1})
@@ -121,16 +220,16 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["equip", "attack", "move_to"])
         self.assertEqual(result.skills_completed, 1)
 
-    def run_two_stalls_then_defense(self, world, ex, state, planner, *, max_steps):
+    def run_stall_then_defense(self, world, ex, state, planner, *, max_steps):
         retreats = 0
 
         def flee(ex, state, intent):
             nonlocal retreats
             retreats += 1
-            x = state.pos[0] - 0.1 if retreats <= 2 else -7.5
+            x = state.pos[0] - 0.1 if retreats == 1 else -7.5
             yield rec("move_to", ex.move_to(pos=[x, 64, 0.5], rng=0))
             state.refresh_status(world, max_age_s=0)
-            return retreats > 2
+            return retreats > 1
 
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=flee), \
                 patch("mcagent.skills.stalled_defense.wait_attack_cooldown"):
@@ -149,20 +248,20 @@ class FleeStuckFightBackTests(unittest.TestCase):
             return {"hits": 1, "killed": False}
 
         world.hit_receipts = iter((knockback, landed, landed, landed))
-        result = self.run_two_stalls_then_defense(world, ex, state, planner, max_steps=8)
-        self.assertEqual(ex.acts, ["move_to", "move_to", "equip", *["attack"] * 4, "move_to"])
+        result = self.run_stall_then_defense(world, ex, state, planner, max_steps=7)
+        self.assertEqual(ex.acts, ["move_to", "equip", *["attack"] * 4, "move_to"])
         self.assertEqual(result.skills_completed, 1)
-        self.assertEqual(result.skills_replan, 2)
+        self.assertEqual(result.skills_replan, 0)
         self.assertEqual(state.pos, [-7.5, 64.0, 0.5])
 
     def test_interruption_after_a_landed_hit_does_not_trigger_fast_failure_scout(self):
         world, ex, state, planner = self.setup_session(items={"iron_sword": 1})
         world.hit_receipts = iter((lambda _: {"hits": 1, "killed": False, "interrupted_by": "stop"},))
 
-        result = self.run_two_stalls_then_defense(world, ex, state, planner, max_steps=5)
+        result = self.run_stall_then_defense(world, ex, state, planner, max_steps=4)
 
-        self.assertEqual(result.skills_replan, 3)  # Two retreats, then a real interruption.
-        self.assertEqual(ex.acts, ["move_to", "move_to", "equip", "attack", "move_to"])
+        self.assertEqual(result.skills_replan, 1)  # Only the real interruption replans.
+        self.assertEqual(ex.acts, ["move_to", "equip", "attack", "move_to"])
         self.assertEqual(state.pos, [-7.5, 64.0, 0.5])  # Ordinary retreat, not the scout fallback.
 
     def test_knockback_with_headroom_and_blocks_prefers_cover_to_waiting(self):

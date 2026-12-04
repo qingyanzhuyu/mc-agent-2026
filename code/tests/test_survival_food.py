@@ -29,6 +29,48 @@ from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
+class BreedFlockSearchTests(unittest.TestCase):
+    def test_all_empty_stops_after_three_clusters_and_leaves_unvisited_flock(self):
+        anchors = [(x, 64, 0) for x in (8, 18, 28, 39)]
+        alias = (9, 64, 0)
+        world = FoodWorld(items={"hay_block": 1}, blocks={(x, 63, 0): "stone" for x in range(40)})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for anchor in anchors:
+            memo.record_landmark("sheep_flock", anchor)
+        memo.record_landmark("sheep", alias)
+        scans = []
+        get_entities = world.get_entities
+
+        def observe(**kwargs):
+            scans.append(world.st["pos"][0])
+            return get_entities(**kwargs)
+
+        with patch.object(world, "get_entities", side_effect=observe):
+            with self.assertRaisesRegex(EnvBlocked, "羊群地标"):
+                drive(make("breed_animal", {"animal": "sheep"}), ex, state)
+
+        self.assertEqual(scans, [0.5, 8.5, 8.5, 18.5, 18.5, 28.5, 28.5])
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchors[-1]])
+        self.assertNotIn(alias, memo.landmarks("sheep"))
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertEqual(state.count("hay_block"), 1)
+
+    def test_unready_second_scan_does_not_remove_the_flock(self):
+        anchor = (8, 64, 0)
+        world = FoodWorld(items={"wheat": 2})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", anchor)
+
+        with patch.object(world, "get_entities",
+                          side_effect=[{"entities": []}, {"entities": []}, ApiError("not_ready")]):
+            with self.assertRaisesRegex(Replan, "not_ready"):
+                drive(make("breed_animal", {"animal": "sheep"}), ex, state)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+        self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+
+
 class StackedFoodWorld(FoodWorld):
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -554,6 +596,62 @@ class TestStaticHunting(unittest.TestCase):
 
 
 class TestControlHunting(unittest.TestCase):
+    def test_stationary_unhurt_prey_stops_at_six_swings_and_is_skipped_next_run(self):
+        for weapon in ("iron_sword", None):
+            with self.subTest(weapon=weapon):
+                world = FoodWorld(
+                    items={weapon: 1} if weapon else {}, entities=[_animal("cow", 1, (1.0, 64, 0.5))],
+                )
+                ex, state = world.session()
+                strikes = []
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    eid = 2 if request["yaw"] == 0 else 1  # Pig is north; cow is east.
+                    strikes.append(eid)
+                    if eid == 2:
+                        world.attack(eid, chase=False)
+                    return {"hits": [{"entity": {"id": eid}}], "moved": 0}
+
+                args = {"target_restore": 4, "cook": False}
+                with (patch.object(world, "control", create=True, side_effect=strike),
+                      patch("mcagent.skills.combat_control.swing_cooldown_s", return_value=0)):
+                    with self.assertRaisesRegex(EnvBlocked, "附近未找到可获取"):
+                        drive(make("gather_food", args), ex, state)
+                    self.assertEqual(strikes, [1] * 6)
+                    self.assertEqual(world.entities[0]["health"], 10)
+                    world.entities.append(_animal("pig", 2, (0.5, 64, -0.5)))
+                    steps = drive(make("gather_food", args), ex, state)
+
+                self.assertEqual([step["entity_id"] for step in steps if step["op"] == "control"], [2])
+                self.assertEqual(state.count("porkchop"), 2)
+
+    def test_damage_progress_respects_weapon_budget_and_final_swing_can_kill(self):
+        for weapon, limit, damage, reason in (
+            ("iron_sword", 6, 0.25, "max_swings"),
+            ("stone_axe", 10, 0.25, "max_swings"),
+            (None, 10, 1, "dead"),
+        ):
+            with self.subTest(weapon=weapon, reason=reason):
+                world = FoodWorld(
+                    items={weapon: 1} if weapon else {}, entities=[_animal("cow", 1, (1.0, 64, 0.5))],
+                )
+                ex, state = world.session()
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    world.entities[0]["health"] -= damage
+                    return {"hits": [{"entity": {"id": 1}}], "moved": 0}
+
+                with (patch.object(world, "control", create=True, side_effect=strike) as control,
+                      patch("mcagent.skills.combat_control.swing_cooldown_s", return_value=0)):
+                    steps = drive(GatherFood(cook=False)._hunt_single_animal(
+                        ex, state, 1, 0, time.monotonic() + 10,
+                    ), ex)
+
+                self.assertEqual(control.call_count, limit)
+                self.assertEqual(steps[-1]["reason"], reason)
+
     def test_timed_out_coordinate_hop_only_retries_if_it_closed_the_gap(self):
         for landed_x, caught in ((26.5, True), (3.0, False)):
             with self.subTest(landed_x=landed_x):
@@ -641,7 +739,7 @@ class TestControlHunting(unittest.TestCase):
                 raise ApiError("path_not_found", "blocked fallback hop")
 
         for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0), ("blocked", 1),
-                                   ("sidestep_failed", 0), ("out_of_range", 1)):
+                                   ("sidestep_failed", 0), ("out_of_range", 1), ("budget", 0)):
             with self.subTest(reason=reason, move_steps=move_steps):
                 world = BlockedHopWorld(entities=[_animal("cow", 1)])
                 ex, state = world.session()
@@ -851,6 +949,63 @@ class TestDenseForage(unittest.TestCase):
                 self.assertEqual(state.count("hay_block"), 1 + (count if item == "hay_block" else 0))
                 self.assertEqual(state.count("andesite"), 0)
                 self.assertEqual(state.count("stone"), 35 * 64)
+
+    def test_full_bag_uses_emergency_quota_to_pick_up_roadside_hay(self):
+        hay = (1, 64, 0)
+        world = StackedFoodWorld(
+            blocks={hay: "hay_block"},
+            items={"stone": 31 * 64, "dirt": 16, "cobblestone": 63, "raw_copper": 16,
+                   "rotten_flesh": 1, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo_for(state).record_seen("structure", "hay_block", hay)
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        drive(GatherFood(hay_only=True, hunt=False, cook=False), ex, state)
+
+        self.assertEqual(ex.acts, ["drop", "dig"])
+        self.assertEqual(state.count("hay_block"), 1)
+        self.assertEqual(state.count("raw_copper"), 0)
+        for item, count in (("dirt", 16), ("cobblestone", 63), ("rotten_flesh", 1), ("stone_pickaxe", 1)):
+            self.assertEqual(state.count(item), count)
+
+    def test_hay_and_nether_food_share_full_inventory_hold_until_inventory_changes(self):
+        hay = (1, 64, 0)
+        for fail_hay_first in (True, False):
+            with self.subTest(fail_hay_first=fail_hay_first):
+                world = StackedFoodWorld(blocks={hay: "hay_block"}, items={"stone": 35 * 64, "stone_sword": 1})
+                ex, state = world.session()
+                memo_for(state).record_seen("structure", "hay_block", hay)
+                planner = RulePlanner(registry={"gather_food": GatherFood})
+
+                def roadside():
+                    plan = planner.choose_proactive_survival(state)
+                    return plan.skill if plan else None
+
+                def preflight():
+                    return planner._apply_nether_preflight(state, "build_and_enter_portal", {})[0]
+
+                def assert_both_candidates():
+                    self.assertTrue(roadside().args["hay_only"])
+                    self.assertGreater(preflight().args["target_cooked"], 0)
+
+                assert_both_candidates()
+                skill = roadside() if fail_hay_first else preflight()
+                with self.assertRaises(EnvBlocked) as raised:
+                    drive(skill, ex, state)
+                self.assertEqual(raised.exception.missing_predicate, "inventory:space")
+                planner.record_environment_block(skill, raised.exception, state)
+
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(roadside())
+                self.assertIsNone(preflight())
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("drop", ex.acts)
+
+                world.items["stone"] -= 64
+                state.set_inventory(world.inventory())
+                planner.refresh_environment_blocks(state)
+                assert_both_candidates()
 
     def test_full_bag_makes_room_for_ripe_berries(self):
         bush = (1, 64, 0)

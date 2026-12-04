@@ -103,7 +103,6 @@ class NightMineMaterialsTests(unittest.TestCase):
         world.add_liquid(north)
         world.add_liquid(south)
         world.queue('interact', scoop_lava, scoop_lava)
-        world.queue('advancements', {'ready': True, 'advancements': []})
         skill = NightMineMaterials(item='lava_bucket', count=2)
         self.assertTrue(skill.can_start(state))
         drive(skill, ex, state)
@@ -119,19 +118,16 @@ class NightMineMaterialsTests(unittest.TestCase):
         ex, state, info = self.seal(world)
         info['mining_exhausted'] = True
         state.set_sealed_shelter(info)
-        with self.assertRaises(EnvBlocked) as miss:
-            skill = NightMineMaterials(item='lava_bucket')
-            self.assertTrue(skill.can_start(state))
-            drive(skill, ex, state)
-        self.assertEqual(miss.exception.missing_predicate, 'night_mine_lava_bucket')
-        self.assertEqual(miss.exception.wake_on, 'cooldown')
-        self.assertGreater(miss.exception.retry_after_s, 0)
-        self.assertEqual(skill.attempted_scope, NightMineMaterials(item='lava_bucket', count=4).cooldown_key(state))
-        skill.mark_failed()
-        self.assertTrue(NightMineMaterials(item='lava_bucket').is_cooling(state))
-        self.assertFalse(NightMineMaterials(item='flint').is_cooling(state))
+        skill = NightMineMaterials(item='lava_bucket')
+        self.assertTrue(skill.can_start(state))
+        [deferred] = drive(skill, ex, state)
+        self.assertEqual(deferred['op'], 'night_mine_material_deferred')
+        self.assertGreater(deferred['retry_after_s'], 0)
+        self.assertFalse(NightMineMaterials(item='lava_bucket', count=4).can_start(state))
+        self.assertTrue(NightMineMaterials(item='flint').can_start(state))
         self.assertEqual(ex.acts, [])
         self.assert_unchanged_route(world, state, info)
+        info = state.get_sealed_shelter()
         branch = (0, world.y, 1)
         info['mine_cells'][branch] = info['pos']
         info['work_air'] += (branch, (0, world.y + 1, 1))
@@ -139,15 +135,31 @@ class NightMineMaterialsTests(unittest.TestCase):
         state.set_sealed_shelter(info)
         world.st['pos'] = [.5, world.y, 1.5]
         state.refresh_status(world, max_age_s=0)
-        self.assertFalse(NightMineMaterials(item='lava_bucket').is_cooling(state))
+        self.assertFalse(NightMineMaterials(item='lava_bucket').can_start(state))
+
+    def test_source_that_stays_in_place_after_interaction_is_deferred(self):
+        world = MaterialsMine(bucket=1)
+        ex, state, info = self.seal(world)
+        cell = (0, world.y + 1, 1)
+        world.add_liquid(cell)
+        world.queue('interact', {'changed': False})
+        skill = NightMineMaterials(item='lava_bucket')
+
+        records = drive(skill, ex, state)
+
+        self.assertEqual(records[-1]['op'], 'night_mine_material_deferred')
+        self.assertFalse(skill.can_start(state))
+        self.assertEqual(state.count('bucket'), 1)
+        self.assertEqual(state.count('lava_bucket'), 0)
+        self.assertEqual(world.blocks[cell], 'lava')
+        self.assert_unchanged_route(world, state, info)
 
     def test_unknown_material_faces_get_one_probe_then_negative_evidence_blocks_dispatch(self):
         world = MaterialsMine()
         ex, state, _ = self.seal(world)
         skill = NightMineMaterials(item='flint')
         self.assertTrue(skill.can_start(state))
-        with self.assertRaises(EnvBlocked):
-            drive(skill, ex, state)
+        drive(skill, ex, state)
         self.assertFalse(skill.can_start(state))
         self.assertEqual(ex.acts, [])
 
@@ -176,8 +188,8 @@ class NightMineMaterialsTests(unittest.TestCase):
                     del world.levels[cell]
                 elif danger != 'flowing':
                     world.blocks[behind] = danger
-                with self.assertRaises(EnvBlocked):
-                    drive(NightMineMaterials(item='lava_bucket'), ex, state)
+                [deferred] = drive(NightMineMaterials(item='lava_bucket'), ex, state)
+                self.assertEqual(deferred['op'], 'night_mine_material_deferred')
                 self.assertEqual(ex.acts, [])
                 self.assert_unchanged_route(world, state, info)
 
@@ -320,7 +332,7 @@ class NightMineMaterialsTests(unittest.TestCase):
         cell = (0, world.y + 1, 1)
         world.blocks[cell] = 'gravel'
         world.blocks[0, world.y + 2, 1] = 'gravel'
-        with self.assertRaises(EnvBlocked):
-            drive(NightMineMaterials(item='flint'), ex, state)
+        [deferred] = drive(NightMineMaterials(item='flint'), ex, state)
+        self.assertEqual(deferred['op'], 'night_mine_material_deferred')
         self.assertEqual(ex.acts, [])
         self.assert_unchanged_route(world, state, info)

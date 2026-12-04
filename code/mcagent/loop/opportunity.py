@@ -10,7 +10,9 @@ from ..skills.combat import hunt_encounter_seen, solo_hunt_seen
 from ..skills.observations import CachedTerrain
 from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
 from ..skills.survival_fish import cast_water_seen
-from ..skills.t2_overworld import bucket_fish_seen, fish_observation_types
+from ..skills.t2_overworld import (
+    FISHING_TARGET_MISSING, bucket_fish_seen, fish_observation_types, fishing_stance_safe, fishing_water_anchor_seen,
+)
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
 from .goals import is_goal_achieved, is_goal_stopped_out
@@ -62,7 +64,7 @@ class OpportunityWait:
             return ("hostile",)
         if kind == "reachable_pair":
             return pair_observation_types(target)
-        if self.missing in ("visible_entity:fish", "visible_block:water"):
+        if self.missing in (FISHING_TARGET_MISSING, "visible_block:water"):
             return fish_observation_types()
         return ()
 
@@ -78,6 +80,10 @@ class OpportunityWait:
             if fresh:
                 card_hit("C-1078", "新末地门证据解除原地缺环境挂起")
             return fresh
+        if (self.missing == FISHING_TARGET_MISSING and fishing_stance_safe(state, status)
+                and fishing_water_anchor_seen(state, status, memo_for(state))):
+            card_hit("C-1205", "未冷却水域线索解除战术捞鱼的观察挂起")
+            return True
         terrain = CachedTerrain(voxel_cache_for(state), status.get("dimension") or "overworld")
         if self.missing == "reachable_open_water":
             return cast_water_seen(terrain, status, self.after)

@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.night_shelter import NightShelter, safe_for_night_work
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -45,6 +47,129 @@ class NightMineWorkTests(unittest.TestCase):
         state.set_inventory(world.inventory())
         world.calls.clear()
         return ex, state, planner
+
+    def test_long_iron_trip_at_nightfall_seals_then_mines_without_returning(self):
+        world = FurnaceMineWorld()
+        world.items.update(coal=2, furnace=1)
+        world.st.update(time_of_day=9000, is_day=True)
+        ex, state = world.underground_session()
+        planner = RulePlanner()
+        trip = SmeltIron(count=12)
+        collect = trip._collect_long
+        root = state.pos[:]
+
+        def collect_at_dusk(*args):
+            world.st.update(time_of_day=13000, is_day=False)
+            yield from collect(*args)
+
+        with patch.object(trip, '_collect_long', side_effect=collect_at_dusk):
+            drive(trip, ex, state)
+
+        self.assertEqual(state.pos, root)
+        info = state.get_sealed_shelter()
+        self.assertIsNotNone(info)
+        plugs = info['exit_plan']['seal_cells']
+        self.assertEqual(set(actions(world)), {('place', p) for p in plugs})
+        ore = (0, world.y, -1)
+        world.blocks[ore] = 'iron_ore'
+        world.invalidate_block_cache(ore)
+        choice = planner.choose(state)
+        self.assertEqual(choice.skill.name, 'smelt_iron', choice.reason)
+        drive(choice.skill, ex, state)
+        self.assertGreater(state.count('raw_iron'), 0)
+        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
+
+    def test_optional_material_miss_cools_the_seal_without_holding_up_branch_work(self):
+        cases = (('enter_the_nether', 'flint', {}),
+                 ('lava_bucket', 'lava_bucket', {'bucket': 1}))
+        for goal, item, stock in cases:
+            with self.subTest(item=item):
+                world = MineWorld(y=5, pick='iron_pickaxe', cobble=32)
+                world.items.update(shield=1, diamond=4, iron_ingot=3, **stock)
+                world.st['armor_points'] = 2
+                ex, state, _ = self.seal(world)
+                planner = RulePlanner(ledger=(GOAL_MAP[goal],))
+                with patch('mcagent.skills.night_mine_materials.monotonic', return_value=1000):
+                    choice = planner.choose(state)
+                    self.assertEqual((choice.skill.name, choice.skill.args['item']), ('night_mine_materials', item))
+                    records = drive(choice.skill, ex, state)
+                    self.assertIn('night_mine_material_deferred', [row['op'] for row in records])
+                    self.assertEqual(state.count(item), 0)
+                    work = planner.choose(state)
+                    self.assertEqual(work.skill.name, 'night_mine_branch', work.reason)
+                    drive(work.skill, ex, state)
+                    self.assertFalse(choice.skill.can_start(state))
+
+    def test_sealed_mine_with_carried_furnace_opens_one_safe_work_nook(self):
+        world = FurnaceMineWorld()
+        ex, state, _ = self.seal(world)
+        planner = RulePlanner(gate_first_iron=True)
+        world.items.update(raw_iron=3, coal=1, furnace=1, crafting_table=1, stick=2)
+        state.set_inventory(world.inventory())
+        plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'smelt_shelter_iron')
+        book = lease_book_for(state)
+        now = 0.0
+
+        def finish_batch(_):
+            nonlocal now
+            pos, = world.furnace_in
+            now = book.get_lease(pos).ready_at
+            world.furnace_in[pos].clear()
+            world.furnace_fuel[pos].clear()
+            world.furnace_out[pos] = {'iron_ingot': 3}
+
+        with (patch.object(book, '_clock', lambda: now),
+              patch('mcagent.skills.shelter_work.monotonic', lambda: now),
+              patch('mcagent.skills.shelter_work.sleep', side_effect=finish_batch)):
+            drive(skill, ex, state)
+
+        pos, = world.furnace_in
+        self.assertEqual(actions(world), [('dig', pos), ('place', pos), ('dig', pos)])
+        self.assertIn(pos, state.get_sealed_shelter()['work_air'])
+        self.assertEqual(state.count('iron_ingot'), 3)
+
+        def craft_pick(world, *, item, count, **_):
+            self.assertEqual((item, count), ('iron_pickaxe', 1))
+            self.assertEqual(world.blocks.get(pos), 'crafting_table')
+            world.items['iron_ingot'] -= 3
+            world.items['stick'] -= 2
+            world.items[item] = 1
+            return {'crafted': item, 'gained': 1, 'used_table': True}
+
+        world.calls.clear()
+        world.queue('craft', craft_pick)
+        choice = planner.choose(state)
+        self.assertEqual((choice.skill.name, choice.skill.args['item']), ('craft_iron_gear', 'iron_pickaxe'))
+        drive(choice.skill, ex, state)
+        self.assertEqual(state.count('iron_pickaxe'), 1)
+        self.assertEqual(actions(world), [('place', pos), ('dig', pos)])
+        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
+
+    def test_no_pick_still_collects_iron_before_waiting_in_the_sealed_mine(self):
+        world = FurnaceMineWorld()
+        pos = (0, -39, -1)
+        world.blocks[pos] = 'furnace'
+        ex, state, planner = self.seal(world)
+        memo_for(state).record_station('furnace', pos)
+        world.items.update(raw_iron=2, coal=1)
+        del world.items['stone_pickaxe']
+        state.set_inventory(world.inventory())
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'smelt_shelter_iron')
+        drive(skill, ex, state)
+        lease = lease_book_for(state).get_lease(pos)
+        world.furnace_in[pos].clear()
+        world.furnace_out[pos] = {'iron_ingot': 2}
+        with patch('mcagent.skills.shelter_work.monotonic', return_value=lease.ready_at):
+            collect = planner.choose(state).skill
+            self.assertEqual(collect.name, 'smelt_shelter_iron')
+            drive(collect, ex, state)
+        hold = planner.choose(state)
+        self.assertIsInstance(hold.skill, NightShelter)
+        self.assertEqual(state.count('iron_ingot'), 2)
+        self.assertEqual(actions(world), [])
 
     def test_low_health_mines_diamond_without_waiting(self):
         world = MineWorld(y=-40, pick='iron_pickaxe')

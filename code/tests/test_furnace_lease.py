@@ -16,11 +16,12 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.furnace_lease import (
     FurnaceLeaseBook, IronWindowDeferred, collect_leased, lease_book_for, view_iron_lease,
 )
-from mcagent.skills.iron import SmeltIron, has_ready_iron_lease
+from mcagent.skills.iron import SmeltIron, _nearby_iron_lease, has_ready_iron_lease
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from test_hybrid_furnace_lease import FURNACE, FurnaceWorld, _station_view
+from test_iron import IronWorld
 
 
 class UndergroundIronDispatchTests(unittest.TestCase):
@@ -316,6 +317,88 @@ class IronWindowRetryTests(unittest.TestCase):
         self.assertEqual(self.sleep.call_args_list, [call(0.3), call(0.3)])
         self.assertEqual(self.state.count("iron_ingot"), 2)
         self.assertIsNone(self.book.get_lease(FURNACE))
+
+
+class IronOutputRaceTests(unittest.TestCase):
+    def test_no_output_settles_lease_after_one_fresh_view(self):
+        for extra in ({}, {"failed_op": 0, "done": [], "window": _station_view()}):
+            with self.subTest(extra=extra):
+                world = FurnaceWorld([_station_view(output=2), _station_view(fuel="coal")], items={})
+                ex, state = world.session()
+                book = lease_book_for(state)
+                lease = book.register_lease(FURNACE, input_item="raw_iron", count=2, ready_at=0)
+                self.assertIs(_nearby_iron_lease(state, lead_s=2), lease)
+
+                error = ApiError("no_output", "nothing matching iron_ingot to take from output", extra)
+                with patch.object(world, "window_act", side_effect=error) as take:
+                    drive(collect_leased(ex, state, lease), ex)
+                take.assert_called_once()
+                self.assertEqual([req["target"] for op, req in world.calls if op == "window_view"],
+                                 [{"pos": list(FURNACE)}] * 2)
+                self.assertIsNone(book.get_lease(FURNACE))
+                self.assertIsNone(_nearby_iron_lease(state, lead_s=2))
+                self.assertEqual(state.count("iron_ingot"), 0)
+
+    def test_no_output_preserves_lease_when_work_remains_or_view_is_incomplete(self):
+        for observed, wait_for_bucket in (
+            (_station_view(input_count=1), False),
+            (_station_view(output=1), False),
+            (_station_view(fuel="bucket"), True),
+            ({"window": "furnace", "sections": {"input": []}}, False),
+            ({**_station_view(), "interrupted_by": "hurt"}, False),
+        ):
+            with self.subTest(observed=observed, wait_for_bucket=wait_for_bucket):
+                world = FurnaceWorld([_station_view(output=2), observed])
+                ex, state = world.session()
+                book = lease_book_for(state)
+                lease = book.register_lease(FURNACE, input_item="raw_iron", count=2, ready_at=0,
+                                            returns_empty_bucket=wait_for_bucket)
+                with patch.object(world, "window_act", side_effect=ApiError("no_output")) as take:
+                    with self.assertRaisesRegex(Replan, "no_output"):
+                        drive(collect_leased(ex, state, lease), ex)
+                take.assert_called_once()
+                self.assertIs(book.get_lease(FURNACE), lease)
+                self.assertEqual((lease.count, lease.returns_empty_bucket), (2, wait_for_bucket))
+
+    def test_collect_only_reclaims_furnace_on_same_trip_after_no_output(self):
+        empty = _station_view()
+        world = IronWorld(items={"stone_pickaxe": 1}, blocks={FURNACE: "furnace"},
+                          views=[_station_view(output=2), empty])
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", FURNACE, scope="field")
+        book = lease_book_for(state)
+        book.register_lease(FURNACE, input_item="raw_iron", count=2, ready_at=0)
+        error = ApiError("no_output", extra={"failed_op": 0, "done": [], "window": empty})
+
+        with patch.object(world, "window_act", side_effect=error):
+            with self.assertRaisesRegex(Replan, "熔炉租约输出槽为空，未取到铁锭"):
+                drive(SmeltIron(collect_only=True), ex, state)
+
+        self.assertEqual(world.get_block(FURNACE)["name"], "air")
+        self.assertEqual(world.items.get("furnace"), 1)
+        self.assertFalse(SmeltIron(collect_only=True).can_start(state))
+
+    def test_first_batch_no_output_allows_temporary_furnace_cleanup(self):
+        empty = _station_view()
+        world = FurnaceWorld([empty, _station_view(output=1), empty], items={
+            "raw_iron": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1,
+        })
+        del world.blocks[FURNACE]
+        ex, state = world.session()
+        act = world.window_act
+
+        def lose_output(target, ops, **kwargs):
+            if ops[0].get("from") == "output":
+                raise ApiError("no_output", extra={"failed_op": 0, "done": [], "window": empty})
+            return act(target, ops, **kwargs)
+
+        with patch.object(world, "window_act", side_effect=lose_output):
+            with self.assertRaisesRegex(Replan, "未确认取回临时熔炉"):
+                drive(SmeltIron(count=1), ex, state)
+
+        self.assertEqual(world.items.get("furnace"), 1)
+        self.assertNotIn("furnace", world.blocks.values())
+        self.assertIsNone(_nearby_iron_lease(state))
 
 
 class IronWindowBackoffTests(unittest.TestCase):

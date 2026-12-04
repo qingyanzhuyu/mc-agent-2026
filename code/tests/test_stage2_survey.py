@@ -741,7 +741,10 @@ class SurveyIslandSkillTests(unittest.TestCase):
             for hazard, safe in (
                 ({}, True),
                 ({(1, 63, 0): "lava"}, False),
+                ({(1, 65, 0): "flowing_lava"}, False),
+                ({(1, 64, 0): ""}, False),
                 ({(0, 66, 0): "flowing_lava"}, False),
+                ({(0, 66, 0): ""}, False),
                 ({(1, 63, 0): "air", (-1, 63, 0): "air", (0, 63, 1): "air"}, False),
             ):
                 with self.subTest(dim=dim, hazard=hazard):
@@ -802,6 +805,17 @@ class SurveyIslandSkillTests(unittest.TestCase):
                 self.assertTrue(memo.is_grid_visited((33.5, 64, 0.5), dimension="the_nether"))
                 self.assertIn("warped_forest", memo.biomes(dimension="the_nether"))
                 self.assertTrue(memo.has_landmark("nether_fortress", dimension="the_nether"))
+
+    def test_nether_sector_can_cut_from_inside_the_arrival_portal(self) -> None:
+        world = self._sealed_nether_world()
+        world.blocks.update({(28, 63, 0): "obsidian", (28, 64, 0): "nether_portal", (28, 65, 0): "nether_portal"})
+        ex, state = world.session()
+
+        drive(survey_sector(ex, state, radius=8), ex, state)
+
+        self.assertEqual([dest[0] for dest in world.move_calls], [29.5, 30.5, 31.5, 32.5, 33.5])
+        self.assertEqual(world.blocks[28, 63, 0], "obsidian")
+        self.assertEqual(world.blocks[28, 65, 0], "nether_portal")
 
     def test_nether_sector_stops_before_hazardous_tunnel_faces(self) -> None:
         for cell, hazard in (
