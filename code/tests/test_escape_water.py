@@ -506,12 +506,62 @@ class TestEscapeWater(unittest.TestCase):
         world.on_move = on_move
         ex, state = world.session()
 
-        ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=6), ex)
+        with patch.object(ex, "dig", wraps=ex.dig) as dig:
+            ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=6), ex)
 
         self.assertTrue(ok)
         dig_steps = [s for s in steps if s and s["op"] == "dig"]
         self.assertEqual([s["pos"] for s in dig_steps], [[0, 64, 0], [0, 65, 0]])
         self.assertEqual(ex.acts[:2], ["dig", "dig"])
+        self.assertEqual(dig.call_count, 2)
+        for args, kwargs in dig.call_args_list:
+            self.assertEqual(kwargs, {"collect": False, "stop_on": ("death",), "retries": 0}, args)
+
+    def test_submerged_soft_roof_with_blocked_eye_ray_is_not_dug(self) -> None:
+        # The center of the lower layer is close, but the eye ray starts in the upper layer.
+        blocks = _basin_blocks(0, 62, 0, depth=1, radius=0)
+        roof = (0, 63, 0)
+        blocks[roof] = blocks[0, 64, 0] = "dirt"
+        world = EscapeWorld(pos=(0.5, 62.6, 0.5), blocks=blocks, in_water=True, submerged=True)
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+            _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(world.blocks[roof], "dirt")
+
+    def test_submerged_near_drowned_prefers_a_verified_swim_to_unsupported_dig(self) -> None:
+        for has_exit in (True, False):
+            with self.subTest(has_exit=has_exit):
+                blocks = _basin_blocks(0, 61, 0, depth=5, radius=int(has_exit))
+                roof = (0, 66, 0)
+                blocks[roof] = "dirt"
+                world = EscapeWorld(
+                    blocks=blocks, in_water=True, submerged=True,
+                    nearest_hostile={"name": "drowned", "dist": 3.5, "pos": [-3, 64, 0.5]},
+                )
+                world.st["on_ground"] = False
+
+                def swim(req: dict) -> None:
+                    if req.get("forward"):
+                        _swim_one_block(world, req)
+                    elif req.get("jump"):
+                        x, y, z = world.st["pos"]
+                        world.st.update(pos=[x, y + 1, z], submerged=False)
+
+                world.on_control = swim
+                ex, state = world.session()
+
+                _drive_result(escape_water_to_shore(ex, state, max_steps=2 if has_exit else 1), ex)
+
+                if has_exit:
+                    self.assertEqual(ex.acts, ["control", "control"])
+                    self.assertFalse(state.st["submerged"])
+                    self.assertEqual(world.blocks[roof], "dirt")
+                else:
+                    self.assertEqual(ex.acts, ["dig"])
+                    self.assertNotIn(roof, world.blocks)
 
     def test_solid_roof_without_verified_opening_never_blind_swims(self) -> None:
         for roof_case in (

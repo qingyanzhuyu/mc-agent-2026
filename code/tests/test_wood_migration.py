@@ -493,7 +493,7 @@ class BarrenMigrationTests(unittest.TestCase):
         self.assertEqual(memo.barren_migration_origin(state.pos), self._ORIGIN_CELL)
         return memo
 
-    def _session(self, world):
+    def _session(self, world, *, startup=False):
         gateway = _Gateway()
         gateway.blocks = world.blocks
         gateway.motion = world.st
@@ -507,6 +507,8 @@ class BarrenMigrationTests(unittest.TestCase):
         state = State()
         state.set_status(client.status())
         state.set_inventory(client.inventory())
+        if startup:
+            memo_for(state).set_spawn(_ORIGIN)
         return CountingExecutor(client, state), state, RulePlanner(station_client=client)
 
     def _restore(self, world, source):
@@ -529,6 +531,87 @@ class BarrenMigrationTests(unittest.TestCase):
         self.assertEqual(decision.skill.args, {})
         self.assertTrue(decision.environment_recovery)
         return decision.skill
+
+    @staticmethod
+    def _grove(world, x, *, trunks=4):
+        world.blocks.update({(x + i * 3, y, 4): "oak_log"
+                             for i in range(trunks) for y in range(64, 69)})
+
+    def _sparse_spawn(self):
+        world = self._World()
+        self._grove(world, -8, trunks=2)
+        self._grove(world, 84)
+        return world
+
+    def test_sparse_opening_moves_toward_dense_wood_and_establishes_camp_once(self):
+        world = self._sparse_spawn()
+        ex, state, planner = self._session(world)
+        memo = memo_for(state)
+        memo.set_spawn(_ORIGIN)
+
+        drive(self._dispatch(planner, state), ex, state)
+
+        moves = [call for name, call in world.calls if name == "move_to"]
+        self.assertGreater(len(moves), 1)
+        self.assertGreater(moves[0]["target"][0], moves[0]["start"][0])
+        self.assertTrue(any(r == 128 and (84, 64, 4) in hits for _, r, hits in world.scans))
+        live_logs = [cell for cell, name in world.blocks.items()
+                     if name == "oak_log" and math.dist(cell, state.pos) <= 32]
+        self.assertGreaterEqual(len(live_logs), 20)
+        self.assertEqual(memo.get_camp()["pos"], list(map(math.floor, state.pos)))
+        self.assertEqual(memo.get_spawn(), list(self._ORIGIN_CELL))
+        self.assertIsNone(memo.barren_migration_origin(state.pos))  # No C-1149 evidence was fabricated.
+
+        # With the original spawn sparse again, a fresh planner at spawn must not relocate a second time.
+        _arrive(_ORIGIN)(world)
+        _, restored, fresh_planner = self._restore(world, memo)
+        world.wood_scan_radii.clear()
+        self.assertNotEqual(getattr(fresh_planner.choose(restored).skill, "name", None), "relocate_barren_area")
+        self.assertEqual(world.wood_scan_radii, [])
+
+    def test_twenty_local_logs_keep_the_opening_unchanged(self):
+        world = self._sparse_spawn()
+        self._grove(world, -8)
+        _, state, planner = self._session(world, startup=True)
+        choice = planner.choose(state)
+        self.assertNotEqual(getattr(choice.skill, "name", None), "relocate_barren_area")
+        self.assertEqual(world.wood_scan_radii, [32])
+        self.assertIsNone(memo_for(state).get_camp())
+        for cell in list(world.blocks):
+            if cell[0] < 10 and world.blocks[cell] == "oak_log":
+                del world.blocks[cell]
+        planner.choose(state)
+        self.assertEqual(world.wood_scan_radii, [32])
+
+    def test_startup_migration_never_departs_at_night_injured_or_sealed(self):
+        for danger in ({"is_day": False, "time_of_day": 16000}, {"health": 9, "food": 17}, {}):
+            with self.subTest(danger=danger):
+                world = self._sparse_spawn()
+                ex, state, planner = self._session(world, startup=True)
+                skill = self._dispatch(planner, state)
+                self._observe(world, state, **danger)
+                if not danger:
+                    state.set_sealed_shelter({"pos": list(_ORIGIN), "dim": _DIM, "kind": "bury"})
+                self.assertNotEqual(getattr(planner.choose(state).skill, "name", None), skill.name)
+                with self.assertRaises(Replan):
+                    drive(skill, ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_startup_radar_ignores_forest_behind_void_and_distant_memo_wood(self):
+        for void in (True, False):
+            with self.subTest(void=void):
+                world = self._sparse_spawn() if void else self._World()
+                ex, state, planner = self._session(world, startup=True)
+                memo = memo_for(state)
+                if void:
+                    memo.record_void_edge((45, 4))
+                else:
+                    self._grove(world, 245)
+                    memo.record_landmark("forest", (245, 64, 4), meta={"radar": True})
+                decision = planner.choose(state)
+                self.assertNotEqual(getattr(decision.skill, "name", None), "relocate_barren_area")
+                self.assertEqual(world.wood_scan_radii, [32, 128])
+                self.assertEqual(ex.acts, [])
 
     def test_three_distinct_failures_confirm_within_96_horizontal_blocks(self):
         for crossing in (GatherWood, ScoutIsland):

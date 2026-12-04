@@ -509,6 +509,10 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             errs.append(error)
             chosen_skill = None
             rejected = True
+        if chosen_skill is not None and p.rules.stopped_focus_skill(chosen_skill, state):
+            errs.append(f"{chosen_skill} 对应本轮已止损的定向目标")
+            chosen_skill = None
+            rejected = True
         # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
         if chosen_skill is not None and p.rules.environment_block(
             chosen_skill.cooldown_key(state)
@@ -572,7 +576,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
     if planner.rules.targets_exhausted(state):
         planner._last_selected_goal_id = None
         return PlanDecision(
-            None, "idle", f"聚焦目标 {planner.target_goal} 已触及本轮止损，结束无效循环", stop_episode=True,
+            None, "idle", f"聚焦目标 {planner.target_goal} 已触及本轮止损", stop_episode=True,
         )
     ready_registry = _skill_menu_registry(planner, state)
     if not skill_choice.has_ready_skill(state, ready_registry, planner.min_verified):
@@ -602,6 +606,9 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         if error := _first_iron_skill_error(planner, state, chosen):
             errors.append(error)
             chosen = None
+    if chosen is not None and planner.rules.stopped_focus_skill(chosen, state):
+        errors.append(f"{chosen} 对应本轮已止损的定向目标")
+        chosen = None
     if chosen is not None and planner.rules.environment_block(chosen.cooldown_key(state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None

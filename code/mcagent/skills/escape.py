@@ -655,7 +655,6 @@ def _find_soft_overhang(
             return None
         if name not in _COVERED_CLEAR:
             y0 = y
-            lowest_name = name
             break
     if y0 is None:
         return None
@@ -663,9 +662,9 @@ def _find_soft_overhang(
     if lowest in tried_places:
         card_hit("C-379", "软顶扫描跳过本轮垫脚格")
         return None
-    if lowest in tried_digs or eye_to_block_dist(st, lowest) > DIG_EYE_REACH:
+    if lowest in tried_digs:
         return None
-    count = 0
+    lowest_block = None
     for k in range(4):
         cell = (fx, y0 + k, fz)
         blk = read(cell)
@@ -674,23 +673,48 @@ def _find_soft_overhang(
             if "diggable" not in blk and names.get(cell) not in (None, OCCLUDED):
                 blk = _read_dig_block(cache, ex.client, cell, dim)
                 name = _covered_block_name(blk)
-            if k == 0:
-                lowest_name = name
             if _is_soft_overhang(name) and blk.get("diggable") is not False:
                 if is_protected_cell(cell):
                     card_hit("C-714", "跳过保护区内的松软水下顶板")
                     return None
-                count += 1
+                if k == 0:
+                    lowest_block, lowest_name = blk, name
                 continue
-        if not count or name not in _COVERED_AIR:
+        if lowest_block is None or name not in _COVERED_AIR:
             return None
-        if lowest_name in _UNSTABLE_SHORE:
-            if _find_covered_water_exit(ex, st, cache, dim, origin=(fx, fy, fz)) is not None:
+        if not can_reach_block(ex, st, lowest, passable=_COVERED_CLEAR, reject_waterlogged=True,
+                               face_fallback=False, cache={lowest: lowest_block}):
+            card_hit("C-1160", "松软顶板未通过眼距和视线复核，跳过破拆")
+            return None
+        unstable = lowest_name in _UNSTABLE_SHORE
+        hostile = st.get("nearest_hostile")
+        dist = hostile.get("dist") if isinstance(hostile, dict) else None
+        prefer_swim = (
+            not unstable and type(dist) in (int, float) and dist <= 3.5 and bare(hostile.get("name")) == "drowned"
+            and st.get("on_ground") is not True and nav_control.available(ex)
+            and _over_deep_water(ex, cache, dim, (fx, fy, fz))
+        )
+        if (prefer_swim or unstable) and (
+            _find_covered_water_exit(ex, st, cache, dim, origin=(fx, fy, fz)) is not None
+        ):
+            if prefer_swim:
+                card_hit("C-1160", "近身水鬼下脚无实底，沿已核验水路绕过松软顶板")
+            else:
                 card_hit("C-367", "沙顶下已有可验证的呼吸通道，绕行而不挖沙")
-                return None
+            return None
+        if unstable:
             card_hit("C-367", "无已验证呼吸通道，保留溺水时的松软顶板破拆")
         return lowest
     return None
+
+
+def _break_soft_overhang(ex: "Executor", cache: Any, dim: str, cell: Cell) -> Generator[dict, None, bool]:
+    dig_pos = list(cell)
+    card_hit("C-1160", "原地破拆已核验的松软顶板，受伤不中断且不寻路拾取")
+    return (yield from _exec_step(
+        "dig", lambda: ex.dig(dig_pos, collect=False, stop_on=("death",), retries=0),
+        on_ok=lambda: cache.invalidate(cell, dimension=dim), pos=dig_pos,
+    ))
 
 
 def _shore_columns(max_radius: int) -> Iterator[tuple[int, int, int]]:
@@ -915,7 +939,7 @@ def _floating_ocean_bank(ex: "Executor", cache: Any, dim: str, shore: Cell) -> b
 def _over_deep_water(ex: "Executor", cache: Any, dim: str, feet: Cell) -> bool:
     x, y, z = feet
     below = tuple((x, y - d, z) for d in (1, 2, 3))
-    read = _terrain_reader(ex.client, cache, dim, below, reason="悬空岸旁复核是否为深水")
+    read = _terrain_reader(ex.client, cache, dim, below, reason="脚下深水复核")
     return _covered_water_support(read, feet) == "deep_water"
 
 
@@ -2535,10 +2559,7 @@ def escape_water_to_shore(
             shore = None
         if shore is None and (dig_cell := _find_soft_overhang(ex, st, cache, dim, tried_digs, tried_places)) is not None:
             tried_digs.add(dig_cell)
-            dig_pos = list(dig_cell)
-            yield from _exec_step(
-                "dig", lambda: ex.dig(dig_pos), on_ok=lambda: cache.invalidate(dig_pos, dimension=dim), pos=dig_pos,
-            )
+            yield from _break_soft_overhang(ex, cache, dim, dig_cell)
         else:
             p_cur = _valid_vec3(st.get("pos"))
             cur_cell = block_cell(p_cur) if p_cur is not None else None
@@ -5864,11 +5885,7 @@ def _flee_hostile(
                 roof = _find_soft_overhang(ex, st_cur, cache, dim, tried_digs_flee, protected_steps)
                 if roof is not None and _avoids_recent_seal(state, roof):
                     tried_digs_flee.add(roof)
-                    roof_pos = list(roof)
-                    yield from _exec_step(
-                        "dig", lambda: ex.dig(roof_pos), pos=roof_pos,
-                        on_ok=lambda: cache.invalidate(roof, dimension=dim),
-                    )
+                    yield from _break_soft_overhang(ex, cache, dim, roof)
                     st_cur = _refresh_status(ex, state)
                     continue
                 if _observed_roof(ex.client, cache, dim, block_cell(current_pos)):

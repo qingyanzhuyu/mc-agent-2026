@@ -108,6 +108,7 @@ class LoopConfig:
     roadside_scan_move_dist: float = 8.0
     radar_scan_radius: int = 128
     enable_mob_relog: bool = True
+    continue_after_focus: bool = False  # Explicit --no-stop-on-goal; keep legacy stop-out for other callers.
 
 
 _DEATH_CODES = frozenset({"dead", "death_loop_cooldown"})
@@ -1532,6 +1533,20 @@ class MainLoop:
         except Exception:
             pass
 
+    def _release_target_goal(self, *, stopped_out: bool) -> bool:
+        target = self.config.target_goal
+        if not self.config.continue_after_focus or not target:
+            return False
+        self.planner.release_target_goal(self.state, stopped_out=stopped_out)
+        self.config.target_goal = None  # The observer keeps its original target for scoring.
+        if stopped_out:
+            card_hit("C-1167", "定向目标止损后解除聚焦，继续战役")
+            self.log(f"[loop] 定向目标止损，转自由玩: {target}")
+        else:
+            card_hit("C-1167", "定向目标达成后解除聚焦，继续战役")
+            self.log(f"[loop] 定向目标达成，转自由玩: {target}")
+        return True
+
     def _sync_and_check_target_goal(self) -> bool:
         completed_advs = set(self._server_advancements)
         if self.observer is not None:
@@ -1544,7 +1559,9 @@ class MainLoop:
             self.observer.update_goals_reached(self.state)
         if self.config.target_goal:
             specs = self._resolve_target_goal_specs()
-            return bool(specs) and all(is_goal_achieved(g, self.state, completed_advs) for g in specs)
+            if specs and all(is_goal_achieved(g, self.state, completed_advs) for g in specs):
+                self._release_target_goal(stopped_out=False)
+                return True
         return False
 
     def _budget_exceeded(self, started_mono: float, steps: int, deaths: int) -> Optional[str]:
@@ -2299,6 +2316,8 @@ class MainLoop:
                     if getattr(decision, "stop_episode", False):
                         if self.observer is not None:
                             self.observer.on_progress_tick(self.state, client=self.client)
+                        if self._release_target_goal(stopped_out=True):
+                            continue
                         self.log(f"[loop] 单目标止损退轮: {decision.reason}")
                         stop_reason = "goal_stopped_out"
                         break
@@ -2401,6 +2420,8 @@ class MainLoop:
                                 if not night_hold:
                                     exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
                                     if callable(exhausted_fn) and exhausted_fn(self.state):
+                                        if self._release_target_goal(stopped_out=True):
+                                            continue
                                         stop_reason = "goal_stopped_out"
                                         break
                                 # 无目标可切：落入空闲等待，下一拍仍可派发保命或已恢复的技能。

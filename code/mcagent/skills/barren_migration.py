@@ -11,7 +11,7 @@ from .items import standing_cells
 from .nav_control import _sweep
 from .night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from .ocean_departure import (
-    _DIRECTIONS, _MISS_CODES, _STOP, _isolated_waterline_log, _landed, _position, _route, _rows,
+    _DIRECTIONS, _MISS_CODES, _STOP, _isolated_waterline_log, _landed, _lane, _position, _route, _rows,
     _standable, _threats, _wet,
 )
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
@@ -54,6 +54,11 @@ def _safe(state, st, *, in_progress=False):
             and (not hostile or hostile_clear({**st, "nearest_hostile": hostile}, 12)))
 
 
+def startup_wood_safe(state, st, *, in_progress=False):
+    return (state.hp >= 14 and (in_progress or not _wet(st))
+            and _safe(state, st, in_progress=in_progress))
+
+
 def _dry_lane(view, pos, dx, dz, reach):
     """Require dry footing and headroom across the whole swept strip, not just the endpoint."""
     y = math.floor(pos[1])
@@ -86,12 +91,16 @@ def _select_lead(client, view, memo, pos, source):
                key=lambda p: (_distance(pos, p), p), default=None)
 
 
-def _resource_landing(client, view, pos, origin):
-    if _distance(pos, origin) < _MIN_MOVE or not _landed(view, pos):
-        return False
+def _dry_landing(view, pos):
+    if not _landed(view, pos):
+        return None
     x, y, z = block_cell(pos)
     floor = view.prefetch_names(((x, y - 1, z),)).get((x, y - 1, z))
-    if not floor or is_tree_support(floor):
+    return floor if floor and not is_tree_support(floor) else None
+
+
+def _resource_landing(client, view, pos, origin):
+    if _distance(pos, origin) < _MIN_MOVE or not (floor := _dry_landing(view, pos)):
         return False
     for row in _rows(client, ALL_LOG_BLOCKS, 16, 16):
         if (p := _position(row)) is None or p[1] < SEA_SURFACE_Y:
@@ -105,19 +114,28 @@ def _resource_landing(client, view, pos, origin):
     return floor == "grass_block" and _distance(pos, origin) >= 96
 
 
-def _course(view, pos, dx, dz, left, threats, *, wet, swim, pulse, exploring):
+def _course(view, pos, dx, dz, left, threats, *, wet, swim, pulse, exploring, segment_clear=None):
+    def guarded(lane):
+        if segment_clear is None:
+            return lane
+        return lambda view, pos, a, b, reach: (
+            segment_clear(pos, (pos[0] + a * reach, pos[1], pos[2] + b * reach))
+            and lane(view, pos, a, b, reach)
+        )
+
+    dry_lane, swim_lane = guarded(_dry_lane), guarded(_lane)
     # Prefer an advancing dry route; don't parallel an entire shore if a verified crossing exists.
     side_offsets = (2, -2, 3, -3, 4) if exploring else (2, -2)
     for offsets in ((0, 1, -1), side_offsets):
         if not wet:
             for length in ((3.0,) if pulse else (10.0, 6.0, 3.0)):
                 reach = min(length, left)
-                if (route := _route(view, pos, dx, dz, reach, threats, offsets=offsets, lane=_dry_lane)) is not None:
+                if (route := _route(view, pos, dx, dz, reach, threats, offsets=offsets, lane=dry_lane)) is not None:
                     return *route, reach, False
         if swim:
             for length in ((3.0,) if pulse else (24.0, 8.0, 3.0)):
                 reach = min(length, left)
-                if (route := _route(view, pos, dx, dz, reach, threats, offsets=offsets)) is not None:
+                if (route := _route(view, pos, dx, dz, reach, threats, offsets=offsets, lane=swim_lane)) is not None:
                     return *route, reach, True
     return None
 
@@ -133,8 +151,19 @@ class RelocateBarrenArea(Skill):
     def blocked(cls, state):
         st = state.st
         if (state.terrain_view is None or state.world_scope()[0] != "overworld" or state.inventory_dirty
-                or (pos := _position(st)) is None
-                or (origin := memo_for(state).barren_migration_origin(pos)) is None):
+                or (pos := _position(st)) is None):
+            return "未确认需要搬离的贫瘠区"
+        memo = memo_for(state)
+        if (startup := memo.startup_wood_plan) is not None:
+            from ..loop.wood_migration import STARTUP_WOOD_RANGE
+
+            if (memo.get_camp() is not None or not startup_wood_safe(state, st)
+                    or is_underground(state)):
+                return "开局选址需要安全白天、未建营的干地"
+            if _distance(pos, startup[0]) >= STARTUP_WOOD_RANGE - 1 or memo.crosses_void_edge(pos, _center(startup[1])):
+                return "开局密林方向超距或经过已知虚空边缘"
+            return ""
+        if (origin := memo.barren_migration_origin(pos)) is None:
             return "未确认需要搬离的贫瘠区"
         if not _safe(state, st) or (not _wet(st) and is_underground(state)):
             return "搬家需要白天、安全干地或可安全续游的水面"
@@ -143,40 +172,70 @@ class RelocateBarrenArea(Skill):
         return ""
 
     def run(self, ex, state):
-        from ..loop.wood_migration import can_swim
+        memo = memo_for(state)
+        startup = memo.startup_wood_plan
+        try:
+            yield from self._travel(ex, state, memo, startup)
+        finally:
+            if startup is not None:
+                memo.finish_startup_wood_migration()
+
+    def _travel(self, ex, state, memo, startup):
+        from ..loop.wood_migration import (
+            STARTUP_WOOD_MIN_LOGS, STARTUP_WOOD_RANGE, can_swim, startup_wood_logs,
+        )
 
         st = state.refresh_status(ex.client, max_age_s=0)
         if reason := self.blocked(state):
             raise Replan(reason)
-        memo, view = memo_for(state), state.terrain_view
+        view = state.terrain_view
         pos = _position(st)
-        source = memo.barren_migration_origin(pos)
-        origin = _center(source)
-        memo.start_barren_migration(source)
+        if startup is None:
+            source = memo.barren_migration_origin(pos)
+            origin = _center(source)
+            memo.start_barren_migration(source)
+            max_range, lead, safe = BARREN_MIGRATION_RANGE, None, _safe
+        else:
+            origin, lead_cell = startup
+            max_range, lead, safe = STARTUP_WOOD_RANGE, _center(lead_cell), startup_wood_safe
+
+        def startup_segment_clear(here, target):
+            return _distance(origin, target) < max_range and not memo.crosses_void_edge(here, target)
         scope, epoch = state.world_scope(), ex._preempt_epoch
         start = pos
         limit = monotonic() + _MAX_TIME_S
-        lead = None
-        scan_at = progress = 0.0
+        scan_at = progress = last_density_scan = 0.0
         stalls = 0
         pulse = False
 
         def check():
-            if state.world_scope() != scope or ex._preempt_epoch != epoch or not _safe(state, st, in_progress=True):
+            if state.world_scope() != scope or ex._preempt_epoch != epoch or not safe(state, st, in_progress=True):
                 raise Replan("搬家遇险或已入夜，保留路线待安全后续行")
 
-        while monotonic() < limit and progress < BARREN_MIGRATION_RANGE:
+        while monotonic() < limit and progress < max_range:
             check()
             wet = _wet(st)
-            if not wet and (lead is None or _distance(pos, lead) <= 16) and _resource_landing(ex.client, view, pos, origin):
+            if startup is not None:
+                if not startup_segment_clear(pos, lead):
+                    raise Replan("密林方向经过已知虚空边缘或超出开局搬家范围")
+                if not wet and progress >= last_density_scan + 1:
+                    last_density_scan = progress
+                    logs = startup_wood_logs(ex.client, pos)
+                    nearby = sum(not memo.crosses_void_edge(pos, _center(cell)) for cell in logs)
+                    if nearby >= STARTUP_WOOD_MIN_LOGS and _dry_landing(view, pos):
+                        check()
+                        memo.finish_startup_wood_migration(pos)
+                        card_hit("C-1168", "复查干地周围32格的原木密度达标，登记开局据点")
+                        return
+            elif not wet and (lead is None or _distance(pos, lead) <= 16) and _resource_landing(ex.client, view, pos, origin):
                 check()
                 memo.finish_barren_migration(source, pos)
                 card_hit("C-1149", "核验资源岸干地，完成迁移并将落脚地登记为新据点")
                 return
-            left = BARREN_MIGRATION_RANGE - max(_distance(pos, origin), progress)
+            left = max_range - max(_distance(pos, origin), progress) - (0.5 if startup is not None else 0)
             if left < 1:
                 break
-            if progress >= scan_at:
+            if startup is None and progress >= scan_at:
                 lead = _select_lead(ex.client, view, memo, pos, source)
                 scan_at = progress + 24
                 if lead is not None:
@@ -200,13 +259,14 @@ class RelocateBarrenArea(Skill):
                     left = min(left, max(3, distance))
                 swim = (wet or pos[1] <= SEA_SURFACE_Y + 2) and can_swim(state, st)
                 course = _course(view, pos, dx, dz, left, _threats(ex.client), wet=wet, swim=swim, pulse=pulse,
-                                 exploring=lead is None and _distance(start, pos) < 2)
+                                 exploring=lead is None and _distance(start, pos) < 2,
+                                 segment_clear=startup_segment_clear if startup is not None else None)
                 if course is None:
                     if lead is not None and swim:
                         memo.mark_unreachable(block_cell(lead), category=_ROUTE, error_code="no_verified_lane")
                     raise Replan("没有已核验的安全岸路或可航水道")
                 a, b, reach, swimming = course
-                if swimming and not wet:
+                if swimming and not wet and startup is None:
                     card_hit("C-1149", "干路不通且通过涉水安全门槛，沿已核验航道离岸")
                 if pulse:
                     op, args = "control", dict(forward=True, jump=True, yaw=math.atan2(-a, -b), pitch=0,
@@ -243,6 +303,8 @@ class RelocateBarrenArea(Skill):
             if after is None or st.get("health", 20) < before.get("health", 20):
                 raise Replan("没有可信的安全搬家落点")
             moved = _distance(pos, after)
+            if startup is not None and (progress + moved > max_range or not startup_segment_clear(pos, after)):
+                raise Replan("开局搬家落点超距或接近已知虚空边缘")
             toward = lead is None or _distance(after, lead) < _distance(pos, lead) - 0.2
             surfaced = before.get("submerged") and (not st.get("submerged") or after[1] > pos[1] + 0.2)
             stalls = 0 if surfaced or (moved >= 0.3 and toward) else stalls + 1
@@ -253,4 +315,6 @@ class RelocateBarrenArea(Skill):
             progress += moved
             pos = after
             pulse = op == "move_to" and (miss or moved < 0.3)
+        if startup is not None:
+            raise Replan("开局搬家达到时间或距离上限，回到常规开局")
         raise Replan("搬家达到本次时间或距离预算，保留已知贫瘠区")

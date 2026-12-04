@@ -1270,9 +1270,7 @@ class RulePlanner:
         self._post_diamond_survey_until = float("-inf")
         self._campaign_copper_targets: Callable[[], tuple[str, ...]] | None = None
         self._gate_campaign_tiers = gate_campaign_tiers
-        self._gate_first_iron = gate_first_iron and all(
-            gid in self.ledger_map and self.ledger_map[gid].stage in self.include_stages for gid in FIRST_IRON_GOALS
-        )
+        self._set_first_iron_gate(gate_first_iron)
         self._first_iron_obtained = False
         self._allow_diamond_prereqs = bool(target_goal)
         self.telemetry: dict[str, Any] = dict(telemetry) if telemetry else {}
@@ -1297,6 +1295,7 @@ class RulePlanner:
         self._observation_misses: dict[str, int] = {}
         self._quick_env_fails: dict[str, int] = {}
         self._abandoned_goals: set[str] = set()
+        self._stopped_focus_goals: set[str] = set()
         self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown: Optional[tuple[str, float]] = None
         self._last_expand_mine_retry: Optional[MineRetry] = None
@@ -1342,6 +1341,37 @@ class RulePlanner:
         self.recon_initial_delay_s: float = max(0.0, float(recon_initial_delay_s))
         self._recon_started_at: float = float(self._clock())
         self._last_recon_at: Optional[float] = None
+
+    def _set_first_iron_gate(self, enabled: bool) -> None:
+        self._gate_first_iron = enabled and all(
+            gid in self.ledger_map and self.ledger_map[gid].stage in self.include_stages for gid in FIRST_IRON_GOALS
+        )
+
+    def release_target_goal(self, state: State, *, stopped_out: bool) -> None:
+        """Return to the campaign ledger without losing observations or stop-loss accounting."""
+        if stopped_out:
+            for gid in normalize_goal_ids(self.target_goal):
+                spec = self.ledger_map[gid]
+                if is_goal_achieved(spec, state, self.completed_advancements):
+                    continue
+                self._stopped_focus_goals.add(gid)
+                self._abandoned_goals.add(gid)
+                self._hub_suspensions.pop(gid, None)
+        self.target_goal = None
+        self._allow_diamond_prereqs = False
+        self.active_goals = self._night_work_goals = resolve_active_goals(
+            self.ledger, include_stages=self.include_stages,
+        )
+        self._last_selected_goal_id = None
+
+    def stopped_focus_skill(self, skill: Skill, state: State) -> bool:
+        """Skill-only model choices must not bypass the retired objective."""
+        for gid in self._stopped_focus_goals:
+            goal = self.ledger_map[gid].for_state(state)
+            if goal.skill == skill.name and all(skill.args.get(key) == value for key, value in goal.skill_args):
+                card_hit("C-1167", f"拒绝模型重派本段已止损目标 {gid}")
+                return True
+        return False
 
     def is_hub_goal(self, goal_id: Optional[str]) -> bool:
         """主线固定保护；其他枢纽按台账 DAG 下游闭包识别。"""
@@ -1415,7 +1445,8 @@ class RulePlanner:
 
     def suspend_hub_goal(self, goal_id: str, *, state: Optional[State] = None, reason: str = "") -> bool:
         """挂起枢纽；只有主线之外的枢纽可耗尽累计重启额度。"""
-        if not goal_id or goal_id not in self.ledger_map or not self.is_hub_goal(goal_id):
+        if (not goal_id or goal_id not in self.ledger_map or goal_id in self._stopped_focus_goals
+                or not self.is_hub_goal(goal_id)):
             return False
         if self._on_goal_unavailable is not None:
             self._on_goal_unavailable(goal_id)
@@ -1637,7 +1668,7 @@ class RulePlanner:
 
         woken_set = set(woken_hubs)
         for gid in self.hub_goal_ids:
-            if gid in self._hub_suspensions or gid in woken_set:
+            if gid in self._hub_suspensions or gid in woken_set or gid in self._stopped_focus_goals:
                 continue
             spec = self.ledger_map.get(gid)
             if spec is None or is_goal_achieved(spec, state, self.completed_advancements):
@@ -1711,7 +1742,7 @@ class RulePlanner:
         candidates: list[tuple[int, float, str]] = []
         for goal in self.active_goals:
             gid = goal.id
-            if gid in exclude_goals:
+            if gid in exclude_goals or gid in self._stopped_focus_goals:
                 continue
             suspension = self._hub_suspensions.get(gid)
             if gid in _CORE_HUB_GOALS and suspension is not None:
@@ -3314,8 +3345,10 @@ class RulePlanner:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
 
-        if not urgent and not underground and (migration := choose_barren_migration(self, state)) is not None:
-            return migration
+        if not urgent and not underground:
+            migration = choose_barren_migration(self, state, opening=not self.target_goal or self._autonomous_target)
+            if migration is not None:
+                return migration
 
         if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
             return food_handoff
@@ -4232,6 +4265,7 @@ class RulePlanner:
         tactical._environment_blocks = self._environment_blocks
         tactical._night_furnace_failures = self._night_furnace_failures
         tactical._abandoned_goals = self._abandoned_goals
+        tactical._stopped_focus_goals = self._stopped_focus_goals
         tactical._side_trip_holds = self._side_trip_holds
         tactical._hub_suspensions = self._hub_suspensions
         tactical._hub_restart_counts = self._hub_restart_counts
@@ -5688,7 +5722,7 @@ class RulePlanner:
             return PlanDecision(
                 None,
                 "idle",
-                f"目标 {self.target_goal} 已达成或本轮已止损" if exhausted else f"等待聚焦目标 {self.target_goal} 恢复",
+                f"聚焦目标 {self.target_goal} 本轮已止损" if exhausted else f"等待聚焦目标 {self.target_goal} 恢复",
                 stop_episode=exhausted,
             )
 
@@ -5801,10 +5835,6 @@ class CampaignPlanner:
             recon_initial_delay_s=resolved_recon_delay,
             clock=clock,
             read_block=read_block,
-            gate_first_iron=mode == "campaign" and not target_goal,
-            gate_campaign_tiers=mode == "campaign" and (
-                resolved_strategy == "llm" or (resolved_strategy == "rule" and not self.use_llm)
-            ),
         )
         self.on_llm_telemetry, self.on_objective_telemetry = on_llm_telemetry, on_objective_telemetry
         self.review_interval_s = (
@@ -5823,9 +5853,7 @@ class CampaignPlanner:
         self._last_selected_goal_id: Optional[str] = None
         self._strategy: StrategyOrchestrator = StrategyOrchestrator(self, clock=self._clock)
         self.rules._campaign_copper_targets = lambda: (obj.goal_id,) if (obj := self.current_objective) else ()
-        self.rules._strategic_landmark_work = mode == "campaign" and not target_goal and (
-            resolved_strategy == "llm" or (resolved_strategy == "rule" and not self.use_llm)
-        )
+        self._configure_campaign_goal_gates()
 
     @property
     def scheduler(self) -> Optional[DecisionScheduler]: return self._strategy.scheduler
@@ -5844,6 +5872,21 @@ class CampaignPlanner:
 
     def set_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         self._strategy.set_objective(obj, now=now)
+
+    def _configure_campaign_goal_gates(self) -> None:
+        campaign = self.mode == "campaign"
+        strategic = campaign and (self.strategy == "llm" or (self.strategy == "rule" and not self.use_llm))
+        autonomous = campaign and not self.target_goal
+        self.rules._gate_campaign_tiers = strategic
+        self.rules._strategic_landmark_work = strategic and autonomous
+        self.rules._set_first_iron_gate(autonomous)
+
+    def release_target_goal(self, state: State, *, stopped_out: bool) -> None:
+        self.rules.release_target_goal(state, stopped_out=stopped_out)
+        self.target_goal = self._last_selected_goal_id = None
+        self.mode = "campaign"
+        self._configure_campaign_goal_gates()
+        self.set_objective(None)  # Also invalidate model work from the focused planning context.
 
     def rule_objective(self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None) -> Optional[Objective]:
         return self._strategy.rule_objective(state, exclude_goals=exclude_goals, now=now)
