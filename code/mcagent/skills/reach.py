@@ -11,6 +11,7 @@ from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from . import nav
@@ -173,9 +174,9 @@ def clear_line_of_sight(
     ex: "Executor", state: "State", target_pos: Pos,
     *, max_clear: int = 2, reach: float = DIG_EYE_REACH, protected_fn: Optional[Callable[[list[int]], bool]] = None,
     soft_only: bool = False, check_stance: Callable[[dict], dict | None] | None = None,
-    before_dig: BeforeMiningDig | None = None,
+    before_dig: BeforeMiningDig | None = None, collect: bool = False,
 ) -> Generator[dict, None, bool]:
-    """Clear safe blockers; before_dig can veto each cut or retry, and disables pickup."""
+    """Clear safe blockers without collecting unless requested; before_dig always disables pickup."""
     target = block_cell(target_pos)
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_see_block(ex, st, target, face_fallback=True):
@@ -262,9 +263,11 @@ def clear_line_of_sight(
                 raise Replan("清理视线补挖前开凿条件不再满足") from ApiError("out_of_reach")
 
         try:
+            if before_dig is None and not collect:
+                card_hit("C-916", "清理视线遮挡时不主动拾取掉落")
             for step in nav.dig_with_recovery(
                 ex, state, list(cell), target_name=name, allow_step=False, check_stance=check_clear_stance,
-                collect=before_dig is None, stop_on=("hurt", "death") if before_dig is not None else None,
+                collect=collect and before_dig is None, stop_on=("hurt", "death") if before_dig is not None else None,
                 before_retry=guard_retry if before_dig is not None else None,
             ):
                 yield {**step, "reason": "clear_los"}

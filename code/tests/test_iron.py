@@ -994,8 +994,9 @@ class SmeltIronTests(unittest.TestCase):
         drive(SmeltIron(count=2)._mine(ex, state, list(seed), ("iron_ore",), "raw_iron", max_blocks=2), ex)
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual([(tuple(a["pos"]), a["collect"]) for op, a in world.calls if op == "dig"],
-                         [(cover, True), (seed, False), (neighbor, True)])
+                         [(cover, False), (seed, False), (neighbor, True)])
         self.assertEqual(state.count("raw_iron"), 2)
+        self.assertEqual(state.count("dirt"), 0)
 
     def test_first_ore_dig_equips_spare_from_fresh_inventory_after_approach(self):
         class ToolSwapWorld(IronWorld):

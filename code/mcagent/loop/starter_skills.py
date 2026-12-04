@@ -25,8 +25,10 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
+from ..skills.camp_plan import full_without_pickup_stack
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
-from ..skills.field import collect_drops, settle_local_status
+from ..skills.declutter import drop_junk_in_place
+from ..skills.field import _drop_name, collect_drops, settle_local_status
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
@@ -3472,6 +3474,21 @@ class _WoodDigs:
         return result
 
 
+def _ensure_wood_space(ex: "Executor", state: "State", name: str, *, phase: str) -> Iterator[dict]:
+    if state.inventory_dirty:
+        state.refresh_inventory(ex.client)
+    if not full_without_pickup_stack(state, (name,)):
+        return
+    card_hit("C-916", f"补木{phase}背包已满且无法合并 {name}，尝试就地腾槽")
+    yield from drop_junk_in_place(ex, state, target_slots=1)
+    if full_without_pickup_stack(state, (name,)):
+        raise EnvBlocked(
+            f"背包已满，{phase}无法为 {name} 腾出空槽",
+            missing_predicate="wood_pickup_space", searched_volume="同类原木堆叠与就地清包白名单",
+            wake_on="inventory_changed",
+        )
+
+
 @register
 class GatherWood(Skill):
     name = "gather_wood"
@@ -3668,7 +3685,12 @@ class GatherWood(Skill):
                 drop for drop in drops if type(drop.get("id")) is int and _is_valid_pos3(p := drop.get("pos"))
                 and math.hypot(p[0] - (x + 0.5), p[2] - (z + 0.5)) <= 1.5 and origin[1] - 1 <= p[1] <= top
                 and (night_origin is None or math.dist(night_origin, p) <= night_radius)
+                and _drop_name(drop) == name
             ]
+            if local:
+                for step in _ensure_wood_space(ex, state, name, phase="拾取前"):
+                    yield step
+                    check_site(state.refresh_status(ex.client, max_age_s=0))
             yield from collect_drops(ex, state, name, dug, radius=6, max_targets=dug, observed=local)
         if error is not None:
             raise error
@@ -3745,6 +3767,7 @@ class GatherWood(Skill):
                     yield from handle_wet_approach(after, cur, pos)
                     continue
                 yield rec("move_to", result, pos=pos)
+                state.invalidate_inventory()  # Walking can fill the last slot by passive pickup.
                 _check_local_action(result)
                 st, after = _refresh_stance(ex, state)
                 yield from handle_wet_approach(st, cur, pos)
@@ -3761,6 +3784,7 @@ class GatherWood(Skill):
                 continue
             names = None
             yield from nav.prepare_wood_axe(ex, state)
+            yield from _ensure_wood_space(ex, state, name, phase="开砍前")
             try:
                 batch = yield from self._gather_trunk(
                     ex, state, pos, name, want - digs, dim=dim, vc=vc, wood_digs=wood_digs,
@@ -4324,7 +4348,10 @@ class GatherWood(Skill):
             no_path_cell, no_path_count = None, 0
             dig_key, batched = t_key, False
             try:
+                if reobserve_target:
+                    state.invalidate_inventory()
                 yield from nav.prepare_wood_axe(ex, state)
+                yield from _ensure_wood_space(ex, state, bare(target_name), phase="开砍前")
                 if wet:
                     st, cur = _refresh_stance(ex, state)
                     if _dim_of(st) != dim or _is_under_feet(cur, target) or not _can_dig_wood(ex, st, target):
