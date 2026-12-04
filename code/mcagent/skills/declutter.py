@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from math import cos, dist, inf, isfinite, pi, sin, tau
+from math import cos, dist, inf, isfinite, pi, remainder, sin, tau
 from time import monotonic, sleep
 from typing import NamedTuple, TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -13,8 +13,8 @@ from ..runtime import Replan
 from .base import Skill, rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import empty_slot_count
-from .items import AIR, bare
-from .observations import refresh_inventory
+from .items import AIR, SOLID_SUPPORT, bare
+from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import Cell, Point3, block_cell, feet_pos
 from .terrain_scan import OCCLUDED, section_names
@@ -56,6 +56,7 @@ _PICKUP_BACKOFF_CAP_S = 300.0
 _PICKUP_BACKOFF_MAX_HITS = 5  # The fifth hit reaches the 300s cap.
 _PICKUP_WINDOW_S = 45.0
 _PICKUP_BACKOFF_RADIUS = 3.0
+_THROW_AXES = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
 
 
 _WorldScope = tuple[str, int, int]
@@ -70,6 +71,7 @@ class _RecentDrop(NamedTuple):
 
 
 _RECENT_DROPS: WeakKeyDictionary[State, _RecentDrop] = WeakKeyDictionary()
+_THROW_AIMS: WeakKeyDictionary[State, tuple[_WorldScope, Cell, float, int]] = WeakKeyDictionary()
 
 
 def _observed_pos(state: State) -> Point3 | None:
@@ -177,8 +179,24 @@ def select_junk(
     return plan
 
 
-def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tuple[float, float] | None:
-    if type(yaw) not in (float, int) or not isfinite(yaw):
+def _facing_axis(yaw: object) -> int | None:
+    if type(yaw) in (float, int) and isfinite(yaw):
+        return round((yaw % tau) / (pi / 2)) % 4
+    return None
+
+
+def _pre_throw_axis(state: State, scope: _WorldScope, cell: Cell, yaw: float) -> int | None:
+    aim = _THROW_AIMS.get(state)
+    if aim is not None and aim[:2] == (scope, cell) and abs(remainder(yaw - aim[2], tau)) < 0.01:
+        return aim[3]
+    return None
+
+
+def _open_throw_yaw(
+    ex: Executor, state: State, pos: Point3, yaw: object,
+) -> tuple[float, float, int, bool] | None:
+    """Return yaw, pitch, original facing axis, and whether this is a proactive rear throw."""
+    if (facing := _facing_axis(yaw)) is None:
         return None
 
     def flat_clear(name: str | None) -> bool:
@@ -186,7 +204,8 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tup
         return info is not None and info.collision == "empty" and not info.fluid and not info.danger
 
     x, _, z = pos
-    bx, by, bz = block_cell(pos)
+    origin = block_cell(pos)
+    bx, by, bz = origin
     fx, fz = bx, bz
     dx, dz = -sin(yaw), -cos(yaw)
     sx, sz = 1 if dx > 0 else -1, 1 if dz > 0 else -1
@@ -203,9 +222,8 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tup
             fz += sz
             tz += 1 / abs(dz)
         ahead.extend(((fx, by, fz), (fx, by + 1, fz)))
-    facing = round((yaw % tau) / (pi / 2))
-    axes = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
-    directions = tuple(axes[(facing + offset) % 4] for offset in (2, 1, 3, 0))  # Rear, sides, front.
+    scope = state.world_scope()
+    directions = tuple(_THROW_AXES[(facing + offset) % 4] for offset in (2, 1, 3, 0))  # Rear, sides, front.
     lanes = [
         (angle, pitch, tuple((bx + step * dx, by + dy, bz + step * dz) for step, dy in offsets))
         for pitch, offsets in (
@@ -218,7 +236,7 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tup
         for dx, dz, angle in directions
     ]
     names = section_names(ex.client, (*ahead, *(cell for _, _, lane in lanes for cell in lane)),
-                          reason="清包抛投走廊快照", dimension=state.world_scope()[0])
+                          reason="清包抛投走廊快照", dimension=scope[0])
 
     def read_missing(cells: tuple[Cell, ...]) -> None:
         for cell, block in get_cached_blocks(ex, cells, state=state).items():
@@ -232,6 +250,19 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tup
     if not any((name := names.get(cell)) == OCCLUDED
                or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
                for cell in ahead):
+        # Chained normal/aggressive cleanup and crafting must not reverse the previous throw.
+        if _pre_throw_axis(state, scope, origin, yaw) is not None:
+            return None
+        angle, pitch, rear = lanes[0]
+        if all(flat_clear(names.get(cell)) for cell in rear):
+            if by < 0 and scope[0] == "overworld":
+                return angle, pitch, facing, True
+            roof = (bx, by + 2, bz)
+            roof_name = names.get(roof)
+            if roof_name is None:
+                roof_name = bare(observe_block(ex, roof, require_snapshot=False).get("name"))
+            if roof_name in SOLID_SUPPORT:
+                return angle, pitch, facing, True
         return None
     for angle, pitch, lane in lanes:
         clear = flat_clear if pitch == 0.0 else AIR.__contains__
@@ -241,19 +272,19 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tup
                 continue
             read_missing(missing)
         if all(clear(names.get(cell)) for cell in lane):
-            return angle, pitch
+            return angle, pitch, facing, False
     return None
 
 
 def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
-    """Turn away from a wall and return the applied (yaw, pitch), or None if unchanged."""
+    """Aim down a clear corridor and return the applied (yaw, pitch), or None if unchanged."""
     pos = _observed_pos(state)
     aim = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
     if aim is None:
         return None
-    yaw, pitch = aim
+    yaw, pitch, facing, rear = aim
     try:
         turn = ex.look(yaw=yaw, pitch=pitch)
     except ApiError as err:
@@ -271,7 +302,12 @@ def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, 
     sleep(0.1)
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
-    return aim
+    _THROW_AIMS[state] = scope, block_cell(pos), yaw, facing
+    if rear:
+        card_hit("C-1015", "地下或有岩顶时前方未见阻挡，仍朝身后两格净空抛投")
+    elif pitch == 0.0:
+        card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+    return yaw, pitch
 
 
 def drop_with_pickup_tracking(ex: Executor, state: State, item: str, count: int, *, stop_on=None) -> dict:
@@ -290,11 +326,60 @@ class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
 
+def _leave_pickup_site(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
+    # Lazy import: ore_ledger uses declutter for stationary ore pickup space.
+    from .ore_ledger import _dry_edge, _preempted, _safe_status, _walk_edge
+
+    st = state.st
+    if not _safe_status(st, scope[0], grounded=True) or _preempted(ex, state, epoch):
+        return False
+    yaw = st.get("yaw")
+    facing = _facing_axis(yaw)
+    recent = _RECENT_DROPS.get(state)
+    if facing is None or recent is None:
+        return False
+    origin = feet_pos(st)
+    cell = block_cell(origin)
+    bx, by, bz = cell
+    # Our own /look can still be live. Use the working heading, not the toss heading.
+    before_throw = _pre_throw_axis(state, scope, cell, yaw)
+    if before_throw is not None:
+        facing = before_throw
+    evidence: dict[Cell, dict] = {}
+    for offset in (1, 3, 2):  # Stay off the forward work lane.
+        dx, dz, _ = _THROW_AXES[(facing + offset) % 4]
+        path = []
+        src = origin
+        for step in range(1, 4):
+            # §4.1 exact moves can finish 0.15 m short; bias candidate exit treads along the corridor.
+            stride = step + 0.16 if step >= 2 else step
+            dest = (bx + stride * dx + 0.5, by, bz + stride * dz + 0.5)
+            if not _dry_edge(ex, src, dest, evidence):
+                break
+            path.append(dest)
+            if step >= 2 and dist(dest, recent.pos) >= _PICKUP_BACKOFF_RADIUS:
+                break
+            src = dest
+        if len(path) < 2 or dist(path[-1], recent.pos) < _PICKUP_BACKOFF_RADIUS:
+            continue
+        src = origin
+        for dest in path:
+            if not (yield from _walk_edge(ex, state, src, dest, dim=scope[0], scope=scope, epoch=epoch,
+                                          reason="declutter_escape_pickup")):
+                return False
+            src = dest
+        if dist(feet_pos(state.st), recent.pos) >= _PICKUP_BACKOFF_RADIUS:
+            card_hit("C-1015", "满包回吸退避，沿已核验的干燥走廊换位后重试清包")
+            return True
+        return False
+    return False
+
+
 def drop_junk_in_place(
     ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
-    allow_recent_pickup: bool = False, stop_on=None,
+    allow_recent_pickup: bool = False, relocate_on_pickup: bool = False, stop_on=None,
 ):
-    """Drop surplus within carry quotas. Only furnace recovery may override the site pickup backoff."""
+    """Drop surplus; opt-in callers may leave a locked site once, not bypass its backoff."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
     slots = empty_slot_count(state)
@@ -311,14 +396,21 @@ def drop_junk_in_place(
                 raise Replan("就地清包被安全状态或世界变更中断")
         plan = [row for row in select_junk(state, aggressive=aggressive)
                 if row[0] not in attempted and row[0] not in protected]
-        if not plan or (not allow_recent_pickup and pickup_backoff_remaining(state) > 0):
+        if not plan:
             return
+        if not allow_recent_pickup and pickup_backoff_remaining(state) > 0:
+            if not relocate_on_pickup or slots != 0:
+                return
+            relocate_on_pickup = False
+            if not (yield from _leave_pickup_site(ex, state, scope=scope, epoch=epoch)):
+                return
+            aimed = False
+            refresh_inventory(ex, state)
+            slots = empty_slot_count(state)
+            continue
         if not aimed:
             aimed = True
-            aim = yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)
-            if aim is not None:
-                if aim[1] == 0.0:
-                    card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)) is not None:
                 refresh_inventory(ex, state)
                 slots = empty_slot_count(state)
                 continue

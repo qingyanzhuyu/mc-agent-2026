@@ -306,7 +306,7 @@ def _ore_stack_room(inventory, item):
                and type(entry.get("count")) is int and 0 < entry["count"] < 64)
 
 
-def _ensure_ore_space(ex, state, item, *, optional=False):
+def _ensure_ore_space(ex, state, item, *, optional=False, relocate_on_pickup=False):
     """Aim for two free slots; after both cleanup attempts one suffices for the drop."""
     slots = empty_slot_count(state)
     if slots is None or slots >= 2 or _ore_stack_room(state.inventory, item):
@@ -315,7 +315,9 @@ def _ensure_ore_space(ex, state, item, *, optional=False):
     yield from drop_junk_in_place(ex, state, target_slots=2)
     if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
         return True
-    yield from drop_junk_in_place(ex, state, target_slots=2, aggressive=True)
+    yield from drop_junk_in_place(
+        ex, state, target_slots=2, aggressive=True, relocate_on_pickup=relocate_on_pickup,
+    )
     slots = empty_slot_count(state)
     if (slots or 0) >= 2 or _ore_stack_room(state.inventory, item):
         card_hit("C-837", f"常规清包不足，紧急减负后允许采集 {item}")
@@ -1496,7 +1498,12 @@ class MineDiamond(Skill):
             local_only = wear < _PROSPECT_PICK_USES and _can_work_local_diamonds(state, start, "overworld", wear)
             if not local_only:
                 yield from within_budget(prepare_mine_water(ex, state, start), preserve_prospect=True)
-            yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
+            yield from within_budget(_ensure_ore_space(
+                ex, state, "diamond", relocate_on_pickup=not (night_work or shelter is not None or local_only),
+            ), preserve_prospect=True)
+            if _cell(state.pos) != _cell(start["pos"]):
+                start = _safe_status(ex, state, "overworld")
+                check_worksite(start)
             memo = _world_memo(state)
             existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
             primary_route = saved_shaft_route(existing_shaft)

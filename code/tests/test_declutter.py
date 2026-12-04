@@ -1,7 +1,7 @@
 """Offline regression for local bag relief and per-container deposit fuses."""
 from copy import deepcopy
 import time
-from math import pi
+from math import dist, floor, pi
 import unittest
 from unittest.mock import patch
 
@@ -9,10 +9,11 @@ from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import _ensure_wood_space
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
+from mcagent.skills.diamond import _ensure_ore_space
 from mcagent.skills.furnace import _free_slot_for_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
@@ -142,6 +143,56 @@ class DeclutterTests(unittest.TestCase):
             ("drop", {"item": "diorite", "count": 1}),
             ("drop", {"item": "granite", "count": 1}),
         ])
+
+    def test_covered_cleanup_throws_behind_clear_front_without_flipping_on_next_pass(self):
+        world = BagWorld(
+            [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+            pos=(0.5, 24, 0.5), blocks={(0, 26, 0): "stone"},
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        drive(drop_junk_in_place(ex, state, target_slots=1), ex)
+        drive(drop_junk_in_place(ex, state, target_slots=2, aggressive=True), ex)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+            ("drop", {"item": "granite", "count": 1}),
+        ])
+        self.assertEqual(state.inventory["empty_slots"], 2)
+
+    def test_diamond_full_after_pickup_uses_only_a_continuous_supported_escape_lane(self):
+        for dx, dz, gap in ((1, 0, False), (0, 1, False), (1, 0, True)):
+            with self.subTest(dx=dx, dz=dz, gap=gap):
+                blocks = {(dx * i, -54, dz * i): "deepslate" for i in range(4) if not (gap and i == 2)}
+                world = BagWorld(
+                    [("diorite", 64), *(("stone", 64),) * 35],
+                    pos=(0.5, -53, 0.5), blocks=blocks,
+                )
+                world.st["yaw"] = 0.0
+                ex, state = world.session()
+                full_bag = deepcopy(world.stacks)
+                with patch("mcagent.skills.declutter.monotonic", return_value=100.0) as clock:
+                    drive(DropJunk(), ex, state)
+                    self.assertEqual(state.inventory["empty_slots"], 1)
+                    world.stacks = full_bag
+                    state.set_inventory(world.inventory())
+                    world.calls.clear()
+                    clock.return_value = 102.0
+
+                    if gap:
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(_ensure_ore_space(ex, state, "diamond", relocate_on_pickup=True), ex)
+                        self.assertEqual(blocked.exception.wake_on, "cooldown")
+                        self.assertFalse(world.calls)
+                    else:
+                        drive(_ensure_ore_space(ex, state, "diamond", relocate_on_pickup=True), ex)
+                        self.assertEqual([op for op, _ in world.calls if op != "look"],
+                                         ["move_to", "move_to", "move_to", "drop"])
+                        self.assertEqual(tuple(map(floor, state.pos)), (dx * 3, -53, dz * 3))
+                        self.assertGreaterEqual(dist(state.pos, (0.5, -53, 0.5)), 3.0)
+                        self.assertEqual(state.inventory["empty_slots"], 1)
 
     def test_throws_up_the_mine_stairs_after_waiting_for_rotation(self):
         walls = {(0, 64, -1), (0, 65, -1), (-1, 64, 0), (-1, 65, 0),
