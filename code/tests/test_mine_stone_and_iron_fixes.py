@@ -506,6 +506,129 @@ class MineStoneDryDigdownTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
 
 
+class _FullStoneBagWorld(MineStoneGridWorld):
+    def __init__(self, blocks, *, items, unscanned=()):
+        super().__init__({(0, 63, 0): "dirt", **blocks}, pick_uses={"stone_pickaxe": 64}, unscanned=unscanned)
+        self.items = {
+            "stone_pickaxe": 1, **items,
+            "iron_ingot": 64 * (35 - len(items)),
+        }
+        self.st.update(dimension="overworld", is_day=True, time_of_day=1000)
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        stacks = [
+            {**stack, "count": min(64, stack["count"] - offset)}
+            for stack in inv["items"] for offset in range(0, stack["count"], 64)
+        ]
+        for slot, stack in enumerate(stacks):
+            stack["slot"] = slot
+        return {**inv, "items": stacks, "empty_slots": 36 - len(stacks)}
+
+    def drop(self, item, count, *, stop_on=None):
+        self.items[item] -= count
+        return {"inventory": self.inventory()}
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        name = self.blocks[tuple(pos)]
+        product = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "iron_ore": "raw_iron"}.get(name, name)
+        room = self.inventory()["empty_slots"] > 0 or self.items.get(product, 0) % 64 > 0
+        result = super().dig(pos, collect=collect and room, stop_on=stop_on)
+        if name == "deepslate" and collect and room:
+            self.items[name] -= 1
+            self.items[product] = self.items.get(product, 0) + 1
+        return result
+
+
+class MineStonePickupSpaceTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_full_bag_clears_whitelisted_junk_then_picks_up_stone(self):
+        world = _FullStoneBagWorld({(1, 65, 0): "stone"}, items={"dirt": 64, "leaf_litter": 4})
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([step["op"] for step in steps], ["drop", "dig"])
+        self.assertEqual(steps[0]["item"], "leaf_litter")
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertEqual(state.count("dirt"), 64)
+
+    def test_unmergeable_full_bag_blocks_without_breaking_stone(self):
+        target = (1, 65, 0)
+        for stack in ({}, {"cobblestone": 64}, {"raw_iron": 4}):
+            with self.subTest(stack=stack):
+                world = _FullStoneBagWorld({target: "stone"}, items=stack)
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(MineStone(count=1), ex, state)
+
+                self.assertEqual(caught.exception.missing_predicate, "stone_pickup_space")
+                self.assertEqual(caught.exception.wake_on, "inventory_changed")
+                self.assertEqual(world.blocks[target], "stone")
+                self.assertEqual(ex.acts, [])
+
+    def test_full_bag_with_one_merge_left_does_not_cut_a_second_block(self):
+        first, second = (1, 65, 0), (2, 65, 0)
+        world = _FullStoneBagWorld({first: "stone", second: "stone"}, items={"cobblestone": 63})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineStone(count=2), ex, state)
+
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(world.blocks[second], "stone")
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_full_bag_can_merge_cobbled_deepslate_without_dropping_junk(self):
+        world = _FullStoneBagWorld(
+            {(1, 65, 0): "deepslate"}, items={"cobbled_deepslate": 10, "leaf_litter": 4},
+        )
+        ex, state = world.session()
+
+        drive(MineStone(count=1), ex, state)
+
+        self.assertEqual(state.count("cobbled_deepslate"), 11)
+        self.assertEqual(state.count("leaf_litter"), 4)
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_stair_cut_requires_stone_space_even_with_room_in_an_ore_stack(self):
+        target = (1, 64, 0)
+        world = _FullStoneBagWorld(
+            {target: "stone", (1, 62, 0): "dirt", (0, 63, 0): "dirt"},
+            items={"raw_iron": 4, "leaf_litter": 1}, unscanned=(target,),
+        )
+        ex, state = world.session()
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([(step["op"], step.get("pos")) for step in steps], [
+            ("drop", None), ("dig", list(target)),
+        ])
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_iron_fills_last_slot_without_letting_bonus_copper_waste_its_drops(self):
+        stone, iron = (1, 65, 0), (-1, 65, 0)
+        copper = {(1, 64, 0): "copper_ore", (0, 64, 1): "copper_ore"}
+        world = _FullStoneBagWorld(
+            {stone: "stone", iron: "iron_ore", **copper}, items={"leaf_litter": 1, "vine": 2},
+        )
+        ex, state = world.session()
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([(step["op"], step.get("pos")) for step in steps], [
+            ("drop", None), ("dig", list(iron)), ("drop", None), ("dig", list(stone)),
+        ])
+        self.assertTrue(all(world.blocks[cell] == "copper_ore" for cell in copper))
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertEqual(state.count("cobblestone"), 1)
+
+
 class _SparePickTunnel(RichGridWorld):
     landing = (1, 23, 0)
     recess = (0, 24, 1)
