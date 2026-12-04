@@ -6,12 +6,61 @@ from mcagent.client import ApiError
 from mcagent.loop.diamond_push import tactical_fishing_opportunity_reason
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.t2_overworld import CatchAquaticMob, _ensure_campfire_under_nest, _smelt_copper_ingots
+from mcagent.skills import t2_overworld
+from mcagent.skills.field import DropPickupUnconfirmed
+from mcagent.skills.t2_overworld import (
+    CatchAquaticMob, HarvestHoneyAndWax, _ensure_campfire_under_nest, _smelt_copper_ingots,
+)
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld, FURNACE
-from test_stage2_overworld import OverworldTestWorld
+from test_stage2_overworld import OverworldTestWorld, _flat_floor
+
+
+class HoneycombPickupTests(unittest.TestCase):
+    def test_wax_on_uses_one_confirmed_comb_after_shear_delay_or_pickup_miss(self):
+        nest, copper = (2, 66, 0), (2, 64, 2)
+        for pickup in ("during_wait", "after_miss", "never"):
+            with self.subTest(pickup=pickup):
+                world = OverworldTestWorld(
+                    blocks=_flat_floor() | {nest: "bee_nest", copper: "copper_block"},
+                    items={"shears": 1, "campfire": 1}, honey_levels={nest: 5},
+                )
+                ex, state = world.session()
+                original_interact = world.interact
+                sheared = False
+
+                def interact(pos, entity_id, item, *, stop_on=None):
+                    nonlocal sheared
+                    if item == "shears":
+                        sheared = True
+                        return {"changed": True}
+                    return original_interact(pos, entity_id, item, stop_on=stop_on)
+
+                def settle(seconds):
+                    if sheared and seconds == 0.35 and pickup == "during_wait":
+                        world.items["honeycomb"] = 1
+
+                def collect(*args, **kwargs):
+                    if pickup == "after_miss":
+                        world.items["honeycomb"] = 1
+                    raise DropPickupUnconfirmed("掉落物未确认拾取")
+
+                skill = HarvestHoneyAndWax(mode="wax_on")
+                with (patch.object(world, "interact", side_effect=interact),
+                      patch.object(t2_overworld, "time", wraps=t2_overworld.time) as clock,
+                      patch.object(t2_overworld, "collect_drops", side_effect=collect) as collect_drops):
+                    clock.sleep.side_effect = settle
+                    if pickup == "never":
+                        with self.assertRaisesRegex(Replan, "剪取蜂巢后未确认获得蜜脾"):
+                            drive(skill, ex, state)
+                        self.assertEqual(world.blocks[copper], "copper_block")
+                    else:
+                        drive(skill, ex, state)
+                        self.assertEqual(world.blocks[copper], "waxed_copper_block")
+                    if pickup == "during_wait":
+                        collect_drops.assert_not_called()
 
 
 class TacticalFishingLandmarkTests(unittest.TestCase):

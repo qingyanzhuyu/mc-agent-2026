@@ -12,6 +12,7 @@ from mcagent.skills import t2_overworld
 from mcagent.skills.recipes import RECIPES, has_craft_materials
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from test_stage2_overworld import OverworldTestWorld, _flat_floor
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools" / "test-island"
@@ -257,6 +258,51 @@ class HoneySkillTests(unittest.TestCase):
             with self.assertRaisesRegex(EnvBlocked, "蜜量未知"):
                 next(HarvestHoneyAndWax()._find_full_nest(ex, state, 32))
         self.assertEqual([tuple(call.args[0]) for call in read_block.call_args_list], nests[:3])
+
+    def test_unripe_nest_is_skipped_until_its_own_cooldown_expires(self):
+        nest = (2, 66, 0)
+        world = OverworldTestWorld(blocks=_flat_floor() | {nest: "bee_nest"},
+                                   items={"campfire": 1, "glass_bottle": 1}, honey_levels={nest: 0})
+        ex, state = world.session()
+        memo = memo_for(state)
+        now = 1000.0
+        with patch.object(memo, "_clock", new=lambda: now):
+            with self.assertRaises(EnvBlocked):
+                drive(HarvestHoneyAndWax(), ex, state)
+            self.assertTrue(memo.is_blocked(nest, dimension="overworld", category="bee_nest",
+                                            error_code="unripe_nest"))
+
+            world.honey_levels[nest] = 5
+            now += 119.0
+            with self.assertRaises(EnvBlocked):
+                drive(HarvestHoneyAndWax(), ex, state)
+            self.assertEqual(state.count("honey_bottle"), 0)
+
+            now += 1.0
+            drive(HarvestHoneyAndWax(), ex, state)
+            self.assertEqual(state.count("honey_bottle"), 1)
+
+    def test_unripe_nest_patrols_to_another_nest_or_biome_and_harvests(self):
+        near, cooled, full = (2, 66, 0), (-24, 64, 0), (42, 66, 0)
+        for kind in ("bee_nest", "flower_forest", "meadow"):
+            with self.subTest(kind=kind):
+                world = OverworldTestWorld(
+                    blocks=_flat_floor(x0=-28, x1=46) | {near: "bee_nest", full: "beehive"},
+                    items={"campfire": 1, "glass_bottle": 1}, honey_levels={near: 4, full: "5"},
+                )
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("bee_nest", cooled)
+                memo.mark_unreachable(cooled, category="bee_nest", error_code="unripe_nest", cooldown_s=120.0)
+                memo.record_landmark(kind, full if kind == "bee_nest" else (40, 64, 0))
+
+                drive(HarvestHoneyAndWax(radius=20), ex, state)
+
+                first_move = next(args["pos"] for op, args in world.calls if op == "move_to")
+                self.assertGreater(first_move[0], 0)
+                self.assertEqual([tuple(args["pos"]) for op, args in world.calls
+                                  if op == "interact" and args["item"] == "glass_bottle"], [full])
+                self.assertEqual(state.count("honey_bottle"), 1)
 
     def test_wax_on_crafts_shears_and_copper_and_scrapes_if_carrying_an_axe(self):
         nest, fire = (2, 66, 0), (2, 64, 0)

@@ -23,14 +23,16 @@ from .deep_dark import (
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
-    LocalMoveMiss, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _support_cells,
+    DropPickupUnconfirmed, LocalMoveMiss, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _support_cells,
     approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for, smelt_seconds_per_item
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
-from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route, walk_to_landmark_anchor
+from .landmark_nav import (
+    goto_known_landmark_or_biome, pending_landmark_route, select_landmark_anchor, walk_to_landmark_anchor,
+)
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
 from .nav import PLACE_REACH, overlaps_player_aabb
@@ -75,6 +77,9 @@ _NEST_PAD_ITEMS = tuple(dict.fromkeys((*PLACEABLE_BLOCKS, *_PLANK_ITEMS)))
 _NEST_PAD_BUDGET = 2
 _NEST_FIRE_COOLDOWN_S = 600.0
 _NEST_RESCAN_S = 60.0
+_UNRIPE_NEST_COOLDOWN_S = 120.0
+_NEST_PATROL_LANDMARKS = ("bee_nest", "flower_forest|meadow")
+_UNRIPE_HONEY_LEVELS = ("0", "1", "2", "3", "4")
 _UNWAXED_COPPER = ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "cut_copper",
                    "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper", "chiseled_copper", "copper_grate", "copper_bulb")
 _WAXED_COPPER = tuple(f"waxed_{c}" for c in _UNWAXED_COPPER)
@@ -1955,44 +1960,95 @@ class HarvestHoneyAndWax(_OverworldSkill):
         return self._can_wax_off(state)
 
     def _find_full_nest(self, ex, state, radius: int):
-        scanned = yield from _scan_req_or_landmark(
-            ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
-            "visible_block:bee_nest", landmark="bee_nest", resume_key=self.goal,
-        )
-        memo, dimension = memo_for(state), _dim(state)
-        hits = []
-        for hit in scanned:
-            if memo.is_region_blocked(f"nest_campfire:{dimension}", hit["pos"]):
-                card_hit("C-785", f"跳过营火位置仍在冷却的蜂巢 {hit['pos']}")
-            else:
-                hits.append(hit)
-        if not hits:
-            raise EnvBlocked("附近蜂巢的营火位置仍在冷却", missing_predicate="campfire_site:bee_nest",
-                             searched_volume=f"半径 {radius} 格", wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
-        unknown_level = False
-        for idx, hit in enumerate(hits):
-            level = str((hit.get("properties") or {}).get("honey_level"))
-            if level not in ("0", "1", "2", "3", "4", "5") and idx < 3:
-                observed = observe_block(ex, hit["pos"], force=True)
-                if bare(observed.get("name")) in ("bee_nest", "beehive"):
-                    level = str((observed.get("properties") or {}).get("honey_level"))
-                    if level in ("0", "1", "2", "3", "4", "5"):
-                        card_hit("C-697", f"鲜读确认扫描缺失的蜂巢蜜量：{level}")
-            if level == "5":
-                npos = tuple(hit["pos"])
-                memo.record_landmark("bee_nest", npos, dimension=dimension)
-                if idx > 0:
-                    card_hit("C-308", "跳过较近的未确认满巢，改为接近满巢")
-                return npos
-            if level not in ("0", "1", "2", "3", "4"):
-                unknown_level = True
+        traveled = False
+        for landmark in _NEST_PATROL_LANDMARKS:
+            if pending_landmark_route(state, self.goal, landmark):
+                yield from goto_known_landmark_or_biome(
+                    ex, state, landmark, allow_excavate=False, resume_key=self.goal,
+                )
+                traveled = True
+                break
 
-        memo.record_landmark("bee_nest", hits[0]["pos"], dimension=dimension)
-        reason = ("附近蜂巢蜜量未知，未确认满巢(honey_level=5)" if unknown_level
-                  else "附近蜂巢尚未蓄满(honey_level<5)")
-        card_hit("C-308", f"{reason}，不寻路，冷却 60 秒")
-        raise EnvBlocked(reason, missing_predicate="full_honey_nest", searched_volume=f"半径 {radius} 格",
-                         wake_on="cooldown", retry_after_s=60.0)
+        memo = memo_for(state)
+        volume = f"半径 {radius} 格"
+        while True:
+            try:
+                scanned = _scan_req(ex, state, ("bee_nest", "beehive"), radius,
+                                    "未找到蜂巢或蜂箱", "visible_block:bee_nest")
+            except EnvBlocked as err:
+                scanned, miss = (), err
+            dimension = _dim(state)
+            fire_region = f"nest_campfire:{dimension}"
+            if scanned:
+                hits = []
+                skipped_cooling = False
+                for hit in scanned:
+                    pos = hit["pos"]
+                    if memo.is_region_blocked(fire_region, pos):
+                        card_hit("C-785", f"跳过营火位置仍在冷却的蜂巢 {pos}")
+                    elif memo.is_blocked(pos, dimension=dimension):
+                        card_hit("C-1237", f"跳过坐标仍在冷却的蜂巢 {pos}")
+                        skipped_cooling = True
+                    else:
+                        hits.append(hit)
+                if not hits and not skipped_cooling:
+                    raise EnvBlocked("附近蜂巢的营火位置仍在冷却", missing_predicate="campfire_site:bee_nest",
+                                     searched_volume=volume, wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
+                unknown_level = False
+                for idx, hit in enumerate(hits):
+                    pos = hit["pos"]
+                    level = str((hit.get("properties") or {}).get("honey_level"))
+                    if level != "5" and level not in _UNRIPE_HONEY_LEVELS and idx < 3:
+                        observed = observe_block(ex, pos, force=True)
+                        if bare(observed.get("name")) in ("bee_nest", "beehive"):
+                            level = str((observed.get("properties") or {}).get("honey_level"))
+                            if level == "5" or level in _UNRIPE_HONEY_LEVELS:
+                                card_hit("C-697", f"鲜读确认扫描缺失的蜂巢蜜量：{level}")
+                    if level == "5":
+                        memo.record_landmark("bee_nest", pos, dimension=dimension)
+                        if idx > 0:
+                            card_hit("C-308", "跳过较近的未确认满巢，改为接近满巢")
+                        return tuple(pos)
+                    if level in _UNRIPE_HONEY_LEVELS:
+                        memo.mark_unreachable(pos, dimension=dimension, category="bee_nest",
+                                              error_code="unripe_nest", cooldown_s=_UNRIPE_NEST_COOLDOWN_S)
+                        card_hit("C-1237", f"确认蜂巢 {pos} 未满，冷却坐标 120 秒")
+                    else:
+                        unknown_level = True
+
+                if hits:
+                    memo.record_landmark("bee_nest", hits[0]["pos"], dimension=dimension)
+                if unknown_level:
+                    reason = "附近蜂巢蜜量未知，未确认满巢(honey_level=5)"
+                    card_hit("C-308", f"{reason}，不寻路，冷却 60 秒")
+                    raise EnvBlocked(reason, missing_predicate="full_honey_nest", searched_volume=volume,
+                                     wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
+                reason = ("附近蜂巢尚未蓄满(honey_level<5)" if hits else "附近蜂巢仍在坐标冷却")
+                miss = EnvBlocked(reason, missing_predicate="full_honey_nest", searched_volume=volume,
+                                  wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
+
+            if not traveled:
+                # Prefer a known nest; a biome is a fallback when the local nests are unripe.
+                for landmark in _NEST_PATROL_LANDMARKS if scanned else ("bee_nest",):
+                    excluded = {
+                        pos for pos in memo.biome_or_landmark_positions(landmark, dimension=dimension)
+                        if memo.is_blocked(pos, dimension=dimension) or memo.is_region_blocked(fire_region, pos)
+                    }
+                    anchor = select_landmark_anchor(state, state.st, landmark, excluded=excluded, memo=memo)
+                    if anchor is None:
+                        continue
+                    if scanned:
+                        card_hit("C-1237", f"本地无满巢，前往 {landmark} 锚点 {anchor[1]} 再扫一次")
+                    traveled = yield from goto_known_landmark_or_biome(
+                        ex, state, landmark, only_anchor=anchor[1], allow_excavate=False, resume_key=self.goal,
+                    )
+                    if traveled:
+                        break
+                if traveled:
+                    continue
+            if scanned:
+                card_hit("C-308", f"{miss}，本轮未确认满巢，冷却 60 秒")
+            raise miss
 
     def _shear_honeycomb_from_nest(self, ex, state, radius: int):
         if state.count("honeycomb") >= 1:
@@ -2015,17 +2071,20 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 card_hit("C-697", "用 2 个铁锭就地合剪刀以采蜜脾")
         yield from _prepare_smoked_nest(ex, state, npos, radius)
         before_hc = state.count("honeycomb")
-        ev = yield from use_item_on(ex, state, npos, "shears")
+        yield from use_item_on(ex, state, npos, "shears")
+        awaiting_pickup = state.count("honeycomb") <= before_hc
+        time.sleep(0.35)
+        refresh_inventory(ex, state)
+        if state.count("honeycomb") > before_hc:
+            if awaiting_pickup:
+                card_hit("C-1237", "剪巢后等待落地，刷新背包确认蜜脾已拾取")
+            return
+        card_hit("C-1237", "等待后仍无蜜脾，改扫半径 8 格内的最多 4 个拾取目标")
+        with suppress(EnvBlocked, DropPickupUnconfirmed):
+            yield from collect_drops(ex, state, "honeycomb", count=1, radius=8, max_targets=4)
+        refresh_inventory(ex, state)
         if state.count("honeycomb") <= before_hc:
-            try:
-                yield from collect_drops(ex, state, "honeycomb", count=1, radius=6, max_targets=2)
-            except EnvBlocked:
-                pass
-            refresh_inventory(ex, state)
-        if state.count("honeycomb") <= before_hc and ev["receipt"].get("changed") is not True:
             raise Replan("剪取蜂巢后未确认获得蜜脾")
-        if state.count("honeycomb") < 1:
-            raise Replan("剪取蜂巢后背包仍无蜜脾")
 
     def _obtain_unwaxed_copper(self, ex, state, radius: int) -> tuple[int, int, int]:
         landmarks = ("trial_chambers", "bee_nest")
