@@ -755,6 +755,9 @@ class CraftCopperGear(_ExactGear):
 
         def check_setup():
             now = require_shelter_worksite(ex, state)[0] if indoor else state.refresh_status(ex.client, max_age_s=0)
+            if iron_pick_count(state):
+                card_hit("C-1231", "铜器备台前复核到铁级镐，不再为铜器设置工位")
+                raise Replan(f"已有铁级镐，不为 {item} 设置临时工作台")
             if not active(now, local_table=not indoor):
                 card_hit("C-048", f"{item} 复核警戒后停止准备或使用工作台")
                 raise Replan(f"当前位置已不适合准备工作台制作 {item}")
@@ -873,14 +876,16 @@ class CraftCopperGear(_ExactGear):
             now = state.refresh_status(ex.client, max_age_s=0)
             return (yield from temp_station(
                 ex, state, now, work=craft_at_table, check=check_setup, reuse=not indoor, ensure_space=ensure_slot,
+                extend=not indoor,
             ))
         except TempStationUnavailable as exc:
             if exc.missing_supplies:
                 card_hit("C-1175", f"{item} 无可达工作台且缺造台材料，挂起但允许原地补木解封")
                 raise crafting_table_unavailable(supplies_can_wake=True) from exc
             # The loop deliberately skips ordinary cooldowns for temporary worksites.
-            self.mark_failed(cooldown_s=15.0)
-            card_hit("C-1165", f"{item} 临时工作台站位失败，暂停该配方 15 秒")
+            if not exc.nearby_hostile:
+                self.mark_failed(cooldown_s=120.0)
+                card_hit("C-1231", f"{item} 临时工作台站位失败，仅暂停该配方 120 秒")
             raise
         except Replan as err:
             mark_shelter_craft_path_blocked(ex, state, shelter, err, item=item)

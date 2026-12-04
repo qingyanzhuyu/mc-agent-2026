@@ -25,12 +25,16 @@ from ..runtime import Replan
 from .base import failure, rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
+from .fixture_sites import extended_fixture_paths, move_to_fixture_stance, raised, within_fixture_radius
 from .furnace_lease import lease_book_for
 from .items import (
     AIR, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe,
     stack_remaining_durability,
 )
-from .sightline import DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos
+from .sightline import (
+    DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
+    foot_center,
+)
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, ledger_dimension, memo_for
 
@@ -819,6 +823,41 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
     raise TempStationUnavailable(f"4 格内未能放置临时 {kind}")
 
 
+def _extend_temp_table(ex, state, st, check, allowed, reuse, placed):
+    origin = feet_pos(st)
+    for path in extended_fixture_paths(ex, st):
+        lane = {p for step in path for p in (step, raised(step, 1), raised(step, -1))}
+
+        def permitted(cell):
+            return cell not in lane and within_fixture_radius(origin, cell) and allowed(cell)
+
+        preview = {**st, "pos": foot_center(path[-1]), "sneaking": False}
+        existing = _existing_temp_station(ex, state, preview, "crafting_table", permitted) if reuse else None
+        site = None if existing is not None else next(
+            (cell for cell, _, _ in _temp_sites(ex, state, preview, permitted, False)), None,
+        )
+        if existing is None and site is None:
+            continue
+        if not (yield from move_to_fixture_stance(ex, path, check)):
+            break
+        now = check()
+        if existing is not None:
+            if (cell := _existing_temp_station(ex, state, now, "crafting_table", permitted)) is not None:
+                card_hit("C-1231", "扩搜八格，从已核验干地接近并复用工作台")
+                return cell
+            break
+        try:
+            cell = yield from _temp_position(ex, state, now, "crafting_table", check, permitted, False, False,
+                                             placed, None, slots=(site,))
+        except TempStationUnavailable as exc:
+            if exc.nearby_hostile:
+                raise
+            break
+        card_hit("C-1231", "原地无落点，扩搜八格并在已核验干地放置工作台")
+        return cell
+    raise TempStationUnavailable("8 格内未能安全放置临时 crafting_table")
+
+
 def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *, check_recess=None):
     from .field import _fresh_block, _support_cells
     from .furnace import _take_with_space
@@ -922,8 +961,11 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
-                 excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None):
-    """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
+                 excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None, extend=False):
+    """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation.
+
+    ``extend`` permits one short dry approach for an outdoor table, not longer placement reach.
+    """
     # An explicit slot set is for placing a carried station in a known work area.
     from .mine_shelter import KIND as MINE_SHELTER
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
@@ -1005,11 +1047,17 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         st = checked_stance()
     placed = []
     try:
-        cell = yield from _temp_position(
-            ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-            on_carve=on_carve,
-            slots=slots, recess=recess, check_recess=check_recess,
-        )
+        try:
+            cell = yield from _temp_position(
+                ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
+                on_carve=on_carve,
+                slots=slots, recess=recess, check_recess=check_recess,
+            )
+        except TempStationUnavailable as exc:
+            if (not extend or kind != "crafting_table" or slots is not None or not excavate
+                    or shelter_at_stance(state, st) is not None or exc.nearby_hostile or placed):
+                raise
+            cell = yield from _extend_temp_table(ex, state, checked_stance(), checked_stance, allowed, reuse, placed)
         checked_stance()
         result = yield from work(cell)
         if placed and result is not False:

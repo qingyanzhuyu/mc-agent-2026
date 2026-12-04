@@ -20,8 +20,8 @@ from .camp_access import (
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_field import (
-    FIELD_STASH_MODE, field_plank_goal, field_stash_blocker, field_work_blocker, inventory_pressure,
-    open_craft_slot, place_field_fixture, pressure_chests, require_field_work,
+    FIELD_STASH_MODE, field_plank_goal, field_stash_blocker, field_stash_unavailable, field_work_blocker,
+    inventory_pressure, open_craft_slot, place_field_fixture, pressure_chests, require_field_work,
 )
 from .camp_plan import (
     ARMOR_BY_SLOT as _ARMOR_BY_SLOT, ARMOR_SLOTS, COOKED_FOOD_ORDER, EDIBLE_FOODS as _EDIBLE_FOODS,
@@ -538,13 +538,17 @@ def _open_specific_chest(ex: Executor, state: State, chest_pos: Cell, *,
     if field_storage and (local_only or state.is_in_sealed_shelter() or chest_in_opening_reach(ex, status, chest_pos)):
         geometry = observe_chest_geometry(ex, chest_pos)
         if geometry is None or not geometry.openable:
-            if geometry is not None:
+            if geometry is None:
+                record_withdraw_backoff(state, scope[0], chest_pos, origin=feet_pos(status))
+                card_hit("C-1231", "箱体观测未确认，暂停从同一起步区开箱")
+            else:
                 record_withdraw_backoff(state, scope[0], chest_pos, geometry=geometry)
                 if geometry.body not in _CONTAINER_BLOCKS:
                     memo_for(state).remove_station("chest", chest_pos, dimension=scope[0], exact=True)
             raise _camp_access_blocked("野外箱箱体或箱盖未确认可用")
         if not (_grounded(ex, status, force=True) and chest_in_opening_reach(ex, status, chest_pos)):
             record_withdraw_backoff(state, scope[0], chest_pos, origin=feet_pos(status))
+            card_hit("C-1231", "已登记的近场箱不可原地开窗，记录同一起步区不可达")
             raise _camp_access_blocked("就地操作前未确认安全落地与箱体视线")
     elif local_only:
         geometry = observe_chest_geometry(ex, chest_pos)
@@ -1013,7 +1017,12 @@ class ManageCampChest(Skill):
         before = empty_slot_count(state)
         _require_camp_chest_stance(ex, state, status)
         yield from open_craft_slot(ex, state)
-        yield from _ensure_chest_item(ex, state, dim, local_only=True, field_stash=True)
+        try:
+            yield from _ensure_chest_item(ex, state, dim, local_only=True, field_stash=True)
+        except EnvBlocked as exc:
+            if exc.missing_predicate != "station_ready:crafting_table":
+                raise
+            raise field_stash_unavailable(state, state.st, str(exc)) from exc
 
         def placed(cell, _block):
             memo.record_field_chest(cell, dimension=dim, **_chest_location(ex, state))
