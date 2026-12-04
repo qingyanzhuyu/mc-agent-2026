@@ -189,8 +189,8 @@ class SpawnShelterExitTests(unittest.TestCase):
         class DamagedShellWorld(_ExitWorld):
             def move_to(self, *args, pos=None, **kwargs):
                 receipt = super().move_to(*args, pos=pos, **kwargs)
-                if block_cell(pos) == (0, 64, 3):
-                    del self.blocks[wall]
+                if block_cell(pos) == (0, 64, 3) and (0, 66, 0) in self.blocks:
+                    self.blocks.pop(wall, None)  # Damage on the post-build exit, not a construction lap.
                 return receipt
 
         world = DamagedShellWorld()

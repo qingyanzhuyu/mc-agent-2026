@@ -195,10 +195,10 @@ class FleeStuckFightBackTests(unittest.TestCase):
         hits.assert_called_once()
         self.assertEqual(hits.call_args.args[0], "C-1230")
         self.assertIn(STALLED, hits.call_args.args[1])
-        self.assertTrue(any("scout_island" in line and "贴身撤退同因 10 秒内连败三次" in line
+        self.assertTrue(any("scout_island" in line and "贴身撤退 10 秒内连败三次" in line
                             and STALLED in line for line in logs))
 
-    def test_streak_requires_three_consecutive_matching_failures_in_a_rolling_window(self):
+    def test_streak_requires_three_consecutive_failures_in_a_rolling_window(self):
         _, _, state, _ = self.setup_session()
         scope, start = flee_retry_scope(state), tuple(state.pos)
         with patch("mcagent.loop.flee_retry.time") as clock:
@@ -207,7 +207,7 @@ class FleeStuckFightBackTests(unittest.TestCase):
                 with self.subTest(now=now):
                     clock.monotonic.return_value = now
                     record_flee_result(state, scope, start, reason, fast=True)
-                    self.assertEqual(bool(take_flee_fallback_reason(state)), now == 14)
+                    self.assertEqual(bool(take_flee_fallback_reason(state)), now in (2, 14))
             self.assertFalse(take_flee_fallback_reason(state))
 
     def test_ready_counterattack_runs_before_relog(self):

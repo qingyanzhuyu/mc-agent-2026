@@ -15,15 +15,17 @@ from tests.test_iron_lava import ExpeditionWorld
 class ExpeditionCastingWorld(ExpeditionWorld):
     passive_dig_drops = frozenset({"obsidian"})
 
-    def __init__(self):
-        self.sources = [(34 + i * 2, -60, 0) for i in range(10)]
-        super().__init__((0, -59, 0), self.sources[0], diamond_pickaxe=1, bucket=1, water_bucket=1)
+    def __init__(self, *, source_y=-60, start_y=None, empty_bucket=True):
+        self.sources = [(34 + i * 2, source_y, 0) for i in range(10)]
+        super().__init__((0, source_y + 1 if start_y is None else start_y, 0), self.sources[0],
+                         diamond_pickaxe=1, bucket=int(empty_bucket), lava_bucket=int(not empty_bucket),
+                         water_bucket=1)
         for x, y, z in self.sources:
             self.blocks[x, y, z] = "lava"
             self.blocks[x, y + 1, z] = self.blocks[x, y + 2, z] = "air"
         # The bank provides a supported, dry upper lip beside each source.
         for x in range(32, 54):
-            self.open_stance((x, -59, 1))
+            self.open_stance((x, source_y + 1, 1))
         self.water = None
 
     def find_blocks(self, types=None, **_):
@@ -38,7 +40,8 @@ class ExpeditionCastingWorld(ExpeditionWorld):
         if item == "water_bucket":
             assert self.water is None and self.get_block(p)["name"] == "air", p
             self.water = p
-            self.items.update(water_bucket=0, bucket=2)
+            self.items["water_bucket"] -= 1
+            self.items["bucket"] += 1
             self.blocks[p] = "water"
             for source in self.sources:
                 if self.blocks[source] == "lava" and sum(abs(a - b) for a, b in zip(p, source)) <= 2:
@@ -47,7 +50,8 @@ class ExpeditionCastingWorld(ExpeditionWorld):
             assert item == "bucket" and p == self.water, p
             self.water = None
             self.blocks[p] = "air"
-            self.items.update(water_bucket=1, bucket=1)
+            self.items["water_bucket"] += 1
+            self.items["bucket"] -= 1
         return {"target": list(p), "changed": True}
 
 
@@ -66,6 +70,27 @@ class ObsidianExpeditionTests(unittest.TestCase):
         self.assertGreater(len(casts), 2)
         mined = {tuple(r["pos"]) for r in records if r["op"] == "dig" and r.get("item") == "obsidian"}
         self.assertEqual(mined, set(world.sources))
+
+    def test_surface_start_reaches_remembered_positive_y_cave_lava(self):
+        world = ExpeditionCastingWorld(source_y=33, start_y=54)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", world.source)
+
+        records = drive(MineObsidian(), ex, state, max_steps=650)
+
+        self.assertIn(34, [r["pos"][1] for r in records if r["op"] == "move_to"])
+        self.assertGreaterEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+
+    def test_casting_expedition_does_not_require_an_empty_bucket_before_pouring(self):
+        world = ExpeditionCastingWorld(empty_bucket=False)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", world.source)
+
+        drive(MineObsidian(), ex, state, max_steps=650)
+
+        self.assertGreaterEqual(state.count("obsidian"), 1)
+        self.assertEqual((state.count("water_bucket"), state.count("lava_bucket"), state.count("bucket")), (1, 1, 0))
 
     def recorded_casting_world(self):
         world = ExpeditionCastingWorld()

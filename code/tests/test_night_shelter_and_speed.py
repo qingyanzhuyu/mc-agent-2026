@@ -369,6 +369,17 @@ class _FragilePickShelterWorld(_ShelterGridWorld):
             self._break_next_pick = False
         return {**res, "tool": tool}
 
+    def craft(self, item, count=1, *, stop_on=None):
+        if item != "wooden_pickaxe" or count != 1 or "crafting_table" not in self.blocks.values():
+            raise ApiError("no_recipe")
+        self.calls.append(("craft", {"item": item}))
+        for material, cost in (("oak_planks", 3), ("stick", 2)):
+            if self.items.get(material, 0) < cost:
+                raise ApiError("missing_ingredients")
+            self.items[material] -= cost
+        self.items[item] = 1
+        return {"crafted": item, "gained": 1, "used_table": True}
+
 
 def _make_state(
     *,
@@ -2045,12 +2056,81 @@ class NightShelterSkillTests(unittest.TestCase):
                 # Unknown durability permits the original rock plan, then the actual dig breaks the tool.
                 w = _FragilePickShelterWorld(blocks, pickaxes=1, pick="iron_pickaxe")
                 ex, state = w.session()
-                with self.assertRaisesRegex(Replan, "缺少挖掘硬方块的镐"):
+                error = EnvBlocked if mode == "exit" else Replan
+                with self.assertRaisesRegex(error, "缺少挖掘硬方块的镐") as blocked:
                     drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
                 self.assertEqual(state.count("iron_pickaxe"), 0)
                 self.assertNotIn(first, w.blocks)
                 self.assertEqual(w.blocks[second], "stone")
                 self.assertNotIn(("dig", {"pos": list(second)}), w.calls)
+                if mode == "exit":
+                    self.assertEqual(blocked.exception.wake_on, "inventory_changed")
+                    self.assertTrue(state.get_sealed_shelter()["opening"])
+                    self.assertFalse(NightShelter().can_start(state))
+                    planner = RulePlanner(ledger=())
+                    for _ in range(3):
+                        hold = planner.choose(state)
+                        self.assertIsNone(hold.skill)
+                        self.assertEqual(hold.idle_wake_on, "inventory_changed")
+
+    def test_replaces_broken_pick_without_leaving_the_opening_stair(self) -> None:
+        for portable in (False, True):
+            with self.subTest(portable=portable):
+                blocks = _flat_terrain()
+                blocks[(2, 63, 0)] = blocks[(3, 64, 0)] = "stone"
+                table = (2, 64, 1)
+                if not portable:
+                    blocks[table] = "crafting_table"
+                w = _FragilePickShelterWorld(blocks, pickaxes=1)
+                ex, state = w.session()
+                w.st["pos"] = [1.5, 62.0, 0.5]
+                for cell in ((1, 62, 0), (1, 63, 0)):
+                    w.blocks.pop(cell)
+                state.set_sealed_shelter({
+                    "kind": "dig3_fill1", "dim": "overworld", "pos": [0, 61, 0],
+                    "cap": [0, 63, 0], "entrance": (0, 64, 0), "exit_plan": {"mode": "dig3_fill1"},
+                    "exit_cells": ((1, 62, 0), (2, 63, 0), (3, 64, 0)),
+                    "opening": True, "dawn_exit": False, "exit_pick_uses": 2,
+                })
+                w.set_dawn(23900)
+                state.refresh_status(w, max_age_s=0)
+                leave = NightShelter()
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(leave, ex, state)
+                self.assertEqual(blocked.exception.wake_on, "inventory_changed")
+                planner = RulePlanner(ledger=())
+                planner.record_environment_block(leave, blocked.exception, state)
+                self.assertFalse(NightShelter().can_start(state))
+                w.items.update({"oak_planks": 3, "stick": 2})
+                if portable:
+                    w.items["crafting_table"] = 1
+                state.set_inventory(w.inventory())
+                choice = planner.choose(state)
+                self.assertEqual(choice.skill.name, "craft_gear")
+                self.assertEqual(choice.skill.args["item"], "wooden_pickaxe")
+                steps = drive(choice.skill, ex, state)
+                self.assertEqual(state.count("wooden_pickaxe"), 1)
+                self.assertNotIn("move_to", [step["op"] for step in steps])
+                self.assertEqual(w.st["pos"], [2.5, 63.0, 0.5])
+                leave = planner.choose(state).skill
+                self.assertIsInstance(leave, NightShelter)
+                drive(leave, ex, state)
+                self.assertNotIn((3, 64, 0), w.blocks)
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_opening_soft_exit_stays_available_without_pick(self) -> None:
+        w, ex, state, first = self._seal_flat_shelter()
+        w.set_dawn(23900)
+        state.refresh_status(w, max_age_s=0)
+        self.assertFalse(first.step(ex, state))
+        self.assertTrue(state.get_sealed_shelter()["opening"])
+        first.abort()
+
+        leave = RulePlanner(ledger=()).choose(state).skill
+        self.assertIsInstance(leave, NightShelter)
+        drive(leave, ex, state)
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(w.st["pos"], [3.5, 64.0, 0.5])
 
     def test_equips_same_type_spare_pick_before_next_stone(self) -> None:
         blocks = _flat_terrain()

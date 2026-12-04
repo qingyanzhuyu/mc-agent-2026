@@ -4,8 +4,10 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+from mcagent.client import ApiError
+from mcagent.loop import LoopConfig, MainLoop
 from mcagent.loop.goals import GoalSpec
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY, spawn_shelter
 from mcagent.skills.shelter_site import ShelterTerrainBlocked
@@ -133,6 +135,62 @@ class DayShelterYieldTests(unittest.TestCase):
                 self.assertEqual(self.select(planner).name, "craft_gear")
                 self.now = start + 240.0
                 self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_repeated_daytime_construction_disconnects_yield_to_scoring(self):
+        goal = replace(self.goals[0], tier="T1", score=5)
+        planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
+        select, status = planner.select, self.world.status
+        dispatches = []
+        action_times = iter((29.1, 32.9))
+        disconnected = False
+
+        def next_dispatch(state, failures):
+            choice = select(state, failures)
+            dispatches.append(choice)
+            if len(dispatches) == 3 or not isinstance(choice.skill, BuildSpawnShelter):
+                return PlanDecision(None, "rule", "test complete", stop_episode=True)
+            return choice
+
+        def build(_skill, ex, *_args):
+            yield ex.dig(pos=(1, 64, 0), collect=False)
+
+        def disconnect_during_dig(_pos, **_kwargs):
+            nonlocal disconnected
+            self.now += next(action_times)
+            disconnected = True
+            raise ApiError("not_connected", "bot disconnected while dig was running")
+
+        def read_status(**_kwargs):
+            if disconnected:
+                raise ApiError("not_connected", "bot not connected")
+            return status()
+
+        def reconnect():
+            nonlocal disconnected
+            self.now += 31.0
+            disconnected = False
+
+        loop = MainLoop(
+            self.world, self.state, self.ex, planner, clock=lambda: self.now,
+            config=LoopConfig(enable_monitor=False, enable_roadside_scan=False),
+            sleep=lambda _: None, log=lambda _: None,
+        )
+        with (
+            patch.object(planner, "select", side_effect=next_dispatch),
+            patch.object(spawn_shelter, "select_shelter_site", return_value={"center": (1, 64, 0)}),
+            patch.object(BuildSpawnShelter, "_build_tier1_site", build),
+            patch.object(self.world, "dig", side_effect=disconnect_during_dig),
+            patch.object(self.world, "status", side_effect=read_status),
+            patch.object(self.world, "wait_ready", side_effect=read_status, create=True),
+            patch.object(self.world, "ensure_connected", side_effect=reconnect, create=True),
+        ):
+            result = loop.run()
+
+        self.assertEqual([d.skill.name if d.skill else None for d in dispatches],
+                         ["build_spawn_shelter", "build_spawn_shelter", "craft_gear"])
+        self.assertEqual(dispatches[-1].goal_work_for, goal.id)
+        self.assertFalse(any(d.skill.is_cooling() for d in dispatches[:2]))
+        self.assertEqual(result.deaths_recovered, 0)
 
     def test_short_failure_does_not_defer(self):
         planner = self.planner()

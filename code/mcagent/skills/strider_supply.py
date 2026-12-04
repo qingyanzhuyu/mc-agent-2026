@@ -166,7 +166,10 @@ def _strider_table(ex: Executor, state: State, check):
 def prepare_strider_gear(
     ex: Executor, state: State, dim: str, *, dismount: Callable[[Executor, State], Generator[dict, None, None]],
 ) -> Generator[dict, None, None]:
-    needs_saddle = _needs_saddle(state, dim)
+    # A landmark can admit the skill without materials, but cannot replace a spare saddle.
+    needs_saddle = not (state.count("saddle") or in_strider(state)) and strider_saddle_supplied(state)
+    if needs_saddle and not _needs_saddle(state, dim):
+        card_hit("C-651", "有鞍材料时不让旧炽足兽地标跳过备鞍")
     needs_steering = not state.count(_STEERING_ROD)
     if not needs_saddle and not needs_steering:
         return

@@ -39,6 +39,7 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.landmark_nav import LandmarkTravelPaused, pending_landmark_route
+from ..skills.iron_lava import survey_lava_stance
 from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
 from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
@@ -1344,14 +1345,15 @@ class MainLoop:
                     payload, dimension=dim, origin=cur_pos, radar_tags={"cobweb": ("mineshaft",)},
                 ):
                     card_hit("C-999", "井下沿途扫到蜘蛛网，登记为采线线索")
-            if (
-                dim == "overworld" and (self.state.count("bucket") or iron_pick_count(self.state))
-                and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
-                and not memo.query("lava_source", dimension=dim)
-            ):
+            has_lava_kit = self.state.count("bucket") or iron_pick_count(self.state)
+            if has_lava_kit and (moved_trigger or (dim == "overworld"
+                    and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
+                    and not memo.query("lava_source", dimension=dim))):
+                lava_scope = self.state.world_scope()
                 payload = self._read_roadside_blocks(find_blocks, ["lava", "lava_cauldron"], min(radius, 16), 8)
-                if payload is not None:
+                if payload is not None and self.state.world_scope() == lava_scope:
                     memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
+            survey_lava_stance(self.executor, self.state, self.state.st)
             if need_cane:
                 payload = self._read_roadside_blocks(find_blocks, ["sugar_cane"], min(radius, 24), 8)
                 if payload is not None and memo.ingest_find_blocks(
@@ -2903,6 +2905,8 @@ class MainLoop:
                                 **({"environment_recovery": True} if decision.environment_recovery and not needs_session_recovery else {}),
                             )
                         if session_interrupted:
+                            if not decision.filler and isinstance(self.planner, CampaignPlanner):
+                                self.planner.record_session_interruption(active_skill, elapsed_s=skill_dt)
                             if callable(release := getattr(self.planner, "release_skill_materials", None)):
                                 release()
                         elif not decision.filler and environment is None and hasattr(self.planner, "record_skill_outcome"):

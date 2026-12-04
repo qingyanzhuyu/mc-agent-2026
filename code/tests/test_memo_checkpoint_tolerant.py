@@ -97,6 +97,27 @@ class TolerantMemoCheckpointTests(unittest.TestCase):
         self.assertEqual((water.pos, water.water_access, water.water_confirmed_at), ((3, 64, 4), "mine", 123.5))
         self.assertTrue(any("检查点跳过 2 条" in line and "水源访问或确认时间非法" in line for line in self.logs))
 
+    def test_invalid_lava_section_does_not_discard_other_checkpoint_records(self):
+        for raw, warning in (
+            ([], "lava_pools 不是对象"),
+            ({"overworld": [{}]}, "lava_pools 岩浆台账非法"),
+            ({"overworld": [{"pos": [1, 2, 3], "seen_at": 10**400}]}, "lava_pools 岩浆台账非法"),
+        ):
+            with self.subTest(lava_pools=raw):
+                self.path.write_text(json.dumps({
+                    "schema_version": 1,
+                    "lava_pools": raw,
+                    "landmarks": {"overworld": {"village": [{"pos": [2, 64, 3]}]}},
+                }), encoding="utf-8")
+                logs = []
+                memo = WorldResourceMemo()
+                memo.observe_lava((1, -55, 2), {"name": "lava", "properties": {"level": 0}}, fresh=True)
+
+                self.assertTrue(memo.load_checkpoint(self.path, log=logs.append))
+                self.assertEqual(memo.landmarks("village"), [(2, 64, 3)])
+                self.assertEqual(memo.lava_pools(include_unavailable=True), [])
+                self.assertTrue(any(warning in line for line in logs), logs)
+
     def test_failed_load_leaves_original_bytes_before_first_save(self):
         original = "{损坏的 JSON"
         self.path.write_text(original, encoding="utf-8")

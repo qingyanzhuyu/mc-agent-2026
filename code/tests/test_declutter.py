@@ -113,6 +113,16 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(state.count("cobbled_deepslate"), 0)
         self.assertEqual(state.count("redstone"), 64)
 
+    def test_full_bag_keeps_worn_shears_while_dropping_junk(self):
+        world = BagWorld([
+            ("shears", 1, {"durability": [4, 238]}),
+            *(("tuff", 64),) * 4, *(("stone", 64),) * 31,
+        ])
+        ex, state = world.session()
+        drive(DropJunk(), ex, state)
+        self.assertEqual(state.count("shears"), 1)
+        self.assertEqual(state.count("tuff"), 0)
+
     def test_emergency_drops_only_replaced_plain_tools_and_keeps_a_working_stone_pick(self):
         _, state = BagWorld([
             ("diamond_pickaxe", 1, {"durability_used": 237}),

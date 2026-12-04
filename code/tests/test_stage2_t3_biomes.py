@@ -730,6 +730,36 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
         self.assertEqual(caught.exception.missing_predicate, "deep_dark_near_mine")
         self.assertEqual(ex.acts, [])
 
+    def test_safe_surface_avoid_vibration_uses_far_anchor_over_nearer_cooling_entry(self):
+        anchor = (60, 44, 0)
+        route = tuple((x, 64 - min(20, max(0, x - 10)), 0) for x in range(56))
+        blocks = {(x, y - 1, z): "stone" for x, y, z in route}
+        blocks.update({(x, 43, 0): "stone" for x in range(56, 60)})
+        world = BiomeWorld(blocks={**blocks, anchor: "sculk_sensor"}, hp=14)
+        ex, state = world.session()
+        self.assertFalse(is_underground(state))
+        memo = memo_for(state)
+        memo.record_landmark("deep_dark", anchor, meta={"access_route": route, "access_complete": True})
+        cooled = (4, 44, 0)
+        memo.record_landmark("deep_dark", cooled)
+        BuriedTravel(ex, state, "deep_dark", state.st, target=cooled, check_now=False).blocked(
+            "入口暂不可用", route_failed=False,
+        )
+
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 7}
+        with self.assertRaisesRegex(EnvBlocked, "8 格内无威胁"):
+            drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        self.assertEqual(ex.acts, [])
+        world.st["nearest_hostile"] = None
+        state.set_status(world.status())
+        self.assertEqual(side_target_confirmed_reachable(GOAL_MAP["avoid_vibration"], state, state.st, memo), "")
+
+        steps = drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        self.assertIn(anchor, memo.landmarks("sculk_sensor"))
+        self.assertTrue(any(step.get("sneak") is True for step in steps))
+        self.assertEqual(state.pos, [55.5, 44, 0.5])
+        self.assertFalse(world.st["sneaking"])
+
     def test_underground_avoid_vibration_reaches_70_block_anchor_and_rescans(self):
         y = -20
         anchor = (70, y, 0)

@@ -84,6 +84,7 @@ from ..skills.night_shelter import (
     is_night_pickaxe_window, is_night_shelter_window, night_respawn_eligible,
     pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, shelter_hunger_critical,
+    shelter_exit_needs_pick, shelter_exit_pick_work_safe,
     should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
@@ -138,7 +139,7 @@ from ..skills.survival_food import (
 )
 from ..skills.t4_quick_exploits import DecoratedPotSherds
 from ..skills.village_run import VillageDeparturePaused, village_departure_hold
-from ..skills.wool_hunt import nearby_wool_top_up
+from ..skills.wool_hunt import bed_shears_funded, nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
@@ -687,7 +688,8 @@ def _uses_pick_reserve(skill: Skill) -> bool:
 def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
     if goal.id == "sleep_in_bed":
         st = state.snapshot()
-        if not state.inventory_dirty and nearby_wool_top_up(state, st) is not None:
+        if (not state.inventory_dirty and not bed_shears_funded(state)
+                and nearby_wool_top_up(state, st) is not None):
             yield "same_color_wool", "gather_food", {"for_wool": True, "cook": False}
             return
         # Daylight can fund a bed, but a supply fallback must never click one.
@@ -2961,6 +2963,8 @@ class RulePlanner:
             card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
             if state.count("firework_rocket"):
                 card_hit("C-1227", "射箭缺真箭，背包虽有烟花仍派发补箭")
+        if goal.id == "sleep_in_bed" and name == CraftIronGear.name and args.get("item") == "shears":
+            card_hit("C-1272", "备床目标缺羊毛，以余铁先派发剪刀")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(
@@ -4710,6 +4714,14 @@ class RulePlanner:
                 self, state, st, first_iron=self.first_iron_rush(state), sealed_stance=True,
             )) is not None:
                 return sleep
+        need_exit_pick = (opening or pending_cut) and shelter_exit_needs_pick(state, info)
+        if need_exit_pick and shelter_exit_pick_work_safe(state, st):
+            for item in ("iron_pickaxe", "stone_pickaxe", "wooden_pickaxe"):
+                if (can_afford_gear(state, item, assume_no_table=False)
+                        and (pick := self._try_make(CraftGear.name, {"item": item}, state)) is not None):
+                    pick.shelter_exit_pick = True
+                    card_hit("C-1261", f"硬块出口无镐，先派 {item} 原地补镐")
+                    return PlanDecision(pick, "rule", "避难所硬块出口前就地补镐")
         if opening or pending_cut:
             if (leave := self._try_make(NightShelter.name, {}, state, ignore_cooldown=mine,
                                        ignore_environment=mine)) is not None:
@@ -4717,6 +4729,9 @@ class RulePlanner:
                 return PlanDecision(leave, "rule", reason)
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
+            if need_exit_pick:
+                card_hit("C-1261", "硬块出口仍无可用镐或安全补镐条件，驻留等待")
+                return PlanDecision(None, "idle", "避难所硬块出口缺镐，等待补镐条件", idle_wake_on="inventory_changed")
         elif info.get("kind") == BURY_MODE:
             if (wait := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(wait, "rule", "速埋坑保留垫脚块，封口等天亮")
@@ -6261,6 +6276,13 @@ class CampaignPlanner:
             self._pre_mine_wood = None
         if skill is self._food_prep:
             self._food_prep = None
+
+    def record_session_interruption(self, skill: Skill, *, elapsed_s: float) -> None:
+        # Defer optional construction without charging the interrupted goal or cooling the skill.
+        self.rules._day_shelter.finish_attempt(
+            skill.name, False, elapsed_s, self.rules.completed_advancements, self.rules.active_goals,
+            skill=skill, session_interrupted=True,
+        )
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         return self.rules.blocked_targets(state, target_goals, refresh=refresh)

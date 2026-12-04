@@ -1,13 +1,16 @@
 """Use two observed stationary edge sources as the portal sill."""
 from __future__ import annotations
 
+from ..cardhit import card_hit
 from ..runtime import Replan
+from .iron_lava import observe_lava_source, plug_lava_flows, remember_lava_stance
 from .items import AIR, bare
 from .mining_terrain import mining_name
 from .nether_cast import (
     _cool_at, _fresh, _guard, _lava, _put, _remove, _reverse_route, _solid, _step, _top_visible, _wait_dry,
 )
 from .nether_site import OBSIDIAN, _above, _approach, _center, _ground, _neighbors, _standable, _walk
+from .world_memo import memo_for
 
 
 def pool_bases(ex, sources):
@@ -84,13 +87,20 @@ def cast_pool_bottom(ex, state, start, plan, item):
             yield from _step(ex, state, bank, stand, health)
         check = lambda: _guard(ex, state, stand, health)
         status = check()
-        if (not _dry_above(ex, stand, water, sill) or not _sill_source(ex, sill)
+        if (not _dry_above(ex, stand, water, sill) or not observe_lava_source(ex, state, sill)
+                or mining_name(ex, _above(sill), force=True) not in AIR
                 or not _solid(ex, _ground(water)) or mining_name(ex, water, force=True) not in AIR
                 or not _top_visible(ex, status, water)):
             raise Replan("池边门底或干燥高位投水站位已变更")
+        if not (yield from plug_lava_flows(ex, state, status, sill)):
+            memo_for(state).record_lava_failure(sill)
+            raise Replan("池边门底未能挡住流浆")
+        remember_lava_stance(ex, state, check(), sill, route=route)
         # Click the air above the verified lip (gateway forces the lip's top face).
         # Water flows sideways, then drops onto the lower existing lava source.
         yield from _cool_at(ex, state, sill, water, water, check, pool=True)
+        memo_for(state).record_lava_success(sill)
+        card_hit("C-1232", "池边门底源格已凝固，登记岩浆处成功")
         retreat = _reverse_route(start, route)
         yield from _wait_dry(ex, (bank, *retreat), check, stands=True)
         if stand != bank:

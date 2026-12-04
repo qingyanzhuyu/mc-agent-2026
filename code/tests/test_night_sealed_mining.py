@@ -222,6 +222,60 @@ class MineSideSealTests(unittest.TestCase):
                 self.assertTrue(all(kind == 'place' and z == 0 for kind, (_, _, z) in actions(world)[steps:]))
                 self.assertNotIn((0, y, -1), world.blocks)
 
+    @staticmethod
+    def _gravel_stair(gravel_treads, *, blocked_floor=False, adjacent_hazard=None):
+        world = MineWorld(y=9, cobble=16)
+        y = world.y
+        route = [(-step, y + step, 0) for step in range(8, -1, -1)]
+        for step in range(9):
+            x, level = -step, y + step
+            for z in (-1, 0, 1):
+                for h in range(level - 1, level + 4):
+                    world.blocks[x, h, z] = 'stone'
+            for h in range(level, level + 3):
+                del world.blocks[x, h, 0]
+            if step < gravel_treads:
+                world.blocks[x, level, 1] = 'gravel'
+        if blocked_floor:
+            world.blocks[-2, y + 1, 0] = 'gravel'
+        if adjacent_hazard:
+            world.blocks[0, y, -1] = adjacent_hazard
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        return world, ex, state
+
+    def test_gravel_walls_use_nearest_sealable_stair_within_six_treads(self):
+        for steps in (3, 6):
+            with self.subTest(steps=steps):
+                world, ex, state = self._gravel_stair(steps)
+                y = world.y
+                drive(seal_mine(ex, state, state.st), ex)
+
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(state.get_sealed_shelter()['pos'], (-steps, y + steps, 0))
+                self.assertEqual(actions(world)[:steps],
+                                 [('move_to', (0.5 - i, float(y + i), 0.5)) for i in range(1, steps + 1)])
+                rear = (-steps - 1, y + steps + 1, 0)
+                self.assertEqual(world.blocks[rear], 'cobblestone')
+                self.assertEqual(world.blocks[rear[0], rear[1] + 1, rear[2]], 'cobblestone')
+                self.assertEqual(world.blocks[0, y, 1], 'gravel')
+
+    def test_gravel_retreat_preserves_search_bound_and_tread_safety(self):
+        for gravel_treads, blocked_floor in ((7, False), (3, True)):
+            with self.subTest(gravel_treads=gravel_treads, blocked_floor=blocked_floor):
+                world, ex, state = self._gravel_stair(gravel_treads, blocked_floor=blocked_floor)
+                with self.assertRaisesRegex(Replan, '矿道横向存在未确认实体的侧壁或液体'):
+                    drive(seal_mine(ex, state, state.st), ex)
+                self.assertEqual(actions(world), [])
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_gravel_does_not_mask_an_adjacent_fluid(self):
+        world, ex, state = self._gravel_stair(1, adjacent_hazard='water')
+        with self.assertRaisesRegex(Replan, '矿道横向存在未确认实体的侧壁或液体'):
+            drive(seal_mine(ex, state, state.st), ex)
+        self.assertEqual(actions(world), [])
+        self.assertIsNone(state.get_sealed_shelter())
+
 
 class CaveAvoidanceAndPluggingTests(unittest.TestCase):
     def setUp(self) -> None:

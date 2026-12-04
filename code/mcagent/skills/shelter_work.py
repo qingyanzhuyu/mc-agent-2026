@@ -22,6 +22,7 @@ from .night_shelter import (
     _HARD_DIG_BLOCKS, _SHORT_SOFT_FLOORS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
     _can_dig_cell, _is_finite_num, _is_solid_stable, _known_box_solid, hostile_clear, is_night_shelter_window,
     safe_for_shelter_work, shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker,
+    shelter_exit_needs_pick, shelter_exit_pick_work_safe,
     should_open_shelter,
 )
 from .pick_budget import bucket_kit_priority, iron_pick_replacement_urgent, permits_iron_pick_replacement, stone_budget_limited
@@ -1041,6 +1042,52 @@ def shelter_crafting_table(ex, state, st):
         return station[1]
     observed = observe_shelter_stations(ex, state, st, info, ("crafting_table",))
     return observed.get("work_stations", {}).get("crafting_table")
+
+
+def craft_shelter_exit_pick(ex, state, st, info, item):
+    """Only restore the exit tool; do not reopen general work or carve new bench space."""
+    from ..loop.gear_table_wait import suspend_gear_table
+    from ..loop.starter_skills import (
+        _GEAR_NEEDS, _TABLE_CRAFT_FAILURE_TTL_S, CraftTableStanceBlocked, _craft_with_space,
+        _prepare_gear_sticks, _prepare_recipe_planks, _table_world,
+    )
+
+    if best_pickaxe(state) is not None:
+        return
+    if info is None or not shelter_exit_needs_pick(state, info):
+        raise Replan("已离开需要补镐的避难所出口")
+    origin, world, epoch = block_cell(st["pos"]), _table_world(state, st), ex._preempt_epoch
+    pos, entered_at = info["pos"], info.get("entered_at")
+
+    def check():
+        now = state.refresh_status(ex.client, max_age_s=0)
+        current = shelter_at_stance(state, now)
+        if (current is None or current["pos"] != pos or current.get("entered_at") != entered_at
+                or _table_world(state, now) != world or block_cell(now["pos"]) != origin
+                or ex._preempt_epoch != epoch or not shelter_exit_pick_work_safe(state, now)):
+            raise Replan("避难所补镐站位或安全状态已改变")
+
+    check()
+    planks, sticks, _ = _GEAR_NEEDS[item]
+    yield from _prepare_gear_sticks(ex, state, sticks, check_safety=check)
+    yield from _prepare_recipe_planks(ex, state, planks, item, check_safety=check)
+
+    def craft_here(table):
+        yield from _craft_with_space(ex, state, item, table_pos=list(table), table_world=world,
+                                     verify_landing=True, check_safety=check)
+
+    # Keep both the open stair and the original vertical escape column clear.
+    reserved = {cell[::2] for cell in (*info.get("exit_cells", ()), tuple(info["entrance"]), tuple(info["cap"]),
+                                    *info["exit_plan"].get("seal_cells", ()))}
+    try:
+        yield from temp_station(ex, state, st, work=craft_here, check=check, reserve_planks=planks,
+                                excavate=False, available=lambda cell: cell[::2] not in reserved)
+    except TempStationUnavailable as exc:
+        if exc.missing_supplies:
+            raise suspend_gear_table(state, state.st, item) from exc
+        raise CraftTableStanceBlocked(
+            monotonic() + _TABLE_CRAFT_FAILURE_TTL_S, message="避难所出口旁未确认安全补镐工位",
+        ) from exc
 
 
 def smelt_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):

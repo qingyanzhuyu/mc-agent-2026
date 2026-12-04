@@ -11,6 +11,7 @@ from ..skills.home_room import active_home, pending_home_open
 from ..skills.home_room_bed import home_bed_ready
 from ..skills.home_room_build import BuildHomeRoom
 from ..skills.night_shelter import safe_for_night_work
+from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_replacement_urgent
 from ..skills.sightline import Cell, Point3, block_cell, block_center, feet_pos
 from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
@@ -358,12 +359,18 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
             or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
         return None
     for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
+        if (args.get("for_wool") and not state.count("shears")
+                and state.count("iron_ingot") >= IRON_PICK_INGOTS and iron_pick_replacement_urgent(state)):
+            card_hit("C-1272", "铁料先制作急用铁镐，暂不派捕羊备床")
+            return None
         nearby_wool = args.get("for_wool") and nearby_shearable_sheep(state, st, radius=12)
         if first_iron and not nearby_wool:
             card_hit("C-372", f"首镐前跳过备床料 {requirement}")
             return None
         if (skill := rules._try_make(name, args, state)) is not None:
             rules._last_selected_goal_id = goal.id
+            if name == "craft_iron_gear" and args.get("item") == "shears":
+                card_hit("C-1272", "用两块余铁优先派发备床剪刀，不需工作台")
             if first_iron and nearby_wool:
                 card_hit("C-1234", "首夜前有近场活羊，先收同色床料再推进首镐")
             card_hit("C-023", f"站位安全且有备料机会，优先处理床料 {requirement}")

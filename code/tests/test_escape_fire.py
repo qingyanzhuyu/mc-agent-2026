@@ -3,6 +3,7 @@ import math
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result, take_flee_fallback_reason
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
@@ -214,3 +215,26 @@ class EscapeFireTests(unittest.TestCase):
         self.assertTrue(state.st["on_fire"])
         self.assertEqual(ex.acts, ["control"])
         self.assertIsNone(state.get_active_escape())
+
+
+class CloseFleeRetryTests(unittest.TestCase):
+    def test_third_zero_progress_failure_with_different_text_offers_fallback(self):
+        world = GridWorld()
+        world.st["nearest_hostile"] = {"id": 7, "type": "hostile", "name": "zombie",
+                                       "pos": [2.5, 64.0, 0.5], "dist": 2.0}
+        _, state = world.session()
+        scope, start = flee_retry_scope(state), tuple(state.pos)
+        first_reasons = (
+            "脱离未完成：未找到可确认的安全退路",
+            "脱离未完成：远距撤退未产生 1.5m 水平位移，也未拉开 2m 敌距",
+        )
+        latest = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            for now, reason in zip((199.5, 200.0), first_reasons):
+                clock.monotonic.return_value = now
+                record_flee_result(state, scope, start, reason, fast=True)
+                self.assertEqual(take_flee_fallback_reason(state), "")
+            clock.monotonic.return_value = 200.5
+            record_flee_result(state, scope, start, latest, fast=True)
+        self.assertIn(latest, take_flee_fallback_reason(state))
+        self.assertEqual(take_flee_fallback_reason(state), "")

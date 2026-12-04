@@ -89,14 +89,17 @@ def underground_lava_sources(ex, state, status, observed, *, allow_cauldron=Fals
     if memo.has_landmark("surface_lava", dimension=dim):
         card_hit("C-991", "天然洞穴按地下处理不走地表导航")
 
-    entries = (entry.pos for entry in memo.query("lava_source", dimension=dim, origin=status)
-               if lava_tunnel_range(origin, entry.pos))
-    candidates = {p for p in observed if lava_tunnel_range(origin, p)}
-    candidates.update(islice(entries, 16))
-    for pos in sorted(candidates, key=lambda p: (_horizontal_sq(origin, p) + (p[1] - origin[1]) ** 2, p)):
+    entries = (pos for pos in memo.lava_candidates(dimension=dim, origin=status, include_landmarks=False)
+               if lava_tunnel_range(origin, pos))
+    visible = sorted((p for p in observed if lava_tunnel_range(origin, p)),
+                     key=lambda p: (_horizontal_sq(origin, p) + (p[1] - origin[1]) ** 2, p))
+    for pos in dict.fromkeys((*islice(entries, 16), *visible)):
+        if memo.lava_cooling(pos, dimension=dim):
+            continue
         fresh = mining_block(ex, pos, force=True)
         name = bare(fresh.get("name"))
         if (name == "lava" or allow_cauldron) and is_lava_bucket_source(name, fresh.get("properties")):
+            memo.observe_lava(pos, fresh, dimension=dim, fresh=True)
             yield pos
 
 

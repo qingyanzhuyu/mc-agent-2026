@@ -105,8 +105,19 @@ def shell_order(bp):
     def outside_first(c):
         return -abs(c[0] - cx) - abs(c[2] - cz)
 
+    door_x, _, door_z = bp["door_cells"][0]
+    entrance = math.atan2(door_z - cz, door_x - cx)
+
+    def roof_key(cell):
+        if approach_radius(bp["center"], cell) != 2:
+            return (1, outside_first(cell))
+        # One circuit from the apron; place the block over the doorway last on
+        # the rim so its neighboring roof blocks can support it.
+        angle = (math.atan2(cell[2] - cz, cell[0] - cx) - entrance) % math.tau
+        return (0, angle or math.tau)
+
     return (*sorted(bp["wall_cells"], key=lambda c: (c[1], outside_first(c))),
-            *sorted(bp["roof_cells"], key=outside_first))
+            *sorted(bp["roof_cells"], key=roof_key))
 
 
 @dataclass
@@ -266,9 +277,8 @@ class RepairMoves:
             self.watched.add(stand)
         raise ShelterWorkBlocked("no_safe_landing")
 
-    def routes(self, st):
-        """Same-height cardinal BFS. Missing shell cells are not entrances."""
-        start = block_cell(st["pos"])
+    def routes(self, start):
+        """Dry same-height routes rooted at a verified stance; reserve unfinished walls."""
         center = self.bp["center"]
         if start[1] != center[1] or approach_radius(center, start) > APPROACH_RADIUS:
             return {}
@@ -294,11 +304,12 @@ class RepairMoves:
                     self.watched.add(cell)
         return paths
 
-    def repair_path(self, paths, target, tried):
+    def repair_path(self, paths, target, tried=(), *, outside=None):
         blocks = {}
-        for inside in (True, False):
+        center = self.bp["center"]
+        for side in (False, True) if outside is None else (outside,):
             for stand, path in paths.items():
-                if path and stand not in tried and (approach_radius(self.bp["center"], stand) <= 2) == inside:
+                if path and stand not in tried and (approach_radius(center, stand) > 2) == side:
                     if repair_target(self.ex, stand_position(stand), target, blocks=blocks) is not None:
                         return path
         return None

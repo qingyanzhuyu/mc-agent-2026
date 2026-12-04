@@ -17,7 +17,8 @@ from .items import (
 from .mine_return import _stair_edge, is_in_known_mine, recorded_mine_waypoints
 from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
-    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
+    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, dry_footing,
+    matches_fluid, mine_step,
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
@@ -50,6 +51,10 @@ class MineSealUnavailable(Replan):
 
 class _UnsafeSideWall(MineSealUnavailable):
     pass
+
+
+class _GravitySealWall(_UnsafeSideWall):
+    """Known sand or gravel can be bypassed, but cannot serve as a seal wall."""
 
 
 class _WideSideOpening(MineSealUnavailable):
@@ -335,14 +340,19 @@ def _seal_plan(ex, state, root, rear):
             or not all(is_open_air_block(snap[p]) for p in exit_col[1:])):
         raise MineSealUnavailable('矿道封口前未确认干燥地板、顶板及原路出口')
     walls = []
+    gravity_wall = False
     for a, b in ((dx, dz), (-dx, -dz), *lateral):
         is_side = (a, b) in lateral
         holes = []
         for h in levels[:height]:
             cell = x + a, h, z + b
-            if (_solid_side if is_side else _is_solid_stable)(snap[cell]):
+            block = snap[cell]
+            if (_solid_side if is_side else _is_solid_stable)(block):
                 continue
-            if not is_open_air_block(snap[cell]):
+            if bare(block.get('name')) in STAIR_GRAVITY_BLOCKS:
+                gravity_wall = True
+                continue
+            if not is_open_air_block(block):
                 raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
             holes.append(cell)
         walls.append(tuple(holes))
@@ -358,6 +368,8 @@ def _seal_plan(ex, state, root, rear):
             if not is_open_air_block(snap[below]):
                 raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
             raise MineSealUnavailable(_SIDE_WALL_UNSAFE)
+    if gravity_wall:
+        raise _GravitySealWall(_SIDE_WALL_UNSAFE)
     plugs = front_plugs + side_plugs + rear_plugs
     reserve = 4 if side_plugs else 0
     if (not rear_plugs or state.count(_BUILDING_BLOCK) < len(plugs) + reserve or not _picks(state, len(plugs))
@@ -376,15 +388,17 @@ def _dry_retreat_step(ex, origin, dest):
 
 
 def _seal_retreat(ex, state, st, route, index):
-    """Probe at most two treads uphill on the same route before taking a step."""
+    """Probe at most six treads uphill on the same route before taking a step."""
     path = []
     origin = block_cell(route[index])
-    for i in range(index - 1, max(0, index - 3), -1):
+    for i in range(index - 1, max(0, index - 7), -1):
         dest, rear = block_cell(route[i]), block_cell(route[i - 1])
         if _surface_blocks_seal(state, dest):
             break
         if not _stair_edge(dest, origin) or not _dry_retreat_step(ex, origin, dest):
             break
+        if i == index - 3:
+            card_hit('C-1274', '矿道封口上探超过原先两步')
         path.append(dest)
         origin = dest
         if not _stair_edge(rear, dest):
@@ -392,7 +406,8 @@ def _seal_retreat(ex, state, st, route, index):
         try:
             _, rear_plugs, front_plugs, side_plugs, _, snap = _seal_plan(ex, state, dest, rear)
         except _UnsafeSideWall:
-            break
+            card_hit('C-1274', '退路踏格干燥可站，跳过不宜封口的侧壁')
+            continue
         except MineSealUnavailable:
             continue
         centered = {**st, 'pos': _tread_center(dest)}
@@ -430,7 +445,9 @@ def seal_mine(ex, state, st):
     while True:
         try:
             air, rear_plugs, front_plugs, side_plugs, heading, snap = _seal_plan(ex, state, root, rear)
-        except _WideSideOpening:
+        except (_WideSideOpening, _GravitySealWall) as err:
+            if isinstance(err, _GravitySealWall):
+                card_hit('C-1274', '起点砂砾墙不可封，沿已记录矿道寻找上方封口')
             path, new_rear = _seal_retreat(ex, state, st, route, index) if root == start else ((), None)
             if not path:
                 reject_plan()
@@ -448,7 +465,8 @@ def seal_mine(ex, state, st):
                 st = live_stance()
             rear = new_rear
             recentered = False
-            card_hit('C-976', '侧口超过两格，沿记录矿道回退到可封断面')
+            if isinstance(err, _WideSideOpening):
+                card_hit('C-976', '侧口超过两格，沿记录矿道回退到可封断面')
             continue
         except MineSealUnavailable:
             reject_plan()

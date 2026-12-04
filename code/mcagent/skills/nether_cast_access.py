@@ -5,19 +5,18 @@ from math import dist
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from .items import bare
+from .iron_lava import observe_lava_source, remember_lava_stance, visit_lava_bank
 from .landmark_nav import (
     _MAX_ANCHOR_CLUSTERS, SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, _cool_landmark_route, _landmark_region,
     _nearby_landmark_anchors,
     available_landmark_anchors, walk_to_landmark_anchor,
 )
 from .lava_mine_route import walk_recorded_lava_route
-from .mining_terrain import mining_block
 from .nav import NavRouteBlocked
 from .nether_mining import _work_standing
 from .nether_site import _center, _hazard
 from .sightline import block_cell, eye_to_block_dist, feet_pos
-from .world_memo import is_lava_bucket_source, memo_for
+from .world_memo import memo_for
 
 _LAVA = "lava_source"
 _POOL_REACH = 4.0
@@ -25,14 +24,14 @@ _POOL_REACH = 4.0
 
 def lava_anchors(state, *, include_cooling=False):
     memo, dim = memo_for(state), state.world_scope()[0]
-    cells = dict.fromkeys(memo.landmarks(_LAVA, dimension=dim))
-    cells.update(dict.fromkeys(entry.pos for entry in memo.query(
-        _LAVA, dimension=dim, include_unreachable=include_cooling,
-    ) if entry.block == "lava"))
-    return cells if include_cooling else {
-        cell: None for cell in cells if not memo.is_blocked(cell, dimension=dim, category=_LAVA)
-        and not memo.is_blocked(cell, dimension=dim, category="landmark")
-    }
+    cells = dict.fromkeys(memo.lava_candidates(dimension=dim, origin=state.st))
+    if include_cooling:
+        cells.update(dict.fromkeys(entry.pos for entry in memo.query(
+            _LAVA, dimension=dim, include_unreachable=True,
+        ) if entry.block == "lava" and memo.is_blocked(entry.pos, dimension=dim, category="landmark")))
+        return cells
+    return {cell: None for cell in cells if not memo.is_blocked(cell, dimension=dim, category=_LAVA)
+            and not memo.is_blocked(cell, dimension=dim, category="landmark")}
 
 
 def _work_cells(anchor, cur):
@@ -47,13 +46,8 @@ def _at_pool(st, here, anchor):
     return here[::2] != anchor[::2] and eye_to_block_dist(st, anchor) <= _POOL_REACH
 
 
-def _visible_source(ex, anchor):
-    block = mining_block(ex, anchor, force=True)
-    return is_lava_bucket_source(bare(block.get("name")), block.get("properties"))
-
-
 def approach_lava_pool(ex, state, start):
-    """Try dry surface banks first; change layers only on the recorded mine network."""
+    """Try verified banks first, then dry landmark approaches and recorded mine routes."""
     dim = state.world_scope()[0]
     memo = memo_for(state)
     sources = lava_anchors(state, include_cooling=True)
@@ -62,7 +56,12 @@ def approach_lava_pool(ex, state, start):
     st = state.refresh_status(ex.client, max_age_s=0)
     key, chunk = _landmark_region(state, st, _LAVA)
     cooling = memo.is_region_blocked(key, chunk)
-    has_underground = any(p[1] < SURFACE_LAVA_MIN_Y for p in sources)
+    pools = memo.lava_pools(dimension=dim, origin=st)
+    pool_keys = {p: pool.pos for pool in pools for p in (pool.sources or (pool.pos,))}
+    covered = {p for pool in pools if pool.route_kind in ("cave", "mine", "stairs") or pool.sky is False
+               for p in (pool.sources or (pool.pos,))}
+    has_underground = any(p in covered or p[1] < SURFACE_LAVA_MIN_Y for p in sources)
+    misses = {}
     join_cache = {}
     hurt_at = state.last_hurt_at
 
@@ -70,10 +69,36 @@ def approach_lava_pool(ex, state, start):
         if _hazard(status) or state.last_hurt_at > hurt_at:
             raise Replan("岩浆池接近时进入危险状态或已受伤，交由避险")
 
-    def confirm_bank(status, here):
+    def confirm_bank(status, here, anchor, *, route=()):
         if not _work_standing(ex, status, force=True):
             raise Replan("岩浆池边施工位未确认干燥实底，停止浇铸")
+        # A failed saved-bank approach and its fallback are one pool attempt.
+        misses.pop(pool_keys.get(anchor, anchor), None)
+        for source in misses.values():
+            memo.record_lava_failure(source, dimension=dim)
+        remember_lava_stance(ex, state, status, anchor, route=route)
         return here
+
+    for pool in pools[:4]:
+        if pool.stance is None:
+            continue
+        anchor = min((p for p in pool.sources if p in sources
+                      and not memo.is_blocked(p, dimension=dim, category="landmark")
+                      and not memo.is_blocked(p, dimension=dim, category=_LAVA)),
+                     key=lambda p: eye_to_block_dist(_center(pool.stance), p), default=None)
+        if anchor is None:
+            continue
+        check_hazard(st)
+        reached = yield from visit_lava_bank(ex, state, pool, anchor)
+        st = state.st
+        check_hazard(st)
+        here = block_cell(feet_pos(st))
+        if reached and _at_pool(st, here, anchor):
+            if observe_lava_source(ex, state, anchor):
+                card_hit("C-1232", "铸门先回到岩浆台账的核验站位")
+                return confirm_bank(st, here, anchor, route=pool.route)
+        else:
+            misses[pool.pos] = anchor
 
     blocked = None
     for attempt in range(_MAX_ANCHOR_CLUSTERS):
@@ -82,27 +107,29 @@ def approach_lava_pool(ex, state, start):
         for p in available_landmark_anchors(
             memo, (p for p in sources if not memo.is_blocked(p, dimension=dim, category=_LAVA)), dimension=dim,
         ):
-            (underground if p[1] < SURFACE_LAVA_MIN_Y else surface).append(p)
+            (underground if p in covered or p[1] < SURFACE_LAVA_MIN_Y else surface).append(p)
         here = block_cell(feet_pos(st))
-        if any(_at_pool(st, here, p) and _visible_source(ex, p) for p in surface):
-            return confirm_bank(st, here)
+        if (source := next((p for p in surface if _at_pool(st, here, p)
+                            and observe_lava_source(ex, state, p)), None)) is not None:
+            return confirm_bank(st, here, source)
         # Reserve the last cluster attempt for the mine if surface alternatives keep failing.
         buried = bool(underground and (cooling or not surface or attempt == _MAX_ANCHOR_CLUSTERS - 1))
         if buried:
-            if any(_at_pool(st, here, p) and _visible_source(ex, p) for p in underground):
-                return confirm_bank(st, here)
-            anchor = min(underground, key=lambda p: (eye_to_block_dist(st, p), p))
+            if (source := next((p for p in underground if _at_pool(st, here, p)
+                                and observe_lava_source(ex, state, p)), None)) is not None:
+                return confirm_bank(st, here, source)
+            anchor = underground[0]
             reached = yield from walk_recorded_lava_route(
                 ex, state, anchor, check_status=check_hazard, join_cache=join_cache,
             )
             st = state.st
             check_hazard(st)
             here = block_cell(feet_pos(st))
-            if reached and _at_pool(st, here, anchor) and _visible_source(ex, anchor):
+            if reached and _at_pool(st, here, anchor) and observe_lava_source(ex, state, anchor):
                 card_hit("C-1204", "沿已登记矿道抵达地下岩浆池岸")
-                return confirm_bank(st, here)
+                return confirm_bank(st, here, anchor)
         elif surface and not cooling:
-            anchor = min(surface, key=lambda p: (eye_to_block_dist(st, p), p))
+            anchor = surface[0]
         else:
             break
 
@@ -114,7 +141,7 @@ def approach_lava_pool(ex, state, start):
 
         # Keep the existing dry-bank travel for players already on the pool's level.
         # Never aim a surface pathfinder at a deep coordinate to descend.
-        if not buried or (here[1] < SURFACE_LAVA_MIN_Y and abs(here[1] - anchor[1]) <= 2):
+        if not buried or abs(here[1] - anchor[1]) <= 2:
             try:
                 card_hit("C-984", "走到已登记岩浆池边铸门")
                 yield from walk_to_landmark_anchor(
@@ -127,15 +154,18 @@ def approach_lava_pool(ex, state, start):
                 st = state.st
                 check_hazard(st)
                 here = block_cell(feet_pos(st))
-                if _at_pool(st, here, anchor) and _visible_source(ex, anchor):
-                    return confirm_bank(st, here)
+                if _at_pool(st, here, anchor) and observe_lava_source(ex, state, anchor):
+                    return confirm_bank(st, here, anchor)
             blocked = _cool_landmark_route(state, st, anchor, dim, _LAVA, underground_lava=buried)
             cooling = False  # A new cooldown suppresses the next trip, not in-trip alternates.
         else:
             card_hit("C-1204", "地下岩浆未接通矿道，跳过跨层地表寻路")
+        misses[pool_keys.get(anchor, anchor)] = anchor
         sources.pop(anchor)
         for neighbor in _nearby_landmark_anchors(state, _LAVA, anchor, dimension=dim, underground_lava=buried):
             sources.pop(neighbor, None)
+    for source in misses.values():
+        memo.record_lava_failure(source, dimension=dim)
     if has_underground:
         raise LandmarkRouteBlocked(_LAVA, reason="地下岩浆未确认可通行矿道及干燥池岸")
     raise blocked or LandmarkRouteBlocked(_LAVA, cooling=True)

@@ -153,10 +153,19 @@ def _lure_or_approach_strider(ex: Executor, state: State, st: dict, ent: dict) -
         ent = next((e for e in refreshed if e["id"] == sid), None) or (min(refreshed, key=lambda e: eye_to_point_dist(st, e["pos"])) if refreshed else None)
         if ent is None: raise Replan("岸边引诱接近后未再观察到炽足兽")
     return ent
-def _mount_strider(ex: Executor, state: State, st: dict, strider: dict) -> Generator[dict, None, dict]:
+def _mount_strider(ex: Executor, state: State, st: dict, strider: dict, *,
+                   local_saddle_evidence: bool = False) -> Generator[dict, None, dict]:
     dim, sid = _dim(state), strider["id"]
-    saddled = bool(strider.get("saddled")) or memo_for(state).has_landmark("saddled_strider", dimension=dim)
+    memo = memo_for(state)
+    saddled = bool(strider.get("saddled"))
+    if not saddled:
+        if not local_saddle_evidence:
+            saddled = memo.has_landmark("saddled_strider", dimension=dim)
+        elif strider.get("saddled") is None:
+            saddled = block_cell(strider["pos"]) in memo.landmarks("saddled_strider", dimension=dim)
     if not saddled and state.count("saddle") >= 1:
+        if local_saddle_evidence and memo.has_landmark("saddled_strider", dimension=dim):
+            card_hit("C-651", "旧上鞍地标与当前炽足兽不符，给当前目标上鞍")
         yield from use_item_on(ex, state, sid, "saddle"); memo_for(state).record_landmark("saddled_strider", block_cell(strider["pos"]), dimension=dim)
     ev = yield from use_item_on(ex, state, sid); after_st = ev["after"]["status"]
     if not (bool(after_st.get("in_vehicle")) or ev["receipt"].get("mounted") is True or ev["receipt"].get("changed") is True):
@@ -224,7 +233,8 @@ class RideStriderBoost(_StriderTridentSkill):
         riding, strider_pos = in_strider(state), block_cell(feet_pos(st))
         if not riding:
             strider = yield from _lure_or_approach_strider(ex, state, st, _nearest_strider(ex, st))
-            strider_pos, st, riding = block_cell(strider["pos"]), (yield from _mount_strider(ex, state, st, strider)), True
+            strider_pos = block_cell(strider["pos"])
+            st = yield from _mount_strider(ex, state, st, strider, local_saddle_evidence=True)
         yield from _equip_slot(ex, state, "warped_fungus_on_a_stick", "hand")
         yield from _trigger_strider_boost(ex, state, st, strict=True)
         memo_for(state).record_landmark("saddled_strider", strider_pos, dimension=dim)
