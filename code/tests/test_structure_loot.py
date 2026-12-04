@@ -8,7 +8,7 @@ from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
 from mcagent.skills.sightline import block_center
-from mcagent.skills.structure_loot import LootStructure
+from mcagent.skills.structure_loot import LootStructure, _available_site
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -23,6 +23,7 @@ class LootScene(GridWorld):
         self.hostiles, self.drops = [], []
         self.held = None
         self.fault = None
+        self.empty_slots = None
         self.fail_move_at = math.inf
         self.hits = 0
         self.blocked_stances = set()
@@ -63,6 +64,8 @@ class LootScene(GridWorld):
             ]
             inv["empty_slots"] = self.slot_limit - len(inv["items"])
         inv["held"] = next((row for row in inv["items"] if row["name"] == self.held), None)
+        if self.empty_slots is not None:
+            inv["empty_slots"] = self.empty_slots
         return inv
 
     def drop(self, item, count, *, stop_on=None):
@@ -281,6 +284,72 @@ class StructureLootTest(unittest.TestCase):
         misses = w.payloads("move_failed")
         self.assertGreater(len(misses), 1)
         self.assertEqual(len(misses), len(set(misses)))
+
+    def test_unreachable_village_chests_cool_both_landmarks_for_300_seconds(self):
+        w = LootScene()
+        w.chest((0, 64, 8), diamond=1)
+        w.chest((0, 64, -8), bread=1)
+        w.fail_move_at = -math.inf
+        first, second = (-22, 64, 0), (23, 64, 0)
+        ex, state = self.start(w, anchor=first)
+        self.assertTrue(memo_for(state).record_landmark("village", second))
+
+        with patch("mcagent.skills.structure_loot.monotonic", return_value=40) as clock:
+            self.assertEqual(_available_site(state, state.snapshot()).cell, first)
+            with self.assertRaisesRegex(Replan, "结构搜刮未取得物资"):
+                drive(LootStructure(), ex, state)
+            self.assertEqual(len(w.payloads("move_failed")), 2)
+            self.assertIsNone(_available_site(state, state.snapshot()))
+
+            w.st["pos"] = [2.5, 64, 0.5]
+            state.set_status(w.status())
+            clock.return_value = 339
+            self.assertIsNone(_available_site(state, state.snapshot()))
+            clock.return_value = 340
+            self.assertEqual(_available_site(state, state.snapshot()).cell, second)
+
+    def test_rule_does_not_dispatch_full_bag_without_loot_room(self):
+        w = LootScene({"stone_pickaxe": 1, "diamond": 64, "bucket": 16, "dirt": 1})
+        w.empty_slots = 0
+        w.chest((2, 64, 0), bread=1)
+        ex, state = self.start(w)
+        planner = CampaignPlanner(strategy="rule")
+        planner.rules.completed_advancements.add("minecraft:adventure/trade")
+
+        self.assertNotIsInstance(planner.select(state, []).skill, LootStructure)
+        w.empty_slots = 1
+        state.set_inventory(w.inventory())
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, LootStructure)
+        drive(skill, ex, state)
+        self.assertEqual(w.items.get("bread"), 1)
+
+    def test_full_bag_can_stack_compatible_chest_loot(self):
+        for item, count in (("diamond", 63), ("bucket", 15)):
+            with self.subTest(item=item):
+                w = LootScene({item: count})
+                w.empty_slots = 0
+                w.chest((2, 64, 0), **{item: 1})
+                ex, state = self.start(w)
+
+                skill = LootStructure()
+                self.assertTrue(skill.can_start(state))
+                drive(skill, ex, state)
+                self.assertEqual(w.items[item], count + 1)
+
+    def test_bag_filling_after_dispatch_backs_off_without_opening_chest(self):
+        w = LootScene()
+        w.empty_slots = 1
+        w.chest((2, 64, 0), bread=1)
+        ex, state = self.start(w)
+        skill = LootStructure()
+        self.assertTrue(skill.can_start(state))
+        w.empty_slots = 0
+
+        with self.assertRaisesRegex(Replan, "背包装不下结构物资"):
+            drive(skill, ex, state)
+        self.assertEqual(w.payloads("window_view"), [])
+        self.assertIsNone(_available_site(state, state.snapshot()))
 
     def test_partial_window_commit_counts_as_loot_without_replay_or_breaking_blocks(self):
         w = LootScene()
