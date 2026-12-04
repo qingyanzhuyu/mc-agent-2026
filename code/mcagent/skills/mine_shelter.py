@@ -232,8 +232,9 @@ def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8, buck
                   and need_bucket and _can_craft("bucket", state, info))
         if bucket_prep_only and bucket:
             yield "craft_iron_gear", {"item": "bucket"}
-        if ((not bucket_prep_only or (need_bucket and state.count('iron_ingot') < 3))
-                and (state.count('raw_iron') or stations)):
+        if (((not bucket_prep_only or (need_bucket and state.count('iron_ingot') < 3))
+                and (state.count('raw_iron') or stations))
+                or SmeltShelterIron.ready_to_collect(state, info)):
             yield SmeltShelterIron.name, {}
         if not bucket_prep_only and bucket:
             yield "craft_iron_gear", {"item": "bucket"}

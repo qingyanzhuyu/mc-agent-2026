@@ -17,6 +17,7 @@ from mcagent.skills.iron import SmeltIron, SmeltSafetyInterrupted, _TripRetreat,
 from mcagent.skills.iron_trip import check_trip_worksite
 from mcagent.skills.mine_return import recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shelter import can_seal_mine, mine_enclosed_branch, mine_night_site, mine_shelter_retreat
+from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -719,6 +720,63 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertEqual(world.calls, [])
         self.assertIs(book.get_lease(station), lease)
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_sealed_mine_wakes_to_take_field_iron_from_inside_wall(self):
+        world = MineWorld(y=17)
+        world.items.pop('bread')
+        world.st.update(health=13.2, food=13)
+        station = (0, world.y, -1)
+        world.blocks[station] = 'furnace'
+        ex, state, planner = self.seal(world)
+        book = lease_book_for(state)
+        now = monotonic()
+        lease = book.register_lease(station, input_item='raw_iron', count=1,
+                                    consumer=SmeltIron.name, ready_at=now + 2)
+        self.assertNotIn('furnace', state.get_sealed_shelter().get('work_stations', {}))
+        self.assertNotEqual(planner.choose(state).skill.name, 'smelt_shelter_iron')
+        wait = NightShelter(max_wait_s=4)
+        wait.work_ready = planner._shelter_work_ready
+        world.calls.clear()
+
+        def take_iron(world, *, target, ops, stop_on):
+            self.assertEqual(target, {'pos': list(station)})
+            self.assertEqual(ops, [{'op': 'take', 'from': 'output', 'item': 'iron_ingot', 'count': 1}])
+            world.items['iron_ingot'] = 1
+            return {'done': [{'op': 'take', 'took': {'iron_ingot': 1}, 'from': 'output'}]}
+
+        world.queue('window_view', {'window': 'furnace', 'sections': {
+            'input': [], 'fuel': [], 'output': [{'name': 'iron_ingot', 'count': 1}],
+        }})
+        world.queue('window_act', take_iron)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch('mcagent.skills.night_shelter.time.monotonic', lambda: now), \
+                patch('mcagent.skills.shelter_work.monotonic', lambda: now), \
+                patch('mcagent.skills.night_shelter.time.sleep', sleep):
+            drive(wait._wait_inside(ex, state), ex, state, max_steps=5)
+            self.assertEqual(now, lease.ready_at)
+            skill = planner.choose(state).skill
+            self.assertEqual(skill.name, 'smelt_shelter_iron')
+            drive(skill, ex, state)
+        self.assertEqual(state.count('iron_ingot'), 1)
+        self.assertIsNone(book.get_lease(station))
+        self.assertEqual(actions(world), [])
+        self.assertTrue(state.is_in_sealed_shelter())
+        world.assert_exhausted()
+
+    def test_sealed_mine_does_not_try_adjacent_lease_behind_plug(self):
+        world = MineWorld()
+        ex, state, planner = self.seal(world)
+        station = (2, world.y, 0)
+        world.blocks[station] = 'furnace'
+        book = lease_book_for(state)
+        lease = book.register_lease(station, input_item='raw_iron', count=1,
+                                    consumer=SmeltIron.name, ready_at=0)
+        self.assertNotEqual(planner.choose(state).skill.name, 'smelt_shelter_iron')
+        self.assertIs(book.get_lease(station), lease)
 
     def test_sealed_mine_eats_before_cutting_or_waits_if_rations_are_gone(self):
         world = MineWorld()
