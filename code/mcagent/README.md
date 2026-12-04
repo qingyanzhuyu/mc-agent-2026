@@ -47,6 +47,36 @@ uv run python -m mcagent.smoke                                             # 登
 uv run python -m mcagent.probe                                             # 量基线（官方端点需先占号）
 ```
 
+## 正式比赛守护（`verified: offline`）
+
+配置 `mcagent/.env.match`（从 `.env.match.example` 复制），占用正式账号前按
+[赛前切换清单](../../plan/赛前切换清单.md)检查，取得授权并在 `docs/05` 占位。守护不会修改 `.env`。
+把 `--ends-at` 换成主办方公布的结束时刻，必须带时区：
+
+```bash
+uv run python -m mcagent.match_run --ends-at '2026-12-06T18:00:00+08:00' --dry
+uv run python -m mcagent.match_run --ends-at '2026-12-06T18:00:00+08:00' --live
+```
+
+`--dry` 只显示命令，不读取凭据、不联网、不创建目录。实跑仅使用官方 MC/AIA 入口，
+启动 `campaign --llm`，保留正式服技能验证门禁，固定模型并发为 2、已记账用量的整场软上限为 7,500,000 tokens。
+每次按距结束时刻的剩余秒数启动。默认使用 `mcagent/logs/match/`：
+
+- `run-0001/`、`run-0002/` 等保留各次运行的结构化诊断；守护不转发子进程 stdout/stderr。
+- `llm-tokens` 保留本场已经记账的模型用量，重启不会重置软上限；它不替代官方额度统计。
+- `memo.json` 跨进程续用，`memo.json.good` 保存最后一次通过实际加载校验的副本；
+  损坏原件保留为 `memo.json.bad-*`；没有可读副本时启动新台账，不覆盖损坏原件。
+  同场续跑使用同一个 `--run-root`，不同场次用新目录。
+- `incidents.jsonl` 一次事故一行。进程退出（含 0）或 `heartbeat.json` 180 秒不更新就恢复。
+  `--live` 要求同时部署 C-1317 的主循环心跳；尚未部署时拒绝启动，不占用账号。
+  SIGINT 等 10 秒仍未退出才 SIGKILL；回收后等 31 秒再启动（[规范 §2.1/§7](../../docs/99-原始记录/api-spec-v1.3.27.md)）。
+  连续五次运行不足两分钟便报警，用 120 秒重启间隔继续，直到一次运行满两分钟。
+  三分钟心跳阈值加十秒退出宽限和 31 秒冷却，是重启进程的时间预算；不保证服务端在该时间内就绪。
+
+到点或收到 SIGINT/SIGTERM 时不再启动新进程。守护先回收子进程，再用原缓存会话调用
+[/disconnect（规范 §2.2）](../../docs/99-原始记录/api-spec-v1.3.27.md#22-断开)；
+会话无效或未收到成功回执时报告未确认下线，不为下线重新登录。
+
 ## 什么算"已验证"（分级准入，见 `AGENTS.md` §2A.6）
 
 | 模块 | 验证等级 | 状态说明 |

@@ -124,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-on-death", action="store_true",
                    help="检测到真实死亡时记录死亡上下文并立即干净退出（配合 --disconnect-on-exit 立即释放连接）")
     p.add_argument("--user", default=None, help="联调网关覆盖 MC_USER（自动隔离内存 token，不覆盖 .token.json）")
+    p.add_argument("--env-file", default=None, help="读取指定配置文件，替代默认 mcagent/.env")
     p.add_argument("--local-target", action="store_true", help="确认连接的是队内本地/局域网联调网关")
     p.add_argument("--live", action="store_true", help="确认已在 docs/05 账号表占位并授权登录官方端点")
     p.add_argument("--no-mob-relog", action="store_true", help="关闭按敌情断线重连清怪（默认官方与本地都开启，见 docs/04 A17）")
@@ -214,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误: {e}", file=sys.stderr)
         return 2
 
-    cfg = Config.load()
+    cfg = Config.load(env_file=args.env_file)
     if args.user:
         cfg.username = args.user
         cfg.password = cfg.password or "localdev"
