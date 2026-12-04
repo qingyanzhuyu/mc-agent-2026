@@ -14,14 +14,11 @@ from mcagent.skills import Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.iron import _exhausted_shafts_for
-from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.nether import BuildAndEnterPortal, MineObsidian
-from mcagent.skills.recipes import CraftWindowFault
 from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
-from mcagent.skills.workstations import MineTableUnavailable, TempStationUnavailable
 from test_cooldown_state_machine import _FakeClock, _patch_clock, _StubClient, _StubExecutor
 from tests.test_loop_soak import RichGridWorld
 from tests.test_phase1_mine_return_shelter_death import _MineWorld
@@ -542,107 +539,6 @@ class BrakeLedgerTests(unittest.TestCase):
             self.assertFalse(rules.brake_blocks(BuildAndEnterPortal.name, self.state))
             self.clock.advance(585)
             self.assertIsInstance(rules._try_make(GatherFood.name, {}, self.state), GatherFood)
-
-    def test_two_mine_table_failures_yield_to_other_work_across_iron_gear_items(self):
-        bucket = GoalSpec("bucket_work", "bucket", "T1", 15, CraftIronGear.name,
-                          skill_args=(("item", "bucket"),), done_items=("bucket>=1",), stage="graduated")
-        compass = GoalSpec("compass_work", "compass", "T1", 10, CraftIronGear.name,
-                           skill_args=(("item", "compass"),), done_items=("compass>=1",), stage="graduated")
-        other = GoalSpec("other_work", "other", "T1", 5, _Work.name,
-                         done_items=("diamond>=1",), stage="graduated")
-        registry = {cls.name: cls for cls in (CraftIronGear, _Work)}
-        planner = CampaignPlanner(strategy="legacy", ledger=(bucket, compass, other),
-                                  registry=registry, clock=self.clock)
-        client = _Client()
-        loop = MainLoop(client, self.state, _StubExecutor(client), planner, clock=self.clock)
-        rules = planner.rules
-        self.inventory(iron_ingot=4, iron_pickaxe=1, redstone=1)
-
-        def fail_without_wood(skill):
-            error = MineTableUnavailable("封口矿道无可用工作台，缺木料", missing_supplies=True)
-            loop._finish_skill_attempt(skill, "replan", skill_base.failure(error)[0], 2,
-                                       error_msg=str(error), error=error, main_path=True)
-
-        with patch.dict(skill_base._COOLDOWN, clear=True):
-            decision = rules.choose(self.state)
-            self.assertEqual(decision.goal_work_for, bucket.id)
-            self.assertIsInstance(decision.skill, CraftIronGear)
-            fail_without_wood(decision.skill)
-            self.assertFalse(rules.brake_blocks(CraftIronGear.name, self.state))
-            self.assertEqual(rules.choose(self.state).goal_work_for, bucket.id)
-
-            skill, reason, _ = rules._diagnose_goal_skill(compass, compass.args_dict, self.state)
-            self.assertIsInstance(skill, CraftIronGear, reason)
-            fail_without_wood(skill)
-            self.move(32)
-            self.assertTrue(rules.brake_blocks(CraftIronGear.name, self.state))
-            for goal in (bucket, compass):
-                self.assertIsNone(rules._try_make(goal.skill, goal.args_dict, self.state,
-                                                  ignore_cooldown=True, ignore_environment=True))
-            self.assertFalse(self.banned(CraftIronGear.name))
-            self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
-            decision = rules.choose(self.state)
-            self.assertIsInstance(decision.skill, _Work)
-            self.assertEqual(decision.goal_work_for, other.id)
-
-            self.clock.advance(29)
-            self.assertEqual(rules.choose(self.state).goal_work_for, other.id)
-            self.clock.advance(1)
-            self.assertEqual(rules.choose(self.state).goal_work_for, bucket.id)
-            fail_without_wood(rules.choose(self.state).skill)
-            self.assertFalse(rules.brake_blocks(CraftIronGear.name, self.state))
-
-    def test_mine_table_streak_resets_on_success_or_other_counted_outcome(self):
-        name = CraftIronGear.name
-        message = "封口矿道无可用工作台，缺木料"
-        no_wood = MineTableUnavailable(message, missing_supplies=True)
-
-        def record(error, outcome="replan", *, skill=name):
-            return self.record(skill, str(error) if error else "", outcome=outcome,
-                               error=error, main_path=True)
-
-        for error, outcome in (
-            (None, "completed"),
-            (MineTableUnavailable("封口矿道无法安全放台"), "replan"),
-            (TempStationUnavailable(message, missing_supplies=True), "replan"),
-            (CraftWindowFault(message), "replan"),
-            (Replan(message), "replan"),
-        ):
-            with self.subTest(error=type(error).__name__, outcome=outcome):
-                self.state = State()
-                self.move(0)
-                self.assertIsNone(record(no_wood))
-                self.assertIsNone(record(error, outcome))
-                self.assertIsNone(record(no_wood))
-                self.assertFalse(self.rules.brake_blocks(name, self.state))
-                response = record(no_wood)
-                self.assertEqual((response.action, response.n), ("skill_cooldown", 2))
-                self.assertFalse(self.banned(name))
-                self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
-
-        self.state = State()
-        self.move(0)
-        for _ in range(3):
-            self.assertIsNone(record(no_wood, "safety_preempted"))
-            self.assertIsNone(record(no_wood, "session_interrupted"))
-            self.assertIsNone(record(no_wood, skill="craft_gear"))
-        self.assertIsNone(record(no_wood))
-        self.assertFalse(self.rules.brake_blocks(name, self.state))
-        self.assertIsNone(record(no_wood, "safety_preempted"))
-        self.assertEqual(record(no_wood).action, "skill_cooldown")
-
-    def test_mine_table_streak_and_cooldown_do_not_follow_world_scope(self):
-        name = CraftIronGear.name
-        error = MineTableUnavailable("封口矿道无可用工作台，缺木料", missing_supplies=True)
-        self.assertIsNone(self.record(name, str(error), error=error))
-        self.move(0, username="second")
-        self.assertIsNone(self.record(name, str(error), error=error))
-        self.assertFalse(self.rules.brake_blocks(name, self.state))
-        self.assertEqual(self.record(name, str(error), error=error).action, "skill_cooldown")
-        self.move(0, dimension="the_nether", username="second")
-        self.assertFalse(self.rules.brake_blocks(name, self.state))
-        self.move(0, username="second")
-        self.assertFalse(self.rules.brake_blocks(name, self.state))
 
     def test_combined_wake_uses_horizontal_distance_or_relevant_counts(self):
         for predicate in ("mine_exit_route", "station_ready:crafting_table"):

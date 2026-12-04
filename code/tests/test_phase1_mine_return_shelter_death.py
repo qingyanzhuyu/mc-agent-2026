@@ -444,24 +444,6 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertGreaterEqual(float(world.st["pos"][1]), 62.0)
         self.assertTrue(any(s.get("reason") == "return_primary_mine_shaft" for s in steps))
 
-    def test_craft_iron_gear_places_portable_table_after_return_from_tight_mine(self) -> None:
-        blocks = {(x, y, z): "stone" for x in range(-4, 5) for z in range(-4, 5) for y in range(30, 40)}
-        del blocks[0, 34, 0], blocks[0, 35, 0]
-        blocks.update({(x, 63, z): "grass_block" for x in range(-2, 3) for z in range(-2, 3)})
-        world = _MineWorld(
-            blocks=blocks, items={"iron_ingot": 3, "stick": 2, "crafting_table": 1},
-        )
-        world.passive_dig_drops = frozenset({"crafting_table"})
-        ex, state = world.session()
-        memo_for(state).set_mine_shaft([0, 64, 0], lowest_y=34, lowest_pos=[0, 34, 0])
-
-        steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
-
-        placement, = [s for s in steps if s["op"] == "place" and s["item"] == "crafting_table"]
-        self.assertGreaterEqual(placement["pos"][1], 64)
-        self.assertTrue(any(s.get("reason") == "return_primary_mine_shaft" for s in steps))
-        self.assertEqual(state.count("iron_pickaxe"), 1)
-
     def test_gather_wood_underground_returns_via_shaft_before_chopping_surface_logs(self) -> None:
         blocks = {
             (0, 33, 0): "stone",

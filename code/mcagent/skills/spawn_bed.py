@@ -11,12 +11,12 @@ from .base import Skill, rec
 from .bed_site import plan_open_bed_site, prepare_open_bed_site, require_open_bed_site
 from .camp_plan import empty_slot_count
 from .field import LocalMoveMiss, move_local
-from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, check_home_work, pending_home_open
+from .home_room import active_home, check_home_work
 from .home_room_bed import home_bed_ready, use_home_bed
 from .items import bare
 from .mine_return import ensure_crafting_table_ready
 from .nav import NavRouteBlocked, move_segmented
-from .night_shelter import safe_for_night_work, shelter_at_stance
+from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import crafting_table_unavailable
 from .registry import register
@@ -29,7 +29,6 @@ from .survival_camp import (
     _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available, sleep_skip_deferred,
 )
 from .voxel_cache import track_local_mutation, voxel_cache_for
-from .workstations import temp_station
 from .world_memo import memo_for
 
 
@@ -44,7 +43,6 @@ _RELOCATING = WeakKeyDictionary()
 
 def _safe(state, status):
     return (bare(status.get("dimension")) == "overworld" and _on_ground(status)
-            and not status.get("dimension_changing") and (state.safety_intent or {}).get("severity") != "urgent"
             and not status.get("is_sleeping") and _can_sleep_now(status) is not None
             and not sleep_skip_deferred(state, status)
             and safe_for_night_work(state, status, clear_dist=12.0) and not _bed_craft_blocker(state, status))
@@ -74,12 +72,10 @@ def _resume_move(state):
     return pending[1] if pending is not None and pending[0] == state.world_scope() else None
 
 
-def _known_sites(memo, work, room):
+def _known_sites(memo, work):
     villages = _village_bed_rows(memo, include_unreachable=True)
     sites = []
     for pos in _remembered_bed_cells(memo):
-        if room is not None and pos in (room.bed_foot, room.bed_head):
-            continue
         if math.dist(work, pos) > _SITE_RADIUS:
             continue
         if memo.is_blocked(pos, dimension="overworld", category="station"):
@@ -92,9 +88,9 @@ def _known_sites(memo, work, room):
     return sites
 
 
-def _read_pair(ex, state, memo, work, room):
+def _read_pair(ex, state, memo, work):
     scope = state.world_scope()
-    for pos in _known_sites(memo, work, room):
+    for pos in _known_sites(memo, work):
         block = observe_block(ex, pos, force=True)
         bed = bare(block.get("name"))
         other = _village_bed_pair(ex, pos, bed, block) if bed in _BEDS else None
@@ -141,36 +137,19 @@ class BindSpawnBed(Skill):
     @classmethod
     def blocked(cls, state):
         st = state.snapshot()
-        room = active_home(state, st)
-        if room is not None and room.contains(st["pos"]):
-            if state.inventory_dirty:
-                return "先同步背包"
-            if reason := cls._home_blocker(state, st, room):
-                return reason
+        if room := active_home(state, st):
+            if state.inventory_dirty or (state.is_in_sealed_shelter() and not room.contains(st["pos"])):
+                return "先同步背包或从其他封口避难所撤离"
             try:
                 check_home_work(state, st)
-            except HomeWorkUnavailable as exc:
-                if pending_home_open(state, room):
-                    return str(exc)
-                return str(exc) if cls._field_blocker(state, st, room) else ""
             except Replan as exc:
                 return str(exc)
-            else:
-                return ""
-        return cls._field_blocker(state, st, room)
-
-    @staticmethod
-    def _home_blocker(state, st, room):
-        if sleep_skip_deferred(state, st) or _can_sleep_now(st) is not False:
-            return "入夜后由睡眠技能绑定室内床"
-        if (bound := memo_for(state).get_respawn_bed()) and bound["pos"] == room.bed_head:
-            return "已绑定自家室内床"
-        return "" if home_bed_ready(state, room) else "室内据点缺床或同色床料"
-
-    @staticmethod
-    def _field_blocker(state, st, room):
-        if (not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter()
-                or shelter_at_stance(state, st) is not None):
+            if sleep_skip_deferred(state, st) or _can_sleep_now(st) is not False:
+                return "入夜后由睡眠技能绑定室内床"
+            if (bound := memo_for(state).get_respawn_bed()) and bound["pos"] == room.bed_head:
+                return "已绑定自家室内床"
+            return "" if home_bed_ready(state, room) else "室内据点缺床或同色床料"
+        if not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter():
             return "需要安全干地的主世界站位和已确认背包"
         try:
             origin = feet_pos(st)
@@ -180,8 +159,6 @@ class BindSpawnBed(Skill):
         underground = is_underground(state)
         work = block_cell(origin) if underground else _work_point(state, memo, origin)
         if (old := memo.get_respawn_bed()) is not None:
-            if room is not None and old["pos"] == room.bed_head:
-                return "保留已绑定的室内据点固定床"
             if underground:
                 return "不从已绑定床搬入矿道"
             if work is None or math.dist(work, old["pos"]) <= _RELOCATE_DISTANCE:
@@ -193,35 +170,21 @@ class BindSpawnBed(Skill):
             return ""
         if _held_bed(state) or (_wool_bed(state) and bed_planks_available(state) >= 3):
             return ""
-        return "" if _known_sites(memo, work or block_cell(origin), room) else "缺床或可就地加工的同色床料"
+        return "" if _known_sites(memo, work or block_cell(origin)) else "缺床或可就地加工的同色床料"
 
     def run(self, ex, state):
-        scope, epoch = state.world_scope(), ex._preempt_epoch
-        st = state.refresh_status(ex.client, max_age_s=0)
-        _fresh_inventory(ex, state)
-        if state.world_scope() != scope or ex._preempt_epoch != epoch:
-            raise Replan("重生床作业被抢占或会话已变化")
-        room = active_home(state, st)
-        home_failure = None
-        if room is not None:
-            if room.contains(st["pos"]):
-                if reason := self._home_blocker(state, st, room):
-                    raise Replan(reason)
-                try:
-                    yield from use_home_bed(ex, state, room, sleep=False)
-                except HomeWorkUnavailable as exc:
-                    allow_home_work_fallback(ex, state, room, exc)
-                    st = state.snapshot()
-                    home_failure = exc
-                else:
-                    return
-            else:
-                card_hit("C-1337", "不在室内据点，继续核验现场重生床")
+        if room := active_home(state):
+            state.refresh_status(ex.client, max_age_s=0)
+            _fresh_inventory(ex, state)
+            if reason := self.blocked(state):
+                raise Replan(reason)
+            yield from use_home_bed(ex, state, room, sleep=False)
+            return
+        scope = state.world_scope()
         memo = memo_for(state)
 
         def check(st):
-            if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                    or state.is_in_sealed_shelter() or shelter_at_stance(state, st) is not None or not _safe(state, st)):
+            if state.world_scope() != scope or state.is_in_sealed_shelter() or not _safe(state, st):
                 raise Replan("重生床作业需要同一次生命内的主世界安全站位")
 
         def status():
@@ -259,9 +222,9 @@ class BindSpawnBed(Skill):
             memo.remove_station("bed", head, exact=True)
             _RELOCATING[state] = scope, work, False
 
-        if reason := self._field_blocker(state, st, room):
-            if home_failure is not None:
-                raise home_failure
+        st = status()
+        _fresh_inventory(ex, state)
+        if reason := self.blocked(state):
             raise Replan(reason)
         work = block_cell(st["pos"])
         underground = is_underground(state)
@@ -277,13 +240,10 @@ class BindSpawnBed(Skill):
             st = yield from walk(st, stand, anchor=work, rng=0.5)
 
         def placement(st):
-            return plan_open_bed_site(
-                ex, state, st, headroom=2,
-                accepts=lambda f, h: (max(math.dist(work, f), math.dist(work, h)) <= _SITE_RADIUS
-                                      and (room is None or not (room.contains(f) or room.contains(h)))),
-            )
+            return plan_open_bed_site(ex, state, st, headroom=2,
+                                      accepts=lambda f, h: max(math.dist(work, f), math.dist(work, h)) <= _SITE_RADIUS)
 
-        pair = None if old is not None else _read_pair(ex, state, memo, work, room)
+        pair = None if old is not None else _read_pair(ex, state, memo, work)
         if old is not None:
             # Finish and verify the new site while the original spawn point still works.
             yield from prepare_open_bed_site(ex, state, placement(st), check=check, headroom=2)
@@ -325,7 +285,7 @@ class BindSpawnBed(Skill):
                 raise Replan("旧重生床两格未加载，保留原记录")
             st = yield from walk(st, landing, anchor=work)
             if not moved:
-                pair = _read_pair(ex, state, memo, work, room)
+                pair = _read_pair(ex, state, memo, work)
 
         if pair is None:
             crafted = False
@@ -340,25 +300,15 @@ class BindSpawnBed(Skill):
                                      searched_volume="工作点附近的台账床位与背包",
                                      wake_on="cooldown", retry_after_s=_BED_SITE_RETRY_S)
                 placement(st)
-
-                def craft_here(table):
+                table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True,
+                                                              check_local_setup=check)
+                if table is None:
+                    raise crafting_table_unavailable()
+                status()
+                if not _plank_plan(state, 3):
+                    yield from _craft_planks_from_log(ex, state)
                     status()
-                    if not _plank_plan(state, 3):
-                        yield from _craft_planks_from_log(ex, state)
-                        status()
-                    yield from _craft_bed(ex, state, bed, table, shelter_only=False, check_request=status)
-
-                if room is not None:
-                    card_hit("C-1337", "现场合成重生床不回室内工作台")
-                    yield from temp_station(
-                        ex, state, st, work=craft_here, check=status, reserve_planks=3, use_home=False,
-                    )
-                else:
-                    table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True,
-                                                                  check_local_setup=check)
-                    if table is None:
-                        raise crafting_table_unavailable()
-                    yield from craft_here(table)
+                yield from _craft_bed(ex, state, bed, table, shelter_only=False)
                 crafted = state.count(bed) > 0
             site = yield from prepare_open_bed_site(ex, state, placement(status()), check=check, headroom=2)
             foot, head = site.pair

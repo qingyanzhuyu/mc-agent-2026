@@ -640,8 +640,7 @@ def can_prepare_food_furnace(state, st) -> bool:
     if not st.get("pos") or not food_hunt_stance_ready(st):
         return False
     room = active_home(state, st)
-    inside_home = room is not None and room.contains(st["pos"])
-    if inside_home and room.furnace in memo_for(state).stations("furnace", dimension=_state_dim(st)):
+    if room is not None and room.furnace in memo_for(state).stations("furnace", dimension=_state_dim(st)):
         return True
     if any(state.count(kind) for kind in _FOOD_STATIONS):
         return True
@@ -649,12 +648,11 @@ def can_prepare_food_furnace(state, st) -> bool:
         return False
     if can_afford_gear(state, "furnace"):
         return True
-    if inside_home and room.crafting_table in memo_for(state).stations("crafting_table", dimension=_state_dim(st)):
+    if room is not None and room.crafting_table in memo_for(state).stations("crafting_table", dimension=_state_dim(st)):
         return not craft_table_cooling(state, room.crafting_table)
     try:
         return any(eye_to_block_dist(st, cell) <= TEMP_STATION_REACH and not craft_table_cooling(state, cell)
-                   for cell in memo_for(state).stations("crafting_table", dimension=_state_dim(st))
-                   if room is None or cell != room.crafting_table)
+                   for cell in memo_for(state).stations("crafting_table", dimension=_state_dim(st)))
     except Replan:
         return False
 
@@ -1124,12 +1122,12 @@ class GatherFood(Skill):
                 return None
             card_hit("C-582", "熟食炉开窗未就绪，短等后原位复开")
 
-    def _collect_food_leases(self, ex, state, deadline: float, *, home_sealed=False):
-        from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, enter_home
+    def _collect_food_leases(self, ex, state, deadline: float):
+        from .home_room import active_home, enter_home
 
         book = lease_book_for(state)
         st = state.snapshot()
-        stationary = (home_sealed or self.stationary_cook or shelter_at_stance(state, st) is not None
+        stationary = (self.stationary_cook or shelter_at_stance(state, st) is not None
                       or (not self.args["hunt"] and not food_hunt_stance_ready(st)))
         for lease in _food_leases(state, ready_only=True):
             if monotonic() >= deadline:
@@ -1138,8 +1136,6 @@ class GatherFood(Skill):
             st = state.snapshot()
             room = active_home(state, st)
             home_lease = room is not None and lease.pos == room.furnace
-            if home_sealed and not home_lease:
-                continue
             scope, epoch = state.world_scope(), ex._preempt_epoch
             route_ok = True
             if home_lease and not room.contains(st.get("pos") or state.pos):
@@ -1147,9 +1143,6 @@ class GatherFood(Skill):
                     continue
                 try:
                     yield from enter_home(ex, state, room)
-                except HomeWorkUnavailable as exc:
-                    allow_home_work_fallback(ex, state, room, exc)
-                    continue  # Keep the known batch; a failed indoor check is not a route miss.
                 except (ApiError, Replan) as exc:
                     code, extra = failure(exc)
                     if (code not in FOOD_MOVE_FAILURES or extra.get("interrupted_by") or extra.get("dimension_changed")
@@ -1228,14 +1221,14 @@ class GatherFood(Skill):
                     card_hit("C-300", "确认熟食炉不可达，按炉记录可达性退避")
             self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
 
-    def _cook_food(self, ex, state, deadline: float, *, input_item=None, defer_if_blocked=False, home_sealed=False):
+    def _cook_food(self, ex, state, deadline: float, *, input_item=None, defer_if_blocked=False):
         """Return true when cooking is deferred by a local station cooldown."""
         from ..loop.starter_skills import can_afford_gear
-        from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, ensure_home_fixture
+        from .home_room import active_home, ensure_home_fixture
 
         if not self.args["cook"] or monotonic() >= deadline:
             return
-        yield from self._collect_food_leases(ex, state, deadline, home_sealed=home_sealed)
+        yield from self._collect_food_leases(ex, state, deadline)
         if self.args["target_cooked"] and self._food_stock(state) >= self._target:
             return
         raw_item = input_item or _cooking_input(state)
@@ -1245,8 +1238,7 @@ class GatherFood(Skill):
         cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
         st = state.snapshot()
         sheltered = shelter_at_stance(state, st) is not None
-        stationary = (home_sealed or self.stationary_cook or sheltered
-                      or (not self.args["hunt"] and not food_hunt_stance_ready(st)))
+        stationary = self.stationary_cook or sheltered or (not self.args["hunt"] and not food_hunt_stance_ready(st))
         if _cook_site_cooling(state, st):
             return True
         self._temp_furnace_miss = None
@@ -1255,7 +1247,6 @@ class GatherFood(Skill):
         cache = voxel_cache_for(state)
         attempted: set[tuple[int, int, int]] = set()
         room = active_home(state, st)
-        inside_home = room is not None and room.contains(st.get("pos"))
 
         def available(pos, *, existing=False):
             if book.get_lease(pos, dimension=dim) is not None:
@@ -1267,21 +1258,14 @@ class GatherFood(Skill):
 
         if room is not None:
             cell = room.furnace
-            if not inside_home:
-                card_hit("C-1337", "不在室内据点，继续现场选熟食炉")
-            elif available(cell, existing=True):
+            if (not stationary or room.contains(st.get("pos") or state.pos)) and available(cell, existing=True):
                 if not stationary or (
                     not sheltered and food_hunt_stance_ready(st) and block_cell(st["pos"]) == room.stand
                 ):
-                    try:
-                        pos = yield from ensure_home_fixture(
-                            ex, state, room, "furnace",
-                            existing_only=self.stationary_cook and not state.count("furnace"),
-                        )
-                    except HomeWorkUnavailable as exc:
-                        allow_home_work_fallback(ex, state, room, exc)
-                        pos = None
-                        inside_home = False
+                    pos = yield from ensure_home_fixture(
+                        ex, state, room, "furnace",
+                        existing_only=self.stationary_cook and not state.count("furnace"),
+                    )
                     check_preempted(ex, state, epoch)
                     if state.world_scope() != scope:
                         raise Replan("准备固定居所熔炉期间维度已变化")
@@ -1297,8 +1281,6 @@ class GatherFood(Skill):
                     )):
                         return
             attempted.add(cell)
-        if home_sealed:
-            return
 
         for remembered in (True, False):
             for pos in _find_station_candidates(
@@ -1317,7 +1299,7 @@ class GatherFood(Skill):
                     return
 
         kind = None
-        if not inside_home:
+        if room is None:
             kind = next((kind for kind in _FOOD_STATIONS if state.count(kind)), None)
             if (kind is None and not self.stationary_cook
                     and can_afford_gear(state, "furnace", assume_no_table=False)):
@@ -1354,7 +1336,7 @@ class GatherFood(Skill):
             try:
                 if (yield from temp_station(
                     ex, state, st, kind, work=cook_here, reuse=False, available=available,
-                    excavate=not self.stationary_cook, check=check_setup, use_home=False,
+                    excavate=not self.stationary_cook, check=check_setup,
                 )):
                     return
                 self._temp_furnace_miss = TempStationUnavailable("临时熟食炉未装料")
@@ -1966,7 +1948,7 @@ class GatherFood(Skill):
             )
 
     def _craft_hay(self, ex, state, deadline: float):
-        from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, ensure_home_fixture
+        from .home_room import active_home, ensure_home_fixture
 
         if (self._food_craft_space_error or not _hay_restore(state) or self._target_reached(state)
                 or monotonic() >= deadline):
@@ -1987,21 +1969,12 @@ class GatherFood(Skill):
                     break
 
         attempted = set()
-        st = state.snapshot()
-        room = active_home(state, st)
-        inside_home = room is not None and room.contains(st.get("pos"))
+        room = active_home(state)
         if room is not None:
             table = room.crafting_table
             attempted.add(table)
-            if not inside_home:
-                card_hit("C-1337", "不在室内据点，继续现场选台制作面包")
-            elif not craft_table_cooling(state, table):
-                try:
-                    pos = yield from ensure_home_fixture(ex, state, room, "crafting_table")
-                except HomeWorkUnavailable as exc:
-                    allow_home_work_fallback(ex, state, room, exc)
-                    pos = None
-                    inside_home = False
+            if not craft_table_cooling(state, table):
+                pos = yield from ensure_home_fixture(ex, state, room, "crafting_table")
                 if pos is not None and monotonic() < deadline:
                     card_hit("C-1241", "复用固定居所工作台制作面包")
                     yield from bake_at(pos)
@@ -2017,10 +1990,10 @@ class GatherFood(Skill):
                 )):
                     yield from bake_at(pos)
                     return
-        if inside_home or monotonic() >= deadline:
+        if room is not None or monotonic() >= deadline:
             return
         try:
-            yield from temp_station(ex, state, state.snapshot(), work=bake_at, reuse=False, use_home=False)
+            yield from temp_station(ex, state, state.snapshot(), work=bake_at, reuse=False)
         except TempStationUnavailable as exc:
             if exc.nearby_hostile:
                 raise
@@ -2457,15 +2430,12 @@ class GatherFood(Skill):
             card_hit("C-969", f"食源 {anchor} 复扫无收获，冷却 300 秒")
 
     def run(self, ex, state):
-        from .home_room import active_home, sealed_home_at_stance
-
         dedicated = self.args["for_wool"]
         wide = self.wide_search
         deadline = monotonic() + (_WOOL_BUDGET_S if dedicated else _WIDE_FOOD_BUDGET_S if wide else _FOOD_BUDGET_S)
         st = state.refresh_status(ex.client, max_age_s=0)
         if st.get("ready") is False or st.get("alive") is False:
             raise Replan("角色未就绪，暂停补粮")
-        home_sealed = sealed_home_at_stance(ex, state, active_home(state, st), st)
         if wide and ((state.hp < 6 and not self.allow_low_hp) or not food_hunt_stance_ready(st)
                      or st.get("is_day") is False or is_night_shelter_window(st)):
             raise Replan("已不在安全的白天站位，停止宽域补粮")
@@ -2473,7 +2443,7 @@ class GatherFood(Skill):
         self._before_hay_restore = _hay_restore(state)
         self._food_craft_space_error = ""
         if self.args["hay_only"]:
-            if (self.args["shelter_only"] or home_sealed or dedicated or not _nearby_hay_seen(state, st)
+            if (self.args["shelter_only"] or dedicated or not _nearby_hay_seen(state, st)
                     or shelter_at_stance(state, st) is not None or is_underground_in_mine(ex, state)):
                 raise Replan("没有已确认的安全近场干草采集机会")
             yield from self._gather_hay_and_berries(
@@ -2488,7 +2458,7 @@ class GatherFood(Skill):
         self._before_wool = wool_total(state)
         if dedicated:
             weapon = wool_weapon(state, allow_shears=False)
-            if not self.args["hunt"] or self.args["shelter_only"] or home_sealed or not (weapon or state.count("shears")):
+            if not self.args["hunt"] or self.args["shelter_only"] or not (weapon or state.count("shears")):
                 raise Replan("专程备羊毛需要启用狩猎、携带武器或剪刀且不在避难所内")
             if needs_wool_for_bed(state) or nearby_wool_top_up(state, st):
                 yield from gather_bed_wool(ex, state, st, deadline, dedicated=True, weapon=weapon,
@@ -2508,8 +2478,7 @@ class GatherFood(Skill):
         if portion_target and self._food_stock(state) >= self._target:
             return
         if self.idle_hunt_radius is not None:
-            if (home_sealed or is_night_shelter_window(st) or shelter_at_stance(state, st) is not None
-                    or is_underground_in_mine(ex, state)):
+            if is_night_shelter_window(st) or shelter_at_stance(state, st) is not None or is_underground_in_mine(ex, state):
                 raise Replan("不在安全的白天地表，停止近场狩猎")
             yield from self._hunt_animals(ex, state, set(), 0, min(deadline, monotonic() + 30.0),
                                           before_forage=st, epoch=ex._preempt_epoch, seen_prey=set())
@@ -2527,13 +2496,8 @@ class GatherFood(Skill):
                 kinds=_FOOD_STATIONS, consumer=self.name,
             )
         else:
-            yield from self._cook_food(ex, state, deadline, defer_if_blocked=True, home_sealed=home_sealed)
+            yield from self._cook_food(ex, state, deadline, defer_if_blocked=True)
         hunt = self.args["hunt"]
-        if hunt and home_sealed:
-            card_hit("C-1337", "据点入口封闭，保留室内炉务进展，不外出补粮")
-            if not (self._made_progress(state) or self._target_reached(state)):
-                self._raise_cooking_blocked(state)
-            return
         if hunt:
             st = state.refresh_status(ex.client, max_age_s=0)
         night = hunt and is_night_shelter_window(st)

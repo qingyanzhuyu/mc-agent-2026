@@ -894,9 +894,7 @@ def _require_prospect_furnace(
         lease = book.get_lease(cell, dimension=dim)
         return lease is None or lease.consumer == COPPER_BATCH
 
-    room = active_home(state)
-    inside_home = room is not None and room.contains(pos)
-    if use_home and inside_home:
+    if use_home and (room := active_home(state)) is not None:
         from ..loop.starter_skills import can_afford_gear
 
         # This is a lead for later setup, not proof of an empty, reachable furnace.
@@ -908,8 +906,6 @@ def _require_prospect_furnace(
             return
 
     for cell in memo.stations("furnace", dimension=dim):
-        if room is not None and not inside_home and cell == room.furnace:
-            continue
         if (math.dist(pos, block_center(cell)) <= 32 and available(cell)
                 and mining_name(ex, cell, dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S) in kinds):
             return
@@ -918,7 +914,6 @@ def _require_prospect_furnace(
     for row in nearby:
         cell = row.get("pos")
         if (bare(row.get("name")) in kinds and isinstance(cell, list) and len(cell) == 3
-                and (room is None or inside_home or block_cell(cell) != room.furnace)
                 and available(block_cell(cell))):
             return
     if is_underground_in_mine(ex, state):
@@ -1011,9 +1006,6 @@ def _approach_furnace(
     if room is not None and block_cell(pos) != room.furnace:
         room = None
     in_home = room is not None and room.contains(stance["pos"])
-    if room is not None and not in_home and lease is None:
-        card_hit("C-1337", "野外铁炉选点不为未登记租约的固定炉返家")
-        return None
     book = lease_book_for(state)
     if _furnace_cell_blocked(state, "window_view", pos):
         if lease is not None:
@@ -5058,12 +5050,12 @@ class SmeltIron(Skill):
                 reclaiming = True
 
         return (yield from temp_station(
-            ex, state, st, kind, work=work_at, reuse=False, available=placement_allowed, check=check, use_home=False,
+            ex, state, st, kind, work=work_at, reuse=False, available=placement_allowed, check=check,
         ))
 
     def _night_station(self, ex: "Executor", state: "State", cover: CoveredMining | None, *, work):
         """Use a local furnace without approaching or retreating."""
-        from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, ensure_home_fixture
+        from .home_room import active_home, ensure_home_fixture
 
         st = self._night_furnace_stance(ex, state, cover)
         dim = _station_dimension(st)
@@ -5079,20 +5071,14 @@ class SmeltIron(Skill):
             return current
 
         room = active_home(state, st)
-        inside_home = room is not None and room.contains(st["pos"])
-        if inside_home:
+        if room is not None and room.contains(st["pos"]):
             book = lease_book_for(state)
             cell = room.furnace
             if (not _furnace_cell_blocked(state, "window_view", cell)
                     and book.get_lease(cell, dimension=dim) is None
                     and book.unleased_iron_window_retry_mode(cell, origin, scope=scope) != "deferred"):
                 if origin == room.stand and shelter_at_stance(state, st) is None:
-                    try:
-                        pos = yield from ensure_home_fixture(ex, state, room, "furnace", existing_only=cover is not None)
-                    except HomeWorkUnavailable as exc:
-                        allow_home_work_fallback(ex, state, room, exc)
-                        pos = None
-                        inside_home = False
+                    pos = yield from ensure_home_fixture(ex, state, room, "furnace", existing_only=cover is not None)
                     st = check_stance()
                 else:
                     pos = (cell if _verified_iron_window_stance(ex, state, st, cell)
@@ -5124,7 +5110,7 @@ class SmeltIron(Skill):
                     list(cell), kind, worksite_check=self._furnace_worksite(ex, state, cell, check_stance),
                 )):
                     return True
-        item = next((kind for kind in kinds if state.count(kind)), None) if not inside_home else None
+        item = next((kind for kind in kinds if state.count(kind)), None) if room is None else None
         if item is not None:
             def available(cell):
                 if cover is None:
@@ -5144,7 +5130,7 @@ class SmeltIron(Skill):
                 ex, state, st, item, work=work, check_stance=check_stance, available=available,
                 reclaim_check=cover.preserve_pick if cover is not None else None,
             ))
-        if inside_home:
+        if room is not None:
             raise EnvBlocked(
                 "固定居所熔炉当前不可原地使用", missing_predicate="station_ready:furnace",
                 searched_volume=f"固定居所炉位 {room.furnace}", wake_on="cell_or_inventory_changed",
@@ -5186,9 +5172,7 @@ class SmeltIron(Skill):
     def _furnace(
         self, ex: "Executor", state: "State", *, work, item: str = "raw_iron", excluded: Collection[Cell] = (),
     ) -> Iterator[dict]:
-        from .home_room import (
-            HomeWorkUnavailable, active_home, allow_home_work_fallback, ensure_home_fixture, sealed_home_at_stance,
-        )
+        from .home_room import active_home, ensure_home_fixture
 
         valid_stations = stations_for_item(item)
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -5211,29 +5195,20 @@ class SmeltIron(Skill):
         stance = st if st.get("pos") is not None else feet
         origin = block_cell(feet)
         room = active_home(state, st)
-        inside_home = room is not None and room.contains(feet)
-        use_home = room is not None and (inside_home or (origin == room.anchor and _dry_furnace_stance(st)))
-        if room is not None and not use_home:
-            card_hit("C-1337", "不在室内或紧邻的矿梯站位，继续现场选铁炉")
-        if use_home:
+        if room is not None:
             cell = room.furnace
             sheltered = shelter_at_stance(state, st) is not None
             if "furnace" in valid_stations and available(cell, origin):
-                in_reach = inside_home and _verified_iron_window_stance(ex, state, st, cell)
+                in_reach = room.contains(feet) and _verified_iron_window_stance(ex, state, st, cell)
                 mode = book.unleased_iron_window_retry_mode(cell, origin, scope=scope)
                 if sheltered or mode == "in_place":
                     pos = (cell if in_reach and mining_name(ex, cell, dimension=dim, force=True, strict=True) == "furnace"
                            else None)
                 elif in_reach or (not _furnace_cell_blocked(state, "move_to", cell)
                                   and not book.iron_approach_deferred(cell, dimension=dim, origin=origin)):
-                    try:
-                        pos = yield from ensure_home_fixture(
-                            ex, state, room, "furnace", existing_only=book.get_lease(cell, dimension=dim) is not None,
-                        )
-                    except HomeWorkUnavailable as exc:
-                        allow_home_work_fallback(ex, state, room, exc)
-                        pos = None
-                        use_home = False
+                    pos = yield from ensure_home_fixture(
+                        ex, state, room, "furnace", existing_only=book.get_lease(cell, dimension=dim) is not None,
+                    )
                 else:
                     pos = None
                 if pos is not None:
@@ -5249,10 +5224,9 @@ class SmeltIron(Skill):
                     card_hit("C-1241", "复用固定居所熔炉冶炼铁")
                     if (yield from work(list(pos), "furnace", worksite_check=check)):
                         return True
-            if sheltered or sealed_home_at_stance(ex, state, room, state.snapshot()):
-                card_hit("C-1337", "封口内固定炉不可用时不改走野外选炉")
+            if sheltered:
                 raise EnvBlocked(
-                    "封口站位不能外出找炉，固定居所熔炉不可原地使用", missing_predicate="station_ready:furnace",
+                    "避难站位不能外出找炉，固定居所熔炉不可原地使用", missing_predicate="station_ready:furnace",
                     searched_volume=f"固定居所炉位 {cell}", wake_on="cell_or_inventory_changed",
                 )
             feet = state.pos
@@ -5346,7 +5320,7 @@ class SmeltIron(Skill):
             if (yield from _approach_furnace(ex, state, pos, dim)):
                 _record_station(state, kind, pos, dimension=dim)
                 return (yield from work(pos, kind))
-        if use_home:
+        if room is not None:
             raise EnvBlocked(
                 "固定居所熔炉不可用，附近也没有可复用的铁炉", missing_predicate="station_ready:furnace",
                 searched_volume=f"固定居所炉位 {room.furnace} 和附近已知炉位",
@@ -5610,8 +5584,6 @@ class SmeltIron(Skill):
         return False
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        from .home_room import HomeWorkUnavailable, active_home, allow_home_work_fallback, sealed_home_at_stance
-
         self._mine_scope = None
         self._sealed_mine_work = False
         self._sealed_at_nightfall = False
@@ -5638,30 +5610,15 @@ class SmeltIron(Skill):
         target_count = self._trip_target_count(state)
         restoring_pick = not self.args["collect_only"] and _iron_pick_deficit(state) > 0
         stationary = self.night_furnace or self.covered_mining
-        st = state.snapshot()
-        if not stationary and (state.is_in_sealed_shelter() or shelter_at_stance(state, st) is not None
-                or sealed_home_at_stance(ex, state, active_home(state, st), st)):
-            card_hit("C-1337", "封口站位的普通采冶不外出，仅取可原地交互的租约")
-            if not self.args["collect_only"]:
-                raise Replan("封口站位不能开始普通采铁冶炼")
-            stationary = True
-        ready = (_nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S, ex=ex, stationary=stationary)
-                 if not stationary or self.args["collect_only"] else None)
-        if ready is not None:
+        if (not stationary or self.args["collect_only"]) and (
+            ready := _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S, ex=ex, stationary=stationary)
+        ) is not None:
             self._furnace_phase = True
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
             had_bucket = ready.returns_empty_bucket
             scope = state.world_scope()
-            try:
-                collected = yield from collect_smelt_lease(ex, state, ready, stationary=stationary)
-            except HomeWorkUnavailable as exc:
-                room = active_home(state)
-                if self.args["collect_only"] or room is None or ready.pos != room.furnace:
-                    raise
-                allow_home_work_fallback(ex, state, room, exc)
-                ready = None
-        if ready is not None:
+            collected = yield from collect_smelt_lease(ex, state, ready, stationary=stationary)
             self._phase_lease = ready
             self._picked_up_bucket = had_bucket and not ready.returns_empty_bucket
             if (not stationary and not restoring_pick and collected

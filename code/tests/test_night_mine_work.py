@@ -148,62 +148,6 @@ class NightMineWorkTests(unittest.TestCase):
         self.assertEqual(actions(world), [('place', pos), ('dig', pos)])
         self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
 
-    def test_first_iron_pick_carves_an_off_route_table_nook_from_logs(self):
-        world = FurnaceMineWorld()
-        ex, state, _ = self.seal(world)
-        world.items.update(iron_ingot=3, stick=2, birch_log=1)
-        state.set_inventory(world.inventory())
-        plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
-
-        def craft(world, *, item, count, **_):
-            inputs = {
-                'birch_planks': {'birch_log': 1},
-                'crafting_table': {'birch_planks': 4},
-                'iron_pickaxe': {'iron_ingot': 3, 'stick': 2},
-            }
-            for name, used in inputs[item].items():
-                self.assertGreaterEqual(world.items.get(name, 0), used)
-                world.items[name] -= used
-            if item == 'iron_pickaxe':
-                self.assertTrue(any(name == 'crafting_table' and cell not in plugs
-                                    for cell, name in world.blocks.items()))
-            world.items[item] = 4 if item == 'birch_planks' else 1
-            return {'crafted': item, 'gained': world.items[item], 'used_table': item == 'iron_pickaxe'}
-
-        world.queue('craft', craft, craft, craft)
-        choice = RulePlanner(gate_first_iron=True).choose(state)
-        self.assertEqual((choice.skill.name, choice.skill.args['item']), ('craft_iron_gear', 'iron_pickaxe'))
-        steps = drive(choice.skill, ex, state)
-
-        cell, name, collect, _ = world.dug_with[0]
-        self.assertEqual((name, collect), ('deepslate', False))
-        self.assertEqual(cell[1], world.y)
-        self.assertNotIn(cell, state.get_sealed_shelter()['mine_cells'])
-        self.assertIn(cell, state.get_sealed_shelter()['work_air'])
-        self.assertEqual(actions(world), [('dig', cell), ('place', cell), ('dig', cell)])
-        self.assertEqual(state.count('iron_pickaxe'), 1)
-        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
-        self.assertTrue(any(row['op'] == 'craft' and row['item'] == 'iron_pickaxe' for row in steps))
-
-    def test_missing_table_and_wood_does_not_cut_or_open_the_seal(self):
-        from mcagent.skills.iron_gear import CraftIronGear
-        from mcagent.skills.workstations import MineTableUnavailable
-
-        world = FurnaceMineWorld()
-        ex, state, _ = self.seal(world)
-        world.items.update(iron_ingot=3, stick=2)
-        state.set_inventory(world.inventory())
-        info = state.get_sealed_shelter()
-        plugs = info['exit_plan']['seal_cells']
-        # A previously observed table is gone by the time execution refreshes the site.
-        state.set_sealed_shelter({**info, 'work_stations': {'crafting_table': (0, world.y, 1)}})
-        skill = CraftIronGear(item='iron_pickaxe')
-        self.assertTrue(skill.can_start(state))
-        with self.assertRaisesRegex(MineTableUnavailable, '木板'):
-            drive(skill, ex, state)
-        self.assertEqual(actions(world), [])
-        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
-
     def test_no_pick_still_collects_iron_before_waiting_in_the_sealed_mine(self):
         world = FurnaceMineWorld()
         pos = (0, -39, -1)

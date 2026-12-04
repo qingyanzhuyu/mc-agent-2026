@@ -208,8 +208,8 @@ def mine_work_safe(state, st, info, *, in_place=False, client=None):
                                     verify_isolation=True))
 
 
-def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS, *, client=None, table_recess=False):
-    return ((table_recess or not (info.get('mining_exhausted') or info.get('shallow_descent_blocked')))
+def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS, *, client=None):
+    return (not (info.get('mining_exhausted') or info.get('shallow_descent_blocked'))
             and mine_work_safe(state, st, info, client=client)
             and state.count(_BUILDING_BLOCK) > 0
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
@@ -249,15 +249,11 @@ def mine_work_candidates(
 
         table = stations.get('crafting_table')
         table_ready = table is not None and eye_to_block_dist(st, table) <= STATION_EYE_REACH
-        if first_iron and not info.get('craft_worksite_blocked') and _can_craft('iron_pickaxe', state, info):
-            if table_ready:
-                yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
-            elif st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR:
-                if _mine_station_slots(state, st, info):
-                    yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
-                elif mine_work_ready(state, st, info, client=client, table_recess=True):
-                    card_hit("C-1337", "缺预留台位时允许首镐任务就地开凿台龛")
-                    yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
+        if (first_iron and not info.get('craft_worksite_blocked')
+                and _can_craft('iron_pickaxe', state, info)
+                and (table_ready or (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
+                                     and _mine_station_slots(state, st, info)))):
+            yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
         if armor_iron_count == 0 and not bucket_prep_only and _can_craft("iron_helmet", state, info):
             yield "craft_iron_gear", {"item": "iron_helmet"}
         need_bucket = bucket_kit_priority(state)
