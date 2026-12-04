@@ -144,7 +144,7 @@ def _fuel_units(item: str) -> int:
     return int(round(EXTENDED_FUEL_BURNS[item] * 2))
 
 
-# 半个冶炼单位：煤/木炭 8 个，木板/原木 1.5 个；退役木镐 1 个、木棍 0.5 个仅作兜底；原木排在末尾仅在无法拆板时兜底。
+# 每 2 单位烧 1 件。新兜底排在现有燃料之后，且不替代原木拆板。
 _PREFERRED_FUEL_NAMES = (
     "coal", "charcoal", "coal_block", "dried_kelp_block", "blaze_rod",
     *(f"{w}_planks" for w in WOODS),
@@ -154,8 +154,19 @@ _RAW_LOG_FUEL_NAMES = (
     "bamboo_block",
     *(f"{w}_log" for w in WOODS),
 )
-_BASE_FUEL_NAMES = _PREFERRED_FUEL_NAMES + _RAW_LOG_FUEL_NAMES
-BASE_FUELS = tuple((name, _fuel_units(name)) for name in _BASE_FUEL_NAMES)
+_PREFERRED_FUELS = tuple((name, _fuel_units(name)) for name in _PREFERRED_FUEL_NAMES)
+_RAW_LOG_FUELS = tuple((name, _fuel_units(name)) for name in _RAW_LOG_FUEL_NAMES)
+BASE_FUELS = _PREFERRED_FUELS + _RAW_LOG_FUELS
+_EXTRA_FUELS = tuple((name, _fuel_units(name)) for name in ("stick", "leaf_litter", "lava_bucket"))
+_SAPLING_FUELS = tuple((f"{wood}_sapling", 1) for wood in WOODS if wood != "mangrove")
+_RETIRED_WOOD_TOOLS = ("wooden_axe", "wooden_shovel", "wooden_sword")
+_RETIRED_WOOD_FUELS = tuple((name, 2) for name in _RETIRED_WOOD_TOOLS)
+_FALLBACK_FUEL_NAMES = frozenset(_RETIRED_WOOD_TOOLS) | {name for name, _ in _SAPLING_FUELS}
+_FUELS_WITHOUT_STONE_PICK = _PREFERRED_FUELS + _EXTRA_FUELS + _RAW_LOG_FUELS + _SAPLING_FUELS
+_FUELS_WITH_STONE_PICK = (
+    _PREFERRED_FUELS + (("wooden_pickaxe", 2),) + _EXTRA_FUELS + _RAW_LOG_FUELS
+    + _RETIRED_WOOD_FUELS + _SAPLING_FUELS
+)
 RADIUS = 32
 MINING_REACH = DIG_EYE_REACH
 _ORE_BATCH_REACH = min(MINING_REACH, FAST_DIG_REACH)
@@ -1224,15 +1235,7 @@ def _session_excluded_for(client: object, state: "State") -> _OreExclusions:
 
 
 def _fuels_for(state: "State") -> tuple[tuple[str, int], ...]:
-    preferred = tuple((name, _fuel_units(name)) for name in _PREFERRED_FUEL_NAMES)
-    extra: list[tuple[str, int]] = []
-    if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
-        extra.append(("wooden_pickaxe", 2))
-    extra.append(("stick", _fuel_units("stick")))
-    extra.append(("leaf_litter", _fuel_units("leaf_litter")))
-    extra.append(("lava_bucket", _fuel_units("lava_bucket")))
-    raw_logs = tuple((name, _fuel_units(name)) for name in _RAW_LOG_FUEL_NAMES)
-    return preferred + tuple(extra) + raw_logs
+    return _FUELS_WITH_STONE_PICK if best_pickaxe(state) in STONE_OR_BETTER_PICKS else _FUELS_WITHOUT_STONE_PICK
 
 
 class _OreRouteUnconfirmed(Replan):
@@ -1284,6 +1287,7 @@ def _log_for_fuel(stock, fuels, count: int) -> Optional[str]:
         stock(n) * u // 2
         for n, u in fuels
         if not n.endswith("_log") and n not in ("bamboo_block", "lava_bucket", "stick")
+        and n not in _FALLBACK_FUEL_NAMES
     )
     if preferred_non_log >= count:
         return None
@@ -1301,7 +1305,10 @@ def _fuel_batches(stock, fuels, remaining: int) -> tuple[list[tuple[str, int, in
             available -= 2
         batch = min(remaining, available * units // 2)
         if batch:
-            plan.append((item, math.ceil(batch * 2 / units), batch))
+            if item in _RETIRED_WOOD_TOOLS:
+                plan.extend((item, 1, 1) for _ in range(batch))  # Single unstackable tool per fuel slot.
+            else:
+                plan.append((item, math.ceil(batch * 2 / units), batch))
             remaining -= batch
         if not remaining:
             break
@@ -1381,11 +1388,15 @@ def _pickup_stair_drop(
     return None
 
 
-def _fuel_shortfall(count: int, remaining: int) -> Replan:
-    return Replan(
-        f"检查背包煤/木板/原木后燃料不足：需冶炼 {count} 个，"
-        f"缺 {remaining} 个冶炼单位（至少 {math.ceil(remaining / 1.5)} 块木板）"
+def _fuel_shortfall(count: int, remaining: int) -> EnvBlocked:
+    blocked = EnvBlocked(
+        f"检查背包燃料与允许的近场补给后燃料不足：需冶炼 {count} 个，"
+        f"缺 {remaining} 个冶炼单位（至少 {math.ceil(remaining / 1.5)} 块木板）",
+        missing_predicate="smelt_fuel", searched_volume="背包燃料与近场煤/原木",
+        wake_on="inventory_changed",
     )
+    card_hit("C-1250", "可用燃料不足，挂起炼铁直到背包变化")
+    return blocked
 
 
 class SmeltSafetyInterrupted(Replan):
@@ -2111,6 +2122,8 @@ class SmeltIron(Skill):
             station_kind=kind, consumer=self.name, view=view, replace_fuel=True, burn_fuel=burn_fuel,
             check_safety=lambda: self._trip_site(ex, state),
         )
+        if fuel in _FALLBACK_FUEL_NAMES:
+            card_hit("C-1250", f"长趟铁炉装入兜底燃料 {fuel}")
         self._trip_took_copper_furnace = took_copper_furnace
         self._trip_station_anchor = origin
         if placed:
@@ -5315,6 +5328,8 @@ class SmeltIron(Skill):
                         ex, state, target, fuel_item=burn_fuel, fuel_count=fuel_count, view=view,
                         output_item="iron_ingot",
                     )
+                    if burn_fuel in _FALLBACK_FUEL_NAMES:
+                        card_hit("C-1250", f"用兜底燃料 {burn_fuel} 恢复中断的铁炉")
                 view = yield from self._poll_and_take(
                     ex, state, pos, target, in_raw + out_ingot, since=since, station_kind=block_name,
                 )
@@ -5580,9 +5595,7 @@ class SmeltIron(Skill):
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
         elif shortage and not remaining:
             card_hit("C-196", "背包原木拆板已补足，跳过冶炼寻煤")
-        if remaining and not plan:
-            if cover is not None:
-                raise _fuel_shortfall(count, remaining)
+        if remaining and not plan and cover is None:
             yield from self._gather_fuel_wood(ex, state)
             yield from self._prepare_fuel(ex, state, count)
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
@@ -5664,6 +5677,8 @@ class SmeltIron(Skill):
                         # Refuel only the witnessed batch; do not add new raw iron.
                         for fuel_item, units in _fuels_for(state):
                             fuel_count = math.ceil(raw_count * 2 / units)
+                            if fuel_count > 1 and fuel_item in _RETIRED_WOOD_TOOLS:
+                                continue
                             if state.count(fuel_item) < fuel_count:
                                 continue
                             with checked_smelting_station(ex, state, pos, dimension=dim, expected_kind=station_kind):
@@ -5674,7 +5689,9 @@ class SmeltIron(Skill):
                             check_old_batch()
                             fuel = fuel_item
                             break
-                    if burning or fuel in EXTENDED_FUEL_BURNS:
+                    if burning or fuel in EXTENDED_FUEL_BURNS or fuel in _FALLBACK_FUEL_NAMES:
+                        if fuel in _FALLBACK_FUEL_NAMES:
+                            card_hit("C-1250", f"接续以兜底燃料 {fuel} 供热的旧铁批")
                         lease = book.register_lease(
                             pos, dimension=dim, station_kind=station_kind, input_item="raw_iron",
                             count=raw_count + window_amount(view, "output", "iron_ingot"),
@@ -5734,6 +5751,8 @@ class SmeltIron(Skill):
                         fuel_count=fuel_count, station_kind=station_kind, consumer=self.name,
                         view=view, replace_fuel=True, burn_fuel=burn_fuel, check_safety=worksite_check,
                     )
+                    if fuel in _FALLBACK_FUEL_NAMES:
+                        card_hit("C-1250", f"铁炉租约装入兜底燃料 {fuel}")
                     self._phase_lease = lease
                     collected = 0
                     if temporary:
@@ -5773,6 +5792,8 @@ class SmeltIron(Skill):
                     fuel_count=fuel_count, view=view, replace_fuel=True, output_item="iron_ingot",
                     check_safety=worksite_check,
                 )
+                if fuel in _FALLBACK_FUEL_NAMES:
+                    card_hit("C-1250", f"同步铁批装入兜底燃料 {fuel}")
                 view = yield from self._poll_and_take(
                     ex, state, pos, target, batch, since=since, station_kind=station_kind,
                     worksite_check=worksite_check,
