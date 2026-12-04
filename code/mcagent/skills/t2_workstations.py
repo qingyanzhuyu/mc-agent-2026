@@ -40,6 +40,7 @@ _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _BREW_INGREDIENTS = {"mundane": "redstone", "weakness": "fermented_spider_eye", "weakness_splash": "fermented_spider_eye"}
 _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_LABEL = "村民或流浪商人"
+_MERCHANT_RECHECK_RADIUS = 8
 _MERCHANT_RETRY_S = 45.0
 _MERCHANT_NO_WINDOW_RETRY_S = 120.0
 _UNAVAILABLE_MERCHANT_UNTIL: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], int], float]] = WeakKeyDictionary()
@@ -278,10 +279,13 @@ def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=Fal
         _check_merchant_stance(state, status, scope)
         guard(status)
 
+    def stand_for(st, merchant, distance):
+        return _stand_for(ex, st, merchant["pos"], max_distance=distance,
+                          clear=lambda pos: _merchant_visible(ex, {**st, "pos": pos}, merchant))
+
     status = state.refresh_status(ex.client, max_age_s=0)
     check(status)
-    stand = _stand_for(ex, status, entity["pos"], max_distance=radius,
-                       clear=lambda pos: _merchant_visible(ex, {**status, "pos": pos}, entity))
+    stand = stand_for(status, entity, radius)
     if stand is None:
         raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
     if stand != tuple(status["pos"]) and segmented:
@@ -312,10 +316,28 @@ def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=Fal
 
         yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
                               check_start=check_start, stop_on=("hurt", "death"))
-    status, current = _find_merchant(ex, state, entity["id"], scope, 8)
+    status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
     check(status)
-    if not _merchant_visible(ex, status, current):
+    if _merchant_visible(ex, status, current):
+        return status, current
+    if math.dist(feet_pos(status), current["pos"]) > _MERCHANT_RECHECK_RADIUS:
         raise TradeUnavailable("未确认商人仍在可见的交互距离")
+
+    move_limit = int(approach_move_limit(_MERCHANT_RECHECK_RADIUS))
+    try:
+        stand = stand_for(status, current, move_limit)
+        if stand is None:
+            raise TradeUnavailable("商人挪开后未确认可见的安全交互站位")
+        yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+                              check_start=check, stop_on=("hurt", "death"))
+        status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
+        check(status)
+        if not _merchant_visible(ex, status, current):
+            raise TradeUnavailable("追近一次后，商人仍不在可见的交互距离")
+    except (TradeUnavailable, LocalMoveMiss):
+        card_hit("C-1100", "近处商人挪开，一次追近未恢复可见交互距离")
+        raise
+    card_hit("C-1100", "商人挪开后追近一次，重新确认可见交互距离")
     return status, current
 
 
@@ -443,7 +465,7 @@ class TradeVillager(Skill):
             attempts_left -= 1
 
             def check_start():
-                st, current = _find_merchant(ex, state, eid, scope, 8)
+                st, current = _find_merchant(ex, state, eid, scope, _MERCHANT_RECHECK_RADIUS)
                 guard(st)
                 if not _merchant_visible(ex, st, current):
                     raise TradeUnavailable("商人已离开可见的交互距离")

@@ -6,7 +6,7 @@ import math
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .field import move_local
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SkillTerrain, standing_cells
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SkillTerrain, is_standable_top, standing_cells
 from .observations import completed_advancements
 from .observations import refresh_inventory as _fresh_inventory
 from .recipes import RECIPES
@@ -49,6 +49,12 @@ def _cell(pos):
     return tuple(math.floor(axis) for axis in pos)
 
 
+def _standing_cell(pos):
+    x, y, z = pos
+    # Match field._support_cells: feet on paths/slabs can be in the support voxel.
+    return math.floor(x), math.floor(y - 0.01) + 1, math.floor(z)
+
+
 def _above(pos, offset=1):
     return pos[0], pos[1] + offset, pos[2]
 
@@ -75,16 +81,17 @@ def _require_ready(status):
 _PASSABLE = AIR | PASSABLE_COVER
 
 
-def _standable(ex, pos, *, terrain=None):
+def _standing_floor(ex, pos, *, terrain=None):
     if terrain is None:
         terrain = SkillTerrain(ex, standing_cells((pos,)))
     floor = terrain.name(_above(pos, -1))
-    standable = (floor in _SUPPORT
-            and terrain.geometry_name(pos) in _PASSABLE
-            and terrain.geometry_name(_above(pos)) in _PASSABLE)
-    if standable and floor == "moss_block":
+    if ((floor not in _SUPPORT and not is_standable_top(floor))
+            or terrain.geometry_name(pos) not in _PASSABLE
+            or terrain.geometry_name(_above(pos)) not in _PASSABLE):
+        return None
+    if floor == "moss_block":
         card_hit("C-944", "苔藓块承重且脚位和头位净空，可作生存交互站位")
-    return standable
+    return floor
 
 
 def _can_reach(source, target, reach):
@@ -97,7 +104,7 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
         return None
     aim = block_center(block_pos) if block_pos is not None else target
     current = status["pos"]
-    here = _cell(current)
+    here = _standing_cell(current)
     in_reach = _can_reach(status, aim, reach)
     cell = _cell(block_pos if block_pos is not None else aim)
     sneaking = status.get("sneaking")
@@ -107,12 +114,14 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
     terrain = SkillTerrain(ex, standing_cells((here, *candidates) if in_reach else candidates))
     if (
         in_reach
-        and _standable(ex, here, terrain=terrain)
+        and (floor := _standing_floor(ex, here, terrain=terrain))
         and (block_pos is None or can_see_block(ex, status, block_pos, passable=_PASSABLE))
         and (clear is None or clear(current))
     ):
         if terrain.used_section:
             card_hit("C-489", "生存交互从区块段核验当前站位")
+        if floor not in _SUPPORT:
+            card_hit("C-1100", "新增承重表面使当前站位可用于交互")
         return tuple(current)
     for pos in candidates:
         spot = _center(pos)
@@ -120,7 +129,7 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
         if (
             math.dist(current, spot) <= max_distance
             and _can_reach(candidate, aim, reach)
-            and _standable(ex, pos, terrain=terrain)
+            and (floor := _standing_floor(ex, pos, terrain=terrain))
             and (block_pos is None or can_see_block(ex, candidate, block_pos, passable=_PASSABLE))
             and (clear is None or clear(spot))
         ):
@@ -128,6 +137,8 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
                 card_hit("C-489", "生存交互从区块段筛选备选站位")
             if pos[1] == cell[1] - 1:
                 card_hit("C-944", "选中低一格且眼距及视线合格的交互站位")
+            if floor not in _SUPPORT:
+                card_hit("C-1100", "选中有新增承重表面的交互站位")
             return spot
     return None
 
@@ -143,7 +154,7 @@ def _approach(ex, state, status, stand, target=None, reach=4, *, block_pos=None,
         fresh.get("dimension") != status.get("dimension")
         or not _on_ground(fresh)
         or not _can_reach(fresh, aim, reach)
-        or not _standable(ex, _cell(fresh["pos"]))
+        or not _standing_floor(ex, _standing_cell(fresh["pos"]))
         or (block_pos is not None and not can_see_block(ex, fresh, block_pos, passable=_PASSABLE))
     ):
         raise Replan("到点后未确认脚下支撑和交互距离，请换可达位置")

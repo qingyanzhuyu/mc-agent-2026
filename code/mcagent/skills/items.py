@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 AIR = frozenset({"air", "cave_air", "void_air"})
 
-#: 局部移动与矿梯共用的整块承重岩土和矿石。
+#: 局部移动与矿梯共用的整块承重岩土和矿石；也用于开挖白名单，不收仅能站的方块。
 SOLID_SUPPORT = frozenset({
     "stone", "cobblestone", "deepslate", "cobbled_deepslate",
     "dirt", "coarse_dirt", "grass_block", "andesite", "diorite", "granite", "tuff",
@@ -106,6 +106,25 @@ _MAX_DURABILITY = {
 def bare(name: object) -> str:
     """去掉 `minecraft:` 前缀。"""
     return str(name or "").removeprefix("minecraft:")
+
+
+_STANDABLE_TOPS = SOLID_SUPPORT | MINE_WORKSTATION_FLOORS | {
+    "dirt_path", "farmland", "hay_block", "packed_mud", "mud_bricks", "mud", "podzol",
+    "snow_block", "smooth_stone", "glass", "packed_ice", "blue_ice", "bricks",
+    "chest", "trapped_chest", "barrel", "composter", "smithing_table",
+    "cartography_table", "fletching_table", "loom",
+}
+_STANDABLE_TOP_SUFFIXES = (
+    "sandstone", "_terracotta", "_planks", "_log", "_wood", "_bricks",
+    "_slab", "_stairs", "_concrete", "_wool",
+)
+
+
+def is_standable_top(name: str) -> bool:
+    """按方块名判断上表面是否可作落脚点；净空、可达性和开挖需另外核验。"""
+    name = bare(name)
+    return (name in _STANDABLE_TOPS or name.startswith("stripped_")
+            or name.endswith(_STANDABLE_TOP_SUFFIXES))
 
 
 def norm_dim(dim: Any, *, strip_namespace: bool = True) -> str:

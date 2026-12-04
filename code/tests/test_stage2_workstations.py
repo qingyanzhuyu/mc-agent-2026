@@ -316,6 +316,87 @@ class Stage2WorkstationsTests(unittest.TestCase):
         self.assertEqual(tuple(state.pos), (7.5, 64, 0.5))
         self.assertEqual(state.count("bread"), 6)
 
+    def test_trade_villager_uses_village_and_badlands_floors(self):
+        def land_on_path(world, *, pos, **request):
+            world.st["pos"] = [pos[0], 63.9, pos[2]]
+            return {"pos": world.st["pos"]}
+
+        for floors in (("dirt_path", "farmland"), ("mud_bricks",), ("red_terracotta",)):
+            with self.subTest(floors=floors):
+                lowered = floors[0] == "dirt_path"
+                feet_y = 63.9 if lowered else 64
+                world = WorkstationWorld(
+                    blocks={(x, 63, z): floors[x % len(floors)] for x in range(-4, 8) for z in range(-4, 5)},
+                    items={"emerald": 1}, merchant_options=[_merchant_opts()[2]],
+                    entities=[{"id": 101, "name": "villager", "pos": [5.5, feet_y, 0.5]}],
+                )
+                world.st["pos"][1] = feet_y
+                if lowered:
+                    world.queue("move_to", land_on_path)
+                ex, state = world.session()
+                records = drive(TradeVillager(radius=8), ex, state)
+
+                self.assertEqual([r["pos"] for r in records if r["op"] == "move_to"], [[4.5, 64, 0.5]])
+                self.assertEqual(state.pos[1], feet_y)
+                self.assertEqual(state.count("bread"), 6)
+
+    def test_trade_villager_can_interact_from_current_lowered_surface(self):
+        world = WorkstationWorld(
+            blocks={(0, 63, 0): "farmland"}, items={"emerald": 1}, merchant_options=[_merchant_opts()[2]],
+            entities=[{"id": 101, "name": "villager", "pos": [2.5, 64, 0.5]}],
+        )
+        world.st["pos"] = [0.5, 63.9, 0.5]
+        ex, state = world.session()
+
+        drive(TradeVillager(radius=8), ex, state)
+
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("bread"), 6)
+
+    @patch("mcagent.skills.t2_workstations.time")
+    def test_trade_villager_chases_once_before_cooling_down(self, clock):
+        def arrive_and_drift(world, *, pos, **request):
+            world.st["pos"] = list(pos)
+            world.entities[0]["pos"] = [pos[0] + 4, pos[1], pos[2]]
+            return {"pos": pos}
+
+        def arrive(world, *, pos, **request):
+            world.st["pos"] = list(pos)
+            return {"pos": pos}
+
+        for drifts_again in (False, True):
+            with self.subTest(drifts_again=drifts_again):
+                world = WorkstationWorld(
+                    blocks={(x, 63, 0): "stone" for x in range(5, 13)},
+                    items={"emerald": 1}, merchant_options=[_merchant_opts()[2]],
+                    entities=[{"id": 101, "name": "villager", "pos": [5.5, 64, 0.5]}],
+                )
+                world.queue("move_to", arrive_and_drift, arrive_and_drift if drifts_again else arrive)
+                ex, state = world.session()
+                clock.monotonic.return_value = 100
+                if drifts_again:
+                    with self.assertRaises(EnvBlocked):
+                        drive(TradeVillager(radius=8), ex, state)
+                    self.assertNotIn("window/view", ex.acts)
+                else:
+                    drive(TradeVillager(radius=8), ex, state)
+                    self.assertEqual(state.count("bread"), 6)
+                self.assertEqual([req["pos"] for act, req in world.calls if act == "move_to"],
+                                 [[4.5, 64, 0.5], [7.5, 64, 0.5]])
+                world.assert_exhausted()
+                if drifts_again:
+                    # Once the same merchant is in range, only the timer should block it.
+                    world.entities[0]["pos"] = [state.pos[0] + 1, *state.pos[1:]]
+                    clock.monotonic.return_value = 144
+                    ex.acts.clear()
+                    with self.assertRaises(EnvBlocked):
+                        drive(TradeVillager(radius=8), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    clock.monotonic.return_value = 145
+                    drive(TradeVillager(radius=8), ex, state)
+                    self.assertEqual(state.count("bread"), 6)
+                    self.assertNotIn("move_to", ex.acts)
+
     def test_village_hay_is_collected_after_stance_moves_outside_scan_radius(self):
         hay = (11, 64, 0)
         world = WorkstationWorld(blocks={hay: "hay_block", (10, 63, 0): "stone"})

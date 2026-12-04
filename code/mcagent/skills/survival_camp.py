@@ -33,7 +33,7 @@ from .sightline import (
 from .survival import (
     _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach, _cell,
     _fresh_inventory, _has_progress, _neighbors, _on_ground, _plank_plan,
-    _site_missing, _stand_for, _standable,
+    _site_missing, _stand_for,
 )
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
