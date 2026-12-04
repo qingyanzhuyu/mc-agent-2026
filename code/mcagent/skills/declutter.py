@@ -1,7 +1,7 @@
 """Relieve inventory pressure in place without spending useful or reserved stock."""
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from itertools import chain
 from math import cos, dist, inf, isfinite, pi, remainder, sin, tau
 from time import monotonic, sleep
@@ -43,7 +43,7 @@ _KEEP_FOUR = frozenset({
 })
 _MINING_BYPRODUCT_KEEP = {"raw_copper": 64, "gravel": 32, "flint": 16}
 _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
-         "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
+         "dirt": 32, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
 _EMERGENCY_MINING_KEEP = {
     "raw_copper": 0, "raw_gold": 0, "smooth_basalt": 0, "stone_bricks": 0, "stone_brick_slab": 0,
     "lapis_lazuli": 64, "redstone": 64,
@@ -52,6 +52,7 @@ _AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0), **_EMERGENCY_MINING
                     "dirt": 16, "rotten_flesh": 0, "sand": 16, "gravel": 8, "flint": 4}
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
+_BULK_BUILDING = frozenset((*_BRIDGE_STONE, "dirt"))
 _BRIDGE_OFFCUT = 16
 _EMERGENCY_TOOL_ORDERS = (PICKAXE_ORDER, AXE_ORDER, SWORD_ORDER)
 _LOW_TIER_TOOLS = frozenset(name for order in _EMERGENCY_TOOL_ORDERS for name in order
@@ -216,7 +217,7 @@ def select_junk(
                 carry = _POST_IRON_RAW_COPPER_KEEP
         if qty > carry:
             plan.append((item, qty - carry))
-    keep = 64 if aggressive else 4 * 64
+    keep = 64 if aggressive else 2 * 64
     offcut = _split_bridge_offcut(totals, keep) if aggressive else None
     for item in _BRIDGE_STONE:
         qty = max(0, free.get(item, 0))
@@ -236,6 +237,12 @@ def select_junk(
     # Prefer clearing whole item names over partial drops which may not free a slot.
     plan.sort(key=lambda row: (row[1] != totals[row[0]], row[1]))
     return plan
+
+
+def bulk_slot_drop(plan: Iterable[tuple[str, int]]) -> tuple[str, int] | None:
+    """Prefer one multi-slot throw over repeatedly freeing slots with small junk."""
+    return max((row for row in plan if row[0] in _BULK_BUILDING and row[1] >= _TARGET_SLOTS * 64),
+               key=lambda row: row[1], default=None)
 
 
 def _facing_axis(yaw: object) -> int | None:
@@ -473,7 +480,10 @@ def drop_junk_in_place(
                 refresh_inventory(ex, state)
                 slots = empty_slot_count(state)
                 continue
-        item, count = plan[0]
+        bulk = bulk_slot_drop(plan)
+        item, count = bulk or plan[0]
+        if bulk is not None or (not aggressive and item in ("dirt", "cobblestone")):
+            card_hit("C-1059", f"清包按建材配额丢弃 {item} ×{count}")
         attempted.add(item)
         before = state.count(item)
         if aggressive:

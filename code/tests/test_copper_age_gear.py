@@ -350,7 +350,7 @@ class CopperAgeGearTests(unittest.TestCase):
         self.assertEqual(state.count("dirt"), 68)
 
     def test_full_bag_drops_one_whole_dirt_or_cobblestone_stack_above_declutter_quota(self):
-        for item, keep in (("dirt", 64), ("cobblestone", 256)):
+        for item, keep in (("dirt", 64), ("cobblestone", 128)):
             with self.subTest(item=item):
                 world = GearWorld({"copper_ingot": 8, item: keep + 64}, filler=34 - keep // 64)
                 ex, state = world.session()
@@ -361,7 +361,7 @@ class CopperAgeGearTests(unittest.TestCase):
                 self.assertEqual(state.count(item), keep)
 
     def test_full_bag_does_not_spend_declutter_quota_for_a_partial_excess_stack(self):
-        for item, keep in (("dirt", 64), ("cobblestone", 256)):
+        for item, keep in (("dirt", 64), ("cobblestone", 128)):
             with self.subTest(item=item):
                 world = GearWorld({"copper_ingot": 8, item: keep + 1}, filler=34 - keep // 64)
                 ex, state = world.session()
