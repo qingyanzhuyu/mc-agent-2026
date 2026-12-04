@@ -28,6 +28,7 @@ from mcagent.skills.mine_shaft import (
 from mcagent.skills.mining import MiningToolUnavailable, try_craft_spare_stone_pick
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.shelter_work import shelter_mining_safety_pause
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
@@ -3484,6 +3485,11 @@ class DiamondTests(unittest.TestCase):
                     state.last_hurt_info = {"source": "mob_attack"}
                 else:
                     rows = [] if dy is None else [{**mob, "pos": [7.5 if dy == 0 else 0.5, -40 + dy, 0.5]}]
+                    if dy == 0:
+                        # Same layer with a clear head ray must still stop.
+                        for x in range(1, 4):
+                            world.blocks.pop((x, -39, 0))
+                        world.queue("get_entities", {"entities": rows})
                     world.queue("get_entities", {"entities": rows})
                 if blocked:
                     with self.assertRaisesRegex(Replan, blocked):
@@ -3495,6 +3501,98 @@ class DiamondTests(unittest.TestCase):
                     self.assertEqual(state.count("diamond"), 1)
                     self.assertTrue(diamond_night_site(state, state.st))
                 world.assert_exhausted()
+
+    def test_shallow_night_shaft_unisolated_zombie_cools_only_current_stance(self):
+        origin, entry = (0, 60, 0), (0, 63, -3)
+        world = ProspectWorld(start=(0.5, 60, 0.5), blocks={
+            (0, 59, 0): "stone", (0, 62, 0): "stone",
+            (2, 60, 0): "stone",  # Feet screened, head ray open.
+        }, exposures={})
+        zombie = {"id": 42, "name": "zombie", "pos": [7.5, 60.0, 0.5], "dist": 7.0}
+        world.st.update(is_day=False, time_of_day=14000, nearest_hostile=zombie)
+        world.queue("get_entities", {"entities": [zombie]})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=origin)
+        with patch("mcagent.skills.diamond.monotonic", return_value=100.0) as clock:
+            with self.assertRaisesRegex(EnvBlocked, "同层近敌或未确认隔层") as stopped:
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual((stopped.exception.wake_on, stopped.exception.retry_after_s), ("cooldown", 45.0))
+            self.assertEqual(ex.acts, [])
+            world.st.pop("nearest_hostile")
+            state.set_status(world.status())
+            clock.return_value = 144.9
+            self.assertFalse(diamond_night_site(state, state.st))
+            clock.return_value = 145.0
+            self.assertTrue(diamond_night_site(state, state.st))
+        world.assert_exhausted()
+
+    def test_shallow_sealed_pit_checks_nearby_zombie_on_fresh_descent(self):
+        root, landing = (0.5, 61, 0.5), (0, 60, 1)
+        zombie = {"id": 42, "name": "zombie", "pos": [7.5, 62.0, 1.5]}
+        for covered in (False, True):
+            for isolated in (False, True):
+                with self.subTest(covered=covered, isolated=isolated):
+                    blocks = {(x, y, z): "stone" for x in range(-3, 8)
+                              for y in range(58, 66) for z in range(-3, 5)}
+                    blocks.update({(0, 61, 0): "air", (0, 62, 0): "air", (-1, 60, 0): "bedrock"})
+                    world = ProspectWorld(start=root, blocks=blocks, exposures={})
+                    world.st.update(is_day=False, time_of_day=14000)
+                    world.queue("get_entities", {"entities": []})  # Initial seal surroundings check.
+                    ex, state = world.session()
+                    state.set_sealed_shelter({
+                        "kind": "dig2", "dim": "overworld", "pos": root, "cap": (0, 63, 0),
+                        "exit_cells": ((1, 62, 0), (2, 63, 0)), "exit_pick_uses": 5,
+                        "mining_exhausted": True,
+                    })
+                    skill = MineDiamond(count=1)
+                    self.addCleanup(skill.abort)
+                    skill.covered_mining = skill.start_from_shelter = covered
+                    while not skill.step(ex, state):
+                        if skill.last["op"] == "move_to":
+                            self.assertEqual(tuple(map(floor, world.st["pos"])), landing)
+                            break
+                    else:
+                        self.fail("采钻未下到浅井台阶")
+                    world.st["nearest_hostile"] = zombie
+                    before = len(ex.acts)
+                    if not isolated:
+                        for x in range(1, 7):
+                            for y in range(60, 65):
+                                world.blocks.pop((x, y, 1))
+                    with patch.object(world, "get_entities", return_value={"entities": [zombie]}):
+                        if isolated:
+                            while len(ex.acts) == before and not skill.step(ex, state):
+                                pass
+                            self.assertEqual(ex.acts[before:], ["dig"])
+                        else:
+                            with self.assertRaisesRegex(EnvBlocked, "同层近敌或未确认隔层"):
+                                drive(skill, ex, state)
+                            self.assertEqual(ex.acts[before:], [])
+                            self.assertIsNotNone(shelter_mining_safety_pause(state, state.get_sealed_shelter()))
+                            world.st["pos"] = list(root)
+                            world.st.pop("nearest_hostile")
+                            state.set_status(world.status())
+                            self.assertFalse(diamond_night_site(state, state.st))
+
+    def test_night_wall_does_not_waive_point_blank_creeper_or_recent_hurt(self):
+        for name, distance, hurt in (("creeper", 2.9, False), ("zombie", 7.0, True)):
+            with self.subTest(name=name, hurt=hurt):
+                world = ProspectWorld(start=(0.5, 60, 0.5), blocks={
+                    (0, 59, 0): "stone", (0, 62, 0): "stone",
+                    (1, 60, 0): "stone", (1, 61, 0): "stone",
+                }, exposures={})
+                mob = {"id": 42, "name": name, "pos": [0.5 + distance, 60, 0.5], "dist": distance}
+                world.st.update(is_day=False, time_of_day=14000, nearest_hostile=mob)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, 63, -3), lowest_pos=(0, 60, 0))
+                now = monotonic()
+                if hurt:
+                    state.last_hurt_at = now - 3.5
+                    state.last_hurt_info = {"source": "mob_attack"}
+                with (patch("mcagent.runtime.time.monotonic", return_value=now),
+                      self.assertRaisesRegex(EnvBlocked, "同层近敌或未确认隔层")):
+                    drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
 
     def test_sealed_pit_descends_without_adopting_or_creating_main_shaft(self):
         for other_shaft in (False, True):

@@ -37,7 +37,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import (
-    EnvBlocked, Replan, SHELTER_DAWN_TICK, _move_position, has_equipped_armor,
+    EnvBlocked, Replan, SHELTER_DAWN_TICK, _move_position, _same_hostile, has_equipped_armor,
     is_mine_night_window, is_night_shelter_window,
 )
 from . import nav_control
@@ -568,18 +568,23 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
     return dist is not None and dist >= distance
 
 
-def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, landing: Cell, *, sealed=None) -> bool:
+def _mine_refuge_hostiles_isolated(
+    client, state: "State", st: Mapping[str, Any], landing: Cell, *, sealed=None, work_clear_dist: float | None = None,
+) -> bool:
+    working = work_clear_dist is not None
+    radius = work_clear_dist if working else _MINE_REFUGE_HOSTILE_RADIUS
+    min_dist = DEEP_MINE_WORK_CLEARANCE if working else WORKSITE_HOSTILE_Y_GAP
     hostile = st.get("nearest_hostile")
     if (state.get_recent_hurt(max_age_s=4.0) or not isinstance(hostile, Mapping)
             or type(hostile.get("id")) is not int):
         return False
     dist = _hostile_dist(hostile, st.get("pos"))
-    if dist is None or dist < WORKSITE_HOSTILE_Y_GAP:
+    if dist is None or dist < min_dist or not callable(getattr(client, "get_entities", None)):
         return False
     scope = state.world_scope()
     try:
         # §3.1 may omit coordinates and only shows the closest mob; another mob can be on our level.
-        response = ex.client.get_entities(radius=_MINE_REFUGE_HOSTILE_RADIUS, types=["hostile"])
+        response = client.get_entities(radius=radius, types=["hostile"])
         mobs = response.get("entities")
         if response.get("ready") is False or not isinstance(mobs, list) or len(mobs) >= 40:
             return False
@@ -594,30 +599,32 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
                 return False
             mx, my, mz = mob_pos = point3(mob.get("pos"))
             dy = my - player_y
-            if sealed is not None and block_cell(mob_pos) in sealed["mine_cells"]:
+            if sealed is not None and block_cell(mob_pos) in sealed.get("mine_cells", ()):
+                return False
+            if working and (not name or math.dist((px, player_y, pz), mob_pos) < min_dist):
                 return False
             if abs(dy) < WORKSITE_HOSTILE_Y_GAP:
                 # A rear-only seal is not a closed room. Keep waiting only if there
                 # is separately observed cover, not just because the rear plug holds.
-                if (sealed is None or name == "creeper"
-                        or math.dist((px, player_y, pz), mob_pos) < WORKSITE_HOSTILE_Y_GAP):
+                if not working and (sealed is None or name == "creeper"
+                                    or math.dist((px, player_y, pz), mob_pos) < min_dist):
                     return False
                 lateral_rays.extend((
                     voxel_line_cells((px, player_y + 0.5, pz), (mx, my + 0.5, mz))[1:-1],
                     voxel_line_cells(eye_pos(st), (mx, my + 1.5, mz))[1:-1],
                 ))
-            matched |= mob.get("id") == hostile["id"]
+            matched |= _same_hostile(hostile, mob) if working else mob.get("id") == hostile["id"]
             below |= dy < 0
-        if not matched:
+        if not matched or (working and not lateral_rays):
             return False
         x, y, z = landing
         # Use the same two roof levels as the refuge entry check, but require a known intact block.
-        if not any(_known_box_solid(point_block(ex.client, (x, y + dy, z), force=True)) for dy in (2, 3)):
+        if not any(_known_box_solid(point_block(client, (x, y + dy, z), force=True)) for dy in (2, 3)):
             return False
-        if below and not _known_box_solid(point_block(ex.client, (x, y - 1, z), force=True)):
+        if below and not _known_box_solid(point_block(client, (x, y - 1, z), force=True)):
             return False
         if lateral_rays:
-            cover = _terrain(ex.client, chain.from_iterable(lateral_rays), dimension=scope[0], force=True,
+            cover = _terrain(client, chain.from_iterable(lateral_rays), dimension=scope[0], force=True,
                              reason="复核矿道近敌的头身视线遮挡")
             if not all(any(_known_box_solid(cover[cell]) for cell in ray) for ray in lateral_rays):
                 return False
@@ -629,11 +636,16 @@ def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, lan
     isolated = (
         state.world_scope() == scope and latest.get("pos") == st["pos"]
         and latest.get("ready") and latest.get("alive") and latest.get("on_ground")
-        and (hostile_clear(latest, _MINE_REFUGE_HOSTILE_RADIUS)
+        and (hostile_clear(latest, radius)
              or (isinstance(nearest, Mapping) and nearest.get("id") == hostile["id"]))
+        and (not working or (not latest.get("in_vehicle") and hostile_clear(latest, min_dist)
+                             and (state.safety_intent or {}).get("severity") != "urgent"))
         and not shelter_hazard(state, latest) and not state.get_recent_hurt(max_age_s=4.0)
     )
     if isolated:
+        if working:
+            card_hit("C-1202", "夜间矿务复核顶板和近敌头身双线隔墙后继续")
+            return True
         if lateral_rays:
             card_hit("C-1169", "封口矿梯旁近敌高差不足，复核头身双线隔墙后继续守候")
         else:
@@ -685,13 +697,18 @@ def worksite_hostile_on_other_layer(state: "State", st: Mapping[str, Any], *, cl
     if (dist is None or not WORKSITE_HOSTILE_Y_GAP <= dist < clear_dist
             or state.get_recent_hurt(max_age_s=4.0)):
         return False
+    mob_pos = _night_work_hostile_position(state, st, hostile, dist, clear_dist, client)
+    return (mob_pos is not None and abs(mob_pos[1] - pos[1]) >= WORKSITE_HOSTILE_Y_GAP
+            and not state.get_recent_hurt(max_age_s=4.0))
+
+
+def _night_work_hostile_position(state, st, hostile, dist, clear_dist, client):
+    pos = st["pos"]
     direct = _move_position(hostile.get("pos"))
     if not direct and not bare(hostile.get("name")):
-        return False
+        return None
     mob_pos = worksite_hostile_position(st, hostile, state, client, radius=clear_dist)
-    return (mob_pos is not None and abs(mob_pos[1] - pos[1]) >= WORKSITE_HOSTILE_Y_GAP
-            and (direct or abs(math.dist(pos, mob_pos) - dist) <= 0.5)
-            and not state.get_recent_hurt(max_age_s=4.0))
+    return mob_pos if mob_pos is not None and (direct or abs(math.dist(pos, mob_pos) - dist) <= 0.5) else None
 
 
 def _covered_night_stance(state: "State", st: Mapping[str, Any], client) -> bool:
@@ -747,6 +764,7 @@ def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
 def night_work_safety(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float, client=None,
     ignore_recent_hurt: bool = False, in_place: bool = False,
+    verified_tread: Cell | None = None,
 ) -> tuple[str, bool]:
     """Return the blocker (if any) and whether the vertical hostile exemption was used."""
     if deep_sealed_mine(state, st):
@@ -784,19 +802,34 @@ def night_work_safety(
     dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
     if dist is not None and dist >= clear_dist:
         return "", False
-    if (dist is not None and dist >= WORKSITE_HOSTILE_Y_GAP
-            and not state.get_recent_hurt(max_age_s=4.0) and _covered_night_stance(state, st, client)
-            and worksite_hostile_on_other_layer(state, st, clear_dist=clear_dist, client=client)):
-        return "", True
+    if (dist is not None and dist >= DEEP_MINE_WORK_CLEARANCE and _move_position(st.get("pos"))
+            and not state.get_recent_hurt(max_age_s=4.0)):
+        here = block_cell(st["pos"])
+        if (covered := _covered_night_stance(state, st, client)) or (
+            st.get("on_ground") is True and verified_tread == here
+            and bare(st.get("dimension")) == "overworld"
+        ):
+            mob_pos = _night_work_hostile_position(state, st, hostile, dist, clear_dist, client)
+            if mob_pos is not None:
+                dy = abs(mob_pos[1] - st["pos"][1])
+                if (covered and dy >= WORKSITE_HOSTILE_Y_GAP and dist >= WORKSITE_HOSTILE_Y_GAP
+                        and not state.get_recent_hurt(max_age_s=4.0)):
+                    return "", True
+                if dy < WORKSITE_HOSTILE_Y_GAP and _mine_refuge_hostiles_isolated(
+                    client, state, st, here, sealed=shelter_at_stance(state, st), work_clear_dist=clear_dist,
+                ):
+                    return "", False  # Only the vertical exemption counts toward C-588.
     return "hostile_clearance", False
 
 
 def safe_for_night_work(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
     ignore_recent_hurt: bool = False, in_place: bool = False,
+    verified_tread: Cell | None = None,
 ) -> bool:
     reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client,
-                                       ignore_recent_hurt=ignore_recent_hurt, in_place=in_place)
+                                       ignore_recent_hurt=ignore_recent_hurt, in_place=in_place,
+                                       verified_tread=verified_tread)
     if waived:
         card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
     return not reason
@@ -5098,7 +5131,7 @@ class NightShelter(Skill):
                     return True
             close_hostile = not hostile_clear(st, _MINE_REFUGE_HOSTILE_RADIUS)
             isolated = not unsafe and close_hostile and _mine_refuge_hostiles_isolated(
-                ex, state, st, landing, sealed=sealed,
+                ex.client, state, st, landing, sealed=sealed,
             )
             if not isolated:
                 if not unsafe and close_hostile and sealed is not None:

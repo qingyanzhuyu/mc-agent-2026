@@ -79,7 +79,7 @@ from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .shelter_descent import COVERED_MINING_STAIR, CoveredMining
 from .shelter_work import (
-    _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
+    _mining_site, _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
     shelter_mining_safety_pause, shelter_seals_intact,
 )
 from .sightline import DIG_EYE_REACH, eye_to_block_dist, feet_pos
@@ -907,7 +907,8 @@ def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
 
 def diamond_night_site(state, st) -> bool:
     """State-only gate; execution still verifies footing, enclosure and seals."""
-    return _diamond_night_enclosure(state, st) and safe_for_night_work(state, st, clear_dist=12.0)
+    return (not _stance_cooling(state) and _diamond_night_enclosure(state, st)
+            and safe_for_night_work(state, st, clear_dist=12.0))
 
 
 def _diamond_night_enclosure(state, st) -> bool:
@@ -918,24 +919,32 @@ def _diamond_night_enclosure(state, st) -> bool:
         return (_excavatable_shelter(shelter) and state.is_in_sealed_shelter()
                 and not shelter_mining_safety_pause(state, shelter))
     here = _cell(st["pos"])
+    shelter = _shelter_trail(state, st)[0]
+    if shelter is not None and shelter_mining_safety_pause(state, shelter):
+        return False
     if (shaft := _world_memo(state).get_mine_shaft(dimension="overworld")) is not None:
         if here[1] < shaft["entry"][1] and (
             here == _cell(shaft["lowest_pos"]) or here in shaft_waypoints(state, shaft, target_y=here[1])
         ):
             return True
     # Depth below a surface marker alone does not distinguish a tunnel from a ravine.
-    if (shelter := _shelter_trail(state, st)[0]) is not None:
-        return _excavatable_shelter(shelter) and not shelter_mining_safety_pause(state, shelter)
+    if shelter is not None:
+        return _excavatable_shelter(shelter)
     return any(
         here[1] < _cell(trail[0])[1] and any(_cell(wp) == here for wp in trail[1:])
         for trail in recorded_mine_waypoints(state)
     )
 
 
-def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0) -> str:
-    reason, waived = night_work_safety(state, st, clear_dist=12.0, min_hp=min_hp, client=ex.client)
+_NIGHT_HOSTILE_BLOCK = "夜间矿道作业有同层近敌或未确认隔层"
+
+
+def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0, verified_tread=None) -> str:
+    reason, waived = night_work_safety(
+        state, st, clear_dist=12.0, min_hp=min_hp, client=ex.client, verified_tread=verified_tread,
+    )
     if reason == "hostile_clearance":
-        return "夜间矿道作业有同层近敌或未确认隔层"
+        return _NIGHT_HOSTILE_BLOCK
     if reason:
         return "夜间矿道作业安全条件已变化"
     if waived:
@@ -1054,6 +1063,9 @@ def _mining_safety_block(state, st, *, covered=False) -> str:
             if (covered and shelter_at_stance(state, st) is None
                     and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0)
                     and is_in_known_mine(state, st["pos"], require_record=True)):
+                attached = _shelter_trail(state, st)[0]
+                if attached is not None and shelter_mining_safety_pause(state, attached):
+                    return "封口矿道正在等待安全状态稳定"
                 return ""  # Only the planner's restricted execution path accepts this stance.
             return "夜间采钻须从已知安全矿道或封口避难坑开始"
     elif (shelter := shelter_at_stance(state, st)) is not None and not shelter.get("exit_plan"):
@@ -1064,6 +1076,7 @@ def _mining_safety_block(state, st, *, covered=False) -> str:
 
 _StanceKey = tuple[tuple[str, int, int], Cell]
 _STANCE_COOLDOWN_S = 120.0
+_NIGHT_HOSTILE_COOLDOWN_S = 45.0
 _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
 # Keep unresolved stalls across skill switches, scoped to the same shaft depth and world.
@@ -1076,6 +1089,13 @@ def _stance_key(state) -> _StanceKey | None:
         return state.world_scope(), _cell(feet_pos(state.st))
     except Replan:
         return None
+
+
+def _record_stance_cooldown(state, key: _StanceKey, seconds: float) -> None:
+    now = monotonic()
+    active = {cell: until for cell, until in _STANCE_COOLDOWNS.get(state, {}).items() if until > now}
+    active[key] = max(active.get(key, 0.0), now + seconds)
+    _STANCE_COOLDOWNS[state] = active
 
 
 def diamond_stance_retry_remaining(state) -> float:
@@ -1203,10 +1223,7 @@ class MineDiamond(Skill):
             if _same_descent_context(ex, state, scope, epoch) and (key := _stance_key(state)) is not None:
                 self._local_stance_failure = True
                 if previous == key:
-                    now = monotonic()
-                    active = {cell: until for cell, until in _STANCE_COOLDOWNS.get(state, {}).items() if until > now}
-                    active[key] = now + _STANCE_COOLDOWN_S
-                    _STANCE_COOLDOWNS[state] = active
+                    _record_stance_cooldown(state, key, _STANCE_COOLDOWN_S)
                     card_hit("C-776", "同格采钻站位失败冷却")
                 else:
                     _LAST_STANCE_MISS[state] = key
@@ -1284,6 +1301,19 @@ class MineDiamond(Skill):
                     card_hit("C-787", "夜间作业安全检查失败，在封闭干地保留近场钻矿等天亮")
                     raise EnvBlocked(f"{reason}，保留钻矿 {ore} 待天亮回采",
                                      missing_predicate="daylight", searched_volume=f"钻矿 {ore}", wake_on="day")
+            if reason == _NIGHT_HOSTILE_BLOCK and status.get("pos") and state.world_scope() == trail_scope:
+                active = state.get_sealed_shelter() if shelter is not None else None
+                if (active is not None and _excavatable_shelter(active)
+                        and (site := _mining_site(state, active)) == _mining_site(state, shelter)):
+                    active["mining_safety_pause"] = (site, reason)
+                    state.set_sealed_shelter(active)
+                    card_hit("C-1202", "同层近敌隔离未确认，暂停原封口矿务待避难所安全稳定")
+                else:
+                    _record_stance_cooldown(state, (trail_scope, _cell(status["pos"])), _NIGHT_HOSTILE_COOLDOWN_S)
+                    card_hit("C-1202", "同层近敌隔离未确认，当前采钻站位冷却 45 秒")
+                raise EnvBlocked(reason, missing_predicate="diamond_night_hostile_clearance",
+                                 searched_volume="采钻站位周边 12 格内的敌怪及隔墙", wake_on="cooldown",
+                                 retry_after_s=_NIGHT_HOSTILE_COOLDOWN_S)
             raise Replan(reason)
 
         def same_prospect():
@@ -1343,7 +1373,12 @@ class MineDiamond(Skill):
                     card_hit("C-962", "血量未达敞口续挖门槛，仍可在已知矿道封口")
                 card_hit("C-646", "采钻遇入夜，在记录矿道停下封口而非继续下探")
                 raise _SealAtNightfall("已沿自家矿道下行至黄昏，先封口再续挖")
-            if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp):
+            # A just-cut landing is checked by the descent before it can be entered in the trail.
+            here = _cell(status["pos"]) if status.get("pos") else None
+            verified_tread = here if night_work and (
+                here == move_target or (len(dry_waypoints) > 1 and here == _cell(dry_waypoints[-1]))
+            ) else None
+            if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp, verified_tread=verified_tread):
                 stop_night_work(status, reason)
             if night_work:
                 return
@@ -1376,8 +1411,9 @@ class MineDiamond(Skill):
                         action = next(flow)
                     except StopIteration as done:
                         return done.value
-                    move_target = (_cell(pos) if descending and not night_work and action["op"] == "move_to"
-                                   and not action.get("error_code") and (pos := action.get("pos")) else None)
+                    move_target = (_cell(pos) if (descending or covered_work) and action["op"] == "move_to"
+                                   and not action.get("error_code") and not action.get("interrupted_by")
+                                   and not action.get("dimension_changed") and (pos := action.get("pos")) else None)
                     pickup_in_progress = action.get("reason") in (
                         "ore_sweep_pickup", "ore_sweep_collect_drop", "ore_sweep_return",
                         "bonus_ore_pickup", "bonus_ore_pickup_return",
@@ -1427,6 +1463,8 @@ class MineDiamond(Skill):
             prospect_epoch = cover.epoch
             lowest_y = cover.origin[1]
             shelter = cover.info
+            if shelter is not None and shelter_mining_safety_pause(state, shelter):
+                raise Replan("洞内开凿仍在等待安全状态稳定")
 
             def remember_covered_trail(*, checkpoint=False):
                 if shelter is None or not state.st.get("pos"):
