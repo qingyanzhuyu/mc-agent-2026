@@ -241,6 +241,7 @@ class State:
         self.terrain_view: TerrainView | None = None
         self.last_seq: int = 0
         self.events: deque = deque(maxlen=400)
+        self._sleep_event_scope: tuple[tuple[str, int, int], int] | None = None
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
         self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
         self.night_deaths_streak = 0
@@ -462,6 +463,8 @@ class State:
             self.bump_action_epoch()
         if was_booted and (st.get("ready"), st.get("alive")) != (self.st.get("ready"), self.st.get("alive")):
             self.bump_action_epoch()
+        if self.st.get("is_sleeping") is True and st.get("is_sleeping") is False:
+            self._sleep_event_scope = None
         self.st = copy.deepcopy(st)
         self._update_support_site()
         self.status_at = time.monotonic()
@@ -824,6 +827,10 @@ class State:
         self._fire_exits_tried.add(cell)
         return True
 
+    @_locked
+    def has_live_sleep_event(self) -> bool:
+        return self._sleep_event_scope == (self.world_scope(), self.connection_epoch)
+
     def drain(self, client: Client, limit: int = 200) -> list[dict]:
         """首次启动先追平历史积压（防数小时前旧 death 误计为实时死亡），运行期每拍读一页防挤占急停额度。"""
         with self._event_fetch:
@@ -882,6 +889,11 @@ class State:
                 seq = ev.get("seq") if isinstance(ev.get("seq"), int) else None
                 raw_t = ev.get("t")
                 ev_t_ms = int(raw_t) if isinstance(raw_t, (int, float)) else None
+                if etype in ("wake", "spawn"):
+                    self._sleep_event_scope = None
+                elif (etype == "sleep" and seq is not None and seq > previous_seq
+                      and observed_scope == (self.world_scope(), self.connection_epoch)):
+                    self._sleep_event_scope = observed_scope
                 if etype == "pickup":
                     self.invalidate_inventory()
                 if etype == "death":

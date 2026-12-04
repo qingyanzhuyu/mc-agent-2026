@@ -91,6 +91,39 @@ class FoodAndNightIronTests(unittest.TestCase):
             state.set_status(world.status())
             self.assert_dispatch(rules.choose(state), "eat_food")
 
+    def test_live_sleep_event_prevents_shelter_dispatch_until_wake(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=False, health=13)
+        _, state = world.session()
+        rules = RulePlanner(registry={"night_shelter": REGISTRY["night_shelter"]}, station_client=world,
+                            clock=lambda: self.now)
+        self.assert_dispatch(rules.choose(state), "night_shelter")
+        state.drain(world)
+        world.st["is_sleeping"] = True  # No nearby bed: the reported position may have drifted.
+        state.set_status(world.status())
+        with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
+            state.drain(world)
+        for self.now in (0, 20, 150):
+            decision = rules.choose(state)
+            self.assertIsNone(decision.skill, decision.reason)
+            self.assertEqual(decision.reason, "已入睡，等服务端唤醒")
+
+        # The newer wake event invalidates the sleep evidence even if status still lags.
+        with patch.object(world, "events", return_value={"events": [{"type": "wake", "seq": 2}], "last_seq": 2}):
+            state.drain(world)
+        self.assert_dispatch(rules.choose(state), "night_shelter")
+
+    def test_prior_session_sleep_event_does_not_suspend_new_session(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
+        _, state = world.session()
+        rules = RulePlanner(registry={"night_shelter": REGISTRY["night_shelter"]}, station_client=world,
+                            clock=lambda: self.now)
+        state.drain(world)
+        for seq, kind, expected in ((1, "sleep", None), (2, "disconnected", "night_shelter")):
+            with patch.object(world, "events", return_value={"events": [{"type": kind, "seq": seq}], "last_seq": seq}):
+                state.drain(world)
+            selected = rules.choose(state).skill
+            self.assertEqual(selected.name if selected else None, expected)
+
     def test_loop_uses_bed_receipt_to_distinguish_confirmation_from_stale_flag(self):
         class ReceiptWorld(WoolWorld):
             def wait_ready(self, timeout):

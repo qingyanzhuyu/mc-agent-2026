@@ -116,6 +116,13 @@ class SleepWait:
             if episode.bed is None or math.dist(st["pos"], episode.bed) > _SLEEP_BED_RADIUS:
                 episode.rejected = "4 格内未确认有床"
         if episode.rejected:
+            # The 20 s and position checks only discredit an uncorroborated status flag.
+            # A live sleep event can precede the receipt or occur during a spawn-bed click.
+            state = episode.scope[0]
+            if (st.get("ready") is True and st.get("alive") is True and episode.scope[1][0] == "overworld"
+                    and _can_sleep_now(st) is True and state.has_live_sleep_event()):
+                card_hit("C-985", "同会话 sleep 事件仍有效，不因超时或位置漂移派发挖洞")
+                return True
             card_hit("C-772", f"忽略残留 is_sleeping，恢复派发：{episode.rejected}")
             return False
         return True
