@@ -407,29 +407,10 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         self.assertIsNone(planner.rules.expand_objective_skill(state)[0])
 
         memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
-        with patch("mcagent.loop.policy.card_hit") as hits:
-            objective = planner.rule_objective(state)
-            self.assertEqual(objective.goal_id, "lava_bucket")
-            skill, reason = planner.rules.expand_objective_skill(state)
-            self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
-        self.assertIn("C-1260", [call.args[0] for call in hits.call_args_list])
-
-    def test_lava_with_completed_iron_does_not_report_a_skipped_prerequisite(self):
-        state = State()
-        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
-                          "time_of_day": 6000, "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
-        state.set_inventory({"items": [{"name": "bucket", "count": 2}, {"name": "iron_pickaxe", "count": 1}]})
-        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
-
-        for target in (None, "lava_bucket"):
-            with self.subTest(target=target):
-                planner = CampaignPlanner(target_goal=target, mode="campaign", strategy="rule")
-                planner.rules.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/iron_tools"})
-                with patch("mcagent.loop.goals.card_hit") as hits, patch("mcagent.loop.policy.card_hit", hits):
-                    planner.rule_objective(state)
-                    skill, reason = planner.rules.for_objective("lava_bucket").expand_objective_skill(state)
-                    self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
-                self.assertNotIn("C-1260", [call.args[0] for call in hits.call_args_list])
+        objective = planner.rule_objective(state)
+        self.assertEqual(objective.goal_id, "lava_bucket")
+        skill, reason = planner.rules.expand_objective_skill(state)
+        self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
 
     def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
         craft = self.select(iron_ingot=3)

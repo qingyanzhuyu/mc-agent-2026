@@ -216,6 +216,8 @@ class GoalSpec:
         if self.id == "prep_spyglass" and supply_table_available(state):
             return ()
         if self.id == "lava_bucket" and not state.inventory_dirty and state.count("bucket"):
+            if "smelt_iron" in self.prereq_goals:
+                card_hit("C-1260", "已有空桶，取岩浆跳过炼铁和铁镐前置")
             return tuple(pid for pid in self.prereq_goals if pid not in ("smelt_iron", "iron_tools"))
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
             return ()  # Chest loot can unlock the advancement without a diamond pick.

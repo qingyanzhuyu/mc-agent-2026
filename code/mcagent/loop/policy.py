@@ -4516,15 +4516,7 @@ class RulePlanner:
         if probe_first_iron:
             active_goals = tuple(g for g in active_goals if g.id in FIRST_IRON_GOALS)
         elif not state.inventory_dirty and state.count("bucket") and "lava_bucket" in normalize_goal_ids(self.target_goal):
-            pruned = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
-            lava = self.ledger_map["lava_bucket"]
-            if (not self._autonomous_target and len(pruned) < len(active_goals)
-                    and not is_goal_achieved(lava, state, self.completed_advancements)):
-                kept_ids = {g.id for g in pruned}
-                if any(g.id in lava.prereq_goals and g.id not in kept_ids
-                       and not is_prereq_satisfied(g, state, self.completed_advancements) for g in active_goals):
-                    card_hit("C-1260", "定向取浆持空桶，裁掉尚未满足的炼铁或铁镐前置")
-            active_goals = pruned
+            active_goals = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
         elif self._gate_campaign_tiers and not self.target_goal:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:
