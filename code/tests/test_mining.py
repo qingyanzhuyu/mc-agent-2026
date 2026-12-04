@@ -183,6 +183,71 @@ class MineStepRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state.pos, [1.5, 63.0, 0.5])
         self.assertEqual(self.world.blocks, {self.origin_floor: "stone", (1, 62, 0): "stone"})
 
+    def test_surface_entry_retry_clears_only_unprotected_thin_snow(self):
+        origin = (0, 64, 0)
+
+        def block_with_layers(pos):
+            block = read(pos)
+            if tuple(pos) == origin and block["name"] == "snow":
+                block["properties"] = {"layers": 1}
+            return block
+
+        def unconfirmed(world, *, pos, **_):
+            self.assertEqual(tuple(pos), self.landing)
+            world.st["pos"] = [0.5, 64.0, 0.8]
+            raise ApiError("dig_unconfirmed", "block remained")
+
+        def clear_snow(world, *, pos, collect, **_):
+            self.assertEqual(tuple(pos), origin)
+            self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+            self.assertFalse(collect)
+            return {"dug": world.blocks.pop(tuple(pos))}
+
+        def retry_stair(world, *, pos, **_):
+            self.assertEqual(tuple(pos), self.landing)
+            self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+            self.assertEqual(world.blocks.get(origin), "snow" if protected else None)
+            return {"dug": world.blocks.pop(tuple(pos)), "tool": "stone_pickaxe"}
+
+        for protected in (False, True):
+            with self.subTest(protected=protected):
+                world = ScriptedWorld(
+                    blocks={self.origin_floor: "stone", origin: "snow",
+                            (1, 62, 0): "stone", self.landing: "grass_block"},
+                    items={"stone_pickaxe": 1},
+                )
+                ex, state = world.session()
+                read = world.get_block
+                digs = (unconfirmed, retry_stair) if protected else (unconfirmed, clear_snow, retry_stair)
+                world.queue("dig", *digs)
+                zones = [(origin[0], origin[2])] if protected else []
+                with (
+                    patch.object(world, "get_block", side_effect=block_with_layers),
+                    patch("mcagent.loop.starter_skills.PROTECTED_ZONES", zones),
+                    patch("mcagent.skills.mining.time.sleep"),
+                ):
+                    drive(mine_step(ex, state, self.landing, surface=False, recenter_unconfirmed=True,
+                                    plug_caves=False, ground_cover=protected), ex)
+
+                world.assert_exhausted()
+                self.assertEqual(state.pos, [1.5, 63.0, 0.5])
+                self.assertEqual(world.blocks[self.origin_floor], "stone")
+
+    def test_stance_restore_returns_to_passable_ground_cover(self):
+        origin = (0, 64, 0)
+        self.world.blocks.update({origin: "short_grass", (0, 63, 1): "stone"})
+
+        def cut_and_shift(world, *, pos, **_):
+            world.st["pos"] = [0.5, 64.0, 1.5]
+            return {"dug": world.blocks.pop(tuple(pos)), "tool": "stone_pickaxe"}
+
+        self.world.queue("dig", cut_and_shift)
+        drive(mine_step(self.ex, self.state, self.landing, plug_caves=False), self.ex)
+
+        moves = [call["pos"] for method, call in self.world.calls if method == "move_to"]
+        self.assertEqual(moves, [[0.5, 64.0, 0.5], [1.5, 63.0, 0.5]])
+        self.assertEqual(self.world.blocks[origin], "short_grass")
+
     def test_preemption_during_wait_leaves_block_untouched(self):
         self.world.queue("dig", ApiError("dig_unconfirmed", "block remained"))
         with patch("mcagent.skills.mining.time.sleep", side_effect=lambda _: self.ex.emergency("test")):

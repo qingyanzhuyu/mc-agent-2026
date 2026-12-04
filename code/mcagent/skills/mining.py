@@ -15,7 +15,7 @@ from mcagent.cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import CraftSlotUnavailable, failure, rec
-from .camp_plan import empty_slot_count
+from .camp_plan import empty_slot_count, is_protected_cell
 from .declutter import drop_junk_in_place
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
@@ -33,6 +33,7 @@ from .recipes import (
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .terrain_scan import OCCLUDED
 from .voxel_cache import Cell, client_get_blocks_batch, has_batch_get_blocks, track_local_mutation, voxel_cache_for
+from .world_memo import memo_for
 
 if TYPE_CHECKING:
     from .safety_escape import BlockReader
@@ -383,20 +384,30 @@ def _require_mining_pick(
         raise MiningToolUnavailable("探矿开凿前未确认手持所需等级的可用镐")
 
 
-def _footing(ex: Executor, cell: Cell, *, force: bool = False, blocks: Mapping[Cell, dict] | None = None,
-             max_age_s: float | None = None, surface: bool = False) -> tuple[str, str, str]:
+def _footing_blocks(
+    ex: Executor, cell: Cell, *, force: bool = False, blocks: Mapping[Cell, dict] | None = None,
+    max_age_s: float | None = None,
+) -> tuple[dict, dict, dict]:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
     blocks = mining_blocks(ex, (floor, cell, head), force=force, snapshot=blocks, max_age_s=max_age_s)
-    if surface:
-        def clearance(p: Cell) -> str:
-            block = blocks.get(p) or {}
-            name = _dry_name(block)
-            return "air" if name == "snow" and _thin_snow(block) else name
+    return blocks.get(floor) or {}, blocks.get(cell) or {}, blocks.get(head) or {}
 
-        return _dry_name(blocks.get(floor) or {}), clearance(cell), clearance(head)
-    return (_dry_name(blocks.get(floor) or {}), _dry_name(blocks.get(cell) or {}),
-            _dry_name(blocks.get(head) or {}))
+
+def _footing_names(blocks: tuple[dict, dict, dict], *, surface: bool = False) -> tuple[str, str, str]:
+    floor, feet, head = blocks
+
+    def clearance(block: dict) -> str:
+        name = _dry_name(block)
+        return "air" if surface and name == "snow" and _thin_snow(block) else name
+
+    return _dry_name(floor), clearance(feet), clearance(head)
+
+
+def _footing(ex: Executor, cell: Cell, *, force: bool = False, blocks: Mapping[Cell, dict] | None = None,
+             max_age_s: float | None = None, surface: bool = False) -> tuple[str, str, str]:
+    return _footing_names(_footing_blocks(ex, cell, force=force, blocks=blocks, max_age_s=max_age_s),
+                          surface=surface)
 
 
 def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str], *, allow_cover: bool = False) -> bool:
@@ -988,6 +999,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     guarded = before_dig is not None
     restricted = guarded or strict
     cover_names = SURFACE_MINE_COVER if surface else _GROUND_CUT_NAMES if ground_cover else ()
+    stance_solid = solid | {"snow_block"} if surface else solid
     cut_epoch = ex._preempt_epoch
     can_restock = not restricted and spare_pick_reserved is not None and "stone_pickaxe" in allowed_picks
 
@@ -1033,6 +1045,20 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         return (dry_same_world(status) and not status.get("on_fire")
                 and ex._preempt_epoch == cut_epoch and (state.safety_intent or {}).get("severity") != "urgent")
 
+
+    def origin_footing(
+        *, force: bool = False, recovering: bool = False, cleared_feet: bool = False,
+    ) -> tuple[bool, tuple[str, str, str]]:
+        # Thin snow and passable cover can occupy a valid origin, even for a non-surface cut.
+        blocks = _footing_blocks(ex, origin, force=force, max_age_s=None if force else MINING_PROBE_MAX_AGE_S)
+        footing = _footing_names(blocks, surface=True)
+        safe = _safe_footing(footing, stance_solid, allow_cover=True)
+        if cleared_feet:
+            safe = safe and _dry_name(blocks[1]) in _CLEAR_AIR
+        if safe and recovering and not _safe_footing(_footing_names(blocks), solid):
+            card_hit("C-1109", "回中或回正放行起步已允许的干燥覆被脚格")
+        return safe, footing
+
     def diagnostic(phase: str, expected: Cell, status: dict, blocks: tuple[str, ...] = ()) -> str:
         support, clearance = (blocks[0], blocks[1:]) if blocks else (None, ())
         return (f"{phase} expected={expected} actual={cell_at(status)} on_ground={status.get('on_ground')} "
@@ -1075,9 +1101,21 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         except Replan as exc:
             code, _ = failure(exc)
             # Route callers may recover from this failed action by cutting a different column.
-            if code == "dig_unconfirmed" or ((restricted or before_action is not None) and code in _CUT_REPLAN_CODES):
+            if code == "dig_unconfirmed" or ((restricted or retry or before_action is not None)
+                                             and code in _CUT_REPLAN_CODES):
                 yield rec("dig", pos=target, collect=collect, error_code=code)
             raise
+
+    def can_clear_origin_snow(status: dict) -> bool:
+        snow = observe_block(ex, origin, force=True)
+        if (_dry_name(snow) != "snow" or not cuttable_ground_cover("snow", snow)
+                or is_protected_cell(origin) or memo_for(state).is_blocked(origin, dimension=scope[0])):
+            return False
+        from .mine_return import has_open_mine_ceiling
+
+        return ((surface or (scope[0] == "overworld" and has_open_mine_ceiling(ex, origin)))
+                and can_reach_block(ex, status, origin, passable=_CLEAR_WITH_COVER, reject_waterlogged=True)
+                and recovery_status_ok(state.st))
 
     def cut_with_confirmation(
         status: dict, cell: Cell, target: list[int], name: str, collect: bool, tool: str | None,
@@ -1106,7 +1144,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     if resync_before_retry:
                         if dig_resync_stances is not None and origin in dig_resync_stances:
                             raise
-                        if not dry_footing(ex, origin, solid, surface=surface) or not recovery_status_ok(state.st):
+                        safe_origin, _ = origin_footing(force=True, recovering=not surface)
+                        if not safe_origin or not recovery_status_ok(state.st):
                             raise Replan("凿阶未确认，原脚格不适合回中")
                         home = [cx + 0.5, float(cy), cz + 0.5]
                         if dig_resync_stances is not None:
@@ -1116,9 +1155,27 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                             card_hit("C-576", "采钻凿阶未确认且目标仍在，先回原脚格中心")
                         yield from recenter_for_dig(ex, home)
                         status = state.refresh_status(ex.client, max_age_s=0)
+                        safe_origin, _ = origin_footing(force=True)
                         if (not recovery_status_ok(status) or math.dist(status["pos"], home) > 0.15
-                                or not dry_footing(ex, origin, solid, surface=surface)):
+                                or not safe_origin or not recovery_status_ok(state.st)):
                             raise Replan("凿阶回中未确认安全落点")
+                        if not restricted and can_clear_origin_snow(status):
+                            # §4.2: clear only the confirmed thin layer, not its supporting tread.
+                            snow_pos = list(origin)
+                            card_hit("C-1109", "凿阶回中后清掉可能挡住下挖射线的脚下薄雪")
+                            cleared = yield from dig_cut(status, origin, snow_pos, False, None, retry=True)
+                            yield rec("dig", cleared, pos=snow_pos, collect=False)
+                            if cleared.get("interrupted_by") or cleared.get("dimension_changed"):
+                                raise Replan("清理脚下薄雪中断或切换维度")
+                            status = state.refresh_status(ex.client, max_age_s=0)
+                            safe_origin, _ = origin_footing(force=True, cleared_feet=True)
+                            if not safe_origin or not recovery_status_ok(status) or not recovery_status_ok(state.st):
+                                raise Replan("清理脚下薄雪后未确认安全净空")
+                            if dig_resync_stances is not None:
+                                receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
+                                status = state.refresh_status(ex.client, max_age_s=0)
+                                if not recovery_status_ok(status):
+                                    raise Replan("凿阶补挖前站位或作业状态变化")
                     if before_dig is not None:
                         state.refresh_inventory(ex.client)
                         if (yield from before_dig(cell)) is False:
@@ -1175,8 +1232,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             # G-819: the old feet block was restored and is now the confirmed floor.
             detail = diagnostic(phase, origin, status, current_footing)
             raise MineStepUnsafe("stance", f"{message}：旧站位成为承重: {detail}", raised_stance=cell)
-        home_footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S)
-        if corrected or not _safe_footing(home_footing, solid):
+        safe_home, home_footing = origin_footing(recovering=not corrected)
+        if corrected or not safe_home:
             detail = diagnostic(phase, origin, status, home_footing)
             raise Replan(f"{message}: {detail} corrected={corrected}")
         check_column(status, column, phase, cleared=cleared)
@@ -1187,18 +1244,17 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if grounded_at(after, landing):
             return after, _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         if grounded_at(after, origin):
-            home_footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S)
-            if _safe_footing(home_footing, solid):
+            safe_home, home_footing = origin_footing()
+            if safe_home:
                 return after, _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         raise Replan(f"{message}: {diagnostic(phase + '/回正后', origin, after, home_footing)}")
 
     if not dry_same_world(start):
         raise Replan(f"探矿阶梯开工状态不安全: {diagnostic('前置', origin, start)}")
     # on_ground can mean the player's collision box rests on a neighboring tread.
-    # Keep passable entry cover (including verified thin snow); only surface cuts admit full snow as floor.
-    footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S, surface=True)
-    stance_solid = solid | {"snow_block"} if surface else solid
-    if not _safe_footing(footing, stance_solid, allow_cover=True):
+    # Keep passable entry cover; only surface cuts admit full snow as floor.
+    safe_origin, footing = origin_footing()
+    if not safe_origin:
         card_hit("C-858", "脚格缺少干燥实底或净空，开挖前拒绝起步")
         detail = diagnostic("前置", origin, start, footing)
         raise MineStepUnsafe("stance", f"探矿阶梯起点未确认安全支撑: {detail}")
@@ -1217,8 +1273,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             raise Replan(f"探矿阶梯回中后状态不安全: {diagnostic('回中后', origin, current)}")
         if not (grounded_at(current, origin) and centered(current)):
             raise MineStepUnsafe("stance", f"探矿阶梯回中未确认安全站位: {diagnostic('回中后', origin, current)}")
-        footing = _footing(ex, origin, force=True, surface=True)
-        if not _safe_footing(footing, stance_solid, allow_cover=True):
+        safe_origin, footing = origin_footing(force=True)
+        if not safe_origin:
             detail = diagnostic("回中后", origin, current, footing)
             raise MineStepUnsafe("stance", f"探矿阶梯回中未确认安全支撑: {detail}")
     column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
