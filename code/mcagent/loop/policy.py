@@ -131,6 +131,7 @@ from ..skills.survival_food import (
     inventory_food_restore,
     raw_meat_count,
 )
+from ..skills.t4_quick_exploits import DecoratedPotSherds
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
@@ -261,11 +262,13 @@ _OBSERVATION_COOLDOWN_S = 600.0
 _SMALL_GOAL_ENV_FAIL_LIMIT = 2
 _SMALL_GOAL_ENV_COOLDOWN_S = 300.0
 _HUNT_GOAL_PREFIX = HuntMob.goal.partition("{")[0]
+_SURFACE_TRIP_SKILLS = frozenset({"brush_archaeology", OverworldExpedition.name, "catch_aquatic_mob"})
 _SURFACE_SKILLS = frozenset({
     "gather_wood", "scout_island", "survey_island", "gather_food", "plant_seed", "breed_animal",
     "build_spawn_shelter", "night_shelter", "sleep_in_bed", "manage_camp_chest", "catch_fish",
     "tame_animal", "harvest_honey_wax", "trade_villager", "gather_enchant_book_material",
     DepartOceanSpawn.name, RelocateBarrenArea.name,
+    *_SURFACE_TRIP_SKILLS,
 })
 _OUTWARD_EXPLORATION = frozenset({ScoutIsland.name, SurveyIsland.name, OverworldExpedition.name})
 MINE_RETURN_WAKE = "mine_exit_route_changed"
@@ -1974,6 +1977,9 @@ class RulePlanner:
             if (mode == FIELD_STASH_MODE or (mode == "withdraw" and args.get("item", "auto") != "auto")
                     or (mode == "deposit" and inventory_pressure(state))):
                 return False
+        if name == DecoratedPotSherds.name:
+            return (DecoratedPotSherds.archaeology_pending(state)
+                    and not DecoratedPotSherds.has_underground_pot_route(state))
         return name in _SURFACE_SKILLS and (
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
@@ -2033,6 +2039,8 @@ class RulePlanner:
                 return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
                                objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state):
+            if skill.name in _SURFACE_TRIP_SKILLS or skill.name == DecoratedPotSherds.name:
+                card_hit("C-1161", f"地下暂不派发地表任务 {skill.name}，交由返表门控")
             food_return = self._mine_food_return_needed(state, state.st)
             gated = (None if choice.safety_escape else
                      self._night_mine_surface_wait(state, skill.name, food_return=food_return))
@@ -4196,7 +4204,10 @@ class RulePlanner:
                     args = {"destination": "village"} if far_village else {}
                     expedition = self._try_make(OverworldExpedition.name, args, state)
                     if expedition is not None:
-                        self._last_recon_at = now_recon
+                        if not is_underground(state):
+                            self._last_recon_at = now_recon
+                        else:
+                            card_hit("C-1161", "周期远征改为先返表，不消耗本次勘探机会")
                         card_hit("C-258", "周期勘探派发铁后主世界定向远征")
                         return PlanDecision(expedition, "rule", "周期性主世界远征，解锁群系与结构目标")
                 if recon_due and pending_lm > 0 and not memo.is_island_survey_exhausted(dimension=dim):
@@ -6477,6 +6488,8 @@ class CampaignPlanner:
             if recovery is not None:
                 return recovery
             if self.mode == "focus" and self.focus_skill in _SURFACE_SKILLS:
+                if self.focus_skill in _SURFACE_TRIP_SKILLS:
+                    card_hit("C-1161", f"地下定向任务 {self.focus_skill} 先返表")
                 return self.rules._choose_surface_return(state, f"{self.focus_skill} 需要地表站位")
         if self.mode == "focus":
             return self._select_focus(state)

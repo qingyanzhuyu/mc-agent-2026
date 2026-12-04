@@ -6,13 +6,16 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
 from mcagent.loop import brake_ledger
+from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base, diamond_site, mine_exit_steps, mine_exit_supply, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.t4_quick_exploits import DecoratedPotSherds
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.voxel_cache import get_cached_blocks
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock, _patch_clock
 from tests.test_loop_soak import RichGridWorld
@@ -444,6 +447,71 @@ class SurfaceReturnTest(unittest.TestCase):
         memo_for(state).set_mine_shaft(ENTRY, lowest_pos=START)
         mine_return.record_mine_trail(state, trail or (ENTRY, START), scope=state.world_scope())
         return ex, state
+
+    def test_surface_goals_return_from_a_mine_before_dispatch(self):
+        for name in ("brush_archaeology", "overworld_expedition", "catch_aquatic_mob"):
+            with self.subTest(skill=name):
+                # The expedition already rejects Y<58, so use a higher mine stance.
+                y = 59 if name == "overworld_expedition" else 40
+                world = ExitWorld({(0, y - 1, 0): "stone"}, {
+                    "iron_pickaxe": 1, "brush": 1, "water_bucket": 1, "bread": 8,
+                }, start=(0.5, y, 0.5))
+                _, state = world.session()
+                goal = GoalSpec(name, name, "T2", 15, name, stage="graduated")
+                surface_return.remember_underground(state)
+                self.assertTrue(surface_return.is_underground(state))
+
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsInstance(decision.skill, ReturnToSurface, decision.reason)
+                self.assertIn(name, decision.reason)
+
+                world.st["pos"] = [0.5, 64, 0.5]
+                state.set_status(world.status())
+                surface_return._confirm(state, surface_return._mine(state), (0, 64, 0))
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.name, name)
+
+    def test_pot_goal_returns_only_when_it_needs_surface_archaeology(self):
+        goal = GoalSpec("pot_sherds", "饰纹陶罐", "T4", 30, DecoratedPotSherds.name, stage="graduated")
+        for sherds, trial, expected in (
+            (3, None, ReturnToSurface),
+            (3, (150, 12, 0), ReturnToSurface),
+            (3, (20, 12, 0), DecoratedPotSherds),
+            (4, None, DecoratedPotSherds),
+        ):
+            with self.subTest(sherds=sherds, trial=trial):
+                world = ExitWorld({(0, 19, 0): "stone", (0, 22, 0): "stone"}, {
+                    "iron_pickaxe": 1, "brush": 1, "angler_pottery_sherd": sherds,
+                }, start=(0.5, 20, 0.5))
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("archaeology", (20, 62, 0))
+                if trial:
+                    memo.record_landmark("trial_chambers", trial)
+                surface_return.remember_underground(state)
+
+                decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+                self.assertIsInstance(decision.skill, expected, decision.reason)
+
+    def test_pot_goal_digs_a_visible_underground_pot_before_brushing(self):
+        pot = (1, 41, 0)
+        world = ExitWorld({(0, 39, 0): "stone", (0, 42, 0): "stone", pot: "decorated_pot"}, {
+            "iron_pickaxe": 1, "brush": 1, "angler_pottery_sherd": 3,
+        }, start=(0.5, 40, 0.5))
+        ex, state = world.session()
+        get_cached_blocks(ex, ((0, 41, 0), pot), state=state)
+        memo_for(state).record_landmark("archaeology", (20, 62, 0))
+        surface_return.remember_underground(state)
+        goal = GoalSpec("pot_sherds", "饰纹陶罐", "T4", 30, DecoratedPotSherds.name, stage="graduated")
+        decision = RulePlanner(ledger=(goal,), target_goal=goal.id).choose_for_objective(state)
+        self.assertIsInstance(decision.skill, DecoratedPotSherds, decision.reason)
+        self.addCleanup(decision.skill.abort)
+        for _ in range(2):  # At most equip and dig before the first pot is cut.
+            self.assertFalse(decision.skill.step(ex, state))
+            if world.cuts:
+                break
+        self.assertEqual(world.cuts, [pot])
 
     def test_pillars_out_of_dry_pit_without_digging_or_confirming_the_bottom(self):
         for covered in (False, True):

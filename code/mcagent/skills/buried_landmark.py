@@ -241,10 +241,15 @@ def nearby_shaft_route(state: State, kind: str, target: Cell) -> tuple[Cell, ...
                key=lambda route: math.dist(route[-1], target), default=())
 
 
+def near_underground_start(current: Cell, target: Cell) -> bool:
+    """Geometry only; the start still needs a verified roof."""
+    return (current[1] <= _UNDERGROUND_Y
+            and math.hypot(current[0] - target[0], current[2] - target[2]) <= 128)
+
+
 def underground_start(ex: Executor, current: Cell, target: Cell) -> bool:
     """Low altitude alone is not proof of a cave on a void island."""
-    return (current[1] <= _UNDERGROUND_Y
-            and math.hypot(current[0] - target[0], current[2] - target[2]) <= 128
+    return (near_underground_start(current, target)
             and _ceiling_has(ex, _ceiling_cells(*current),
                              lambda name: name in _SOLID or name in (OCCLUDED, "bedrock"),
                              opaque_roof=True) is True)
