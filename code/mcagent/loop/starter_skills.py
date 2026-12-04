@@ -5022,6 +5022,18 @@ class CraftGear(Skill):
                     yield from finish_gear(tpos, avoid_on_timeout=True)
             return True
 
+        from ..skills.home_room import active_home, ensure_home_fixture
+
+        if (room := active_home(state, st)) is not None and local_pick is None and (
+                not night_starter or block_cell(st["pos"]) == room.stand):
+            table = yield from ensure_home_fixture(ex, state, room, "crafting_table", reserve_planks=p_need)
+            st = state.snapshot()
+            if table is not None and not skip_cooled_table(table) and (
+                    yield from reuse_local_table(list(table), verify_landing=True)):
+                card_hit("C-1241", "常规工具合成回室内据点，不另放临时台")
+                return
+            raise suspend_gear_table(state, st, target)
+
         def reachable_local_table(now: dict, *, recovering: bool = False) -> list | None:
             nearby = sorted(
                 (dist, pos) for row in valid_tables if tuple(pos := row["pos"]) not in skipped_tables

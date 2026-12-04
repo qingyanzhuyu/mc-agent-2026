@@ -635,15 +635,21 @@ def _cook_stance_blocker(state, st) -> str:
 def can_prepare_food_furnace(state, st) -> bool:
     """Read-only dispatch evidence; existing stations and leases have separate gates."""
     from ..loop.starter_skills import can_afford_gear
+    from .home_room import active_home
 
     if not st.get("pos") or not food_hunt_stance_ready(st):
         return False
+    room = active_home(state, st)
+    if room is not None and room.furnace in memo_for(state).stations("furnace", dimension=_state_dim(st)):
+        return True
     if any(state.count(kind) for kind in _FOOD_STATIONS):
         return True
     if not can_afford_gear(state, "furnace", assume_no_table=False):
         return False
     if can_afford_gear(state, "furnace"):
         return True
+    if room is not None and room.crafting_table in memo_for(state).stations("crafting_table", dimension=_state_dim(st)):
+        return not craft_table_cooling(state, room.crafting_table)
     try:
         return any(eye_to_block_dist(st, cell) <= TEMP_STATION_REACH and not craft_table_cooling(state, cell)
                    for cell in memo_for(state).stations("crafting_table", dimension=_state_dim(st)))
@@ -822,7 +828,11 @@ def _take_output(ex, state, target: dict, win: str, item: str, count: int, view:
 
 
 def _reclaim_food_furnace(ex, state, kind, pos, *, scope, epoch, deadline, view=None):
+    from .home_room import active_home
+
     if monotonic() >= deadline or ex._preempt_epoch != epoch:
+        return
+    if (room := active_home(state)) is not None and block_cell(pos) == room.furnace:
         return
     reclaimed = yield from reclaim_empty_furnace(
         ex, state, kind, pos, scope=scope, view=view,
@@ -1111,23 +1121,50 @@ class GatherFood(Skill):
             card_hit("C-582", "熟食炉开窗未就绪，短等后原位复开")
 
     def _collect_food_leases(self, ex, state, deadline: float):
+        from .home_room import active_home, enter_home
+
         book = lease_book_for(state)
-        stationary = self.stationary_cook or (not self.args["hunt"] and not food_hunt_stance_ready(state.snapshot()))
+        st = state.snapshot()
+        stationary = (self.stationary_cook or shelter_at_stance(state, st) is not None
+                      or (not self.args["hunt"] and not food_hunt_stance_ready(st)))
         for lease in _food_leases(state, ready_only=True):
             if monotonic() >= deadline:
                 return
             pos, dim = list(lease.pos), lease.dimension
+            st = state.snapshot()
+            room = active_home(state, st)
+            home_lease = room is not None and lease.pos == room.furnace
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            route_ok = True
+            if home_lease and not room.contains(st.get("pos") or state.pos):
+                if stationary or shelter_at_stance(state, st) is not None:
+                    continue
+                try:
+                    yield from enter_home(ex, state, room)
+                except (ApiError, Replan) as exc:
+                    code, extra = failure(exc)
+                    if (code not in FOOD_MOVE_FAILURES or extra.get("interrupted_by") or extra.get("dimension_changed")
+                            or extra.get("cause") in ("hurt", "death", "server_changed")):
+                        raise
+                    route_ok = False
+                check_preempted(ex, state, epoch)
+                if state.world_scope() != scope:
+                    raise Replan("返回固定居所期间维度已变化")
+                if monotonic() >= deadline:
+                    return
             if stationary and not (yield from _reach_block(
                 ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=True,
             )):
                 continue
-            scope, epoch = state.world_scope(), ex._preempt_epoch
-            kind = SkillTerrain(ex, (lease.pos,), fresh=True).name(lease.pos)
-            if kind and kind != lease.station_kind:
-                book.complete_lease(pos, dimension=dim)
-                self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
-                continue
-            reached = stationary or (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline))
+            if route_ok:
+                kind = SkillTerrain(ex, (lease.pos,), fresh=True).name(lease.pos)
+                if kind and kind != lease.station_kind:
+                    book.complete_lease(pos, dimension=dim)
+                    self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
+                    continue
+            reached = route_ok and (stationary or (yield from _reach_block(
+                ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=home_lease,
+            )))
             st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
             if _state_dim(st) != dim:
                 raise Replan("回炉期间维度已变化")
@@ -1155,8 +1192,10 @@ class GatherFood(Skill):
                         book.complete_lease(pos, dimension=dim)
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已空"
                     elif (yield from collect_leased(ex, state, lease, view=view)) > 0:
+                        if home_lease:
+                            card_hit("C-1241", "从固定居所熔炉领取熟食租约")
                         _refresh_inv(ex, state)
-                        if not stationary:
+                        if not stationary and not home_lease:
                             yield from _reclaim_food_furnace(
                                 ex, state, lease.station_kind, pos, scope=scope, epoch=epoch, deadline=deadline,
                             )
@@ -1183,6 +1222,7 @@ class GatherFood(Skill):
     def _cook_food(self, ex, state, deadline: float, *, input_item=None, defer_if_blocked=False):
         """Return true when cooking is deferred by a local station cooldown."""
         from ..loop.starter_skills import can_afford_gear
+        from .home_room import active_home, ensure_home_fixture
 
         if not self.args["cook"] or monotonic() >= deadline:
             return
@@ -1195,7 +1235,8 @@ class GatherFood(Skill):
             return
         cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
         st = state.snapshot()
-        stationary = self.stationary_cook or (not self.args["hunt"] and not food_hunt_stance_ready(st))
+        sheltered = shelter_at_stance(state, st) is not None
+        stationary = self.stationary_cook or sheltered or (not self.args["hunt"] and not food_hunt_stance_ready(st))
         if _cook_site_cooling(state, st):
             return True
         self._temp_furnace_miss = None
@@ -1203,6 +1244,7 @@ class GatherFood(Skill):
         dim, book = scope[0], lease_book_for(state)
         cache = voxel_cache_for(state)
         attempted: set[tuple[int, int, int]] = set()
+        room = active_home(state, st)
 
         def available(pos, *, existing=False):
             if book.get_lease(pos, dimension=dim) is not None:
@@ -1211,6 +1253,32 @@ class GatherFood(Skill):
                 self._window_deferred |= existing
                 return False
             return pos not in attempted
+
+        if room is not None:
+            cell = room.furnace
+            if (not stationary or room.contains(st.get("pos") or state.pos)) and available(cell, existing=True):
+                if not stationary or (
+                    not sheltered and food_hunt_stance_ready(st) and block_cell(st["pos"]) == room.stand
+                ):
+                    pos = yield from ensure_home_fixture(
+                        ex, state, room, "furnace",
+                        existing_only=self.stationary_cook and not state.count("furnace"),
+                    )
+                    check_preempted(ex, state, epoch)
+                    if state.world_scope() != scope:
+                        raise Replan("准备固定居所熔炉期间维度已变化")
+                else:
+                    pos = cell if SkillTerrain(ex, (cell,), fresh=True).name(cell) == "furnace" else None
+                if (pos is not None and book.get_lease(pos, dimension=dim) is None
+                        and (yield from _reach_block(
+                            ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=True,
+                        ))):
+                    card_hit("C-1241", "复用固定居所熔炉烹煮食物")
+                    if (yield from self._cook_at_food_station(
+                        ex, state, pos, deadline, raw_item, raw_qty, cooked_item, stationary=stationary,
+                    )):
+                        return
+            attempted.add(cell)
 
         for remembered in (True, False):
             for pos in _find_station_candidates(
@@ -1228,10 +1296,12 @@ class GatherFood(Skill):
                 )):
                     return
 
-        kind = next((kind for kind in _FOOD_STATIONS if state.count(kind)), None)
-        if (kind is None and not self.stationary_cook
-                and can_afford_gear(state, "furnace", assume_no_table=False)):
-            kind = "furnace"
+        kind = None
+        if room is None:
+            kind = next((kind for kind in _FOOD_STATIONS if state.count(kind)), None)
+            if (kind is None and not self.stationary_cook
+                    and can_afford_gear(state, "furnace", assume_no_table=False)):
+                kind = "furnace"
         if monotonic() < deadline and kind is not None:
             st = state.refresh_status(ex.client, max_age_s=0)
             origin = block_cell(st["pos"]) if st.get("pos") else None
@@ -1876,6 +1946,8 @@ class GatherFood(Skill):
             )
 
     def _craft_hay(self, ex, state, deadline: float):
+        from .home_room import active_home, ensure_home_fixture
+
         if (self._food_craft_space_error or not _hay_restore(state) or self._target_reached(state)
                 or monotonic() >= deadline):
             return
@@ -1895,6 +1967,16 @@ class GatherFood(Skill):
                     break
 
         attempted = set()
+        room = active_home(state)
+        if room is not None:
+            table = room.crafting_table
+            attempted.add(table)
+            if not craft_table_cooling(state, table):
+                pos = yield from ensure_home_fixture(ex, state, room, "crafting_table")
+                if pos is not None and monotonic() < deadline:
+                    card_hit("C-1241", "复用固定居所工作台制作面包")
+                    yield from bake_at(pos)
+                    return
         for remembered in (True, False):
             for pos in _find_station_candidates(
                 ex, state, "crafting_table", ("crafting_table",), self.name, deadline=deadline, remembered=remembered,
@@ -1906,7 +1988,7 @@ class GatherFood(Skill):
                 )):
                     yield from bake_at(pos)
                     return
-        if monotonic() >= deadline:
+        if room is not None or monotonic() >= deadline:
             return
         try:
             yield from temp_station(ex, state, state.snapshot(), work=bake_at, reuse=False)

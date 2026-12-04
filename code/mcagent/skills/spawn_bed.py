@@ -11,6 +11,8 @@ from .base import Skill, rec
 from .bed_site import plan_open_bed_site, prepare_open_bed_site, require_open_bed_site
 from .camp_plan import empty_slot_count
 from .field import move_local
+from .home_room import active_home, check_home_work
+from .home_room_bed import home_bed_ready, use_home_bed
 from .items import bare
 from .mine_return import ensure_crafting_table_ready
 from .nav import move_segmented
@@ -127,6 +129,18 @@ class BindSpawnBed(Skill):
     @classmethod
     def blocked(cls, state):
         st = state.snapshot()
+        if room := active_home(state, st):
+            if state.inventory_dirty or (state.is_in_sealed_shelter() and not room.contains(st["pos"])):
+                return "先同步背包或从其他封口避难所撤离"
+            try:
+                check_home_work(state, st)
+            except Replan as exc:
+                return str(exc)
+            if sleep_skip_deferred(state, st) or _can_sleep_now(st) is not False:
+                return "入夜后由睡眠技能绑定室内床"
+            if (bound := memo_for(state).get_respawn_bed()) and bound["pos"] == room.bed_head:
+                return "已绑定自家室内床"
+            return "" if home_bed_ready(state, room) else "室内据点缺床或同色床料"
         if not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter():
             return "需要安全干地的主世界站位和已确认背包"
         try:
@@ -149,6 +163,13 @@ class BindSpawnBed(Skill):
         return "" if _known_sites(memo, work or block_cell(origin)) else "缺床或可就地加工的同色床料"
 
     def run(self, ex, state):
+        if room := active_home(state):
+            state.refresh_status(ex.client, max_age_s=0)
+            _fresh_inventory(ex, state)
+            if reason := self.blocked(state):
+                raise Replan(reason)
+            yield from use_home_bed(ex, state, room, sleep=False)
+            return
         scope = state.world_scope()
         memo = memo_for(state)
 

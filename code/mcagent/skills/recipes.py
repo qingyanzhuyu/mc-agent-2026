@@ -908,6 +908,7 @@ def craft_recipe(
                     raise crafting_table_unavailable()
                 table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
+                from .home_room import active_home, ensure_home_fixture
                 from .workstations import TempStationUnavailable, temp_station
 
                 if shelter_only:
@@ -921,6 +922,18 @@ def craft_recipe(
                          for variant in variants for name, count in variant.ingredients if name == "#planks"),
                         default=0,
                     )
+                    if not shelter_only and (room := active_home(state, current_status)):
+                        if check_request is not None:
+                            check_request()
+                        home_table = yield from ensure_home_fixture(ex, state, room, "crafting_table",
+                                                                   reserve_planks=reserve)
+                        if home_table is None:
+                            raise crafting_table_unavailable(supplies_can_wake=True)
+                        return (yield from craft_recipe(
+                            ex, state, item, goal_qty=goal_qty, table_pos=home_table,
+                            empty_retries=empty_retries, guard_nonstackable_output=guard_nonstackable_output,
+                            allow_slot_clear=allow_slot_clear, check_request=check_request,
+                        ))
                     reserve_inputs = tuple(
                         (ingredient, count * math.ceil((goal_qty - current) / recipe.output))
                         for ingredient, count in recipe.ingredients if ingredient != "#planks"

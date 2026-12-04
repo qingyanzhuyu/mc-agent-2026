@@ -1,0 +1,310 @@
+"""Persistent Overworld room: one entrance and reserved fixture cells off the stairs."""
+from dataclasses import dataclass, field
+from itertools import pairwise
+from math import hypot
+from weakref import WeakKeyDictionary
+
+from ..cardhit import card_hit
+from ..runtime import Replan
+from .base import rec
+from .field import place_block, settle_local_status
+from .items import AIR, bare
+from .mining import SOLID_SUPPORT, dry_footing
+from .nav import move_segmented
+from .night_shelter import safe_for_night_work, shelter_hazard
+from .observations import observe_block
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, foot_center
+from .voxel_cache import track_local_mutation
+from .world_memo import memo_for
+
+Cell = tuple[int, int, int]
+STOP = ('hurt', 'death')
+PLUG = 'cobblestone'
+ROOM_RADIUS = 200
+FIXTURES = ('crafting_table', 'furnace', 'chest')
+_OPEN = AIR - {'void_air'}
+_SEALED = WeakKeyDictionary()
+
+
+@dataclass(frozen=True)
+class HomeRoom:
+    entry: Cell
+    door: Cell
+    forward: tuple[int, int]
+    route: tuple[Cell, ...] = field(default=(), compare=False)
+
+    def cell(self, depth, side=0, dy=0):
+        x, y, z = self.door
+        dx, dz = self.forward
+        return x + depth * dx - side * dz, y + dy, z + depth * dz + side * dx
+
+    @property
+    def anchor(self): return self.cell(-1)
+
+    @property
+    def stand(self): return self.cell(1)
+
+    @property
+    def bed_foot(self): return self.cell(2)
+
+    @property
+    def bed_head(self): return self.cell(3)
+
+    @property
+    def crafting_table(self): return self.cell(1, -1)
+
+    @property
+    def furnace(self): return self.cell(1, 1)
+
+    @property
+    def chest(self): return self.cell(2, -1)
+
+    def contains(self, pos):
+        if pos is None:
+            return False
+        x, y, z = block_cell(pos)
+        dx, dz = self.forward
+        x, z = x - self.door[0], z - self.door[2]
+        return y == self.door[1] and 1 <= x * dx + z * dz <= 3 and abs(z * dx - x * dz) <= 1
+
+
+def active_home(state, status=None):
+    st = state.snapshot() if status is None else status
+    if bare(st.get('dimension')) != 'overworld' or st.get('pos') is None:
+        return None
+    raw = memo_for(state).get_home_room()
+    if raw is not None:
+        room = HomeRoom(tuple(raw['entry']), tuple(raw['door']), tuple(raw['forward']),
+                        tuple(map(tuple, raw.get('route', ()))))
+        if hypot(st['pos'][0] - room.entry[0], st['pos'][2] - room.entry[2]) <= ROOM_RADIUS:
+            return room
+    return None
+
+
+def check_home_work(state, st):
+    if (bare(st.get('dimension')) != 'overworld' or st.get('ready') is not True
+            or st.get('alive') is not True or st.get('on_ground') is not True or not st.get('pos')
+            or st.get('is_sleeping') or shelter_hazard(state, st)
+            or st.get('dimension_changing') or (state.safety_intent or {}).get('severity') == 'urgent'
+            or not safe_for_night_work(state, st, clear_dist=8.5)):
+        raise Replan('室内据点作业须确认主世界干燥安全站位')
+    return st
+
+
+def _guard(ex, state):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+
+    def check(st=None):
+        if st is None:
+            st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan('室内据点作业被抢占或会话已变化')
+        return check_home_work(state, st)
+
+    return check
+
+
+def walk_home_cell(ex, state, cell, check, *, stair=False):
+    from .mine_return import _dry_reentry_cells
+
+    st = check()
+    here = block_cell(st['pos'])
+    if here == cell:
+        return st
+    if stair:
+        upper, lower = (here, cell) if here[1] >= cell[1] else (cell, here)
+        if not _dry_reentry_cells(ex, upper, (lower,)):
+            raise Replan('据点矿梯实底或返程净空已变化')
+    elif not dry_footing(ex, cell, SOLID_SUPPORT):
+        raise Replan('据点踏格实底或净空未确认')
+    result = ex.move_to(pos=list(foot_center(cell)), rng=0, timeout=4, retries=0, stop_on=STOP)
+    yield rec('move_to', result, pos=cell, reason='home_room')
+    st = settle_local_status(ex, state)
+    check(st)
+    if (block_cell(st['pos']) != cell or result.get('interrupted_by') or result.get('dimension_changed')
+            or not dry_footing(ex, cell, SOLID_SUPPORT, allow_cover=stair)):
+        raise Replan('未抵达已确认的据点踏格')
+    return st
+
+
+def dig_home_cell(ex, state, cell, check, *, tool):
+    if not can_reach_block(ex, check(), cell, reach=DIG_EYE_REACH):
+        raise Replan('据点开凿格没有安全挖掘视线')
+    with track_local_mutation(ex, state, cell, dimension='overworld'):
+        result = ex.dig(list(cell), tool=tool, collect=False, retries=0, stop_on=STOP)
+    yield rec('dig', result, pos=cell, reason='home_room')
+    check()
+    if (result.get('interrupted_by') or result.get('dimension_changed')
+            or bare(observe_block(ex, cell, force=True).get('name')) not in _OPEN):
+        raise Replan('据点开凿格未确认腾空')
+
+
+def open_home(ex, state, room, check=None):
+    from .mine_shelter import mine_plug_pick
+
+    check = check or _guard(ex, state)
+    if not (room.contains(check()['pos']) or block_cell(state.pos) == room.anchor):
+        raise Replan('只从已验证的据点内侧或矿梯拆封')
+    cells = (room.cell(0, dy=1), room.door)
+    names = tuple(bare(observe_block(ex, cell, force=True).get('name')) for cell in cells)
+    if any(name not in _OPEN and name != PLUG for name in names):
+        raise Replan('据点入口被未知方块占用，不拆除')
+    if plugs := names.count(PLUG):
+        state.refresh_inventory(ex.client)
+        # A bed respawn can leave the player inside with an empty inventory.
+        tool = mine_plug_pick(state, plugs) or 'hand'
+        for cell, name in zip(cells, names):
+            if name == PLUG:
+                yield from dig_home_cell(ex, state, cell, check, tool=tool)
+                card_hit('C-1241', '从安全侧拆掉室内据点封门块')
+    _SEALED.pop(state, None)
+
+
+def pending_home_open(state, room, *, read_block=None):
+    key = state.world_scope(), room.door
+    if _SEALED.get(state) == key:
+        return True
+    if read_block is not None and any(
+        bare((read_block(cell) or {}).get('name')) == PLUG for cell in (room.door, room.cell(0, dy=1))
+    ):
+        # The physical plug survives process restarts and respawns.
+        _SEALED[state] = key
+        return True
+    return False
+
+
+def seal_home(ex, state, room):
+    from .home_room_build import home_enclosure_intact
+    from .mine_shelter import mine_plug_pick
+
+    check = _guard(ex, state)
+    if not room.contains(check()['pos']):
+        raise Replan('只从据点室内封门')
+    if not home_enclosure_intact(ex, state, room):
+        raise Replan('室内据点围护或地板受损，不能封门睡眠')
+    cells = (room.door, room.cell(0, dy=1))
+    names = tuple(bare(observe_block(ex, cell, force=True).get('name')) for cell in cells)
+    if any(name not in _OPEN and name != PLUG for name in names):
+        raise Replan('据点入口被未知方块占用，不封闭')
+    state.refresh_inventory(ex.client)
+    if state.count(PLUG) < sum(name in _OPEN for name in names):
+        raise Replan('室内据点缺圆石封门')
+    if not mine_plug_pick(state, len(cells) + 1):
+        raise Replan('室内据点缺少够拆封并继续作业的镐')
+    for cell, name in zip(cells, names):
+        if name != PLUG:
+            def check_site(st):
+                if not room.contains(check(st)['pos']) or not can_reach_block(
+                    ex, st, cell, reach=STATION_EYE_REACH,
+                ):
+                    raise Replan('室内封门前未确认站位和视线')
+
+            def confirmed(_pos, _block):
+                _SEALED[state] = state.world_scope(), room.door
+
+            yield from place_block(ex, state, PLUG, cell, check_status=check_site, on_confirmed=confirmed)
+    _SEALED[state] = state.world_scope(), room.door
+    card_hit('C-1241', '据点两格入口已封严，留在室内入睡')
+
+
+def home_approach(ex, state, entry, anchor, check, *, prefix=()):
+    from .mine_return import is_in_known_mine, return_to_surface_from_mine
+    from .mine_shaft import saved_shaft_route
+
+    here = block_cell(check()['pos'])
+    if here == anchor:
+        return
+    shaft = memo_for(state).get_mine_shaft()
+    route = saved_shaft_route(shaft) if shaft and block_cell(shaft['entry']) == entry else []
+    if anchor not in route:
+        route = list(prefix)
+    if anchor not in route:
+        raise Replan('未保存通往室内据点的矿梯')
+    end = route.index(anchor)
+    if here not in route:
+        if is_in_known_mine(state, check()['pos'], require_record=True):
+            yield from return_to_surface_from_mine(ex, state)
+            here = block_cell(check()['pos'])
+        if here not in route:
+            if not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
+                raise Replan('返家前未确认井口落脚')
+            def on_hop(st):
+                check(st)
+                return False
+
+            yield from move_segmented(ex, state, foot_center(entry), rng=0, max_hops=18,
+                                      shore_on_wet=False, reached=on_hop)
+            here = block_cell(check()['pos'])
+    if here not in route:
+        raise Replan('返家未抵达旧矿梯')
+    start = route.index(here)
+    path = route[start:end + 1] if start <= end else list(reversed(route[end:start + 1]))
+    for _, cell in pairwise(path):
+        yield from walk_home_cell(ex, state, cell, check, stair=True)
+
+
+def enter_home(ex, state, room):
+    check = _guard(ex, state)
+    st = check()
+    if room.contains(st['pos']):
+        if block_cell(st['pos']) == room.stand:
+            return st
+        return (yield from walk_home_cell(ex, state, room.stand, check))
+    if state.is_in_sealed_shelter():
+        raise Replan('不穿越当前封口避难所返家')
+    yield from home_approach(ex, state, room.entry, room.anchor, check, prefix=room.route)
+    yield from open_home(ex, state, room, check)
+    yield from walk_home_cell(ex, state, room.door, check)
+    st = yield from walk_home_cell(ex, state, room.stand, check)
+    card_hit('C-1241', '沿已记录的井口和入口回到室内据点')
+    return st
+
+
+def ensure_home_fixture(ex, state, room, kind, *, existing_only=False, reserve_planks=0):
+    from .camp_plan import PLANK_ITEMS
+    from .mine_return import _make_local_planks, _plank_stock
+    from .recipes import craft_recipe, has_craft_materials
+
+    if kind not in FIXTURES:
+        raise ValueError(kind)
+    cell = getattr(room, kind)
+    check = _guard(ex, state)
+    st = yield from enter_home(ex, state, room)
+    name = bare(observe_block(ex, cell, force=True).get('name'))
+    if name != kind:
+        if existing_only:
+            return None
+        if name not in _OPEN:
+            raise Replan('室内工作站预留格已被占用，不另找临时摆放点')
+        state.refresh_inventory(ex.client)
+        if not state.count(kind):
+            wood = 4 if kind == 'crafting_table' else 8 if kind == 'chest' else 0
+            if wood:
+                if _plank_stock(state, include_inputs=True) < wood + reserve_planks:
+                    return None
+                yield from _make_local_planks(ex, state, wood + reserve_planks)
+                if max(state.count(item) for item in PLANK_ITEMS) < wood:
+                    return None
+            elif not has_craft_materials(kind, {'cobblestone': state.count('cobblestone'),
+                                                'cobbled_deepslate': state.count('cobbled_deepslate'),
+                                                'blackstone': state.count('blackstone')}):
+                return None
+            table = None
+            if kind != 'crafting_table':
+                table = yield from ensure_home_fixture(ex, state, room, 'crafting_table', reserve_planks=wood)
+                if table is None:
+                    return None
+            yield from craft_recipe(ex, state, kind, table_pos=table, check_request=check)
+
+        def check_site(stance):
+            if (block_cell(check(stance)['pos']) != room.stand
+                    or not dry_footing(ex, cell, SOLID_SUPPORT)
+                    or not can_reach_block(ex, stance, cell, reach=STATION_EYE_REACH)):
+                raise Replan('室内预留工作站落点失去干燥实底、净空或视线')
+
+        yield from place_block(ex, state, kind, cell, check_status=check_site)
+    if not can_reach_block(ex, check(st if name == kind else None), cell, reach=STATION_EYE_REACH):
+        raise Replan('室内预留工作站失去交互视线')
+    memo_for(state).set_camp(room.entry, **{kind: cell}, chest_role='kit' if kind == 'chest' else None)
+    card_hit('C-1241', f'使用室内据点固定{kind}格，不寻找野外落点')
+    return cell

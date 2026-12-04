@@ -18,6 +18,8 @@ from .field import (
     LocalMoveMiss, _standable_cell, is_placement_space, move_local, place_block,
     scan_blocks, scan_entities,
 )
+from .home_room import active_home, check_home_work
+from .home_room_bed import home_bed_ready, use_home_bed
 from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
 from .nav import overlaps_player_aabb
@@ -422,6 +424,8 @@ def _fresh_bed_craft_status(ex, state):
 
 
 def has_existing_bed(state):
+    if room := active_home(state):
+        return _held_bed(state) is not None or (memo_for(state).get_camp() or {}).get("bed") == list(room.bed_foot)
     return _held_bed(state) is not None or known_bed_for_sleep(state)
 
 
@@ -1091,6 +1095,13 @@ class SleepInBed(Skill):
         retry = _BED_RETRY.get(state)
         if retry is not None and retry[0] == state.world_scope() and monotonic() < retry[1]:
             return retry[2]
+        if (room := active_home(state, status)) is not None and (
+                room.contains(status["pos"]) or not state.is_in_sealed_shelter()):
+            try:
+                check_home_work(state, status)
+            except Replan as exc:
+                return str(exc)
+            return "" if home_bed_ready(state, room) else "室内据点缺床或同色床料"
         needs_wool = needs_wool_for_bed(state)
         if needs_wool and state.count("shears") and _can_sleep_now(status) is True:
             if can_shear_for_bed(state, status):
@@ -1147,6 +1158,10 @@ class SleepInBed(Skill):
             return
         status = state.refresh_status(ex.client, max_age_s=0)
         if bare(status.get("dimension")) == "overworld" and status.get("is_sleeping") is True:
+            return
+        if (room := active_home(state, status)) is not None and (
+                room.contains(status["pos"]) or not state.is_in_sealed_shelter()):
+            yield from use_home_bed(ex, state, room, sleep=True, already_achieved=already_achieved)
             return
         memo = memo_for(state)
         sheltered = state.is_in_sealed_shelter()

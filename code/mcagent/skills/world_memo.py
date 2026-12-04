@@ -15,6 +15,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import cache
+from itertools import pairwise
 import json
 import logging
 import math
@@ -318,6 +319,29 @@ def _parse_pair2(value: Any) -> Optional[tuple[int, int]]:
     return (int(value[0]), int(value[1]))
 
 
+def _parse_home_room(entry: Any, door: Any, forward: Any, route: Any) -> dict[str, Any] | None:
+    top, threshold, facing = _parse_cell(entry), _parse_cell(door), _parse_pair2(forward)
+    if (top is None or threshold is None or facing is None or sum(map(abs, facing)) != 1
+            or not 1 <= top[1] - threshold[1] <= 12 or not isinstance(route, (list, tuple))):
+        return None
+    if route:
+        anchor = threshold[0] - facing[0], threshold[1], threshold[2] - facing[1]
+        cells = _parse_shaft_route(route, top)
+        if cells is None or cells[-1] != anchor or len(set(cells)) != len(cells) or any(
+            abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or a[1] - b[1] not in (0, 1) for a, b in pairwise(cells)
+        ):
+            return None
+    else:
+        cells = ()
+    return {"entry": list(top), "door": list(threshold), "forward": list(facing),
+            "route": [list(cell) for cell in cells]}
+
+
+def _copy_home_room(home: Mapping[str, Any]) -> dict[str, Any]:
+    return {"entry": list(home["entry"]), "door": list(home["door"]), "forward": list(home["forward"]),
+            "route": [list(cell) for cell in home["route"]]}
+
+
 def _extract_xz(pos: Any) -> tuple[float, float]:
     if not isinstance(pos, Sequence) or isinstance(pos, (str, bytes, bytearray)) or len(pos) not in (2, 3):
         raise ValueError(f"非法平面坐标: {pos!r}")
@@ -513,6 +537,8 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
         "mine_entry": list(camp["mine_entry"]) if camp.get("mine_entry") is not None else None,
         "kit_depleted": bool(camp.get("kit_depleted", False)),
     }
+    if (home := camp.get("home_room")) is not None:
+        copied["home_room"] = _copy_home_room(home)
     if (kit := camp.get("restart_kit")) is not None:
         copied["restart_kit"] = {
             "cell": list(kit["cell"]),
@@ -867,6 +893,16 @@ def _parse_checkpoint_camp(raw: Any, dim: str) -> dict[str, Any] | None:
         if cell is None or list(cell) != _camp_primary_chest(camp) or not kit_items or stocked_at is None:
             return None
         camp["restart_kit"] = {"cell": list(cell), "items": kit_items, "stocked_at": stocked_at}
+    if "home_room" in raw:
+        raw_home = raw["home_room"]
+        if dim != "overworld" or not isinstance(raw_home, Mapping):
+            return None
+        home = _parse_home_room(
+            raw_home.get("entry"), raw_home.get("door"), raw_home.get("forward"), raw_home.get("route", ()),
+        )
+        if home is None or home["entry"] != camp["pos"]:
+            return None
+        camp["home_room"] = home
     return camp
 
 
@@ -2646,6 +2682,32 @@ class WorldResourceMemo:
                 self._camps["overworld"] = _new_camp(block_cell(pos))
                 self.checkpoint_revision += 1
 
+    def set_home_room(self, entry: Cell, door: Cell, forward: tuple[int, int], *, route: Sequence[Cell] = ()) -> None:
+        """Publish a verified Overworld room; only the builder decides when to replace it."""
+        home = _parse_home_room(entry, door, forward, route)
+        if home is None:
+            raise ValueError(f"非法地下据点：{entry!r}, {door!r}, {forward!r}")
+        with self._lock:
+            existing = self._camps.get("overworld")
+            previous = existing.get("home_room") if existing is not None else None
+            if previous is not None and all(previous[key] == home[key] for key in ("entry", "door", "forward")):
+                if not previous["route"] and home["route"]:
+                    existing["home_room"] = home
+                    self.checkpoint_revision += 1
+                return
+            camp = _new_camp(tuple(home["entry"]))
+            camp["mine_entry"] = list(home["entry"])
+            camp["home_room"] = home
+            self._camps["overworld"] = camp
+            self.checkpoint_revision += 1
+        card_hit("C-1241", "固定地下据点及其地表井口已记入主营地")
+
+    def get_home_room(self) -> dict[str, Any] | None:
+        """Return a defensive copy of the active Overworld room geometry."""
+        with self._lock:
+            home = self._camps.get("overworld", {}).get("home_room")
+            return _copy_home_room(home) if home is not None else None
+
     def set_camp(
         self,
         pos: Any,
@@ -2688,6 +2750,11 @@ class WorldResourceMemo:
             raise ValueError(f"shelter_tier 必须为 0/1/2；收到 {shelter_tier!r}")
         with self._lock:
             existing = self._camps.get(dim)
+            home = existing.get("home_room") if existing is not None else None
+            if home is not None and list(pos_cell) != home["entry"]:
+                # Only set_home_room may move this anchor. Legacy remote camp writes
+                # must not attach their fixtures or aggregate stock to the active room.
+                return _copy_camp(existing)
             camp = _copy_camp(existing) if existing is not None else _new_camp(pos_cell)
             camp["pos"] = list(pos_cell)
             for kind, cell in station_updates.items():
@@ -2743,6 +2810,13 @@ class WorldResourceMemo:
                 else:
                     camp["stored_items"] = normalized
             self._camps[dim] = camp
+            if home is not None:
+                if "kit" in chest_updates and (old := self._chest_at_locked(dim, chest_updates["kit"])):
+                    if old.invalid_reason == "missing_block":
+                        # A newly confirmed chest at the fixed slot has no known stock.
+                        del self._chests[dim, old.cells[0]]
+                if camp != existing:
+                    self.checkpoint_revision += 1
             self._seed_camp_chests_locked(dim, camp)
             if stored_items is not None and _is_camp_chest_role(norm_role):
                 self.update_camp_stored(stored_items, dimension=dim, role=norm_role)

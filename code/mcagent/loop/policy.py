@@ -145,7 +145,7 @@ from . import brake_ledger
 from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
 from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_idle_work
 from .bed_dispatch import (
-    BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
+    BedWindowPause, SleepWait, choose_bed_priority, choose_home_priority, choose_sleep_priority, choose_spawn_bed_priority,
 )
 from .chest_supply import material_requests, smelting_requests, wood_requests
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
@@ -3509,6 +3509,8 @@ class RulePlanner:
         if not self.target_goal and bed_reclaim_ready(state, st):
             if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
                 return sleep
+        if not urgent and not self.target_goal and (home := choose_home_priority(self, state, st)) is not None:
+            return home
         if not self.target_goal and is_night_shelter_window(st):
             if (craft := self._choose_night_mine_pick(state, st)) is not None:
                 return craft
@@ -4909,6 +4911,7 @@ class RulePlanner:
     def _choose_dusk_mine_entry(self, state: State) -> Optional[PlanDecision]:
         if (is_mine_night_window(state.st) and not is_underground(state)
                 and (skill := self._try_make("night_mine_entry", {}, state)) is not None):
+            skill.prepare_home = True
             return PlanDecision(skill, "rule", "黄昏优先沿旧井或新干燥斜梯下矿封口", objective_deferred=True)
         return None
 
