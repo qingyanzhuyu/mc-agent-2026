@@ -14,6 +14,7 @@ from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_cast import _cool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
@@ -948,6 +949,43 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["equip"])
         self.assertEqual(world.get_block(ore)["name"], "obsidian")
         world.assert_exhausted()
+
+
+class ObsidianLandmarkTravelTests(unittest.TestCase):
+    def test_failed_lava_pool_skips_neighbors_even_after_leaving_the_failure_chunk(self):
+        world = NetherWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        cells = [(x, 63, z) for x in (15, 16) for z in range(5)]
+        for cell in cells:
+            memo.record_seen("lava_source", "lava", cell)
+        memo.record_landmark("surface_lava", (17, 63, 0))
+
+        kinds = ("lava_source", "surface_lava")
+        with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(goto_known_landmark_or_biome(ex, state, kinds, try_alternate_anchors=True), ex)
+            move.assert_called_once()
+            self.assertEqual(move.call_args.kwargs["pos"], [15.5, 63.0, 0.5])
+
+            world.st["pos"] = [27.5, 64.0, 0.5]
+            drive(goto_known_landmark_or_biome(ex, state, kinds, try_alternate_anchors=True), ex)
+            move.assert_called_once()
+
+    def test_alternate_lava_travel_stops_after_three_distinct_failed_clusters(self):
+        world = NetherWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        cells = [(0, 63, -21), (22, 63, 0), (0, 63, 23), (-24, 63, 0)]
+        for cell in cells:
+            memo.record_seen("lava_source", "lava", cell)
+
+        with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(goto_known_landmark_or_biome(ex, state, "lava_source", try_alternate_anchors=True), ex)
+
+        self.assertEqual([call.kwargs["pos"] for call in move.call_args_list],
+                         [[x + 0.5, float(y), z + 0.5] for x, y, z in cells[:3]])
 
 
 class PortalTests(unittest.TestCase):

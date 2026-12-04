@@ -37,6 +37,9 @@ _LEG_TIMEOUT = 12.0
 _MAX_LEGS = 8
 _DEEP_VERTICAL_GAP = 12.0
 _ROUTE_COOLDOWN_S = 120.0
+_ANCHOR_CLUSTER_RADIUS = 8
+_ANCHOR_CLUSTER_HEIGHT = 4
+_MAX_ANCHOR_CLUSTERS = 3
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
 _BURIED_ENTRY_RADIUS = 8
 SURFACE_LAVA_MIN_Y = 50  # Matches passive surface_lava registration in world_memo.
@@ -88,6 +91,17 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
                 seen.add(cell)
                 cells.append(cell)
     return cells
+
+
+def _nearby_landmark_anchors(
+    state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str,
+) -> Iterator[Cell]:
+    x, y, z = cell
+    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension):
+        nx, ny, nz = neighbor
+        if (neighbor != cell and abs(ny - y) <= _ANCHOR_CLUSTER_HEIGHT
+                and max(abs(nx - x), abs(nz - z)) <= _ANCHOR_CLUSTER_RADIUS):
+            yield neighbor
 
 
 def available_landmark_anchors(
@@ -241,6 +255,15 @@ def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, lab
     memo = memo_for(state)
     memo.mark_unreachable(cell, dimension=dimension, category="landmark",
                           error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+    cooled_neighbors = 0
+    for neighbor in _nearby_landmark_anchors(state, label.split(","), cell, dimension=dimension):
+        if memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
+            continue
+        memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
+                              error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+        cooled_neighbors += 1
+    if cooled_neighbors:
+        card_hit("C-1027", f"地标 {label} 路线受阻，追加冷却同簇 {cooled_neighbors} 个锚点")
     key, chunk = _landmark_region(state, st, label)
     memo.record_blocked_region(key, chunk, ttl_s=_ROUTE_COOLDOWN_S)
     card_hit("C-546", f"地标 {label} 路线受阻，冷却失败区块 120 秒")
@@ -590,7 +613,7 @@ def goto_known_landmark_or_biome(
     - 指定 `only_anchor` 时，只尝试该已记录锚点，不改选其他地标。
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
-    - 分段无干燥航点或确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
+    - 分段无干燥航点或确认受阻时冷却锚点和同簇近邻；允许备选时每簇只试一个锚点，最多尝试三簇。
     - 同区块重试受阻地标前检查 120 秒冷却；本次导航仍可尝试备选锚点。
     - 仅在 `allow_excavate=True` 时允许为已识别的地下地标开凿未登记通路。
     """
@@ -603,6 +626,7 @@ def goto_known_landmark_or_biome(
             raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
     blocked = None
+    failed_clusters = 0
     while (anchor := select_landmark_anchor(
         state, st, kinds, min_dist=min_dist, max_distance=max_distance, excluded=tried, only_anchor=only_anchor,
     )) is not None:
@@ -637,8 +661,14 @@ def goto_known_landmark_or_biome(
         except LandmarkRouteBlocked as err:
             if not try_alternate_anchors:
                 raise
+            failed_clusters += 1
+            if failed_clusters >= _MAX_ANCHOR_CLUSTERS:
+                card_hit("C-1027", f"地标 {label_check} 已试满 {failed_clusters} 个失败锚点簇，停止备选导航")
+                raise
             blocked = err
             tried.add(anchor[1])
+            # Keep the cluster excluded even if its memo cooldown expires mid-trip.
+            tried.update(_nearby_landmark_anchors(state, kinds, anchor[1], dimension=anchor[0]))
             st = state.st
         except (Replan, GeneratorExit) as err:
             if geode_attempt and scope == state.world_scope():
