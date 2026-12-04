@@ -23,7 +23,10 @@ from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .diamond_push import DIAMOND_DEFERRED_GOALS, post_iron_core_active, post_iron_core_priority
+from .diamond_push import (
+    DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, diamond_armor_is_optional,
+    post_iron_core_active, post_iron_core_priority,
+)
 from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
@@ -520,6 +523,13 @@ class StrategyOrchestrator:
             return "goal_abandoned", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
+        if (spec.id == FULL_DIAMOND_ARMOR and not p.target_goal
+                and not state.is_in_sealed_shelter()
+                and diamond_armor_is_optional(state, p.rules.completed_advancements)
+                and (next_objective := self.rule_objective(state, now=now)) is not None
+                and p.rules.ledger_map[next_objective.goal_id].score > 0):
+            card_hit("C-943", f"中断兜底全套钻甲，转向正分目标 {next_objective.goal_id}")
+            return "scoring_goal_available", "switched", "none"
         self._observe_advancement_progress()
         # 只认可先前未满足的前置现在已满足；单纯切换到旁支或回退不续期。
         step = self._objective_step

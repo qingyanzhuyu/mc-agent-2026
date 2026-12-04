@@ -48,7 +48,7 @@ from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
     QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
-    diamond_cost, diamond_goal_needs_pick,
+    diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
@@ -155,6 +155,8 @@ class GoalSpec:
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
             return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "netherite_armor" and not state.count("netherite_upgrade_smithing_template"):
+            return ("prep_netherite_upgrade_set", FULL_DIAMOND_ARMOR)
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
@@ -3289,12 +3291,15 @@ def _deflect_is_ready(root_id: str, state: State, hp: float, shield: bool, iron_
 
 def _night_activity_weight(
     step_id: str, root_id: str, *, armor: bool, shield: bool, hp: float, deflect_ready: bool,
+    armor_fallback: bool = False,
 ) -> float:
     if step_id in _NIGHT_SURFACE_GOALS:
         return 0.5 if armor or shield else _HIGH_NIGHT_RISK_WEIGHT
     if step_id in _NIGHT_COMBAT_GOALS or root_id in _NIGHT_COMBAT_GOALS:
         # Ready deflection has its own ranking; its skill still checks combat safety.
         return 1.0 if deflect_ready or (armor and shield and hp >= 16.0) else _HIGH_NIGHT_RISK_WEIGHT
+    if armor_fallback and root_id == FULL_DIAMOND_ARMOR:
+        return 1.0
     return 1.6 if step_id in _NIGHT_UNDERGROUND_GOALS else 1.0
 
 
@@ -3460,6 +3465,7 @@ def survival_readiness_multiplier(
             mult *= 6.0 if bed_ready else _night_activity_weight(
                 step_goal.id, root_goal.id, armor=has_iron_armor, shield=has_shield, hp=hp,
                 deflect_ready=deflect_ready,
+                armor_fallback=(root_goal.id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs)),
             )
         else:
             if sleep_goal:
@@ -3714,6 +3720,15 @@ def rank_actionable_goals(
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
+    armor_fallback = (
+        not target_ids and diamond_armor_is_optional(state, completed_advs)
+        and any(step.root_goal.score > 0 and step.step_goal.id != FULL_DIAMOND_ARMOR
+                for _, step in raw_candidates)
+    )
+
+    def defer_armor(step: GoalPlanStep) -> bool:
+        return armor_fallback and step.root_goal.id == FULL_DIAMOND_ARMOR
+
     if core_active or diamond_ready:
         def core_rank(item):
             prio, step = item
@@ -3736,7 +3751,7 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
-            return (step.root_goal is restore, prio[0], sleep_now,
+            return (step.root_goal is restore, not defer_armor(step), prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
@@ -3751,7 +3766,9 @@ def rank_actionable_goals(
                 if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
                     card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
     else:
-        raw_candidates.sort(key=lambda item: (item[1].root_goal is restore, item[0]), reverse=True)
+        raw_candidates.sort(
+            key=lambda item: (item[1].root_goal is restore, not defer_armor(item[1]), item[0]), reverse=True,
+        )
 
     deduped: list[GoalPlanStep] = []
     seen_step_ids: set[str] = set()

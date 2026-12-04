@@ -426,8 +426,8 @@ def collect_objective_candidates(
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import (
-        QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, diamond_goal_priority, diamond_push_ready, post_iron_core_active,
-        post_iron_core_priority,
+        FULL_DIAMOND_ARMOR, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, diamond_armor_is_optional,
+        diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority,
     )
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
@@ -546,6 +546,18 @@ def collect_objective_candidates(
             eligible = allowed
         if core_priority or restore_pick:
             eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+    if focus_ids is None and diamond_armor_is_optional(state, completed_advs) and any(
+        c.score > 0 for c in eligible
+    ):
+        for idx, candidate in enumerate(eligible):
+            if candidate.goal_id == FULL_DIAMOND_ARMOR:
+                eligible.pop(idx)
+                suspended.append(SuspendedGoalInfo(
+                    candidate.goal_id, candidate.title, candidate.score, "",
+                    "scoring_goal_available", "仍有可推进的正分目标，暂缓全套钻甲",
+                ))
+                card_hit("C-943", "仍有可展开的正分目标，战略菜单不选全套钻甲")
+                break
     if any(c.env_retry for c in eligible):
         eligible.sort(key=lambda c: c.env_retry)
     # Keep recorded wake conditions ahead of transient checks in compact prompts.
@@ -619,7 +631,9 @@ def resolve_objective(
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
-    from ..loop.diamond_push import diamond_push_ready, post_iron_core_active
+    from ..loop.diamond_push import (
+        FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_push_ready, post_iron_core_active,
+    )
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 
     if errs := _choice_shape_errors(obj):
@@ -698,7 +712,10 @@ def resolve_objective(
         state, status, probe._last_selected_goal_id or goal_id, goal_id,
     ):
         return None, [f"目标 {goal_id} 当前夜间行动风险过高"]
-    if not focus_goals and (post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))):
+    if not focus_goals and (
+        post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))
+        or (goal_id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs))
+    ):
         # Revalidate the live menu: observations and the best core stage may change
         # while an asynchronous model decision is in flight.
         eligible, suspended = collect_objective_candidates(

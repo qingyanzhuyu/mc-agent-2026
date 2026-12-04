@@ -2821,6 +2821,7 @@ def prepare_crafting_table_spot(
 def carve_crafting_table_recess(
     ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
     preserve_route: bool = False, excluded: Collection[Cell] = (),
+    choose_tool: Callable[[str, dict], str | None] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
     """Open one backed side cell at feet or eye level without cutting into the staircase."""
     origin = st.get("pos") or state.pos
@@ -2888,7 +2889,12 @@ def carve_crafting_table_recess(
             continue
         rock = bare(blocks[cell].get("name"))
         inv = state.refresh_inventory(ex.client)
-        tool = _exit_conservation_pick(rock, inv)
+        if choose_tool is not None:
+            tool = choose_tool(rock, inv)
+            if tool is None:
+                continue
+        else:
+            tool = _exit_conservation_pick(rock, inv)
         pick = None
         if tool is None:
             held = _held_tool_name(inv.get("held", now.get("held")))
@@ -2917,7 +2923,7 @@ def carve_crafting_table_recess(
         if cell[1] > y:
             card_hit("C-699", "脚层无安全凹位，改开凿封闭的眼层侧壁")
         pos = list(cell)
-        if tool:
+        if tool and choose_tool is None:
             card_hit("C-711", "工作台一格硬岩凹位指定石/铜镐")
         dug = attempt_cell_action(state, "dig", cell, lambda: ex.dig(
             pos, collect=False, stop_on=("hurt", "death"), tool=tool, retries=0))

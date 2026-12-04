@@ -49,8 +49,7 @@ POST_IRON_CORE_ORDER = (
     "summon_iron_golem",
     "form_obsidian", "enter_the_nether",
 )
-# Keep the armor goal exempt from side-target evidence checks, not ahead of scoring goals.
-POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, FULL_DIAMOND_ARMOR, "smelt_iron"))
+POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, "smelt_iron"))
 _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
     reversed((*POST_IRON_CORE_ORDER, "smelt_iron")), start=1,
 )}
@@ -235,7 +234,9 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
             set(req.split("|")) <= _SURFACE_LANDMARKS for req in goal.requires_landmarks
         )
     )
-    if surface and _surface_blocked(state, dim, origin):
+    if surface and _surface_blocked(state, dim, origin) and (
+        state.is_in_sealed_shelter() or goal.score <= 0 or not diamond_armor_is_optional(state, completed_advs)
+    ):
         return "身处地下矿道或封口洞，暂缓纯地表目标"
     if gid == "heart_transplanter":
         # Exact resource cells survive coalescing of pale-garden landmark anchors.
@@ -359,8 +360,20 @@ def deep_descent_restock_needed(state, is_day, completed_advs=()):
             and next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs) is None)
 
 
+def diamond_armor_is_optional(state, completed_advs) -> bool:
+    return (not state.inventory_dirty and _SHINY_GEAR in completed_advs and state.count("diamond_pickaxe") > 0
+            and not state.count("netherite_upgrade_smithing_template"))
+
+
 def diamond_push_ready(state, is_day):
     if not _diamond_push_context_ready(state, is_day):
+        return False
+    if (diamond_armor_is_optional(state, state.completed_advancements)
+            and not state.is_in_sealed_shelter()):
+        # Open mine work and field crafting should go through the scoring queue.
+        # Sealed shelters retain their separate safe in-place work and exit restrictions.
+        if next_diamond_armor(state) is not None:
+            card_hit("C-943", "钻石护体和钻镐已达成，解除全套钻甲的矿道直推")
         return False
     if _deep_descent_deficit_with_iron(state) and next_early_iron_gear(state) is None:
         from .starter_skills import CraftGear
@@ -418,7 +431,9 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
                     "钻石与木料已齐，升级钻石镐", "prep_diamond_pickaxe")
     elif (piece := next_diamond_armor(state)) is not None:
         if _already_has_gear(piece, state) or diamond_gear_inputs_ready(piece, state):
-            return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", FULL_DIAMOND_ARMOR
+            if not diamond_armor_is_optional(state, completed_advs):
+                return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", FULL_DIAMOND_ARMOR
+            card_hit("C-943", f"材料已齐也不抢派零分 {piece}，交还目标排序")
 
     surplus = state.count("iron_ingot") - iron_pick_reserve(state, "iron_ingot")
     if surplus <= 0:

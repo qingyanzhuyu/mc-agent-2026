@@ -225,6 +225,82 @@ class DiamondPushTests(unittest.TestCase):
                 self.assertEqual([step.root_goal.id for step in ranked[:2]], [first, FULL_DIAMOND_ARMOR])
                 self.assertEqual(planner.rule_objective(state).goal_id, first)
 
+    def test_funded_full_armor_does_not_preempt_surface_score_after_obsidian_blocks(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "form_obsidian", "mine_diamond", "shiny_gear",
+            "prep_diamond_pickaxe", "trade",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                           diamond=8, crafting_table=1, water_bucket=1)
+        state.set_status({**state.st, "pos": [0.5, 55, 0.5]})
+        state.completed_advancements.update(completed)
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 64, 0), lowest_y=55, lowest_pos=(0, 55, 0))
+        planner = CampaignPlanner(strategy="rule", ledger=ledger)
+        planner.rules.completed_advancements.update(completed)
+        planner.record_environment_block(
+            make("mine_obsidian", {"count": 1}),
+            EnvBlocked("无安全黑曜石来源", missing_predicate="safe_obsidian_source",
+                       searched_volume="nearby", wake_on="chunk_moved"),
+            state,
+        )
+        initial = planner.select(state, [])
+        self.assertEqual(initial.objective.goal_id, FULL_DIAMOND_ARMOR)
+        self.assertEqual(initial.skill.args, {"item": "diamond_chestplate"})
+
+        memo.record_landmark("village", (5, 64, 5))
+        ranked = rank_actionable_goals(state, ledger, completed_advs=completed, suspended_goals={"form_obsidian"})
+        self.assertEqual([step.root_goal.id for step in ranked], ["trade", FULL_DIAMOND_ARMOR])
+        menu, _ = collect_objective_candidates(
+            state, ledger=ledger, completed_advs=completed, environment_blocks=planner.rules._environment_blocks,
+        )
+        self.assertEqual([candidate.goal_id for candidate in menu], ["trade"])
+        decision = planner.select(state, [])
+        self.assertEqual(decision.objective.goal_id, "trade")
+        self.assertEqual(decision.skill.name, "return_to_surface", decision.reason)
+
+        planner.rules.completed_advancements.add("minecraft:adventure/trade")
+        self.assertEqual(planner.rule_objective(state).goal_id, FULL_DIAMOND_ARMOR)
+        self.assertEqual(planner.select(state, []).skill.args, {"item": "diamond_chestplate"})
+
+    def test_unfunded_full_armor_does_not_force_more_mining_in_a_night_tunnel(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "mine_diamond", "shiny_gear", "prep_diamond_pickaxe", "trade",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        for template in (0, 1):
+            with self.subTest(template=template):
+                state = state_with(("diamond_pickaxe", 250), ("iron_pickaxe", 200), day=False,
+                                   armor={"feet": "diamond_boots"}, shield=1, cobblestone=64,
+                                   netherite_upgrade_smithing_template=template)
+                state.set_status({**state.st, "pos": [0.5, 55, 0.5], "time_of_day": 16000})
+                state.completed_advancements.update(completed)
+                memo = memo_for(state)
+                memo.set_mine_shaft((0, 64, 0), lowest_y=55, lowest_pos=(0, 55, 0))
+                memo.record_landmark("village", (5, 64, 5))
+                planner = CampaignPlanner(strategy="rule", ledger=ledger)
+                planner.rules.completed_advancements.update(completed)
+
+                decision = planner.select(state, [])
+                if template:
+                    self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": 8}))
+                else:
+                    self.assertEqual(decision.objective.goal_id, "trade")
+                    self.assertEqual(decision.idle_wake_on, "day", decision.reason)
+
+    def test_core_upgrade_leaves_diamonds_for_scoring_unless_template_is_held(self):
+        completed = {"minecraft:story/shiny_gear"}
+        for template in (0, 1):
+            with self.subTest(template=template):
+                state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                                   diamond=8, netherite_upgrade_smithing_template=template)
+                upgrade = next_core_gear_upgrade(state, completed)
+                if template:
+                    self.assertEqual((upgrade[0], upgrade[1]), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
+                else:
+                    self.assertIsNone(upgrade)
+
     def test_full_armor_mines_then_crafts_each_slot_and_equips_owned_pieces(self):
         goal = GOAL_MAP[FULL_DIAMOND_ARMOR]
         planner = CampaignPlanner(strategy="rule", target_goal=goal.id)

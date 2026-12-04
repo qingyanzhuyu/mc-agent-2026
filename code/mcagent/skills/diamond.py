@@ -68,7 +68,7 @@ from .night_shelter import (
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
     OVERWORLD_ALL_ORES, _walk_edge, ore_category,
-    query_harvestable_memo_ores, record_ore_observations, walk_dry_ore_route,
+    query_harvestable_memo_ores, record_ore_observations, required_picks_for_ore, walk_dry_ore_route,
 )
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, craft_recipe
@@ -86,6 +86,7 @@ from .workstations import reclaim_field_station
 DIAMOND_ARMOR_ORDER = ("diamond_boots", "diamond_chestplate", "diamond_leggings", "diamond_helmet")
 _DIAMOND_PICKS = ("diamond_pickaxe", "netherite_pickaxe")
 _IRON_PICKS = tuple(pick for pick in PICKAXE_ORDER if pick in (*_DIAMOND_PICKS, "iron_pickaxe"))
+_RECESS_SPARE_PICKS = ("stone_pickaxe", "copper_pickaxe")
 _FULL_PICK_USES = {"iron_pickaxe": 250, "diamond_pickaxe": 1561, "netherite_pickaxe": 2031}
 _MAX_TERRAIN_CUT_USES = 4
 _PROSPECT_PICK_USES = 16
@@ -3862,12 +3863,28 @@ def _diamond_table_spot(ex, state, st, *, in_mine, enclosed, check_safety):
         spot = yield from prepare_crafting_table_spot(
             ex, state, st, clear_cover=False, preserve_route=True, preserve_exit=True, excluded=excluded,
         )
-        if (spot is None and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 2)
-                and _terrain_pick_stock(state)[1] > reserve + 1):
-            spot = yield from carve_crafting_table_recess(
-                ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded,
-            )
-        return spot
+        if spot is not None:
+            return spot
+        inv = _fresh_inventory(ex, state)
+        choose_tool = None
+        if not (_pick(inv, _IRON_PICKS, 2) and _terrain_pick_stock(state)[1] > reserve + 1):
+            if _exit_pick_stock(state) <= reserve + 1 or not _pick(inv, _RECESS_SPARE_PICKS, 2):
+                return None
+
+            def choose_tool(rock, inventory):
+                required = required_picks_for_ore(rock)
+                allowed = (
+                    tuple(pick for pick in _RECESS_SPARE_PICKS if pick in required) if required else _RECESS_SPARE_PICKS
+                )
+                tool = _pick(inventory, allowed, 2)
+                if tool and _exit_pick_stock(state) > reserve + 1:
+                    card_hit("C-943", f"用 {tool} 开工作台侧龛，保留铁级返程镐")
+                    return tool
+                return None
+
+        return (yield from carve_crafting_table_recess(
+            ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded, choose_tool=choose_tool,
+        ))
     neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in neighbors for dy in (-1, 0, 1)))
     sites = [cell for cell in neighbors if _standing(ex, cell, snapshot=snapshot)]

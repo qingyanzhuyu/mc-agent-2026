@@ -17,7 +17,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
-    _ensure_ore_space,
+    _diamond_table_spot, _ensure_ore_space,
 )
 from mcagent.skills.diamond_site import DIAMOND_ORES, DiamondStanceBlocked, _approach, _safe_status, _standing
 from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
@@ -4509,6 +4509,41 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 0)
         self.assertTrue(diamond_armor_equipped("diamond_chestplate", state))
         world.assert_exhausted()
+
+    def test_diamond_table_recess_uses_stone_without_spending_the_exit_pick(self):
+        for stone_uses, rock, opens in ((2, "deepslate", True), (1, "deepslate", False),
+                                        (2, "deepslate_diamond_ore", False)):
+            with self.subTest(stone_uses=stone_uses, rock=rock):
+                blocks = {(x, y, z): rock for x in range(-2, 3)
+                          for y in range(-55, -49) for z in range(-2, 3)}
+                exit_cell = (0, -52, -1)
+                for cell in ((0, -53, 0), (0, -52, 0), exit_cell, (0, -51, -1)):
+                    blocks[cell] = "air"
+                world = ProspectWorld(start=START, blocks=blocks, exposures={})
+                world.items.update({STONE: 1, "crafting_table": 1})
+                world.picks.update({IRON: 5, STONE: stone_uses})
+                ex, state = world.session()
+                record_mine_trail(state, ((0.5, -52, -0.5), START), scope=state.world_scope())
+
+                def prepare_table():
+                    spot = yield from _diamond_table_spot(
+                        ex, state, state.st, in_mine=True, check_safety=lambda: None,
+                        enclosed={"pos": (0.5, -52, -0.5), "cap": (0, -50, -1), "exit_pick_uses": 5},
+                    )
+                    if spot is not None:
+                        yield rec("place", ex.place("crafting_table", spot), pos=spot)
+
+                if opens:
+                    world.queue("place", _place_table)
+                steps = drive(prepare_table(), ex)
+                self.assertEqual([step["op"] for step in steps], ["dig", "place"] if opens else [])
+                if opens:
+                    self.assertEqual(world.blocks[tuple(steps[-1]["pos"])], "crafting_table")
+                    self.assertEqual(world.picks[STONE], 1)
+                    self.assertEqual(world.held, STONE)
+                self.assertEqual(world.blocks[exit_cell], "air")
+                self.assertEqual(world.picks[IRON], 5)
+                world.assert_exhausted()
 
     def test_night_mine_mouth_blocks_diamond_crafting_before_any_action(self):
         table, stance = (6, 69, 5), (5.5, 69.0, 5.5)
