@@ -109,46 +109,105 @@ class EnvironmentBlockTests(unittest.TestCase):
         planner.record_environment_block(FindIron(), _no_iron(), self.state)
         self.assertEqual(planner.choose(self.state).skill.name, Scout.name)
 
-    def test_focused_relocation_budget_survives_crossing_cells_and_reblocked_goal(self):
-        for use_model in (False, True):
-            with self.subTest(use_model=use_model):
-                planner = CampaignPlanner(
-                    registry=_REGISTRY, ledger=(_IRON, _OTHER), target_goal="iron",
-                    strategy="rule", use_llm=use_model,
-                )
-                with patch("mcagent.loop.policy.skill_choice.choose", return_value=(Scout(), [], 1)):
-                    for hop in range(7):
-                        self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
-                        self.assertEqual(planner.blocked_targets(self.state, "iron"), {})
-                        planner.record_environment_block(FindIron(), _no_iron(), self.state)
-                        decision = planner.select(self.state, [])
-                        if hop < 6:
-                            self.assertIsInstance(decision.skill, Scout)
-                            self.assertTrue(decision.environment_recovery)
-                            planner.record_skill_outcome(Scout.name, ok=hop % 2 == 0, elapsed_s=4.0,
-                                                         count_for_stop_loss=False)
-                            if hop == 5:
-                                planner.retry_void_interruption(decision)
-                        else:
-                            self.assertIsNone(decision.skill)
-                            self.assertTrue(decision.stop_episode)
+    def test_focused_relocation_alternates_and_stops_after_eight_completed_moves(self):
+        registry = dict(_REGISTRY, survey_island=SurveyIsland)
+        planner = CampaignPlanner(registry=registry, ledger=(_IRON, _OTHER), target_goal="iron", strategy="rule")
+        self.state.set_status({"ready": True, "pos": [1, 64, 1], "dimension": "overworld", "is_day": True})
+        self.state.set_inventory({"items": [{"name": "stone_pickaxe", "count": 1}]})
+        x = 1
+        results = [(False, True), (True, False)] + [(True, True)] * 8
+        for hop, (ok, moved) in enumerate(results):
+            with self.subTest(hop=hop, ok=ok, moved=moved):
+                planner.record_environment_block(FindIron(), _no_iron(), self.state)
+                decision = planner.select(self.state, [])
+                self.assertIsInstance(decision.skill, SurveyIsland if hop % 2 else Scout)
+                self.assertTrue(decision.environment_recovery)
+                planner.rules.record_goal_skill_start(decision)
+                if moved:
+                    x += 32
+                    self.state.set_status({**self.state.st, "pos": [x, 64, 1]})
+                planner.record_skill_outcome(decision.skill.name, ok=ok, elapsed_s=4.0, count_for_stop_loss=False)
 
-                planner.release_target_goal(self.state, stopped_out=True)
-                planner.use_llm = False
-                self.assertIsInstance(planner.select(self.state, []).skill, FindShelter)
+        planner.record_environment_block(FindIron(), _no_iron(), self.state)
+        decision = planner.select(self.state, [])
+        self.assertIsNone(decision.skill)
+        self.assertTrue(decision.stop_episode)
+        planner.release_target_goal(self.state, stopped_out=True)
+        self.assertIsInstance(planner.select(self.state, []).skill, FindShelter)
+
+    def test_focused_model_relocation_uses_same_completion_budget(self):
+        planner = CampaignPlanner(registry=_REGISTRY, ledger=(_IRON,), target_goal="iron",
+                                  strategy="rule", use_llm=True)
+        with patch("mcagent.loop.policy.skill_choice.choose", side_effect=lambda *a, **kw: (Scout(), [], 1)):
+            self.state.set_status({"pos": [1, 64, 1]})
+            for hop in range(9):
+                planner.record_environment_block(FindIron(), _no_iron(), self.state)
+                decision = planner.select(self.state, [])
+                self.assertEqual(decision.source, "llm")
+                self.assertTrue(decision.environment_recovery)
+                planner.rules.record_goal_skill_start(decision)
+                self.state.set_status({"pos": [32 * (hop + 1) + 1, 64, 1]})
+                planner.record_skill_outcome(Scout.name, ok=hop > 0, count_for_stop_loss=False)
+                if hop == 0:
+                    planner.retry_void_interruption(decision)
+            planner.record_environment_block(FindIron(), _no_iron(), self.state)
+            self.assertTrue(planner.select(self.state, []).stop_episode)
 
     def test_focused_goal_can_use_last_relocation_to_resume_work(self):
         planner = RulePlanner(_REGISTRY, (_IRON,), target_goal="iron")
-        for hop in range(6):
+        for hop in range(8):
             self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
-            planner.refresh_environment_blocks(self.state)
             planner.record_environment_block(FindIron(), _no_iron(), self.state)
-            self.assertIsInstance(planner.choose(self.state).skill, Scout)
+            decision = planner.choose(self.state)
+            self.assertIsInstance(decision.skill, Scout)
+            planner.record_goal_skill_start(decision)
+            self.state.set_status({"pos": [32 * (hop + 1) + 1, 64, 1]})
+            planner.record_skill_outcome(Scout.name, ok=True, count_for_stop_loss=False)
 
-        self.state.set_status({"pos": [193, 64, 1]})
         decision = planner.choose(self.state)
         self.assertIsInstance(decision.skill, FindIron)
         self.assertFalse(decision.stop_episode)
+
+    def test_autonomous_environment_recovery_escalates_after_six_cross_chunk_attempts(self):
+        planner = RulePlanner(_REGISTRY, (_IRON,))
+        for hop in range(7):
+            self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
+            planner.record_environment_block(FindIron(), _no_iron(), self.state)
+            decision = planner.choose(self.state)
+            if hop < 6:
+                self.assertIsInstance(decision.skill, Scout)
+                self.assertTrue(decision.environment_recovery)
+        self.assertIsNone(decision.skill)
+        self.assertTrue(decision.env_stalled)
+        self.assertTrue(decision.routine_goal_explore_exhausted)  # No engine Tier-2 relocation.
+        self.assertEqual(decision.blocked_goal_id, _IRON.id)
+        self.assertFalse(decision.stop_episode)
+
+    def test_autonomous_environment_budget_resets_only_for_goal_progress(self):
+        for progress in ("material_gain", "material_loss", "skill_completed", "skill_failed"):
+            with self.subTest(progress=progress):
+                planner = RulePlanner(_REGISTRY, (_IRON,))
+                self.state.set_inventory({"items": [{"name": "raw_iron", "count": 1}]})
+                for hop in range(6):
+                    self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
+                    planner.record_environment_block(FindIron(), _no_iron(), self.state)
+                    self.assertIsInstance(planner.choose(self.state).skill, Scout)
+                self.state.set_status({"pos": [193, 64, 1]})
+                if progress.startswith("material"):
+                    count = 2 if progress == "material_gain" else 0
+                    self.state.set_inventory({"items": [{"name": "raw_iron", "count": count}]})
+                else:
+                    work = planner.choose(self.state)
+                    self.assertIsInstance(work.skill, FindIron)
+                    planner.record_goal_skill_start(work)
+                    planner.record_skill_outcome(FindIron.name, ok=progress == "skill_completed")
+                planner.record_environment_block(FindIron(), _no_iron(), self.state)
+                decision = planner.choose(self.state)
+                if progress in ("material_gain", "skill_completed"):
+                    self.assertIsInstance(decision.skill, Scout)
+                else:
+                    self.assertIsNone(decision.skill)
+                    self.assertTrue(decision.env_stalled)
 
     def test_campaign_limits_successful_relocations_for_a_blocked_pot_goal(self):
         pot = GoalSpec(

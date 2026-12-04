@@ -181,7 +181,7 @@ from .goals import (
     PICKAXE_PREP_GOAL, PORTAL_ARMOR_RETRY_S, PORTAL_CHAIN_GOALS, PORTAL_OBSIDIAN_COUNT,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
-    end_entry_priority, end_goal_bypasses_iron,
+    end_entry_priority, end_goal_bypasses_iron, eval_item_expr,
     first_iron_can_sleep, first_iron_needs_food,
     gear_preparation_view,
     goal_opportunity_available,
@@ -280,7 +280,8 @@ _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
-_FOCUSED_ENV_RELOCATION_LIMIT = 6
+_FOCUSED_ENV_RELOCATION_LIMIT = 8
+_AUTONOMOUS_ENV_RELOCATION_LIMIT = 6
 _PIT_FOOD_WAKE_ITEMS = (*FOOD_RESTORE, "kelp", "hay_block", "wheat")
 _ROUTINE_EXPLORE_PER_GOAL_CELL = 2
 _ROUTINE_EXPLORE_GOAL_STREAK_LIMIT = 6
@@ -781,6 +782,11 @@ def _nether_blast_blocks(state: State) -> int:
 
 _Chunk = tuple[str, int, int]
 _ChunkPosition = tuple[_Chunk, float, float]
+
+@dataclass
+class _GoalEnvRecovery:
+    attempts: int = 0
+    materials: dict[str, int] = field(default_factory=dict)
 
 
 def _environment_position(status: dict) -> Optional[_ChunkPosition]:
@@ -1385,6 +1391,9 @@ class RulePlanner:
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
         self._focused_env_relocations = 0
+        self._focused_relocation_start: tuple[str, tuple[str, int, int], _ChunkPosition] | None = None
+        self._goal_env_recovery_streak: dict[tuple[str, str], _GoalEnvRecovery] = {}
+        self._goal_env_work_for: str | None = None
         self._first_iron_relocate_until: dict[tuple[str, int, int], float] = {}
         self._routine_explore_counts: dict[tuple[_Chunk, str], int] = {}
         self._goal_routine_explore_streak: dict[str, int] = {}
@@ -1805,6 +1814,7 @@ class RulePlanner:
         death_epoch = state.death_epoch
         if death_epoch != self._env_recovery_death_epoch:
             self._env_recovery_counts.clear()
+            self._goal_env_recovery_streak.clear()
             self._first_iron_relocate_until.clear()
             self._routine_explore_counts.clear()
             self._night_medium_scout_cells.clear()
@@ -2740,10 +2750,8 @@ class RulePlanner:
         card_hit("C-1179", reason)
         return PlanDecision(None, "idle", reason, stop_episode=True)
 
-    def _record_focused_relocation(self, decision: PlanDecision) -> PlanDecision:
-        if self.target_goal and not self._autonomous_target:
-            self._focused_env_relocations += 1
-            decision.focused_env_relocation = True
+    def _mark_focused_relocation(self, decision: PlanDecision) -> PlanDecision:
+        decision.focused_env_relocation = bool(self.target_goal and not self._autonomous_target)
         return decision
 
     def targets_exhausted(self, state: State) -> bool:
@@ -4850,9 +4858,18 @@ class RulePlanner:
         )
 
     def record_goal_skill_start(self, decision: PlanDecision) -> None:
-        """Only real goal work (including a supply dispatch) breaks the exploration streak."""
-        if (decision.goal_work_for is not None and decision.skill is not None
-                and decision.skill.name not in (SurveyIsland.name, ScoutIsland.name, OverworldExpedition.name)):
+        """Record actual dispatch, not a candidate the strategy or safety gates can replace."""
+        skill = decision.skill
+        self._goal_env_work_for = None
+        self._focused_relocation_start = None
+        if skill is None:
+            return
+        if (decision.focused_env_relocation and decision.environment_recovery and skill.name in _OUTWARD_EXPLORATION
+                and (state := self._observed_state) is not None
+                and (origin := _environment_position(state.st)) is not None):
+            self._focused_relocation_start = skill.name, state.world_scope(), origin
+        if decision.goal_work_for is not None and skill.name not in _OUTWARD_EXPLORATION:
+            self._goal_env_work_for = decision.goal_work_for
             self._goal_routine_explore_streak.pop(decision.goal_work_for, None)
             if decision.goal_work_for == "iron_tools":
                 self._iron_pick_explore.reset()
@@ -4867,6 +4884,20 @@ class RulePlanner:
         count_for_stop_loss: bool = True,
     ) -> Optional[str]:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
+        relocation, self._focused_relocation_start = self._focused_relocation_start, None
+        work_goal, self._goal_env_work_for = self._goal_env_work_for, None
+        if (state := self._observed_state) is not None:
+            if relocation is not None and relocation[0] == skill_name:
+                if (ok and state.world_scope() == relocation[1]
+                        and (arrival := _environment_position(state.st)) is not None
+                        and arrival[1:] != relocation[2][1:]):
+                    self._focused_env_relocations += 1
+                    if self._focused_env_relocations == _FOCUSED_ENV_RELOCATION_LIMIT:
+                        card_hit("C-1385", "聚焦外迁累计八次成功水平位移，耗尽止损预算")
+                else:
+                    card_hit("C-1385", "聚焦外迁未成功完成水平位移，不扣跨区块预算")
+            if ok and skill_name not in _OUTWARD_EXPLORATION and (goal_id := work_goal or self._last_selected_goal_id):
+                self._goal_env_recovery_streak.pop((state.world_scope()[0], goal_id), None)
         if ok:
             reopen_shelter_after_canopy_descent(self, skill_name, NightShelter.goal)
         if completed_advs:
@@ -5648,6 +5679,7 @@ class RulePlanner:
         scout_radius: int,
         scout_reason: str,
         survey_reason: str = "",
+        scout_first: bool = False,
         nearby_land_only: bool = False,
         iron_rush: bool = False,
         chunk_wake: bool = False,
@@ -5748,7 +5780,7 @@ class RulePlanner:
                 return PlanDecision(sc_inst, "rule", scout_reason)
             return PlanDecision(None, "idle", "", cooldown_remaining_s=sc_cool)
 
-        survey_turn = self._fallback_explore_turn % 2 == 0
+        survey_turn = self._fallback_explore_turn % 2 == int(scout_first)
         scout_preference = ""
         if survey_turn and survey_dim == "overworld":
             if st_snap.get("in_water") and can_swim(state, st_snap):
@@ -5996,6 +6028,22 @@ class RulePlanner:
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE)
         return None
 
+    def _observe_goal_env_recovery(self, state: State, goal_id: str, error: EnvBlocked) -> _GoalEnvRecovery:
+        key = state.world_scope()[0], goal_id
+        streak = self._goal_env_recovery_streak.get(key)
+        if streak is None:
+            streak = self._goal_env_recovery_streak[key] = _GoalEnvRecovery()
+        if not state.inventory_dirty and state.inventory is not None:
+            materials = dict(_EnvironmentFailure.observe_inventory(error, state))
+            goal = self.ledger_map[goal_id].for_state(state)
+            for expr in (*goal.prereq_items, *goal.done_items):
+                _, count, need, _ = eval_item_expr(state, expr)
+                materials[expr] = min(count, need)
+            if any(item in streak.materials and count > streak.materials[item] for item, count in materials.items()):
+                streak.attempts = 0
+            streak.materials = materials
+        return streak
+
     def _campaign_explore_decision(
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
         *, ranked_goal_id: Optional[str] = None,
@@ -6055,6 +6103,15 @@ class RulePlanner:
             return stop
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
+        streak = None
+        if not self.target_goal or self._autonomous_target:
+            streak = self._observe_goal_env_recovery(state, *target)
+            if streak.attempts >= _AUTONOMOUS_ENV_RELOCATION_LIMIT:
+                stall = self._environment_stall(state, target)
+                if stall is not None:
+                    card_hit("C-1385", f"{target[0]} 连续六次环境外迁，跳过再次外迁并交给目标止损")
+                    stall.routine_goal_explore_exhausted = True
+                return stall
         if chunk_wake and skill is None:
             if explore_cooldown is not None:
                 return PlanDecision(None, "idle", "等待首镐外迁技能就绪",
@@ -6080,13 +6137,15 @@ class RulePlanner:
         if (wait := self._iron_pick_explore_wait(state, target[0], reason)) is not None:
             return wait
         self._env_recovery_counts[cell] = attempts + 1
+        if streak is not None:
+            streak.attempts += 1
         if candidate is not None and skill is candidate[0]:
             self._record_explore_fallback_dispatch(candidate[1])
         if chunk_wake:
             card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
             if target[1].wake_on == "cell_or_inventory_changed":
                 card_hit("C-610", f"{target[1].missing_predicate} 区域挂起，派发 {skill.name} {skill.args['radius']} 格")
-        return self._record_focused_relocation(PlanDecision(skill, "rule", reason, environment_recovery=True))
+        return self._mark_focused_relocation(PlanDecision(skill, "rule", reason, environment_recovery=True))
 
     def choose(self, state: State, *, shelter_fallback: Optional[PlanDecision] = None) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
@@ -6108,7 +6167,8 @@ class RulePlanner:
         choice = self._gate_surface_dispatch(
             state, self._choose_goal_or_fallback(state, idle_since, shelter_fallback=shelter_fallback),
         )
-        if (choice.skill is None and not (choice.idle_wake_on or choice.safety_escape)
+        if (choice.skill is None and not (choice.idle_wake_on or choice.safety_escape
+                                         or choice.routine_goal_explore_exhausted)
                 and self._first_iron_phase(state) and (cooling := self._first_iron_cooldown(state)) is not None):
             gid, remaining = cooling
             card_hit("C-372", f"{gid} 冷却且无可执行工作，保留空转升级信号")
@@ -6319,7 +6379,8 @@ class RulePlanner:
                 iron_rush=iron_rush, chunk_wake=chunk_wake, explore_cooldown=fb_cooling,
             )
             if decision is not None and (
-                decision.skill is not None or not post_diamond_day or decision.mine_recovery or decision.safety_escape
+                decision.skill is not None or decision.routine_goal_explore_exhausted
+                or not post_diamond_day or decision.mine_recovery or decision.safety_escape
             ):
                 return decision
             if fb_cooling is not None:
@@ -6364,9 +6425,15 @@ class RulePlanner:
                     return stop
                 cell = self._env_recovery_cell(state)
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
-                    scout = self._try_make("scout_island", {"radius": 36}, state)
-                    if scout is not None:
-                        reason = "聚焦目标因环境挂起，外迁重新观察"
+                    fallback = self._choose_explore_fallback(
+                        state, scout_radius=36, scout_first=True,
+                        scout_reason="聚焦目标因环境挂起，外迁重新观察",
+                        survey_reason="聚焦目标因环境挂起，分扇区外扩体检",
+                    )
+                    if fallback.skill is not None:
+                        if fallback.skill.name not in _OUTWARD_EXPLORATION:
+                            return fallback
+                        reason = fallback.reason
                         if "iron_tools" in blocked and state.count("iron_ingot") >= IRON_PICK_INGOTS:
                             reason = f"目标 iron_tools 的 craft_iron_gear 受阻（{blocked['iron_tools']}），外迁探索"
                         if (wait := self._iron_pick_explore_wait(
@@ -6374,9 +6441,12 @@ class RulePlanner:
                         )) is not None:
                             return wait
                         self._env_recovery_counts[cell] = self._env_recovery_counts.get(cell, 0) + 1
-                        return self._record_focused_relocation(
-                            PlanDecision(scout, "rule", reason, environment_recovery=True),
-                        )
+                        candidate = self._routine_explore_candidate
+                        if candidate is not None and fallback.skill is candidate[0]:
+                            self._record_explore_fallback_dispatch(candidate[1])
+                        if fallback.skill.name == SurveyIsland.name:
+                            card_hit("C-1385", "聚焦环境挂起采用扇区体检，而非连续短探")
+                        return self._mark_focused_relocation(replace(fallback, reason=reason, environment_recovery=True))
                 if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                     return recovery
                 st = state.snapshot()
@@ -7102,7 +7172,7 @@ class CampaignPlanner:
             if (stop := self.rules._focused_relocation_stop()) is not None:
                 return stop
             choice.environment_recovery = True
-            self.rules._record_focused_relocation(choice)
+            self.rules._mark_focused_relocation(choice)
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"
@@ -7115,7 +7185,7 @@ class CampaignPlanner:
         return choice
 
     def retry_void_interruption(self, decision: PlanDecision) -> None:
-        # Focused scouting must re-enter normal planning and spend another attempt.
+        # Re-select focused scouting after a void interruption without charging the completed-move budget.
         if not (decision.safety_escape or decision.filler or decision.focused_env_relocation):
             self._void_resume = decision, self._last_selected_goal_id
 
