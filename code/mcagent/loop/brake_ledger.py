@@ -20,7 +20,7 @@ from ..skills.mine_return import recorded_workings
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.sightline import block_cell
 from ..skills.surface_return import is_underground
-from ..skills.workstations import TempStationUnavailable
+from ..skills.workstations import MineTableUnavailable, TempStationUnavailable
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -38,8 +38,13 @@ _ALWAYS_EXEMPT = frozenset({"emergency_escape", "night_shelter", "eat_food"})
 _UNCOUNTED = frozenset({"completed", "safety_preempted", "session_interrupted"})
 _PORTAL_SKILLS = frozenset({"build_and_enter_portal", "mine_obsidian"})
 _FOOD_HOME_FOOTING = "返家前未确认井口落脚"
-_SKILL_COOLDOWN_GROUPS = dict.fromkeys(_PORTAL_SKILLS, "nether_portal") | {"gather_food": "gather_food"}
+_MINE_TABLE_SKILL = "craft_iron_gear"
+_SKILL_COOLDOWN_GROUPS = dict.fromkeys(_PORTAL_SKILLS, "nether_portal") | {
+    "gather_food": "gather_food",
+    _MINE_TABLE_SKILL: _MINE_TABLE_SKILL,
+}
 _SKILL_COOLDOWN_S = 600.0
+_MINE_TABLE_COOLDOWN_S = 30.0
 _NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
 _TRIPLE = rf"{_NUMBER}\s*,\s*{_NUMBER}\s*,\s*{_NUMBER}"
 _DYNAMIC_DETAIL = re.compile(rf"\(\s*{_TRIPLE}\s*\)|\[\s*{_TRIPLE}\s*\]|{_TRIPLE}|{_NUMBER}")
@@ -242,6 +247,9 @@ def _skill_cooldown_reason(name: str, outcome: str, message: str, error: BaseExc
         return getattr(error, "missing_predicate", ""), _normalize_reason(message)
     if name == "gather_food" and outcome in ("replan", "env_blocked") and message.strip() == _FOOD_HOME_FOOTING:
         return "", _FOOD_HOME_FOOTING
+    if (name == _MINE_TABLE_SKILL and outcome == "replan"
+            and isinstance(error, MineTableUnavailable) and not error.nearby_hostile):
+        return ("mine_table_supplies" if error.missing_supplies else "mine_table"), _normalize_reason(message)
     return None
 
 
@@ -264,19 +272,23 @@ def _record_skill_cooldown(
 
     previous = ledger.streaks.get(name)
     n = previous[1] + 1 if previous is not None and previous[0] == reason else 1
-    if n < 3:
+    mine_table = name == _MINE_TABLE_SKILL
+    if n < (2 if mine_table else 3):
         ledger.streaks[name] = reason, n
         return None
 
-    # One deadline for both portal skills. No pre-cooldown streak survives it.
+    # One deadline for both portal skills. No pre-cooldown streak survives expiry.
     cooldown_skills = _PORTAL_SKILLS if name in _PORTAL_SKILLS else (name,)
     for skill in cooldown_skills:
         ledger.streaks.pop(skill, None)
-    until = ledger.skill_cooldowns[group] = now + _SKILL_COOLDOWN_S
-    card_hit("C-1314", f"{group}: {name} 同因连续失败三次，启动跨区块 600 秒冷却")
+    until = ledger.skill_cooldowns[group] = now + (_MINE_TABLE_COOLDOWN_S if mine_table else _SKILL_COOLDOWN_S)
+    if mine_table:
+        card_hit("C-1337", f"{name} 矿道工位同因连败两次，冷却 {_MINE_TABLE_COOLDOWN_S:g} 秒，不挂外迁")
+    else:
+        card_hit("C-1314", f"{group}: {name} 同因连续失败三次，启动跨区块 600 秒冷却")
     if (pos := position(status)) is not None:
         label = reason[1][:60]
-        if main_path:
+        if main_path and not mine_table:
             ledger.pending["relocate"] = Response(name, label, n, "relocate", until, pos)
         return Response(name, label, n, "skill_cooldown", until, pos)
     return None
