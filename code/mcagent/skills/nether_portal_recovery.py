@@ -5,10 +5,10 @@ from ..runtime import EnvBlocked, Replan
 from .field import scan_blocks
 from .iron_lava import observe_lava_source
 from .items import best_pickaxe
-from .landmark_nav import LandmarkRouteBlocked
+from .landmark_nav import LandmarkRouteBlocked, _ROUTE_COOLDOWN_S
 from .mine_return import ensure_crafting_table_ready
 from .nether_cast_access import UnstableLavaBank, approach_lava_pool, lava_anchors
-from .nether_mining import _work_standing
+from .nether_mining import _obsidian_underground, _work_standing
 from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal
 from .nether_portal_site import local_portal_anchors, portal_failure
 from .nether_site import _cell, _pos, _standing
@@ -106,8 +106,12 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
     start = _cell(_pos(status))
     # A supported gravity block may be the unchanged departure tile, not a pour or scoop stance.
     local_departure = route_blocked is None and start == departure and _standing(ex, status)
+    sources = None
+    if route_blocked is not None and not state.count("lava_bucket"):
+        sources = _nearby_sources(ex, state, start)
+    can_cast_locally = route_blocked is None or bool(sources or state.count("lava_bucket"))
     if unstable_bank is not None or (not local_departure and not _work_standing(ex, status, force=True)):
-        if hauling:
+        if hauling and can_cast_locally:
             status = yield from recover_standing(ex, state, status)
             if status is not None:
                 start = _cell(_pos(status))
@@ -118,13 +122,21 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
             raise unstable_bank
         raise Replan("站位不稳：接近岩浆池后未确认安全干地和可用桶运工位，交由避险") from route_blocked
     if route_blocked is not None:
-        card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
+        if not can_cast_locally and _obsidian_underground(ex, state):
+            card_hit("C-1377", "地下矿道赴池受阻且无近场或随身岩浆，挂起铸门而不在半路选址")
+            raise EnvBlocked(f"{route_blocked}；近场和随身岩浆不足，可用 mine_obsidian 补齐门框",
+                             missing_predicate="portal_lava_sources",
+                             searched_volume=f"{route_blocked.searched_volume}及近场 12 格岩浆源",
+                             wake_on="cooldown", retry_after_s=_ROUTE_COOLDOWN_S) from route_blocked
+        if can_cast_locally:
+            card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
     try:
         return (yield from _cast_portal_frame_from_lava(ex, state, start))
     except EnvBlocked as err:
         if err.missing_predicate == "safe_portal_site":
-            if hauling and (start != departure or not tried_open):
-                sources = _nearby_sources(ex, state, start)
+            if hauling and can_cast_locally and (start != departure or not tried_open):
+                if sources is None:
+                    sources = _nearby_sources(ex, state, start)
                 card_hit("C-1350", "池岸天然门位未找到，首轮在已核验干地试露背门位"
                          if sources else "无近场岩浆源，首轮在已核验干地试露背桶运门位")
                 result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,

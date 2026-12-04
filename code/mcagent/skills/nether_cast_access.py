@@ -179,6 +179,7 @@ def approach_lava_pool(ex, state, start):
             cooling = False  # A new cooldown suppresses the next trip, not in-trip alternates.
         else:
             card_hit("C-1204", "地下岩浆未接通矿道，跳过跨层地表寻路")
+            _cool_landmark_route(state, st, anchor, dim, _LAVA, underground_lava=True)
         misses[pool_keys.get(anchor, anchor)] = anchor
         sources.pop(anchor)
         for neighbor in _nearby_landmark_anchors(state, _LAVA, anchor, dimension=dim, underground_lava=buried):
