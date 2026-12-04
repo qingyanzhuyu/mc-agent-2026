@@ -93,7 +93,8 @@ class GearWorld(GridWorld):
         if item in ("stick", "crafting_table"):
             costs, output = ({"oak_planks": 2}, 4) if item == "stick" else ({"oak_planks": 4}, 1)
         elif item == "oak_planks":
-            costs, output = {"oak_log": 1}, 4
+            source = "oak_log" if self.items.get("oak_log") else "stripped_oak_log"
+            costs, output = {source: 1}, 4
         else:
             assert "crafting_table" in self.blocks.values()
             assert self.inventory()["empty_slots"] > 0
@@ -154,21 +155,46 @@ class CopperAgeGearTests(unittest.TestCase):
                 self.assertEqual(_copper_recipe_ready("copper_pickaxe", state, state.snapshot()), ready)
                 self.assertEqual(self.decide(state) is not None, ready)
 
-    def test_missing_station_supplies_defers_redispatch(self):
+    def test_chestplate_without_table_or_wood_yields_to_other_copper_work(self):
+        world = GearWorld({"copper_ingot": 10, "stick": 1, "copper_boots": 1}, field=True)
+        ex, state = world.session()
+        choice = self.decide(state)
+        self.assertEqual(choice.skill.args["item"], "copper_boots")
+        drive(choice.skill, ex, state)
+        self.assertIsNone(self.decide(state))
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(state.count("copper_ingot"), 10)
+
+    def test_missing_station_supplies_defers_redispatch_until_wood_arrives(self):
         # Dispatch trusts the recorded table; execution must handle it being gone.
-        world = GearWorld({"copper_ingot": 3, "stick": 2})
+        world = GearWorld({"copper_ingot": 10, "stick": 1})
         ex, state = world.session()
         planner = RulePlanner()
         choice = planner._choose_copper_work(state, state.snapshot())
+        self.assertEqual(choice.skill.args["item"], "copper_chestplate")
         del world.blocks[_TABLE]
         with self.assertRaises(EnvBlocked) as failed:
             drive(choice.skill, ex, state)
         self.assertIsInstance(failed.exception.__cause__, TempStationUnavailable)
         self.assertTrue(failed.exception.__cause__.missing_supplies)
-        self.assertEqual(failed.exception.wake_on, "chunk_moved")
         planner.record_environment_block(choice.skill, failed.exception, state)
         self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
         self.assertEqual(ex.acts, [])
+
+        world.items["cobblestone"] = 9
+        state.set_inventory(world.inventory())
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(choice.skill.cooldown_key(state)))
+        self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+
+        world.items["stripped_oak_log"] = 1
+        state.set_inventory(world.inventory())
+        planner.refresh_environment_blocks(state)
+        retry = planner._choose_copper_work(state, state.snapshot())
+        self.assertEqual(retry.skill.args["item"], "copper_chestplate")
+        drive(retry.skill, ex, state)
+        self.assertEqual(world.armor["chest"]["name"], "copper_chestplate")
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_station_site_failure_defers_only_the_attempted_recipe(self):
         world = GearWorld({"copper_ingot": 4, "stick": 2, "crafting_table": 1}, field=True)

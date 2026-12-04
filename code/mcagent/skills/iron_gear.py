@@ -874,8 +874,8 @@ class CraftCopperGear(_ExactGear):
             ))
         except TempStationUnavailable as exc:
             if exc.missing_supplies:
-                card_hit("C-1165", f"{item} 执行时无可达工作台且缺造台材料，挂起至换区块")
-                raise crafting_table_unavailable(supplies_can_wake=False) from exc
+                card_hit("C-1175", f"{item} 无可达工作台且缺造台材料，挂起但允许原地补木解封")
+                raise crafting_table_unavailable(supplies_can_wake=True) from exc
             # The loop deliberately skips ordinary cooldowns for temporary worksites.
             self.mark_failed(cooldown_s=15.0)
             card_hit("C-1165", f"{item} 临时工作台站位失败，暂停该配方 15 秒")

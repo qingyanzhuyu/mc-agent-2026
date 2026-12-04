@@ -88,7 +88,7 @@ from ..skills.pick_budget import (
     iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
-from ..skills.recipes import RECIPES
+from ..skills.recipes import RECIPES, _ingredient_items
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_descent import COVERED_MINING_STAIR
 from ..skills.shelter_site import ShelterTerrainBlocked
@@ -286,7 +286,11 @@ _ENV_WAKE_ITEMS = {
     "exposed_iron": ("raw_iron", "raw_iron_block", "iron_ingot"),
     "mine_exit_route": (*PICKAXE_ORDER, *PLACEABLE_BLOCKS),
     "safe_night_shelter_site": (*PICKAXE_ORDER, *_CAP_BLOCK_ORDER, *_camp_plan.PLANK_ITEMS),
-    "station_ready:crafting_table": ("chest", "crafting_table", *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS),
+    "station_ready:crafting_table": (
+        "chest", "crafting_table", *_camp_plan.PLANK_ITEMS,
+        *(item for plank in _camp_plan.PLANK_ITEMS
+          for item in _ingredient_items(RECIPES[plank].ingredients[0][0])),
+    ),
     _OBSIDIAN_CAST_BUCKETS: ("bucket", "water_bucket", "lava_bucket", "iron_ingot", "obsidian"),
 }
 _NIGHT_PICK_WORKSITE_ITEMS = (
