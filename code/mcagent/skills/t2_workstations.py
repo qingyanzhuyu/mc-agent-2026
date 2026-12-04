@@ -27,9 +27,8 @@ from .sightline import (
 )
 from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
-from .village_supplies import (
-    VILLAGE_RADIUS, VillageSupplies, nearby_village_landmark, safe_village_work, witnessed_village_landmark,
-)
+from .village_run import VILLAGE_RUN_DISTANCE, VillageRun, approach_village, village_plan_ready, village_run_anchor
+from .village_supplies import VillageSupplies, safe_village_work
 from .world_memo import memo_for
 from .workstations import reclaim_field_station, verify_or_prune_station
 
@@ -290,9 +289,14 @@ def _find_merchant(ex, state, eid, scope, radius):
     return status, entity
 
 
-def _approach_merchant(ex, state, entity, radius, scope):
+def _approach_merchant(ex, state, entity, radius, scope, *, guard=None):
+    def check(status):
+        _check_merchant_stance(state, status, scope)
+        if guard is not None:
+            guard(status)
+
     status = state.refresh_status(ex.client, max_age_s=0)
-    _check_merchant_stance(state, status, scope)
+    check(status)
     stand = _stand_for(ex, status, entity["pos"], max_distance=radius,
                        clear=lambda pos: _merchant_visible(ex, {**status, "pos": pos}, entity))
     if stand is None:
@@ -301,13 +305,14 @@ def _approach_merchant(ex, state, entity, radius, scope):
         move_limit = int(approach_move_limit(radius))
 
         def check_start(start):
-            _check_merchant_stance(state, start, scope)
+            check(start)
             if os.getenv("MCAGENT_CARD_HITS") and radius < math.dist(feet_pos(start), stand) <= move_limit:
                 card_hit("C-939", "共用裕度放行原半径外的商人交互站位")
 
         yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
                               check_start=check_start, stop_on=("hurt", "death"))
     status, current = _find_merchant(ex, state, entity["id"], scope, 8)
+    check(status)
     if not _merchant_visible(ex, status, current):
         raise TradeUnavailable("未确认商人仍在可见的交互距离")
     return status, current
@@ -316,46 +321,51 @@ def _approach_merchant(ex, state, entity, radius, scope):
 @register
 class TradeVillager(Skill):
     name, goal, verified = "trade_villager", "trade:villager", "live"
-    description = "在村庄登记安全床位、就地补给，按观察到的报价交易"
+    description = "白天赴已知村庄交易、取物资和登记床位"
     params = {"radius": Param(int, "找村民半径", default=32, min=8, max=64)}
     _trade_result: Optional[dict] = None
 
     @classmethod
     def blocked(cls, state) -> str:
+        status = state.snapshot()
+        if village_run_anchor(state, status, include_blocked=True) is not None:
+            anchor = village_run_anchor(state, status)
+            if anchor is None:
+                return "村庄路线仍在冷却"
+            return "" if village_plan_ready(state, status, anchor) else "赴村需白天、至少 14 血且站在安全干燥地表"
         if any(isinstance(row, dict) and int(row.get("count", 0)) >= 1
                for row in (state.inventory or {}).get("items") or ()):
-            return ""
-        if nearby_village_landmark(state, state.snapshot(), radius=40) is not None:
             return ""
         return "背包为空且附近没有已知村庄，缺少可用于交易的物资"
 
     def run(self, ex, state):
         self._trade_result, radius = None, self.args["radius"]
-        state.refresh_status(ex.client, max_age_s=0)
+        status = state.refresh_status(ex.client, max_age_s=0)
         scope = state.world_scope()
-        last_miss, visit = None, None
-        try:
-            ordered = _scan_sorted_entities(ex, state, _MERCHANTS, radius, **_MERCHANT_SCAN)
-        except EnvBlocked as exc:
-            last_miss, ordered = exc, []
-            if nearby_village_landmark(state, state.snapshot()) is None:
-                moved = False
-                for step in goto_known_landmark_or_biome(ex, state, "village"):
-                    yield step
-                    if (receipt := step["result"]) is None:
-                        continue  # The navigation generator re-raises after yielding a failed leg.
-                    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-                        raise Replan("前往村庄被中断")
-                    moved = True
-                if moved:
-                    _check_merchant_stance(state, state.refresh_status(ex.client, max_age_s=0), scope)
-                    try:
-                        ordered = _scan_sorted_entities(ex, state, _MERCHANTS, radius, **_MERCHANT_SCAN)
-                        last_miss = None
-                    except EnvBlocked as miss:
-                        last_miss = miss
+        last_miss, visit, guided = None, None, False
+        run = None
+        if (anchor := village_run_anchor(state, status)) is not None:
+            yield from approach_village(ex, state, anchor)
+            run = VillageRun(ex, state, block_center(anchor))
+            radius = run.radius
+            ordered, guided = (yield from run.within_budget(run.scout_merchants())) or ([], False)
+        elif village_run_anchor(state, status, include_blocked=True) is not None:
+            raise EnvBlocked("村庄路线仍在冷却", missing_predicate="reachable_landmark:village",
+                             searched_volume=f"{VILLAGE_RUN_DISTANCE} 格内已知村庄",
+                             wake_on="cooldown", retry_after_s=120)
+        else:
+            try:
+                ordered = _scan_sorted_entities(ex, state, _MERCHANTS, radius, **_MERCHANT_SCAN)
+            except EnvBlocked as exc:
+                last_miss, ordered = exc, []
         if state.world_scope() != scope:
             raise Replan("观察商人时世界已变化")
+
+        def guard(st):
+            if run is not None:
+                run._check(st)
+                if run.expired():
+                    raise TradeUnavailable("本次村内寻找与交易已达时间上限")
 
         unavailable_until = _UNAVAILABLE_MERCHANT_UNTIL.setdefault(state, {})
         now = time.monotonic()
@@ -365,7 +375,7 @@ class TradeVillager(Skill):
 
         attempts_left = 6
         for entity in ordered:
-            if attempts_left == 0:
+            if attempts_left == 0 or (run is not None and run.expired()):
                 break
             eid = entity["id"]
             key = (scope, eid)
@@ -376,14 +386,19 @@ class TradeVillager(Skill):
 
             def check_start():
                 st, current = _find_merchant(ex, state, eid, scope, 8)
+                guard(st)
                 if not _merchant_visible(ex, st, current):
                     raise TradeUnavailable("商人已离开可见的交互距离")
 
             try:
-                status, current = yield from _approach_merchant(ex, state, entity, radius, scope)
+                approach = _approach_merchant(ex, state, entity, radius, scope, guard=guard)
+                landed = yield from (run.within_budget(approach) if run is not None else approach)
+                if landed is None:
+                    break
+                status, current = landed
                 village = _is_villager(current) and bare(status.get("dimension")) == "overworld"
-                local_visit = None
-                if village and safe_village_work(state, status):
+                local_visit = run
+                if run is None and village and safe_village_work(state, status):
                     if visit is None:
                         origin = point3(current["pos"])
                         memo_for(state).record_landmark("village", origin)
@@ -394,12 +409,17 @@ class TradeVillager(Skill):
 
                 def prepare(sales):
                     yield from local_visit.prepare_emerald(sales)
-                    st, current = _find_merchant(ex, state, eid, scope, 2 * VILLAGE_RADIUS)
+                    local_radius = 2 * local_visit.radius
+                    st, current = _find_merchant(ex, state, eid, scope, local_radius)
+                    guard(st)
                     if not _merchant_visible(ex, st, current):
-                        yield from _approach_merchant(ex, state, current, 2 * VILLAGE_RADIUS, scope)
+                        yield from _approach_merchant(ex, state, current, local_radius, scope, guard=guard)
 
-                result = yield from trade_once(ex, state, eid, preferred_items=("emerald",) if village else (),
-                                               check_start=check_start, prepare_emerald=prepare if local_visit else None)
+                transaction = trade_once(ex, state, eid, preferred_items=("emerald",) if village else (),
+                                         check_start=check_start, prepare_emerald=prepare if local_visit else None)
+                result = yield from (run.within_budget(transaction) if run is not None else transaction)
+                if result is None:
+                    break
             except (TradeUnavailable, LocalMoveMiss) as exc:
                 code, info = failure(exc)
                 if info.get("interrupted_by") or info.get("dimension_changed") or info.get("cause") in ("hurt", "death", "stop"):
@@ -411,6 +431,10 @@ class TradeVillager(Skill):
                 last_miss = exc
                 continue
             self._trade_result = result
+            if run is not None:
+                if guided:
+                    card_hit("C-988", "进村沿钟与小路找到村民交易")
+                card_hit("C-988", "进村交易一笔")
             if village and "emerald" in result["got"]:
                 card_hit("C-258", "核实村庄交易换得绿宝石")
             yield rec("trade_evidence", result, entity_id=eid, option=result["option"])
@@ -419,17 +443,18 @@ class TradeVillager(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         if state.world_scope() != scope:
             raise Replan("村庄补给前世界已变化")
-        if safe_village_work(state, status):
-            if visit is None and (origin := witnessed_village_landmark(ex, state, status)) is not None:
-                visit = VillageSupplies(ex, state, origin)
-                visit.register_beds()
-            if visit is not None and visit.contains(status):
-                refresh_inventory(ex, state)
-                yield from visit.stock_bread(self._trade_result["got"] if self._trade_result else {})
+        if run is not None:
+            finished = yield from run.finish_checklist()
+            if finished and self._trade_result is not None:
+                card_hit("C-988", "进村清单整趟完成")
+        elif safe_village_work(state, status) and visit is not None and visit.contains(status):
+            refresh_inventory(ex, state)
+            yield from visit.stock_bread(self._trade_result["got"] if self._trade_result else {})
         if self._trade_result is None:
             if not ordered and last_miss is not None:
                 raise last_miss
-            message = f"附近商人暂不可交易：{last_miss}" if last_miss else "附近商人均在冷却中"
+            message = (f"附近商人暂不可交易：{last_miss}" if last_miss else
+                       "村内钟、讲台及小路附近未确认可交易村民" if run is not None else "附近商人均在冷却中")
             card_hit("C-665", "没有可交易的商人，按冷却挂起交易")
             raise EnvBlocked(
                 message, missing_predicate="tradable_villager",

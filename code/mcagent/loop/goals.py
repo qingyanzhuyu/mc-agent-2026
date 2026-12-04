@@ -23,7 +23,7 @@ from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
-from ..skills.expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead_distance
+from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
@@ -33,7 +33,7 @@ from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
-from ..skills.sightline import block_cell, block_center, eye_to_block_dist, feet_pos
+from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
@@ -45,6 +45,7 @@ from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.t3_biomes import SpyglassObserve
 from ..skills.target import bullseye_target_ready
+from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -2383,8 +2384,8 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         lhs = lhs.removeprefix("@ranged_weapon_or:")
 
     if lhs == "@trade_village_nearby":
-        # Without a usable lead, preserve the existing local merchant search.
-        cur = int((village_lead_distance(state, state.st) or 0) <= VILLAGE_HANDOFF)
+        # Only C-978's supplied short escort must run before the village visit.
+        cur = int(not village_escort_ready(state, state.st))
         return cur >= need, cur, need, f"村庄交易近场 ({cur}/{need})"
     if lhs == "@bed_wool_source":
         cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
@@ -2596,11 +2597,14 @@ def goal_opportunity_available(
                 return False
             card_hit("C-949", "无箭无近场骷髅，原地合箭放行扣下悬刀")
     if goal.id == "trade":
-        distance = village_lead_distance(state, state.st, memo)
-        if distance is not None and distance > VILLAGE_HANDOFF:
-            if distance > VILLAGE_APPROACH_RADIUS or OverworldExpedition.blocked(state, destination="village"):
-                return False  # 长程绕行仍由原有远征调度负责，不让交易技能跨未知地形。
-            card_hit("C-978", "安全白昼开放短程赴村的交易目标")
+        st = state.st or {}
+        known = memo_for(state) if memo is None else memo
+        if bare(st.get("dimension")) == "overworld" and known.landmarks("village"):
+            village = village_run_anchor(state, st, known)
+            if village is None or not village_plan_ready(state, st, village):
+                return False
+            if village_escort_ready(state, st, known):
+                card_hit("C-978", "安全白昼开放短程赴村的交易目标")
     if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
             and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
             and not iron_pick_count(state)):
@@ -3723,8 +3727,7 @@ def rank_actionable_goals(
         )
         village_prio = 0
         if not target_ids and g.id == chain[0].id == "trade" and _resolve_is_day(state, is_day) is True:
-            distance = village_lead_distance(state, state.st, resolved_memo)
-            village_prio = int(distance is not None and distance <= VILLAGE_HANDOFF)
+            village_prio = int(village_run_anchor(state, state.st, resolved_memo) is not None)
         prio = (
             not env_retry,
             1 if g.id in target_ids else 0,

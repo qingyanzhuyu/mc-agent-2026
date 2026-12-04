@@ -1,0 +1,253 @@
+"""One bounded daylight visit to a remembered Overworld village."""
+from __future__ import annotations
+
+import math
+
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Replan
+from .base import failure, rec
+from .camp_plan import is_protected_cell
+from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead_distance
+from .field import _grounded, scan_entities
+from .items import bare
+from .landmark_nav import goto_known_landmark_or_biome
+from .night_shelter import is_night_shelter_window
+from .observations import observe_block, refresh_inventory
+from .sightline import STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .surface_return import is_underground
+from .survival import _neighbors
+from .survival_camp import BED_DUSK_TICK, _can_sleep_now, _is_camp_bed, _village_bed_pair, _village_bed_rows, bed_day_tick
+from .village_supplies import VILLAGE_RADIUS, VillageSupplies, _known_miss, safe_village_work
+from .windows import _receipt_inventory_full, is_storage_window, window_section
+from .world_memo import memo_for
+
+VILLAGE_RUN_DISTANCE = 160
+_GUIDES = ("bell", "lectern")
+_STOP = ("hurt", "death")
+_CHEST_ITEMS = ("obsidian", "diamond", "iron_ingot", "bread", "book")
+_WINDOW_MISSES = {"no_window", "window_timeout", "window_closed", "cannot_interact", "out_of_reach",
+                  "protected_region", "missing_item", "inventory_full"}
+
+
+def safe_village_run(state, st):
+    return (st.get("pos") and st.get("health") is not None and st["pos"][1] >= 58
+            and st.get("is_day") is not False and _can_sleep_now(st) is False
+            and not is_night_shelter_window(st) and not st.get("is_sleeping")
+            and not (state.safety_intent or state.active_escape_intent or state.get_in_wall()
+                     or state.is_in_sealed_shelter() or state.has_contact_fire(st))
+            and safe_village_work(state, st) and not is_underground(state))
+
+
+def village_run_anchor(state, st, memo=None, *, include_blocked=False):
+    if bare(st.get("dimension")) != "overworld" or not st.get("pos"):
+        return None
+    memo = memo_for(state) if memo is None else memo
+    return min((cell for cell in memo.landmarks("village")
+                if eye_to_block_dist(st, cell) <= VILLAGE_RUN_DISTANCE
+                and (include_blocked or not memo.is_blocked(cell, category="landmark"))),
+               key=lambda cell: eye_to_block_dist(st, cell), default=None)
+
+
+def village_plan_ready(state, st, anchor):
+    # Keep a close lead while the planner recovers the surface; departure always checks fresh status.
+    return (safe_village_run(state, st)
+            or (eye_to_block_dist(st, anchor) <= VILLAGE_HANDOFF and is_underground(state)))
+
+
+def village_escort_ready(state, st, memo=None):
+    """Keep C-978's supplied short escort; other eligible visits use the land route."""
+    distance = village_lead_distance(state, st, memo)
+    return (distance is not None and VILLAGE_HANDOFF < distance <= VILLAGE_APPROACH_RADIUS
+            and not OverworldExpedition.blocked(state, destination="village"))
+
+
+def approach_village(ex, state, anchor):
+    scope = state.world_scope()
+
+    def check():
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or not safe_village_run(state, st):
+            raise Replan("赴村需白天、至少 14 血且站在安全干燥地表")
+        return st
+
+    start = check()
+    if eye_to_block_dist(start, anchor) <= VILLAGE_RADIUS:
+        return
+    if not _grounded(ex, start, force=True):
+        raise Replan("赴村前未确认脚下干燥承重")
+    for step in goto_known_landmark_or_biome(ex, state, "village", min_dist=VILLAGE_RADIUS,
+                                            max_distance=VILLAGE_RUN_DISTANCE):
+        if step["result"] and not (step["result"].get("interrupted_by") or step["result"].get("dimension_changed")):
+            card_hit("C-988", "安全白天分段赴已知村庄")
+        yield step
+        check()
+    if eye_to_block_dist(check(), anchor) > VILLAGE_RADIUS:
+        raise EnvBlocked("未到达已知村庄", missing_predicate="reachable_landmark:village",
+                         searched_volume="村庄锚点分段路线", wake_on="chunk_moved")
+
+
+class VillageRun(VillageSupplies):
+    work_safe = staticmethod(safe_village_run)
+    radius, max_step, item_budget = 32, 16, 60
+    witnessed = False
+
+    def scout_merchants(self):
+        ex, state = self.ex, self.state
+
+        def scan():
+            obs = scan_entities(ex, state, "villager", radius=self.radius)
+            if not obs["ready"]:
+                raise Replan("村民复扫时世界尚未就绪")
+            st = self._check(state.snapshot())
+            rows = [ent for ent in obs["entities"] if ent.get("alive") is not False
+                    and math.dist(self.origin, ent["pos"]) <= self.radius]
+            self.witnessed |= bool(rows)
+            return sorted(rows, key=lambda ent: eye_to_point_dist(st, ent["pos"]))
+
+        for cell in self._cells(_GUIDES, 8)[:2]:
+            if bare(observe_block(ex, cell, force=True).get("name")) not in _GUIDES:
+                continue
+            self.witnessed = True
+            if (yield from self._reach(cell, STATION_EYE_REACH)) and (rows := scan()):
+                return rows, True
+        if rows := scan():
+            return rows, False
+        # Walk beside observed path blocks; the path itself has a fractional support height.
+        paths = self._cells("dirt_path", 24)
+        for _ in range(3):
+            here = feet_pos(self._status())
+            nearby = [cell for cell in paths if 4 <= math.dist(here, block_center(cell)) <= 12]
+            for cell in sorted(nearby, key=lambda cell: -math.dist(here, block_center(cell)))[:3]:
+                paths.remove(cell)
+                if bare(observe_block(ex, cell, force=True).get("name")) != "dirt_path":
+                    continue
+                if (yield from self._reach(cell, STATION_EYE_REACH, clear=lambda pos: math.dist(here, pos) >= 4)):
+                    if rows := scan():
+                        return rows, True
+                    break
+            else:
+                break
+        return [], False
+
+    def _village_chest(self, pos):
+        if is_protected_cell(pos) or self.memo.is_blocked(pos):
+            return False
+        camp = self.memo.get_camp() or {}
+        owned = {tuple(p) for p in (camp.get("chest"), *(camp.get("chests") or {}).values()) if p}
+        if pos in owned:
+            return False
+        block = observe_block(self.ex, pos, force=True)
+        return (bare(block.get("name")) == "chest" and
+                (not owned.intersection(_neighbors(pos)) or (block.get("properties") or {}).get("type") == "single"))
+
+    def _loot_chests(self):
+        ex, state = self.ex, self.state
+        reach = STATION_EYE_REACH
+        # A memo pin or a dirt path alone is not evidence for taking supplies here.
+        if not self.witnessed:
+            self.witnessed = any(bare(observe_block(ex, pos, force=True).get("name")) == "hay_block"
+                                 for pos in self._cells("hay_block", 4))
+            if not self.witnessed:
+                return
+        for pos in self._cells("chest", 12)[:6]:
+            if not self._village_chest(pos) or not (yield from self._reach(pos, reach)):
+                continue
+            target = {"pos": list(pos)}
+            try:
+                view = ex.window_view(target, stop_on=_STOP, retries=0)
+            except Replan as exc:
+                if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
+                    raise
+                yield rec("window_view", target=target, error_code=code)
+                continue
+            yield rec("window_view", view, target=target)
+            if view.get("interrupted_by") or view.get("dimension_changed"):
+                raise Replan("村庄箱子观察被中断")
+            if not is_storage_window(view, "chest"):
+                continue
+            counts = dict.fromkeys(_CHEST_ITEMS, 0)
+            for row in window_section(view, "container"):
+                item, count = bare(row.get("name")), row.get("count")
+                if item in counts and type(count) is int and count > 0:
+                    counts[item] += count
+            ops = [{"op": "take", "from": "container", "item": item, "count": n} for item, n in counts.items() if n]
+            if not ops:
+                continue
+            refresh_inventory(ex, state)
+            before = state.count("obsidian")
+            st = self._status()
+            if (not self._village_chest(pos) or not _grounded(ex, st, force=True)
+                    or not can_reach_block(ex, st, pos, reach=reach, reject_waterlogged=True) or self.expired()):
+                continue
+            try:
+                receipt = ex.window_act(target, ops, stop_on=_STOP, retries=0)
+            except Replan as exc:
+                if (code := _known_miss(exc, _WINDOW_MISSES)) is None:
+                    raise
+                # §4.9: a batch can commit a prefix. Reconcile, never replay it.
+                _, info = failure(exc)
+                receipt = {**info, "error_code": code, "inventory_full": code == "inventory_full"}
+            yield rec("window_act", receipt, target=target)
+            self._after(receipt)
+            if state.count("obsidian") > before:
+                card_hit("C-988", "村庄箱子拿到黑曜石")
+            if _receipt_inventory_full(receipt):
+                break
+
+    def _stock_hay(self):
+        self._hay = None  # Rescan from the current stance without resetting the shared dig cap.
+        while (yield from self._gather_hay()):
+            card_hit("C-988", "村庄清单收得干草")
+
+    def _bind_day_bed(self):
+        ex, memo = self.ex, self.memo
+        self.register_beds()
+        if memo.get_respawn_bed() is not None:
+            return
+        rows = _village_bed_rows(memo, origin=feet_pos(self._status()))
+        for row in [row for row in rows if self._local(row.pos)][:4]:
+            pos, bed = row.pos, row.block
+            if not (yield from self._reach(pos, STATION_EYE_REACH)):
+                continue
+            block = observe_block(ex, pos, force=True)
+            other = _village_bed_pair(ex, pos, bed, block)
+            part = (block.get("properties") or {}).get("part")
+            if (other is None or part not in ("head", "foot") or not self._local(other)
+                    or _is_camp_bed(memo, pos) or _is_camp_bed(memo, other)
+                    or any(is_protected_cell(p) for p in (pos, other))):
+                continue
+            st = self._status()
+            tick = bed_day_tick(st)
+            # Leave the existing dusk margin for status/request latency before hitting the bed.
+            if memo.get_respawn_bed() is not None or tick is None or tick >= BED_DUSK_TICK or self.expired():
+                return
+            if not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True):
+                continue
+            try:
+                receipt = ex.interact(pos=list(pos), stop_on=_STOP, retries=0)
+            except Replan as exc:
+                if (code := _known_miss(exc, {"cannot_interact", "out_of_reach", "protected_region"})) is None:
+                    raise
+                yield rec("interact", pos=list(pos), error_code=code, reason="bind_respawn_bed")
+                return
+            interrupted = (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                           or self.state.world_scope() != self.scope)
+            if (not interrupted and receipt.get("slept") is False and receipt.get("interacted") is True
+                    and receipt.get("daytime") is True and not receipt.get("obstructed")):
+                head, foot = (pos, other) if part == "head" else (other, pos)
+                memo.set_respawn_bed(head, foot, bed)
+                card_hit("C-988", "无重生床时白天绑定村床")
+            yield rec("interact", receipt, pos=list(pos), reason="bind_respawn_bed")
+            if interrupted:
+                raise Replan("村庄床位绑定被中断")
+            return  # At most one acknowledged click, even if it didn't bind.
+
+    def finish_checklist(self):
+        for item in (self._loot_chests, self._stock_hay, self._bind_day_bed):
+            self._status()
+            self._reset_budget()
+            yield from self.within_budget(item())
+            if not self.witnessed:
+                return False
+        self._status()
+        return True

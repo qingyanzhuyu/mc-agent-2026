@@ -333,15 +333,24 @@ class VillageApproachTests(unittest.TestCase):
     def test_unsafe_approach_does_not_open_trade_or_start_an_expedition(self):
         for status in (
             {"is_day": False, "time_of_day": 14000},
+            {"health": 13},
             {"nearest_hostile": {"name": "zombie", "dist": 6}},
             {"in_water": True},
-            {"bread": 0},
-            {"gear": "stone_pickaxe"},
         ):
             with self.subTest(status=status):
                 _, state, _ = self._road(**status)
                 self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
                 self.assertFalse(OverworldExpedition(destination="village").can_start(state))
+
+    def test_safe_day_without_expedition_supplies_dispatches_trade_visit_directly(self):
+        trade = GOAL_MAP["trade"]
+        for supplies in ({"bread": 0}, {"gear": "stone_pickaxe"}):
+            with self.subTest(supplies=supplies):
+                _, state, _ = self._road(**supplies)
+                self.assertFalse(OverworldExpedition(destination="village").can_start(state))
+                skill, why = RulePlanner(ledger=(trade,), target_goal="trade").expand_objective_skill(state)
+                self.assertIsNotNone(skill, why)
+                self.assertEqual(skill.name, "trade_villager")
 
     def test_iron_armor_without_pick_allows_village_but_not_frontier(self):
         _, state, _ = self._road(gear="iron_chestplate")
@@ -349,10 +358,13 @@ class VillageApproachTests(unittest.TestCase):
         self.assertTrue(OverworldExpedition(destination="village").can_start(state))
         self.assertFalse(OverworldExpedition(destination="frontier").can_start(state))
 
-    def test_radar_lead_beyond_short_approach_keeps_existing_expedition_only(self):
+    def test_village_beyond_short_escort_dispatches_trade_visit_directly(self):
         _, state, _ = self._road(127)
-        self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
+        trade = GOAL_MAP["trade"]
         self.assertTrue(OverworldExpedition(destination="village").can_start(state))
+        skill, why = RulePlanner(ledger=(trade,), target_goal="trade").expand_objective_skill(state)
+        self.assertIsNotNone(skill, why)
+        self.assertEqual(skill.name, "trade_villager")
 
 
 if __name__ == "__main__":
