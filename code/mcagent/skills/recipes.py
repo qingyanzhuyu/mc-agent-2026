@@ -17,7 +17,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
-from .base import failure, rec
+from .base import CraftSlotUnavailable, failure, rec
 from .items import bare, block_name
 from .observations import refresh_inventory
 from .pick_budget import BUCKET_KIT_SIZE, bucket_kit_count, iron_pick_replacement_urgent
@@ -438,7 +438,7 @@ def clear_craft_slot_before_request(
             return inventory
     # 实测网关可能返回 gained=0 并扣光整批材料，不能以 /craft 试探满包。
     card_hit("C-360", f"合成 {item} 前无法安全腾格，保留材料")
-    raise Replan(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽，请先清理杂物")
+    raise CraftSlotUnavailable(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽，请先清理杂物")
 
 
 def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:

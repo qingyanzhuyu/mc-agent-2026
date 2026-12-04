@@ -14,7 +14,7 @@ from mcagent.cardhit import card_hit
 
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
-from .base import failure, rec
+from .base import CraftSlotUnavailable, failure, rec
 from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
 from .items import (
@@ -551,11 +551,17 @@ def try_craft_night_furnace(ex: Executor, state: State) -> Generator[dict, None,
 def restock_conservation_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]],
 ) -> Generator[dict, None, bool]:
-    if (yield from try_craft_spare_stone_pick(
-            ex, state, reserved_columns=reserved_columns, can_carve=True, preemptive=True)):
+    try:
+        restocked = yield from try_craft_spare_stone_pick(
+            ex, state, reserved_columns=reserved_columns, can_carve=True, preemptive=True,
+        )
+    except CraftSlotUnavailable:
+        # This is a wear optimization; callers still check the cut and return budgets.
+        card_hit("C-1089", "背包无法腾格，跳过可选石镐补造并按现有耐久重新预算")
+        return False
+    if restocked:
         card_hit("C-491", "廉价镐余量不足时井下补石镐，避免切回铁级镐")
-        return True
-    return False
+    return restocked
 
 
 def try_craft_spare_iron_pick(

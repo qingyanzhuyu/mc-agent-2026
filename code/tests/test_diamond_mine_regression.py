@@ -204,6 +204,64 @@ class ConservationDigTests(unittest.TestCase):
                     self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * (2 if stage == "branch" else 3))
                     self.assertEqual(world.tools[2][1], 131 - len(world.digs) + remaining)
 
+    def test_full_bag_blocks_optional_pick_craft_but_not_diamond_descent(self):
+        class FullMiningWorld(MiningWorld):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                occupied = {row["slot"] for row in super().inventory()["items"]}
+                self.filler = [
+                    {"name": "moss_block", "count": 64, "slot": slot}
+                    for slot in range(36) if slot not in occupied
+                ]
+
+            def inventory(self, timeout=10):
+                inv = super().inventory()
+                inv["items"].extend(self.filler)
+                return {**inv, "empty_slots": 36 - len(inv["items"])}
+
+            def drop(self, item, count=1, *, stop_on=None):
+                self.calls.append(("drop", {"item": item, "count": count}))
+                self.items[item] -= count
+                return {"inventory": dict(self.items)}
+
+        y = -58
+        origin, landing = (0, y, 0), (1, y - 1, 0)
+        blocks = {(1, y + dy, 0): "deepslate" for dy in (-2, -1, 0, 1)}
+        blocks[0, y + 2, 0] = "deepslate"
+        for cheap_wear, exit_reserve in ((0, None), (7, None), (0, 33)):
+            with self.subTest(cheap_wear=cheap_wear, exit_reserve=exit_reserve):
+                # Dropping surplus from a partial stack does not free a slot.
+                gravel = 42 if cheap_wear else 32
+                world = FullMiningWorld(blocks, tools=[(IRON, 36), (STONE, cheap_wear)],
+                                        held=int(cheap_wear > 0), pos=(0.5, y, 0.5),
+                                        items={"oak_planks": 7, "cobblestone": 52, "cobbled_deepslate": 22,
+                                               "gravel": gravel})
+                ex, state = world.session()
+
+                def descend():
+                    picks = yield from _terrain_picks(
+                        ex, state, ("deepslate",) * 3, path=(origin,), cuts=(landing,),
+                        exit_reserve=exit_reserve,
+                    )
+                    yield from mine_step(ex, state, landing, plug_caves=False, allowed_picks=picks)
+
+                if exit_reserve is None:
+                    drive(descend(), ex)
+                    self.assertEqual(state.pos, [1.5, y - 1, 0.5])
+                    self.assertEqual(world.tools, [(IRON, 36 if cheap_wear else 33),
+                                                   (STONE, 4 if cheap_wear else 0)])
+                else:
+                    # Restock is attempted, but 36 uses cannot cover 3 cuts and leave >33.
+                    with self.assertRaisesRegex(MiningToolUnavailable, "出口"):
+                        drive(descend(), ex)
+                    self.assertEqual(tuple(state.pos), (0.5, y, 0.5))
+                    self.assertFalse(world.digs)
+                self.assertNotIn("craft", ex.acts)
+                drops = [request for op, request in world.calls if op == "drop"]
+                self.assertEqual(drops, [{"item": "gravel", "count": 10}] if cheap_wear else [])
+                self.assertEqual(world.inventory()["empty_slots"], 0)
+                self.assertEqual(world.items["oak_planks"], 7)
+
     def test_carried_table_recess_can_use_last_stone_wear_then_craft_with_one_recipe(self):
         y = -8
         origin, landing = (0, y, 0), (1, y - 1, 0)

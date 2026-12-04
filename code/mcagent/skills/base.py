@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from ..client import ApiError
+from ..runtime import Replan
 
 if TYPE_CHECKING:  # 只用于类型提示，避免循环导入
     from ..runtime import Executor, State
@@ -107,6 +108,10 @@ def rec(op: str, result: Any = None, **fields: Any) -> dict:
     return {"op": op, **fields, "result": result}
 
 
+class CraftSlotUnavailable(Replan):
+    """Local preflight blocked crafting because no output slot was confirmed."""
+
+
 def failure(e: BaseException) -> tuple[str, dict]:
     """从 Replan/ApiError 链上取回服务端错误码与附加信息，用来生成"最近失败原因"。"""
     seen: set[int] = set()
@@ -116,7 +121,8 @@ def failure(e: BaseException) -> tuple[str, dict]:
         if isinstance(cur, ApiError):
             return cur.code, dict(cur.extra)
         cur = cur.__cause__
-    return type(e).__name__.lower(), {}
+    # Keep the existing local replan classification for callers that require the craft.
+    return ("replan" if isinstance(e, CraftSlotUnavailable) else type(e).__name__.lower()), {}
 
 
 class Skill:
