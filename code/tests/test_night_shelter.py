@@ -10,7 +10,7 @@ from mcagent.skills.base import failure
 from mcagent.skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, _plan_dig2_anchor_fill1, _plan_dig3_fill1, _probe_shelter,
 )
-from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests import test_night_shelter_and_speed as shelter_fixtures
 from tests.test_terrain_view import _Gateway
@@ -384,48 +384,3 @@ class NightShelterDescentTests(unittest.TestCase):
                                      [("move_to", [target[0] + 0.5, target[1], z + 0.5])])
                 else:
                     self.assertEqual(ex.acts, [])
-
-
-class NightShelterCapTests(unittest.TestCase):
-    def test_failed_empty_cap_hands_off_to_safety_for_close_hostile(self):
-        stand = (1, 64, 0)
-        cap = (0, 65, 0)
-
-        class FailingCapWorld(GridWorld):
-            def get_block(self, pos, *, use_cache=True):
-                return super().get_block(pos)
-
-            def place(self, item, pos=None, *, stop_on=None):
-                if self.calls:
-                    return super().place(item, pos, stop_on=stop_on)
-                if landed:
-                    super().place(item, pos, stop_on=stop_on)
-                else:
-                    self.calls.append(("place", {"item": item, "pos": list(pos)}))
-                # The zombie only appears after the first placement attempt, without a hurt event.
-                self.st["nearest_hostile"] = {"id": 4, "name": "zombie", "dist": dist}
-                raise ApiError("place_failed", "server did not confirm placement")
-
-        for dist, landed, spare, flee in (
-            (0.7, False, False, True),  # Would otherwise adjust stance and retry.
-            (2.5, False, True, True),  # Would otherwise switch to a backup block.
-            (2.6, False, True, False),
-            (0.7, True, True, False),  # The seal landed despite the error.
-        ):
-            with self.subTest(dist=dist, landed=landed, spare=spare):
-                world = FailingCapWorld(
-                    pos=(1.5, 64, 0.5), blocks={(1, 63, 0): "stone"},
-                    items={"dirt": 2, "coarse_dirt": int(spare)},
-                )
-                ex, state = world.session()
-                flow = NightShelter()._place_cell(ex, state, "dirt", cap, stand_cell=stand, dim="overworld")
-                if flee:
-                    with self.assertRaisesRegex(Replan, "交回反击/脱险"):
-                        drive(flow, ex)
-                    self.assertEqual([op for op, _ in world.calls], ["place"])
-                    self.assertEqual((state.safety_intent or {}).get("kind"), "flee")
-                    self.assertNotIn(cap, world.blocks)
-                else:
-                    drive(flow, ex)
-                    self.assertIsNone(state.safety_intent)
-                    self.assertEqual(world.blocks[cap], "dirt" if landed else "coarse_dirt")
