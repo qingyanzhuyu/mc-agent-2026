@@ -15,6 +15,7 @@ from ..runtime import Executor, Replan, State
 from . import nav_control
 from .camp_plan import (
     INTERACT_EYE_REACH, SWORD_ORDER, classify_chest_role, compute_deposit_plan, compute_withdraw_plan,
+    full_without_pickup_stack,
     deposit_chest_fused, fused_deposit_chests, observe_fused_deposit_geometry, restart_chest, restart_kit_for, state_snap,
 )
 from .field import _grounded, _standable_cell
@@ -97,7 +98,9 @@ def withdraw_on_backoff(state: State, dim: str, cell: Cell, origin: Point3) -> b
     return False
 
 
-def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[tuple[str, Cell]]:
+def withdraw_targets(
+    state: State, *, max_eye_dist: float = _MAX_TRIP, item: str = "", count: int = 1,
+) -> list[tuple[str, Cell]]:
     status = state_snap(state)
     if not withdraw_safe(state, status):
         return []
@@ -107,6 +110,26 @@ def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[t
         return []
     dim = state.world_scope()[0]
     memo = memo_for(state)
+    fields = memo.field_chests(dimension=dim)
+    field_targets = []
+    if fields:
+        from .camp_field import field_work_blocker
+
+        item = bare(item)
+        if not field_work_blocker(state, status):
+            local_only = state.is_in_sealed_shelter()
+            for cell, stored in fields.items():
+                if item:
+                    wanted = stored.get(item, 0) > 0 and state.count(item) < count
+                else:
+                    wanted = bool(compute_withdraw_plan(state, stored, allow_restart=False))
+                if (wanted and (not item or not full_without_pickup_stack(state, (item,)))
+                        and (not local_only or eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
+                        and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
+                        and not withdraw_on_backoff(state, dim, cell, origin)):
+                    field_targets.append(("field", cell))
+    if item:
+        return sorted(field_targets, key=lambda target: eye_to_block_dist(status, target[1]))
     camp = memo.get_camp(dimension=dim) or {}
     chests, by_role = camp.get("chests") or {}, camp.get("chest_items") or {}
     stock = camp.get("stored_items") or {}
@@ -115,7 +138,7 @@ def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[t
     candidates.extend((r, block_cell(pos)) for r, pos in chests.items() if r not in preferred)
     if not candidates:
         candidates = [(None, block_cell(camp["chest"]))] if camp.get("chest") else [
-            (None, cell) for cell in memo.stations("chest", dimension=dim)
+            (None, cell) for cell in memo.stations("chest", dimension=dim) if cell not in fields
         ]
     split = len(chests) >= 2
     bare_respawn = not stock and state.death_epoch > 0 and not best_pickaxe(state) and not any(state.count(s) for s in SWORD_ORDER)
@@ -134,7 +157,7 @@ def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[t
         if (wanted and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
                 and not withdraw_on_backoff(state, dim, cell, origin)):
             targets.setdefault(cell, role or "kit")
-    return [(role, cell) for cell, role in targets.items()]
+    return [(role, cell) for cell, role in targets.items()] + field_targets
 
 
 def observe_chest_geometry(ex: Executor, cell: Cell) -> ChestGeometry | None:
