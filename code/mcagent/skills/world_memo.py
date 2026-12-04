@@ -1349,12 +1349,6 @@ class WorldResourceMemo:
             return [tuple(cell) for cell, meta in self._landmarks.get((dim, k), ())
                     if not visited_only or meta.get("visited") is True]
 
-    def landmarks_with_block(self, kind: str, *, dimension: str = "overworld") -> list[tuple[Cell, str]]:
-        """Snapshot landmark cells and their recorded block fingerprint, if any."""
-        key = (_norm_dim(dimension), bare(kind).strip().lower())
-        with self._lock:
-            return [(cell, bare(meta.get("block"))) for cell, meta in self._landmarks.get(key, ())]
-
     def landmark_accesses(
         self, kind: str, *, dimension: str = "overworld",
     ) -> list[tuple[Cell, tuple[Cell, ...], bool]]:
