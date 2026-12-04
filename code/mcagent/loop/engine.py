@@ -396,7 +396,7 @@ class MainLoop:
         now = self._clock()
         if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
-        if isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee:
+        if isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee_defending:
             return False  # Do not relog between equipping, striking and taking cover.
         if active_skill is None and stalled_flee_ready(self.state):
             escape_cls = self.planner.registry.get("emergency_escape")
@@ -948,6 +948,7 @@ class MainLoop:
         path_streak: int = 0, ordinary_cooldown: bool = True, session_interrupted: bool = False,
         error_msg: str = "", error: BaseException | None = None, brake_outcome: str | None = None,
         main_path: bool = False, safety_return: bool = False, filler: bool = False,
+        close_flee_retry: bool = False,
     ) -> float:
         """Preserve ordinary cooldowns and return the delay before the next dispatch."""
         if filler:
@@ -975,9 +976,9 @@ class MainLoop:
             self._relog_escape_failure = None
             if fast_escape:
                 card_hit("C-970", "已有实际攻防动作的快退出不累计探路退避")
-        elif fast_escape and ordinary_cooldown:
+        elif fast_escape and ordinary_cooldown and not close_flee_retry:
             card_hit("C-825", "应急技能快失败后不写入冷却")
-        elif outcome != "completed" and ordinary_cooldown and not temporary_worksite:
+        elif outcome != "completed" and ordinary_cooldown and not (temporary_worksite or close_flee_retry):
             cap = self.config.failure_cooldown_cap_s
             if path_streak >= 3:
                 cooldown_s = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
@@ -985,7 +986,7 @@ class MainLoop:
                 cooldown_s = skill.cooldown_s if cap is None else min(cap, skill.cooldown_s)
 
         delay = 0.0
-        if not fast_failure or defense_acted:
+        if not fast_failure or defense_acted or close_flee_retry:
             self._fast_fail_streak = None
         elif skill.name == "emergency_escape" and error_code == "interrupted" and (
             (st := self.state.st).get("on_fire")
@@ -2521,6 +2522,7 @@ class MainLoop:
                         and not stalled_defense)
                 flee_scope = flee_retry_scope(self.state) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
+                close_flee_retry = False
                 escape_step_hp = None
 
                 died_during_skill = False
@@ -2771,10 +2773,14 @@ class MainLoop:
                             self._unreleased_busy_streak = 0
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
-                        if flee_scope is not None:
-                            reason = "" if needs_session_recovery else str(e)
-                            record_flee_result(
-                                self.state, flee_scope, skill_start_pos, reason, fast=skill_dt < 1.0,
+                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
+                        if flee_scope is not None and not (
+                            isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee_acted
+                        ):
+                            count_failure = not (needs_session_recovery or safety_preempted)
+                            close_flee_retry = record_flee_result(
+                                self.state, flee_scope, skill_start_pos, str(e) if count_failure else "",
+                                fast=skill_dt < 1.0, error_code=code if count_failure else "",
                                 hurt_interrupted=not needs_session_recovery and interrupted_by == "hurt",
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
@@ -2790,7 +2796,6 @@ class MainLoop:
                         if sleep_pause is not None:
                             environment = sleep_pause
                         route_deferred = isinstance(e, AllayApproachDeferred)
-                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
                         if isinstance(active_skill, GatherFood) and active_skill.wide_search and not needs_session_recovery:
                             intent = self.state.safety_intent or {}
                             if (safety_preempted or code in ("safety_preempted", "void_risk")
@@ -2841,6 +2846,7 @@ class MainLoop:
                                     failed_name == "emergency_escape" and code == "busy"
                                 ),
                                 session_interrupted=needs_session_recovery or self._is_dead_now(),
+                                close_flee_retry=close_flee_retry,
                                 error_msg=str(e), error=environment or e, brake_outcome=brake_outcome,
                                 main_path=main_path, safety_return=decision.brake_safety_return,
                             )
@@ -2953,7 +2959,7 @@ class MainLoop:
                         self._acknowledge_safety_intent(completed=ok)
                     if flee_scope is not None:
                         reason = "" if self._is_dead_now() else post_err
-                        record_flee_result(
+                        close_flee_retry = record_flee_result(
                             self.state, flee_scope, skill_start_pos, reason, fast=skill_dt < 1.0,
                         )
                     if relog_flee:
@@ -2978,6 +2984,7 @@ class MainLoop:
                     retry_delay = self._finish_skill_attempt(
                         finished_skill, outcome, code, skill_dt, session_interrupted=self._is_dead_now(),
                         ordinary_cooldown=environment is None, error_msg=post_err, error=environment,
+                        close_flee_retry=close_flee_retry,
                         main_path=main_path, safety_return=decision.brake_safety_return, filler=decision.filler,
                     )
                     goal_specs = list(self._resolve_target_goal_specs())

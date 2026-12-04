@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .items import bare
 from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
@@ -272,6 +272,40 @@ class EmergencyEscape(Skill):
     _night_open_water: bool = False
 
     @property
+    def stalled_flee_defending(self) -> bool:
+        return self.stalled_flee or self._stalled_defense is not None
+
+    def _defend_stall(self, ex, state):
+        from .stalled_defense import StalledDefense
+
+        self._stalled_defense = StalledDefense()
+        defense = yield from self._stalled_defense.run(ex, state)
+        if defense is None:
+            return False
+        self._cover_taken = defense == "pillar"
+        self._sealed_corridor = defense == "sealed"
+        self._stalled_fight_done = defense == "fought"
+        card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
+        return True
+
+    def _defend_after_retreat_stall(self, ex, state, scope):
+        from ..loop.flee_retry import close_melee_stall, flee_retry_scope
+        from .combat_eval import best_melee_weapon
+        from .items import total_placeable
+
+        if (self._stalled_defense is not None or self._landing_recovery
+                or not callable(getattr(ex.client, "get_entities", None))
+                or not close_melee_stall(state, state.st, self._start_pos)):
+            return False
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (flee_retry_scope(state) != scope or not close_melee_stall(state, st, self._start_pos)
+                or not (state.inventory_dirty or total_placeable(state)
+                        or (not state.in_safe_mode and best_melee_weapon(state, st)))):
+            return False
+        card_hit("C-1230", "实测贴身撤退停滞，本次派发内原地反击或取掩护")
+        return (yield from self._defend_stall(ex, state))
+
+    @property
     def stalled_flee_acted(self) -> bool:
         return self._stalled_defense is not None and self._stalled_defense.acted
 
@@ -321,15 +355,15 @@ class EmergencyEscape(Skill):
                 card_hit("C-887", "无敌怪或落地风险，拒绝其他险情触发逃敌")
                 return False
             return active
-        if intent == "douse" and isinstance(state, State):
-            from .escape import passive_douse_deferred
-
-            if passive_douse_deferred(state, st):
-                return False
         return self._has_active_hazard(state, st)
 
     def run(self, ex, state):
         intent = self.args["intent"]
+        flee_scope = None
+        if intent == "flee" and isinstance(state, State):
+            from ..loop.flee_retry import flee_retry_scope
+
+            flee_scope = flee_retry_scope(state)
         if intent == "surface":
             self._read_surface_block = partial(_read_head_cell, ex.client)
         setter = getattr(state, "set_active_escape", None)
@@ -379,16 +413,9 @@ class EmergencyEscape(Skill):
             )
             if intent == "flee" and self.stalled_flee:
                 from ..loop.flee_retry import consume_close_flee_stalls
-                from .stalled_defense import StalledDefense
 
                 consume_close_flee_stalls(state)
-                self._stalled_defense = StalledDefense()
-                defense = yield from self._stalled_defense.run(ex, state)
-                if defense is not None:
-                    self._cover_taken = defense == "pillar"
-                    self._sealed_corridor = defense == "sealed"
-                    self._stalled_fight_done = defense == "fought"
-                    card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
+                if (yield from self._defend_stall(ex, state)):
                     return True
             cooling_resurfaces = 0
             if escape_step is not None:
@@ -475,9 +502,13 @@ class EmergencyEscape(Skill):
 
                     clear_pending_water_steps(state)
                 return True
-            if intent == "douse" and (reason := self.verify_done(state)):
-                card_hit("C-727", "灭火未通过后验，受控重规划而非技能违约")
-                raise Replan(reason)
+            if intent == "douse":
+                reason = self.verify_done(state)
+                if not reason and escape_step is not None and isinstance(state, State) and not ok:
+                    reason = "灭火/脱岩浆未完成：未在同一会话确认脱险"
+                if reason:
+                    card_hit("C-727", "灭火未通过后验，受控重规划而非技能违约")
+                    raise Replan(reason)
             if intent == "flee":
                 self._flee_step_ok = bool(ok)
                 self._read_landing_support = None
@@ -488,9 +519,26 @@ class EmergencyEscape(Skill):
                 # Skill.step() treats any generator return as success. Fail here so
                 # the loop keeps the hazard active and can dispatch its scout fallback.
                 if reason := self.verify_done(state):
+                    if flee_scope is not None:
+                        from ..loop.flee_retry import close_flee_failure_reason
+
+                        if close_flee_failure_reason(reason) and (
+                            yield from self._defend_after_retreat_stall(ex, state, flee_scope)
+                        ):
+                            return True
                     raise Replan(reason)
                 return True
             return ok
+        except (ApiError, Replan) as err:
+            if flee_scope is not None:
+                from ..loop.flee_retry import CLOSE_FLEE_MOVE_FAILURES
+                from .escape import _is_preemption
+
+                if failure(err)[0] in CLOSE_FLEE_MOVE_FAILURES and not _is_preemption(err) and (
+                    yield from self._defend_after_retreat_stall(ex, state, flee_scope)
+                ):
+                    return True
+            raise
         finally:
             if callable(setter):
                 setter(None)

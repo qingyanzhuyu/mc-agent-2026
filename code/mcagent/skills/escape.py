@@ -30,6 +30,7 @@ from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
     pick_placeable, total_placeable,
 )
+from .lava_safety import LAVA_BLOCKS, retreat_from_lava
 from .mining import SOLID_SUPPORT
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import (
@@ -2869,19 +2870,6 @@ def escape_water_to_shore(
     return check_landing() is True
 
 
-def _extract_water_pos(found: Any) -> Optional[list[float]]:
-    blocks = found.get("blocks") if isinstance(found, dict) else None
-    if isinstance(blocks, dict):
-        pos = (blocks.get("water") or {}).get("nearest")
-        return [pos[0] + 0.5, float(pos[1]), pos[2] + 0.5] if (pos and len(pos) >= 3) else None
-    if isinstance(blocks, list):
-        for blk in blocks:
-            pos = blk.get("pos") if isinstance(blk, dict) else None
-            if pos and len(pos) >= 3:
-                return [pos[0] + 0.5, float(pos[1]), pos[2] + 0.5]
-    return None
-
-
 def _observe_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
                           observed_at: float) -> tuple[bool | None, frozenset[Cell]]:
     pos = st.get("pos")
@@ -2911,125 +2899,138 @@ def _leave_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
     return False
 
 
-_PASSIVE_DOUSE_BACKOFF_S = 4.0
-_PASSIVE_DOUSE_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float]] = WeakKeyDictionary()
+_FIRE_WAIT_S = 18.0
+_LAVA_MISS_WINDOW_S = 10.0
+_lava_misses: WeakKeyDictionary[State, tuple[tuple, deque[tuple[float, Cell | None]]]] = WeakKeyDictionary()
 
 
-def passive_douse_deferred(state: "State", st: dict) -> bool:
-    if st.get("on_fire") is not True or (retry := _PASSIVE_DOUSE_RETRY.get(state)) is None:
-        return False
-    scope, cell, until = retry
-    return (
-        time.monotonic() < until and _dry_grounded(st) and state.world_scope() == scope
-        and (pos := _valid_vec3(st.get("pos"))) is not None and block_cell(pos) == cell
-        and not state.has_contact_fire(st) and not state.count("water_bucket")
-    )
+def _lava_jump_heading(ex, st, shore: Cell, dim: str) -> float | None:
+    pos = st["pos"]
+    y = block_cell(pos)[1]
+    dx, dz, dist = nav_control._unit(pos, (shore[0] + .5, shore[1], shore[2] + .5))
+    if not dist or shore[1] > y + 1:
+        return None
+    cols = nav_control._sweep(pos, dx, dz, 1.15)
+    names = terrain_blocks(ex.client, ((a, h, b) for a, b in cols for h in range(y - 1, y + 4)),
+                            dimension=dim, force=True, reason="跳离岩浆前确认短控方向全身净空")
+    for a, b in cols:
+        floor, feet, *headroom = (names.get((a, h, b), {}) for h in range(y - 1, y + 4))
+        riser = (a, b) == shore[::2] and shore[1] == y + 1 and is_safe_solid_floor(feet)
+        if not (riser or bare(feet.get("name")) in LAVA_BLOCKS
+                or (_dry_shore_space(feet)
+                    and (is_safe_solid_floor(floor) or bare(floor.get("name")) in LAVA_BLOCKS))):
+            return None
+        if any(not (_dry_shore_space(block) or bare(block.get("name")) in LAVA_BLOCKS) for block in headroom):
+            return None
+    return math.atan2(-dx, -dz)
+
+
+def _jump_from_lava(ex, state, st, scope):
+    entry = _lava_misses.get(state)
+    if entry is None or entry[0] != scope:
+        entry = _lava_misses[state] = scope, deque(maxlen=3)
+    misses = entry[1]
+    now = time.monotonic()
+    while misses and now - misses[0][0] >= _LAVA_MISS_WINDOW_S:
+        misses.popleft()
+    alternate = len(misses) == 3
+    tried = {cell for _, cell in misses if cell is not None} if alternate else set()
+    if alternate:
+        misses.clear()
+        ex.log("[safety] C-1230: 10 秒内三次仍浸在岩浆，跳过已失败岸格并扩大脱险搜索")
+        card_hit("C-1230", "同因三次脱岩浆失败，改查更远及较高的未试岸格")
+
+    dim = scope[0][0]
+    cache = voxel_cache_for(state)
+    shore = None
+    for _ in range(3):
+        pos = _valid_vec3(st.get("pos"))
+        if pos is None or st.get("alive") is False or st.get("ready") is False:
+            return st
+        yaw = None
+        for _ in range(4):
+            shore = _find_dry_shore(ex, st, cache, dim, tried, max_radius=6 if alternate else 3,
+                                    include_high=alternate)
+            if shore is None or (yaw := _lava_jump_heading(ex, st, shore, dim)) is not None:
+                break
+            tried.add(shore)
+        if yaw is not None:
+            card_hit("C-1230", "仍浸在岩浆，优先朝核验的干岸短跳，不在岩浆里倒水")
+            yield from nav_control._pulse(ex, "lava_exit", forward=True, jump=True, yaw=yaw,
+                                          ms=250, stop_on=("death",))
+        else:
+            # With no proved horizontal lane, raise the bot without steering into an unknown pocket.
+            yield from nav_control.control_surface_jump(ex, state)
+        st = _refresh_status(ex, state)
+        if (not st.get("in_lava") and st.get("on_ground") is False and not st.get("in_water")
+                and (state.world_scope(), state.connection_epoch) == scope):
+            # The first dry status can still be the top of the jump, not an actual landing.
+            st, _ = nav_control._after_jump(ex, state, pos)
+        if (state.world_scope(), state.connection_epoch) != scope or not st.get("in_lava"):
+            _lava_misses.pop(state, None)
+            return st
+        after = _valid_vec3(st.get("pos"))
+        if yaw is None or after is None or math.hypot(after[0] - pos[0], after[2] - pos[2]) < .15:
+            break
+    misses.append((time.monotonic(), shore))
+    return st
 
 
 def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     observed_at = time.monotonic()
-    scope = state.world_scope()
+    scope = state.world_scope(), state.connection_epoch
     st = _refresh_status(ex, state)
+    if (state.world_scope(), state.connection_epoch) != scope:
+        return False
     if not st.get("in_lava") and state.has_contact_fire(st):
-        return (yield from _leave_contact_fire(ex, state, st, scope, observed_at))
-    if not st.get("on_fire") and not st.get("in_lava"):
-        return True
-
-    state.refresh_inventory(ex.client)
-    has_bucket = state.count("water_bucket") >= 1
-    if has_bucket:
-        equip_ok = True
-        if bare((st.get("held") or {}).get("name")) != "water_bucket":
-            equip_ok = yield from _exec_step(
-                "equip", lambda: ex.equip("water_bucket", "hand"), item="water_bucket", slot="hand",
-            )
-        if equip_ok:
-            yield from _exec_step("use_item", lambda: ex.use_item("water_bucket"), item="water_bucket")
-            st = _refresh_status(ex, state)
-            if not st.get("on_fire") and not st.get("in_lava"):
-                return True
-
-    if st.get("on_fire") and not st.get("in_lava"):
-        if passive_douse_deferred(state, st):
-            return False
-        radius = 8 if has_bucket else 16
-        if not has_bucket:
-            card_hit("C-727", "没有水桶，扩大灭火水源搜索到 16 格")
-        no_water = False
-        try:
-            found = ex.client.find_blocks(types=["water"], radius=radius, limit=6)
-            water_pos = _extract_water_pos(found)
-        except (ApiError, AttributeError):
-            water_pos = None
-        else:
-            no_water = isinstance(found, dict) and found.get("blocks") in ([], {})
-        if water_pos is not None:
-            card_hit("C-727", "精确移入实测水格灭火，不停在一格外")
-            yield from _move_to_bounded(ex, water_pos, rng=0, timeout=12.0)
-            st = _refresh_status(ex, state)
-            if not st.get("on_fire") and not st.get("in_lava"):
-                return True
-        elif (no_water and not has_bucket and _dry_grounded(st) and not state.has_contact_fire(st)
-              and st.get("ready") is not False and st.get("alive") is not False
-              and state.world_scope() == scope and (pos := _valid_vec3(st.get("pos"))) is not None):
-            cell = block_cell(pos)
-            if _is_dry_standable(voxel_cache_for(state), ex.client, cell, scope[0], fresh=True):
-                card_hit("C-727", "干地余火无水可灭，留在安全脚格并退避 4 秒")
-                _PASSIVE_DOUSE_RETRY[state] = (scope, cell, time.monotonic() + _PASSIVE_DOUSE_BACKOFF_S)
-                return False
-
-    dim = str(st.get("dimension") or "overworld")
-    cache = voxel_cache_for(state)
-    dry = _find_dry_shore(ex, st, cache, dim, set())
-
-    # 岩浆内每秒掉 8 血且 A* 寻路极易卡死不动：优先立即沿干岸方向原生疾跑跳出岩浆，避免 move_to 停滞烧死
+        return (yield from _leave_contact_fire(ex, state, st, scope[0], observed_at))
     if st.get("in_lava"):
-        if dry is None and nav_control.available(ex):
-            yield from nav_control.control_surface_jump(ex, state)
-            st = state.snapshot()
-            if st.get("alive") is False or not st.get("in_lava"):
-                return st.get("alive") is not False and not st.get("on_fire")
-        pos = _valid_vec3(st.get("pos"))
-        yaws: list[float] = []
-        if pos is not None and dry is not None:
-            dx, dz = (dry[0] + 0.5) - pos[0], (dry[2] + 0.5) - pos[2]
-            if math.hypot(dx, dz) > 1e-4:
-                yaws.append(math.atan2(-dx, -dz))
-        yaws.extend(_SWIM_YAWS)
-        control_ok = True
-        for burst_idx in range(3):
-            yaw = yaws[burst_idx % len(yaws)]
-            ok_c, err_c = yield from _control_step(ex, forward=True, sprint=True, jump=True, yaw=yaw, ms=650)
-            if not ok_c and err_c == "unsupported_api":
-                control_ok = False
-                break
-            st = _refresh_status(ex, state)
-            if st.get("alive") is False:
-                return False
-            if not st.get("in_lava"):
-                break
-            # 仍在岩浆中则按最新坐标刷新干岸方向，避免重复撞墙
-            pos_now = _valid_vec3(st.get("pos"))
-            dry_now = _find_dry_shore(ex, st, cache, dim, set())
-            if pos_now is not None and dry_now is not None:
-                dx2, dz2 = (dry_now[0] + 0.5) - pos_now[0], (dry_now[2] + 0.5) - pos_now[2]
-                if math.hypot(dx2, dz2) > 1e-4:
-                    yaws[0] = math.atan2(-dx2, -dz2)
-        if not st.get("on_fire") and not st.get("in_lava"):
-            return True
-        if st.get("in_lava") and not control_ok and dry is not None:
-            yield from _move_to_bounded(ex, [dry[0] + 0.5, float(dry[1]), dry[2] + 0.5], rng=1, timeout=4.0)
+        st = yield from _jump_from_lava(ex, state, st, scope)
     else:
-        moved = (
-            (yield from _move_to_bounded(ex, [dry[0] + 0.5, float(dry[1]), dry[2] + 0.5], rng=1, timeout=6.0))
-            if dry is not None
-            else False
-        )
-        if not moved:
-            yield from _control_step(ex, back=True, jump=True, ms=600)
+        _lava_misses.pop(state, None)
 
-    st = _refresh_status(ex, state)
-    return not st.get("on_fire") and not st.get("in_lava")
+    def active():
+        return ((state.world_scope(), state.connection_epoch) == scope
+                and st.get("alive") is not False and st.get("ready") is not False
+                and not st.get("in_lava") and not state.has_contact_fire(st)
+                and state.get_in_wall() is None)
+
+    if not active():
+        return False
+    if not st.get("on_fire"):
+        return True
+    state.refresh_inventory(ex.client)
+    if scope[0][0] == "overworld" and state.count("water_bucket") and (
+            _dry_grounded(st) and (pos := _valid_vec3(st.get("pos"))) is not None):
+        floor = math.floor(pos[0]), math.floor(pos[1] - .01), math.floor(pos[2])
+        support = terrain_block(ex.client, floor, dimension=scope[0][0],
+                                force=True, opaque=False, reason="倒水灭火承载格")
+        if is_safe_solid_floor(support) and can_reach_block(ex, st, floor):
+            card_hit("C-1230", "离开岩浆后朝脚下承载块倒水灭火")
+            yield from _exec_step(
+                "interact", lambda: ex.interact(pos=list(floor), item="water_bucket", stop_on=("death",), retries=0),
+                item="water_bucket", pos=list(floor),
+            )
+            st = _refresh_status(ex, state)
+
+    if active() and st.get("on_fire"):
+        st = yield from retreat_from_lava(ex, state, st, reason="burn_retreat", stop_on=("death",))
+
+    def can_wait():
+        intent = state.safety_intent
+        return not (isinstance(intent, dict) and intent.get("severity") == "urgent"
+                    and intent.get("kind") not in ("douse", "escape_lava", "lava"))
+
+    if active() and st.get("on_fire") and can_wait():
+        card_hit("C-1230", "余火未灭但已不在岩浆，同次应急派发原地复查直至火灭")
+        yield rec("wait_for_fire")
+        until = time.monotonic() + _FIRE_WAIT_S
+        while active() and st.get("on_fire") and can_wait() and (left := until - time.monotonic()) > 0:
+            time.sleep(min(.35, left))
+            st = _refresh_status(ex, state)
+            if active() and st.get("on_fire"):
+                yield rec("wait_for_fire")
+    return active() and not st.get("on_fire")
 
 
 def _has_shield(state: "State", st: dict) -> bool:

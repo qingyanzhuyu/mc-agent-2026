@@ -11,11 +11,15 @@ from .base import Param, Skill, failure, rec
 from .expedition_water import cross_water
 from .field import _is_safe_support, scan_blocks, scan_entities, settle_local_status
 from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, is_clear_space
+from .lava_safety import (
+    LAVA_BLOCKS, UNVERIFIED_LAVA_BUFFER, lava_buffer_cells, lava_buffer_clear, lava_buffer_snapshot,
+)
 from .mine_return import is_in_known_mine
 from .mining import matches_fluid
+from .nav_control import _sweep, control_step_to
 from .night_shelter import hostile_clear
 from .registry import register
-from .sightline import block_cell, eye_to_block_dist, feet_pos
+from .sightline import block_cell, eye_to_block_dist, feet_pos, foot_center
 from .survival_food import FOOD_RESERVE_LOW_WATER, inventory_food_restore
 from .voxel_cache import get_cached_blocks, voxel_cache_for
 from .world_memo import memo_for
@@ -32,6 +36,7 @@ _SECTOR_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], _SectorD
 _DISTANCE, _LEG, _HOP = 288, 48, 12
 _MIN_SURFACE_Y = 58
 _MOVE_MISSES = (*NAV_FAIL_CODES, "timeout")
+_STOP_ON = ("hurt", "death")
 _METALS = ("iron", "diamond", "netherite")
 _PICKS = tuple(f"{metal}_pickaxe" for metal in _METALS)
 _ARMOR = tuple(f"{metal}_{part}" for metal in _METALS for part in ("helmet", "chestplate", "leggings", "boots"))
@@ -176,10 +181,11 @@ def _compass(memo, pos, cooled):
 
 
 def _dry_lane(ex, state, origin, direction, length):
-    """Return the last continuous dry tread and whether the hop ends with a two-block drop."""
+    """Observe consecutive dry treads, stopping at the first two-block drop."""
     x, _, z = origin
     dx, dz = direction
     previous = origin
+    treads = []
     start = 1
     while start <= length:
         y = previous[1]
@@ -192,7 +198,7 @@ def _dry_lane(ex, state, origin, direction, length):
             return bare(block.get("name")) != "void_air" and is_clear_space(block) and not matches_fluid(block)
 
         if previous == origin and not _dry_support(blocks.get(_below(origin), {})):
-            return None
+            return treads
         for cx, cz in columns:
             for height in (y, y + 1, y - 1, y - 2):
                 cell = cx, height, cz
@@ -206,15 +212,47 @@ def _dry_lane(ex, state, origin, direction, length):
                     card_hit("C-258", "地表走廊剔除已知矿道踏步")
                     continue
                 previous = cell
+                treads.append(cell)
                 break
             else:
-                return (previous, False) if previous != origin else None
+                return treads
             start += 1
             if height == y - 2:
-                return previous, True  # Reobserve at the landing before walking farther.
+                return treads  # Reobserve at the landing before walking farther.
             if height != y:
                 break  # Recenter the next strip on the new elevation.
-    return (previous, False) if previous != origin else None
+    return treads
+
+
+def _lava_checked_lane(ex, state, pos, treads):
+    """Use only the verified prefix; nearby lava limits it to one controlled tread."""
+    start = pos
+    buffers = []
+    for tread in treads:
+        end = foot_center(tread)
+        dx, dz = end[0] - start[0], end[2] - start[2]
+        length = math.hypot(dx, dz)
+        low, high = sorted((math.floor(start[1]), tread[1]))
+        buffers.append({cell for x, z in _sweep(start, dx / length, dz / length, length)
+                        for y in range(low, high + 1) for cell in lava_buffer_cells((x, y, z))})
+        start = end
+    # One extra ring detects lava just outside the no-walk buffer, where a
+    # pathfinder's lateral detour would be unsafe even on a clear straight lane.
+    buffered = set().union(*buffers)
+    nearby = {(x + dx, y, z + dz) for x, y, z in buffered for dx in (-1, 0, 1) for dz in (-1, 0, 1)}
+    names = {cell: bare(block.get("name")) for cell, block in lava_buffer_snapshot(ex, state, nearby).items()}
+    guarded = any(name in LAVA_BLOCKS for name in names.values())
+    origin = goal = block_cell(pos)
+    takes_drop = False
+    for cell, buffer in zip(treads, buffers):
+        if any(names.get(c, "") in UNVERIFIED_LAVA_BUFFER for c in buffer):
+            card_hit("C-1230", "岩浆缓冲带或未观测格阻断远征干地扫掠")
+            break
+        takes_drop = cell[1] == goal[1] - 2
+        goal = cell
+        if guarded:
+            break
+    return (goal, takes_drop, guarded) if goal != origin else None
 
 
 def _discover(ex, state, pos, memo, known, *, scan):
@@ -379,41 +417,56 @@ class OverworldExpedition(Skill):
                 if forward < -1 or (launch and direction in cooled):
                     continue
                 length = min(remaining, _HOP, max(1, round(forward)))
-                lane = _dry_lane(ex, state, hop_start, direction, length)
-                # A short sideways start is still useful if it opens a tread in
-                # the original heading. Otherwise try it as its own full sector.
-                misses_bypass = (launch and lane is not None and i > 0 and forward < 1
-                                 and _dry_lane(ex, state, lane[0], directions[0], 1) is None)
-                if check_origin(hop_start) is None:
+                treads = _dry_lane(ex, state, hop_start, direction, length)
+                if (before := check_origin(hop_start)) is None:
                     return
+                lane = _lava_checked_lane(ex, state, feet_pos(before), treads) if treads else None
                 if lane is None:
                     if ((i == 0 or (i == 1 and not village))
                             and not (launch and direction in water_tried)):
                         if launch:
                             water_tried.add(direction)
-                        if (yield from cross_water(ex, state, direction, safe=safe)):
+                        if (yield from cross_water(ex, state, direction, safe=safe, avoid_lava=True)):
                             st = settle_hop()
                             if i == 1:
                                 card_hit("C-1209", "远征第二探测方向确认双岸并完成渡水")
                             break
                     continue
-                cell, takes_drop = lane
-                if misses_bypass or cell in used:
+                cell, takes_drop, guarded = lane
+                # A short sideways start should open a tread in the original
+                # heading. Otherwise try it later as its own full sector.
+                if cell in used or (launch and i > 0 and forward < 1
+                                    and not _dry_lane(ex, state, cell, directions[0], 1)):
                     continue
-                dest = (cell[0] + .5, cell[1], cell[2] + .5)
-                try:
-                    receipt = ex.move_to(pos=dest, rng=.4, timeout=8, retries=0, stop_on=("hurt", "death"))
-                except Replan as exc:
-                    code, _ = failure(exc)
-                    if code not in _MOVE_MISSES:
-                        raise
-                    yield rec("move_to", pos=dest, error_code=code, purpose="expedition_dry_lane")
+                dest = foot_center(cell)
+                if guarded:
+                    if takes_drop:
+                        card_hit("C-1230", "岩浆附近不以寻路跨越两格落差")
+                        continue  # The short-control primitive cannot verify a two-block drop.
+                    card_hit("C-1230", "远征靠近岩浆，改为单格守卫短控")
+                    yield from control_step_to(
+                        ex, state, dest, sneak=cell[1] == hop_start[1], max_steps=2,
+                        protected_fn=lambda p: not lava_buffer_clear(ex, state, (tuple(p),)),
+                        stop_on=lambda: _STOP_ON,
+                    )
                 else:
-                    yield rec("move_to", receipt, pos=dest, purpose="expedition_dry_lane")
-                    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-                        raise Replan("远征步行被中断")
+                    try:
+                        receipt = ex.move_to(pos=dest, rng=.4, timeout=8, retries=0, stop_on=_STOP_ON)
+                    except Replan as exc:
+                        code, _ = failure(exc)
+                        if code not in _MOVE_MISSES:
+                            raise
+                        yield rec("move_to", pos=dest, error_code=code, purpose="expedition_dry_lane")
+                    else:
+                        yield rec("move_to", receipt, pos=dest, purpose="expedition_dry_lane")
+                        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                            raise Replan("远征步行被中断")
                 st = settle_hop()
-                landed = block_cell(feet_pos(st))
+                actual = feet_pos(st)
+                landed = block_cell(actual)
+                if (landed != hop_start and (guarded or landed != cell)
+                        and not lava_buffer_clear(ex, state, ((x, landed[1], z) for x, z in _sweep(actual)))):
+                    raise Replan("移动后的落脚未确认避开岩浆缓冲带")
                 if landed != hop_start:
                     if landed == cell:
                         if takes_drop:

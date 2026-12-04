@@ -63,6 +63,14 @@ def _solid_floor(block: dict) -> bool:
     return not matches_fluid(block) and _floor_name(bare(block.get("name")))
 
 
+def _logical_feet_cell(read: Callable[[Cell], dict | None], pos: list[float]) -> Cell:
+    """Project feet resting in the top of dry support into the stance above it."""
+    x, y, z = cell = block_cell(pos)
+    if 0.70 <= pos[1] - y < 1.0 and (block := read(cell)) and _solid_floor(block):
+        return x, y + 1, z
+    return cell
+
+
 def _cut_tier(name: str, *, pit: bool, allow_cover: bool) -> int | None:
     if name in _SOFT or allow_cover and (name in _COVER or name.endswith("_leaves")):
         return 1

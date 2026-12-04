@@ -42,7 +42,7 @@ from ..skills.diamond import (
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
-    passive_douse_deferred, review_in_wall_retry, shore_flee_deferred,
+    review_in_wall_retry, shore_flee_deferred,
 )
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
@@ -153,7 +153,7 @@ from .diamond_push import (
     next_core_gear_upgrade,
     observe_diamond_pick,
 )
-from .flee_retry import flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_fast_flee_stall
+from .flee_retry import flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_flee_fallback_reason
 from .floating_surface import FloatingSurfaceBudget
 from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
@@ -545,10 +545,6 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
-    defer_douse = passive_douse_deferred(state, st)
-    if defer_douse and kind == "douse":
-        card_hit("C-727", "同脚格干地余火退避中，不按旧灭火意图重新派发")
-        kind = ""
     if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
@@ -573,7 +569,7 @@ def _extract_escape_intent(
             return "flee", f"近身苦力怕 距离 {hdist:g}"
         if math.isfinite(hdist) and hdist < flee_dist:
             return "flee", f"{hname or 'hostile'} 距离 {hdist:g}"
-    if st.get("on_fire") and not st.get("in_water") and not defer_douse:
+    if st.get("on_fire") and not st.get("in_water"):
         return "douse", "on_fire"
     if st.get("in_water") and not st.get("in_vehicle"):
         if state.get_recent_hurt(max_age_s=6.0):
@@ -2420,20 +2416,20 @@ class RulePlanner:
                 return PlanDecision(step, "rule", "有顶水路冷却期间尝试已核验短步", safety_escape=True)
         can_scout = not mine_wait and allow_scout and (physical_hazard or not night_respawn_eligible(state))
         wet_escape = intent in ("surface", "flee") and bool(state.st.get("in_water") or state.st.get("submerged"))
-        fast_flee_stalled = (
-            intent == "flee" and not (physical_hazard or defending)
-            and (can_scout or wet_escape) and take_fast_flee_stall(state)
+        flee_fallback_reason = (
+            take_flee_fallback_reason(state) if intent == "flee" and not (physical_hazard or defending)
+            and (can_scout or wet_escape) else ""
         )
-        if wet_escape and intent == "flee" and (esc is None or fast_flee_stalled):
+        if wet_escape and intent == "flee" and (esc is None or flee_fallback_reason):
             if (shore := self._build_emergency_escape("surface", state)) is not None:
                 if fight is not None:
                     fight.attempted_escape = True
                 card_hit("C-1033", "水中脱敌无可用撤退，改派上浮登岸而非探路")
                 return PlanDecision(shore, "rule", f"水中脱敌改试上浮登岸 ({why})", safety_escape=True)
-        fast_scout = None
-        if fast_flee_stalled and not wet_escape:
-            fast_scout = self._try_make("scout_island", {"radius": 24}, state)
-        if esc is not None and fast_scout is None:
+        fallback_scout = None
+        if flee_fallback_reason and not wet_escape:
+            fallback_scout = self._try_make("scout_island", {"radius": 24}, state)
+        if esc is not None and fallback_scout is None:
             if floating:
                 self._floating_surface.dispatch(state)
             if resume_covered:
@@ -2449,23 +2445,28 @@ class RulePlanner:
             if physical_hazard:
                 return _wait_for_physical_escape(why)
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
+        if intent in ("douse", "escape_lava") and (state.st.get("on_fire") or state.st.get("in_lava")):
+            card_hit("C-1230", "燃烧未解除且应急技能暂不可派发，不用自由寻路探路兜底")
+            return _wait_for_physical_escape(why)
         if can_scout and wet_escape:
             card_hit("C-1033", "仍在水中，禁止探路充当安全兜底")
         if can_scout and not wet_escape:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
-            sc = fast_scout or self._try_make("scout_island", {"radius": radius}, state)
+            sc = fallback_scout or self._try_make("scout_island", {"radius": radius}, state)
             if sc is not None:
                 if intent == "flee" and isinstance(sc, ScoutIsland):
                     sc.escape_only = True
                     card_hit("C-1028", "将脱敌兜底探路标为仅执行近场撤离")
-                if fast_scout is not None:
-                    card_hit("C-825", "三次快失败后改派一次可用的探路脱险")
+                if fallback_scout is not None:
+                    card_hit("C-825", "连续撤退失败后改派一次可用的探路脱险")
                 if stalled_flee:
                     card_hit("C-343", "同格逃生退避期间改派安全探路脱险")
                 if fight is not None:
                     fight.attempted_escape = True
-                return PlanDecision(sc, "rule", f"安全意图兜底脱险 ({intent}: {why})", safety_escape=True)
+                reason = (f"{flee_fallback_reason}，改派有界探路脱险" if fallback_scout is not None
+                          else f"安全意图兜底脱险 ({intent}: {why})")
+                return PlanDecision(sc, "rule", reason, safety_escape=True)
         if fight is not None:
             if intent == "flee" and not stalled_flee and fight.retry_pending and not fight.retry_used:
                 esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)

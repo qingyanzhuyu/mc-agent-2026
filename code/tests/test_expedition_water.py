@@ -158,12 +158,12 @@ class WaterWorld(GridWorld):
         assert self.st["on_ground"] and not self.st["in_water"] and not self.st["in_vehicle"]
         assert not 0 < block_cell(self.st["pos"])[0] <= self.width
 
-    def cross(self, *, safe=None, direction=(1, 0)):
+    def cross(self, *, safe=None, direction=(1, 0), avoid_lava=False):
         ex, state = self.session()
         result = []
 
         def flow():
-            result.append((yield from cross_water(ex, state, direction, safe=safe)))
+            result.append((yield from cross_water(ex, state, direction, safe=safe, avoid_lava=avoid_lava)))
 
         records = drive(flow(), ex)
         assert len(ex.acts) == len([row for row in records if row["op"] != "look"])
@@ -282,6 +282,30 @@ class ExpeditionWaterTests(unittest.TestCase):
                 self.assertFalse(world.cross()[0])
                 self.assertEqual(world.calls, [])
 
+    def test_expedition_declines_lava_adjacent_dry_banks_without_changing_default_crossing(self):
+        for bank_x in (0, 7):
+            with self.subTest(bank_x=bank_x):
+                world = WaterWorld(items={"oak_boat": 1})
+                world.overrides[(bank_x, 62, 1)] = {"name": "flowing_lava"}
+                self.assertFalse(world.cross(avoid_lava=True)[0])
+                self.assertEqual(world.calls, [])
+                self.assertTrue(world.cross()[0])
+
+    def test_expedition_reobserves_far_bank_lava_before_dismounting(self):
+        class ChangingBank(WaterWorld):
+            def move_to(self, *args, **kwargs):
+                receipt = super().move_to(*args, **kwargs)
+                if self.steers == 1:
+                    self.overrides[(self.width + 1, 63, 1)] = {"name": "lava"}
+                return receipt
+
+        world = ChangingBank(items={"oak_boat": 1})
+        ok, records, state = world.cross(avoid_lava=True)
+        self.assertFalse(ok)
+        self.assertEqual(world.steers, 2)
+        self.assertEqual([r["op"] for r in records].count("dismount"), 1)
+        self.assertEqual(block_cell(state.pos), (0, 64, 0))
+
     def test_control_steers_when_gateway_only_pathfinds(self):
         world = WaterWorld(items={"oak_boat": 1}, mode="control_steer")
         ok, records, state = world.cross()
@@ -386,6 +410,33 @@ class FrontierExpeditionTests(unittest.TestCase):
             x, _, z = st["pos"]
             st["biome"] = "savanna" if x > 4 else "taiga" if z < -4 else "meadow" if z > 4 else "plains"
             return st
+
+    def test_lava_adjacent_mid_lane_tread_breaks_the_long_hop(self):
+        class WalkableCoast(self.Coast):
+            def control(self, **keys):
+                self.calls.append(("control", keys))
+                if not keys.get("forward"):
+                    assert keys == {"wait": False}
+                    return {}
+                assert keys["sneak"] and keys["stop_on"] == ("hurt", "death")
+                assert math.isclose(keys["yaw"], -math.pi / 2)
+                # Script one dry tread per press; no pathfinder simulation.
+                self.st["pos"][0] += 1.
+                return {"pos": list(self.st["pos"])}
+
+        for fluid in ("lava", "flowing_lava"):
+            with self.subTest(fluid=fluid):
+                floor = {(x, 63, 0): "grass_block" for x in range(13)}
+                floor[(5, 62, 1)] = fluid  # Below the diagonal side of tread 4, not at the destination.
+                world = WalkableCoast(blocks=floor, items={"iron_pickaxe": 1, "bread": 4})
+                world.st.update(dimension="overworld", is_day=True)
+                ex, state = world.session()
+                memo_for(state).record_landmark("taiga", (40, 64, 0), meta={"radar": True})
+
+                with self.assertRaises(EnvBlocked):
+                    drive(OverworldExpedition(), ex, state)
+                self.assertEqual(ex.acts, ["control"] * 6)  # Three verified presses and their releases.
+                self.assertEqual(block_cell(state.pos), (3, 64, 0))
 
     def test_blocked_east_hint_rotates_south_and_only_cools_local_expedition(self):
         floor = {(0, 63, z): "grass_block" for z in range(13)}

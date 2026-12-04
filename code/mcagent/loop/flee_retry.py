@@ -20,6 +20,9 @@ _FLEE_FAILURE_WINDOW_S = 30.0
 _FLEE_BACKOFF_S = 15.0
 _FLEE_REGION_RADIUS = 6.0
 _FLEE_REGION_FAILURES = 3
+_CLOSE_MELEE_WINDOW_S = 10.0
+_CLOSE_MELEE_FAILURES = 3
+CLOSE_FLEE_MOVE_FAILURES = {"path_not_found", "stalled"}
 _FAR_STALL_REASON = "远距撤退未产生"
 _PATH_STALL_REASON = "path_not_found"
 _NO_ROUTE_REASON = "未找到可确认的安全退路"
@@ -62,10 +65,20 @@ class _CloseStall:
     count: int
 
 
+@dataclass(slots=True)
+class _MeleeFailures:
+    scope: _Scope
+    start: _Point
+    threat: tuple[str, int]
+    reason: str
+    attempts: deque[float]
+
+
 _stalls: WeakKeyDictionary[State, _FleeStall] = WeakKeyDictionary()
 _oscillations: WeakKeyDictionary[State, _FleeOscillation] = WeakKeyDictionary()
-_fast_stalls: WeakKeyDictionary[State, tuple[_Scope, _Cell]] = WeakKeyDictionary()
+_fast_stalls: WeakKeyDictionary[State, tuple[_Scope, _Cell, tuple[str, int] | None, str]] = WeakKeyDictionary()
 _close_stalls: WeakKeyDictionary[State, _CloseStall] = WeakKeyDictionary()
+_melee_failures: WeakKeyDictionary[State, _MeleeFailures] = WeakKeyDictionary()
 
 
 def flee_hostile_isolated(state: State, st: dict, client) -> bool:
@@ -86,19 +99,70 @@ def clear_flee_retry(state: State) -> None:
     _oscillations.pop(state, None)
     _fast_stalls.pop(state, None)
     _close_stalls.pop(state, None)
+    _melee_failures.pop(state, None)
 
 
-def mark_fast_flee_stall(state: State) -> None:
+def mark_fast_flee_stall(
+    state: State, *, threat: tuple[str, int] | None = None, reason: str = "撤退连续三次快失败",
+) -> None:
     pos = state.st.get("pos")
     if _move_position(pos):
-        _fast_stalls[state] = (flee_retry_scope(state), block_cell(pos))
+        _fast_stalls[state] = (flee_retry_scope(state), block_cell(pos), threat, reason)
 
 
-def take_fast_flee_stall(state: State) -> bool:
+def take_flee_fallback_reason(state: State) -> str:
     """Offer the planner one alternative dispatch, not a new flee cooldown."""
     stall = _fast_stalls.pop(state, None)
     pos = state.st.get("pos")
-    return stall is not None and _move_position(pos) and stall == (flee_retry_scope(state), block_cell(pos))
+    if stall is None or not _move_position(pos):
+        return ""
+    scope, cell, threat, reason = stall
+    if (scope == flee_retry_scope(state) and cell == block_cell(pos)
+            and (threat is None or threat == close_melee_stall(state, state.st, pos))):
+        return reason
+    return ""
+
+
+def _local_flee_stall(start: _Point | None, pos) -> bool:
+    return (start is not None and _move_position(pos)
+            and abs(pos[1] - start[1]) < FLEE_MIN_HORIZONTAL_PROGRESS
+            and math.hypot(pos[0] - start[0], pos[2] - start[2]) < FLEE_MIN_HORIZONTAL_PROGRESS)
+
+
+def close_melee_stall(state: State, st: dict, start: _Point | None) -> tuple[str, int] | None:
+    if not (_local_flee_stall(start, st.get("pos")) and can_defend_from_stance(state, st)):
+        return None
+    hostile = safety_proximity_hostile(state, st)
+    if hostile.get("type") != "player" and stalled_flee_kind(hostile) == "melee":
+        return bare(hostile["name"]), hostile["id"]
+    return None
+
+
+def close_flee_failure_reason(reason: str, code: str = "") -> str:
+    if code in CLOSE_FLEE_MOVE_FAILURES:
+        return code
+    if reason.startswith((_CLOSE_THREAT_FAILURE, _NO_ROUTE_FAILURE)):
+        return reason
+    if _PATH_STALL_REASON in reason:
+        return _PATH_STALL_REASON
+    return ""
+
+
+def _record_melee_failure(
+    state: State, scope: _Scope, start: _Point, threat: tuple[str, int], reason: str, now: float,
+) -> None:
+    history = _melee_failures.get(state)
+    if (history is None or history.scope != scope or history.threat != threat or history.reason != reason
+            or math.dist(start, history.start) >= FLEE_MIN_HORIZONTAL_PROGRESS):
+        history = _melee_failures[state] = _MeleeFailures(scope, start, threat, reason, deque())
+    while history.attempts and now - history.attempts[0] >= _CLOSE_MELEE_WINDOW_S:
+        history.attempts.popleft()
+    history.attempts.append(now)
+    if len(history.attempts) == _CLOSE_MELEE_FAILURES:
+        _melee_failures.pop(state, None)
+        detail = f"贴身撤退同因 10 秒内连败三次：{reason}"
+        mark_fast_flee_stall(state, threat=threat, reason=detail)
+        card_hit("C-1230", f"{detail}，申请改走既有脱险兜底")
 
 
 def _recent_close_stall(state: State, scope: _Scope, position: _Point, now: float) -> _CloseStall | None:
@@ -111,7 +175,7 @@ def _recent_close_stall(state: State, scope: _Scope, position: _Point, now: floa
 
 
 def stalled_flee_ready(state: State) -> bool:
-    """Two consecutive local stalls buy one defensive dispatch, never a physical-hazard override."""
+    """Legacy pre-dispatch defense for creepers and repeated hurt interruptions."""
     st = state.st
     pos = st.get("pos")
     if state not in _close_stalls or not _move_position(pos) or not can_defend_from_stance(state, st):
@@ -213,30 +277,39 @@ def flee_stall_active(state: State) -> bool:
 
 def record_flee_result(
     state: State, scope: _Scope, start: _Point | None, reason: str, *,
-    fast: bool = False, hurt_interrupted: bool = False,
-) -> None:
+    fast: bool = False, hurt_interrupted: bool = False, error_code: str = "",
+) -> bool:
+    """Record flee progress; return whether C-1230 owns this failure's dispatch budget."""
     _fast_stalls.pop(state, None)
     pos = state.st.get("pos")
     if start is None or not _move_position(pos) or flee_retry_scope(state) != scope:
         clear_flee_retry(state)
-        return
+        return False
     now = time.monotonic()
-    moved = math.hypot(pos[0] - start[0], pos[2] - start[2])
+    local = _local_flee_stall(start, pos)
+    close_reason = "贴身受击中断" if hurt_interrupted else close_flee_failure_reason(reason, error_code)
+    threat = close_melee_stall(state, state.st, start) if close_reason else None
     stalled = any(marker in reason for marker in _STALL_REASONS)
-    if (moved < FLEE_MIN_HORIZONTAL_PROGRESS and abs(pos[1] - start[1]) < FLEE_MIN_HORIZONTAL_PROGRESS
-            and (stalled or hurt_interrupted or reason.startswith(_CLOSE_THREAT_FAILURE))
-            and stalled_flee_kind(safety_proximity_hostile(state, state.st))):
+    if (local and (hurt_interrupted or (threat is None and (stalled or reason.startswith(_CLOSE_THREAT_FAILURE))))
+            and (kind := stalled_flee_kind(safety_proximity_hostile(state, state.st)))
+            and (kind == "creeper" or hurt_interrupted)):
         previous = _recent_close_stall(state, scope, start, now)
         _close_stalls[state] = _CloseStall(scope, tuple(pos), now, min(2, previous.count + 1) if previous else 1)
     else:
         _close_stalls.pop(state, None)
+    if threat is not None:
+        _stalls.pop(state, None)
+        _oscillations.pop(state, None)
+        _record_melee_failure(state, scope, start, threat, close_reason, now)
+        return True
+    _melee_failures.pop(state, None)
     if fast:
         reason = ""  # Fast failures still don't arm the existing terrain or regional backoffs.
     _record_flee_oscillation(state, scope, start, reason, now)
-    if (not stalled or fast or moved >= FLEE_MIN_HORIZONTAL_PROGRESS
+    if (not stalled or fast or math.hypot(pos[0] - start[0], pos[2] - start[2]) >= FLEE_MIN_HORIZONTAL_PROGRESS
             or (cell := block_cell(pos)) != block_cell(start)):
         _stalls.pop(state, None)
-        return
+        return False
     if _PATH_STALL_REASON in reason:
         card_hit("C-900", "原始寻路失败且同格无进展，纳入逃生停滞统计")
     previous = _stalls.get(state)
@@ -248,3 +321,4 @@ def record_flee_result(
                 card_hit("C-834", "远距撤退连续同格停滞，启动同格退避")
     else:
         _stalls[state] = _FleeStall(scope, cell, now + _FLEE_FAILURE_WINDOW_S, cooling=False)
+    return False

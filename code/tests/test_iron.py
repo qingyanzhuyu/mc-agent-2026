@@ -4397,6 +4397,31 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(2, 64, 0)])
         world.assert_exhausted()
 
+    def test_surface_fill_steps_away_from_remaining_flow_before_handoff(self):
+        world = LavaFixture()
+
+        def collect(fixture, **request):
+            self.assertEqual(request["pos"], list(fixture.source))
+            fixture.items.update(bucket=0, lava_bucket=1)
+            fixture.blocks.pop(fixture.source)
+            fixture.blocks[1, 63, 0] = "flowing_lava"
+            return {"changed": True}
+
+        def retreat(fixture, **keys):
+            self.assertTrue(keys["forward"])
+            self.assertAlmostEqual(keys["yaw"], math.pi / 2)
+            fixture.st["pos"] = [-.5, 64, .5]
+            return {"moved": 1.0}
+
+        world.queue("interact", collect)
+        world.queue("advancements", {"advancements": []})
+        world.queue("control", retreat)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["interact", "control"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(state.pos, [-.5, 64, .5])
+
     def test_scans_past_flowing_outer_ring(self):
         class RimWorld(LavaFixture):
             @staticmethod

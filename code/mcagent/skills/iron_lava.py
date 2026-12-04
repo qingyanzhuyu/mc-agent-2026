@@ -24,6 +24,7 @@ from .landmark_nav import (
 )
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
 from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
+from .lava_safety import retreat_from_lava
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
@@ -1110,6 +1111,14 @@ class FillLavaBucket(Skill):
         state.refresh_inventory(ex.client)
         if state.count("lava_bucket"):
             return
+        scope = state.world_scope(), state.connection_epoch
+        yield from self._fill(ex, state)
+        if state.count("lava_bucket") and (state.world_scope(), state.connection_epoch) == scope:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not st.get("on_fire") and (state.world_scope(), state.connection_epoch) == scope:
+                yield from retreat_from_lava(ex, state, st, reason="post_fill_lava", stop_on=("hurt", "death"))
+
+    def _fill(self, ex, state):
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is False:
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")

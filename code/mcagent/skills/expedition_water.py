@@ -10,6 +10,7 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .field import _drop_name
 from .items import OPEN_AIR, bare, is_open_air_block
+from .lava_safety import lava_buffer_clear
 from .nav_control import _full, _sweep, available as control_available
 from .observations import observe_block, refresh_inventory
 from .recipes import (
@@ -63,21 +64,22 @@ def _source(block: dict) -> bool:
             and str((block.get("properties") or {}).get("level")) == "0")
 
 
-def _dry_cells(ex: Executor, state: State, cells: Iterable[Cell]) -> bool:
+def _dry_cells(ex: Executor, state: State, cells: Iterable[Cell], *, avoid_lava: bool = False) -> bool:
     cells = tuple(cells)
     blocks = get_cached_blocks(ex, [_at_y(c, dy) for c in cells for dy in (-1, 0, 1)],
                                state=state, force=True)
-    return all(_land_block(blocks.get(_at_y(c, -1), {})) and is_open_air_block(blocks.get(c, {}))
-               and is_open_air_block(blocks.get(_at_y(c, 1), {})) for c in cells)
+    return (all(_land_block(blocks.get(_at_y(c, -1), {})) and is_open_air_block(blocks.get(c, {}))
+                and is_open_air_block(blocks.get(_at_y(c, 1), {})) for c in cells)
+            and (not avoid_lava or lava_buffer_clear(ex, state, cells)))
 
 
-def _dry_at(ex: Executor, state: State, st: dict, *banks: Cell) -> bool:
+def _dry_at(ex: Executor, state: State, st: dict, *banks: Cell, avoid_lava: bool = False) -> bool:
     if st.get("on_ground") is not True or st.get("in_vehicle") or st.get("in_water"):
         return False
     pos = feet_pos(st)
     cell = block_cell(pos)
     return (cell in banks and abs(pos[1] - cell[1]) <= .05
-            and _dry_cells(ex, state, ((x, cell[1], z) for x, z in _sweep(pos))))
+            and _dry_cells(ex, state, ((x, cell[1], z) for x, z in _sweep(pos)), avoid_lava=avoid_lava))
 
 
 def _clear_rows(ex: Executor, state: State, origin: Cell, direction: Direction, rows: range) -> bool:
@@ -90,7 +92,8 @@ def _clear_rows(ex: Executor, state: State, origin: Cell, direction: Direction, 
                and is_open_air_block(blocks.get(_at_y(c, 1), {})) for c in columns)
 
 
-def water_crossing_width(ex: Executor, state: State, origin: Cell, direction: Direction) -> int | None:
+def water_crossing_width(ex: Executor, state: State, origin: Cell, direction: Direction, *,
+                         avoid_lava: bool = False) -> int | None:
     """Read-only proof of a three-column water lane with two dry banks."""
     first = _step(origin, direction, dy=-1)
     if not _source(observe_block(ex, first, force=True)):
@@ -104,7 +107,8 @@ def water_crossing_width(ex: Executor, state: State, origin: Cell, direction: Di
         far = _at_y(floor, 1)
         near_inside = _step(origin, direction, -1)
         if (_land_block(block) and n - 1 >= _MIN_WIDTH
-                and _dry_cells(ex, state, (origin, near_inside, far, _step(far, direction)))
+                and _dry_cells(ex, state, (origin, near_inside, far, _step(far, direction)),
+                               avoid_lava=avoid_lava)
                 and _clear_rows(ex, state, origin, direction, range(1, n))):
             return n - 1
         break
@@ -287,7 +291,7 @@ def _steer(ex: Executor, check: Status, bank: Cell, heading: Direction) -> Flow:
 
 
 def _land(ex: Executor, state: State, check: Status, landed: Status, bank: Cell,
-          heading: Direction) -> Flow:
+          heading: Direction, *, avoid_lava: bool) -> Flow:
     yaw = _yaw(heading)
 
     def aligned(st: dict) -> bool:
@@ -305,7 +309,7 @@ def _land(ex: Executor, state: State, check: Status, landed: Status, bank: Cell,
         st = check()
     pos = feet_pos(st)
     cells = _exit_footprint(pos, bank, heading)
-    if (not cells or not _dry_cells(ex, state, cells | {bank, _step(bank, heading)})
+    if (not cells or not _dry_cells(ex, state, cells | {bank, _step(bank, heading)}, avoid_lava=avoid_lava)
             or not _clear_rows(ex, state, bank, heading, range(-1, 0))):
         return False
     st = check()
@@ -321,7 +325,7 @@ def _land(ex: Executor, state: State, check: Status, landed: Status, bank: Cell,
 
 
 def _recover(ex: Executor, state: State, check: Status, bank: Cell, heading: Direction,
-             boat: str, entity_id: int) -> Generator[dict, None, None]:
+             boat: str, entity_id: int, *, avoid_lava: bool) -> Generator[dict, None, None]:
     inventory = refresh_inventory(ex, state)
     if inventory.get("empty_slots") == 0:
         return
@@ -355,7 +359,7 @@ def _recover(ex: Executor, state: State, check: Status, bank: Cell, heading: Dir
                     or block_cell((px, py, pz)) not in (bank, _step(bank, heading))):
                 continue
             cells = _sweep((x, y, z), ux, uz, .7)
-            if not _dry_cells(ex, state, ((ix, bank[1], iz) for ix, iz in cells)):
+            if not _dry_cells(ex, state, ((ix, bank[1], iz) for ix, iz in cells), avoid_lava=avoid_lava):
                 continue
             # §4.16: one bounded dry nudge inland; no swim, pursuit or persistent keys.
             latest = check()
@@ -372,11 +376,12 @@ def _recover(ex: Executor, state: State, check: Status, bank: Cell, heading: Dir
 
 
 def cross_water(ex: Executor, state: State, direction: Direction, *,
-                safe: Callable[[dict], bool] | None = None) -> Flow:
+                safe: Callable[[dict], bool] | None = None, avoid_lava: bool = False) -> Flow:
     """Cross only a proven cardinal source-water lane; success requires a fresh dry landing.
 
     ``safe`` sees fresh outbound/arrival status. A veto afloat allows a verified retreat
     without that gate; exceptions/preemption never trigger an unconditional dismount.
+    Expedition opts into a lava buffer on dry approaches; the lava-acquisition caller does not.
     """
     if direction not in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         return False
@@ -403,13 +408,14 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
 
     def dry(bank: Cell, *, inside: Cell | None = None) -> dict:
         st = observe()
-        if not _dry_at(ex, state, st, bank, inside):
+        if not _dry_at(ex, state, st, bank, inside, avoid_lava=avoid_lava):
             raise Replan("未确认角色已在指定干岸稳妥着地")
         return st
 
     st = observe()
     origin = block_cell(feet_pos(st))
-    if not _dry_at(ex, state, st, origin) or any(st.get(k) for k in ("jumping", "sneaking", "held_controls")):
+    if (not _dry_at(ex, state, st, origin, avoid_lava=avoid_lava)
+            or any(st.get(k) for k in ("jumping", "sneaking", "held_controls"))):
         return False
 
     def departure() -> dict:
@@ -423,7 +429,7 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
 
     try:
         gate(st)
-        width = water_crossing_width(ex, state, origin, direction)
+        width = water_crossing_width(ex, state, origin, direction, avoid_lava=avoid_lava)
         if width is None:
             return False
         launch = _step(origin, direction, 2)
@@ -434,7 +440,7 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
         boat = next((b for b in BOAT_PLANKS if state.count(b)), None)
         if boat is None:
             boat = yield from _prepare_boat(ex, state, origin, direction, departure)
-            if boat is None or water_crossing_width(ex, state, origin, direction) != width:
+            if boat is None or water_crossing_width(ex, state, origin, direction, avoid_lava=avoid_lava) != width:
                 return False
             inventory = refresh_inventory(ex, state)
         old = {i for i, _ in _boats(ex, boat)}
@@ -500,12 +506,12 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
     card_hit("C-258", "确认登乘已观测双岸水道中的自用船")
     veto = False
     try:
-        if (_dry_cells(ex, state, (far, _step(far, direction)))
+        if (_dry_cells(ex, state, (far, _step(far, direction)), avoid_lava=avoid_lava)
                 and _clear_rows(ex, state, origin, direction, range(1, width + 1))
                 and (yield from _steer(ex, outbound, far, direction))
-                and (yield from _land(ex, state, outbound, far_dry, far, direction))):
+                and (yield from _land(ex, state, outbound, far_dry, far, direction, avoid_lava=avoid_lava))):
             card_hit("C-258", "渡水后确认对岸干地着陆")
-            yield from _recover(ex, state, far_dry, far, direction, boat, entity_id)
+            yield from _recover(ex, state, far_dry, far, direction, boat, entity_id, avoid_lava=avoid_lava)
             far_dry()
             return True
     except _GateClosed:
@@ -516,17 +522,17 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
 
     x, _, z = feet_pos(aboard())
     row = 1 + math.floor((x - ox - .5 * ux) * ux + (z - oz - .5 * uz) * uz)
-    if (_dry_cells(ex, state, (origin, _step(origin, reverse)))
+    if (_dry_cells(ex, state, (origin, _step(origin, reverse)), avoid_lava=avoid_lava)
             and _clear_rows(ex, state, origin, direction, range(1, row + 1))
             and (yield from _steer(ex, aboard, origin, reverse))
-            and (yield from _land(ex, state, aboard, near_dry, origin, reverse))):
+            and (yield from _land(ex, state, aboard, near_dry, origin, reverse, avoid_lava=avoid_lava))):
         card_hit("C-258", "未渡至对岸，乘船退回并确认出发岸干地")
         if not veto:
             def recover_near() -> dict:
                 return gate(near_dry())
 
             try:
-                yield from _recover(ex, state, recover_near, origin, reverse, boat, entity_id)
+                yield from _recover(ex, state, recover_near, origin, reverse, boat, entity_id, avoid_lava=avoid_lava)
             except _GateClosed:
                 pass
         return False
