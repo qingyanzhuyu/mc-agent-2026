@@ -4840,6 +4840,51 @@ class DiamondTests(unittest.TestCase):
                         self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                         self.assertEqual(world.blocks[ore], "deepslate_diamond_ore")
 
+    def test_blocked_upper_fishbone_cools_only_a_shaft_rewalked_to_its_tip(self):
+        y = 7
+        route = [(x, y - x, 0) for x in range(-60, 1)]
+        entry, tip = route[0], route[-1]
+        for walked, detour in ((True, False), (True, True), (False, False)):
+            with self.subTest(walked=walked, detour=detour):
+                world = self._blocked_stair_world(y=y)
+                for x, height, z in route:
+                    world.blocks[x, height - 1, z] = "stone"
+                    for dy in (0, 1, 2):
+                        world.blocks[x, height + dy, z] = "air"
+                world.blocks.update({(1, y, 0): "lava", (0, y, 1): "water", (0, y, -1): "water"})
+                if detour:
+                    # One supported horizontal foothold, but no way to extend it.
+                    world.blocks.update({(0, y, 1): "lava", (0, y, -1): "stone", (0, y - 2, -1): "air"})
+                    world.blocks.update({(x, by, z): "bedrock" for x, z in ((-1, -1), (1, -1), (0, -2))
+                                         for by in (y - 1, y, y + 1)})
+                start = entry if walked else tip
+                world.st["pos"] = [start[0] + 0.5, start[1], 0.5]
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft(entry, lowest_pos=tip, heading=(1, 0), route=route)
+
+                with patch.object(memo, "_clock", return_value=100.0) as clock:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(tuple(map(floor, state.pos)), (0, y, -1) if detour else tip)
+                    self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                    self.assertIn("下探否决", blocked.exception.searched_volume)
+                    self.assertEqual(shaft_entry_cooling(state, entry, dimension="overworld"), walked)
+                    if not walked:
+                        continue
+
+                    clock.return_value = 399.0
+                    world.st["pos"] = [entry[0] + 0.5, entry[1], 4.5]
+                    world.blocks[entry[0], entry[1] - 1, 4] = "stone"
+                    world.calls.clear()
+                    with self.assertRaises(EnvBlocked):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertFalse(any(op == "move_to" and tuple(map(floor, args["pos"])) in route
+                                         for op, args in world.calls))
+                    self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+                    clock.return_value = 400.0
+                    self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
     def test_prospect_budget_stops_before_second_cut(self):
         for branch in (False, True):
             with self.subTest(branch=branch):

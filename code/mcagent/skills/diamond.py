@@ -1775,6 +1775,7 @@ class MineDiamond(Skill):
         branches_done = 0
         branch_level = branch_heading = None
         tried_upper_fishbone = False
+        blocked_upper_tip = None
         branched = False
         marked_group = 0
         mark_extended_branch = False
@@ -3318,6 +3319,8 @@ class MineDiamond(Skill):
                                 card_hit("C-1235", f"Y={origin[1]} 下探 {stairs} 级后受阻，尝试一次同层鱼骨")
                             if (yield from prospect_branch(origin, partial_recovery=False)):
                                 continue
+                            if descent_reasons and shelter is None:
+                                blocked_upper_tip = origin
                         elif deferred_branch and shelter is None:
                             if origin[1] > _PARTIAL_BRANCH_Y:
                                 card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
@@ -3440,12 +3443,22 @@ class MineDiamond(Skill):
                     card_hit("C-1235", f"本趟新增阶梯仍停在 Y={origin[1]}，累计同一浅井的停顿")
 
         collected = state.count("diamond")
+        # The terminal foothold can be past the recorded tip after a dry bypass fails to descend.
+        upper_entry_cooled = (
+            stall_key is not None and descent_stopped and collected == initial
+            and approached_shaft_tip is not None and blocked_upper_tip == origin == path[-1]
+        )
+        if upper_entry_cooled:
+            cool_shaft_entry(state, stall_key[1], dimension="overworld", ttl_s=300.0)
+            card_hit("C-1269", f"复走主井末端后在 Y={origin[1]} 下阶、绕洞与鱼骨均受阻，冷却井口 300 秒")
         if collected:
             yield self._partial(initial, collected, goal_qty)
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
                             if descent_reasons else "")
         wait_for_retry = shallow_stopped and not shallow_entry_cooled
-        if shallow_entry_cooled:
+        if upper_entry_cooled:
+            next_step = "正 Y 钻石层下阶、绕洞与鱼骨均受阻，井口已冷却，请换区块另开干燥井道"
+        elif shallow_entry_cooled:
             next_step = "浅层下探受阻，井口已冷却，请换区块另开干燥井道"
         elif wait_for_retry:
             next_step = "浅层下探受阻，保留现有井道待续挖"
