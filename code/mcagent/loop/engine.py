@@ -973,7 +973,7 @@ class MainLoop:
         response = brake_ledger.record_failure(
             self.state, skill.name, outcome, code, message, error, now=self._clock(),
             main_path=main_path, safety_return=safety_return,
-            args=skill.args, client=self.client,
+            args=skill.args, client=self.client, shaft_redirect=skill.shaft_redirect,
         )
         if response is not None and self.observer is not None:
             self.observer.on_brake_response(rec("brake_response", response.payload()))

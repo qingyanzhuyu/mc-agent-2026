@@ -1850,6 +1850,38 @@ class DiamondTests(unittest.TestCase):
         moves = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
         self.assertEqual(moves[:3], [(0, 40, 1), (0, 40, 2), (0, 39, 3)])
 
+    def test_redirect_mines_a_level_branch_when_no_stair_is_safe(self):
+        for y in (-13, 0, 1):
+            with self.subTest(y=y):
+                start, rib, ore = (0.5, y, 0.5), (0, y, 1), (1, y + 1, 1)
+                blocks = {(x, by, z): "deepslate" for x in range(-3, 4)
+                          for by in range(y - 2, y + 4) for z in range(-3, 5)}
+                blocks.update({(0, y, 0): "air", (0, y + 1, 0): "air",
+                               (0, y, -1): "water", (1, y, 0): "water",
+                               ore: "deepslate_diamond_ore"})
+                world = ProspectWorld(start=start, blocks=blocks, exposures={rib: (ore,)})
+                ex, state = world.session()
+                record_mine_trail(state, [(0.5, y + 3, 1.5), (-0.5, y + 2, 1.5),
+                                          (-0.5, y + 1, 0.5), start],
+                                  scope=state.world_scope(), dry_descent=True, surface_entry=True)
+                skill = MineDiamond(count=1)
+                skill.shaft_redirect = 3
+
+                if y > 0:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertEqual(state.count("diamond"), 0)
+                    continue
+
+                steps = drive(skill, ex, state)
+
+                vetoes = next(row["result"]["reasons"] for row in steps if row["op"] == "descent_blocked")
+                self.assertEqual(set(vetoes), {"north", "east", "south", "west"})
+                moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+                self.assertIn(rib, moves)
+                self.assertTrue(all(pos[1] == y for pos in moves))
+                self.assertEqual(state.count("diamond"), 1)
+
     def _descent_rpc_fixture(self):
         clock, gateway = _Clock(), _MiningGateway()
         origin, landing, side = (15, 70, 8), (16, 69, 8), (17, 71, 8)

@@ -1648,6 +1648,7 @@ class MineDiamond(Skill):
             else CARDINALS[0]
         )
         redirect = self.shaft_redirect if redirect_route else 0
+        entered_redirected = bool(redirect)
         stairs = 0
         reach_mod = _reach_mod()
 
@@ -2258,7 +2259,7 @@ class MineDiamond(Skill):
             mark_extended_branch = branches_done >= 2 or origin[1] > -54
             if branch_level != origin[1]:
                 branch_heading = heading
-                if origin[1] > _DEEP_BRANCH_Y and partial_recovery:
+                if origin[1] > _DEEP_BRANCH_Y and partial_recovery and state.count("diamond") > initial:
                     card_hit("C-589", f"Y={origin[1]} 下阶受阻且已采到钻石，优先正交鱼骨续探")
             deep_prospect = origin[1] < _DEEP_LOCAL_ORE_Y
             branch_hits = yield from within_budget(branch_mine_level(
@@ -2990,9 +2991,14 @@ class MineDiamond(Skill):
                                       ore_hint=downhill_ore if directions is None else None, directions=directions),
                             descending=True,
                         )
-                    if (step is None and branch_room and (at_branch_level or deep or partial_recovery)
+                    normal_branch = at_branch_level or deep or partial_recovery
+                    redirected_branch = entered_redirected and origin[1] <= 0 and not normal_branch
+                    if (step is None and branch_room and (normal_branch or redirected_branch)
                             and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
-                        if (yield from prospect_branch(origin, partial_recovery=partial_recovery)):
+                        if redirected_branch:
+                            card_hit("C-934", f"Y={origin[1]} 井底换向仍无法下阶，改试同层鱼骨")
+                            deferred_branch = False
+                        if (yield from prospect_branch(origin, partial_recovery=partial_recovery or redirected_branch)):
                             continue
                         if partial_recovery and not stop_descent and shelter is None:
                             card_hit("C-589", "正交鱼骨无可用落脚，回退干地绕洞")
