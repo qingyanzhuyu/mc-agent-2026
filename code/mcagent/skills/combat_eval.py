@@ -43,7 +43,7 @@ _STALLED_MELEE = frozenset({
     "zombie", "husk", "drowned", "zombie_villager", "spider", "cave_spider", "slime", "magma_cube",
     "silverfish", "endermite",
 })
-_STALLED_FLEE_RANGE = 3.0
+STALLED_FLEE_CONTACT_RANGE = 3.0
 STALLED_FLEE_STRIKE_RANGE = 3.2
 STALLED_FLEE_TRACK_RANGE = 5.5
 _STALLED_WEAPONS = tuple(sorted(
@@ -196,7 +196,7 @@ def best_melee_weapon(state: "State", st: Mapping[str, Any]) -> str | None:
     return _best_owned(state, st, _STALLED_WEAPONS)[0]
 
 
-def stalled_flee_kind(target: Mapping[str, Any], *, radius: float = _STALLED_FLEE_RANGE) -> str:
+def stalled_flee_kind(target: Mapping[str, Any], *, radius: float = STALLED_FLEE_CONTACT_RANGE) -> str:
     if type(target.get("id")) is not int or not 0.0 <= _num(target.get("dist"), math.inf) <= radius:
         return ""
     name = bare(target.get("name")).strip().lower()
@@ -731,15 +731,18 @@ def decide_combat_or_flee(
     """综合双方战力与躲避可行性，决定当下反杀 (`fight`) 或躲避 (`flee`)。"""
     st = _state_snapshot(state)
     if stalled:
-        radius = _STALLED_FLEE_RANGE if locked_target_id is None else STALLED_FLEE_TRACK_RANGE
+        radius = STALLED_FLEE_STRIKE_RANGE if locked_target_id is None else STALLED_FLEE_TRACK_RANGE
         seen = observe_nearby_hostiles(ex, state, radius=radius, require_entities=True)
-        close = [mob for mob in seen if mob["dist"] <= _STALLED_FLEE_RANGE]
+        close = [mob for mob in seen if mob["dist"] <= STALLED_FLEE_STRIKE_RANGE]
         target = next((mob for mob in close if stalled_flee_kind(mob) == "creeper"), None)
         if target is None:
             target = next((mob for mob in seen if mob.get("id") == locked_target_id
                            and stalled_flee_kind(mob, radius=radius) == "melee"), None)
         if target is None:
-            target = next((mob for mob in close if stalled_flee_kind(mob) == "melee"), None)
+            target = next((mob for mob in close if stalled_flee_kind(mob, radius=STALLED_FLEE_STRIKE_RANGE)
+                           == "melee"), None)
+            if target is not None and target["dist"] > STALLED_FLEE_CONTACT_RANGE:
+                card_hit("C-1303", "实测近战怪已在有界自保射程，不因旧 3 格门槛跳过")
         power = evaluate_combat_power(state, close)
         evasion = EvasionAssessment(False, 0.0, 0, False, "连续两次撤离未产生有效位移")
         # Measured failed retreats override the usual HP and win-ratio floors, not hard vetoes.

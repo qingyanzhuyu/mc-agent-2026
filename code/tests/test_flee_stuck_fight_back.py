@@ -112,6 +112,76 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual((hit["entity_id"], hit["max_hits"], hit["chase"]), (7, 1, False))
         self.assertAlmostEqual(state.pos[0], -0.1)
 
+    def test_retreat_stall_at_rounded_strike_range_uses_fresh_entity_distance(self):
+        for offset, in_reach in ((0.3, True), (0.7, False)):
+            with self.subTest(in_reach=in_reach):
+                world, ex, state, _ = self.setup_session(items={"stone_sword": 1})
+                x, y, z = state.pos
+                world.mob["pos"] = [x - offset, y + 1, z - 3]  # Both distances round to 3.2.
+                status = world.status
+
+                def rounded_status(**kw):
+                    st = status(**kw)
+                    if world.mob:
+                        st["nearest_hostile"]["dist"] = round(st["nearest_hostile"]["dist"], 1)
+                    return st
+
+                with patch.object(world, "status", side_effect=rounded_status), \
+                        patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                              return_value=self.stationary_retreat):
+                    state.set_status(world.status())
+                    if in_reach:
+                        drive(EmergencyEscape(intent="flee"), ex, state)
+                        hit, = [args for action, args in world.calls if action == "attack"]
+                        self.assertEqual((hit["entity_id"], hit["chase"]), (7, False))
+                        self.assertIsNone(world.mob)
+                    else:
+                        with self.assertRaisesRegex(Replan, "水平位移不足"):
+                            drive(EmergencyEscape(intent="flee"), ex, state)
+                        self.assertNotIn("attack", ex.acts)
+
+    def test_fast_replans_at_3_3m_do_not_spin_when_scout_is_unavailable(self):
+        world, ex, state, planner = self.setup_session()
+        planner.registry.pop("scout_island")
+        world.mob["pos"][0] = state.pos[0] + 3.3
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                   return_value=self.stationary_retreat):
+            result = self.loop(world, ex, state, planner, max_steps=8).run()
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
+
+    def test_stalled_melee_without_scout_waits_but_reopens_when_evidence_changes(self):
+        for change in ("expiry", "approach", "hurt", "new_mob"):
+            for distance in (3.2, 3.3):
+                with self.subTest(change=change, distance=distance):
+                    world, _, state, planner = self.setup_session()
+                    planner.registry.pop("scout_island")
+                    world.mob["pos"][0] = state.pos[0] + distance
+                    state.set_status(world.status())
+                    start = tuple(state.pos)
+                    with patch("mcagent.loop.flee_retry.time") as clock:
+                        for now in (0.0, 0.5, 1.0):
+                            clock.monotonic.return_value = now
+                            self.assertIsInstance(planner.select(state, []).skill, EmergencyEscape)
+                            record_flee_result(state, flee_retry_scope(state), start, STALLED, fast=True)
+                        clock.monotonic.return_value = 1.5
+                        waiting = planner.select(state, [])
+                        self.assertIsNone(waiting.skill)
+                        self.assertTrue(waiting.safety_escape)
+                        if change == "expiry":
+                            clock.monotonic.return_value = 6.0
+                        elif change == "approach":
+                            world.mob["pos"][0] = start[0] + 3.1
+                        elif change == "hurt":
+                            world.st["health"] -= 1
+                        else:
+                            world.mob["id"] += 1
+                        state.set_status(world.status())
+                        retry = planner.select(state, [])
+                        self.assertIsInstance(retry.skill, EmergencyEscape)
+                        self.assertEqual(retry.skill.args["intent"], "flee")
+
     @staticmethod
     def stationary_retreat(ex, state, intent):
         yield rec("move_to", ex.move_to(pos=list(state.pos), rng=0))
