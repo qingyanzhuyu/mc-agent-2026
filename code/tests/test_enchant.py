@@ -208,6 +208,56 @@ class EnchantPlanningTests(unittest.TestCase):
                 goal = GOAL_MAP["enchant_item"]
                 self.assertEqual(bool(rank_actionable_goals(state, (goal,))), expected)
 
+    def test_missing_lapis_dispatches_memo_ore_before_building_the_station(self):
+        ore = (1, 64, 0)
+        world = EnchantWorld(items={"diamond_pickaxe": 1, "diamond": 2, "book": 1}, at_table=False, xp=2)
+        world.pick_uses["diamond_pickaxe"] = 600
+        world.blocks[ore] = "deepslate_lapis_ore"
+        ex, state = world.session()
+        memo_for(state).record_seen("lapis_ore", "deepslate_lapis_ore", ore)
+        rules = RulePlanner(ledger=(GOAL_MAP["enchant_item"],))
+
+        def cut(w, *, pos, collect, **_):
+            self.assertEqual((tuple(pos), collect), (ore, True))
+            w.items["lapis_lazuli"] = 4
+            return {"dug": w.blocks.pop(ore), "gained": {"lapis_lazuli": 4}}
+
+        world.queue("dig", cut)
+        skill, reason = rules.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        drive(skill, ex, state)
+        self.assertEqual(state.count("lapis_lazuli"), 4)
+        skill, reason = rules.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual((skill.name, skill.args["count"]), ("mine_obsidian", 4))
+
+    def test_missing_lapis_ore_does_not_open_a_blind_or_pre_diamond_chain(self):
+        goal = GOAL_MAP["enchant_item"]
+        for items, xp, distance in (
+            ({"diamond_pickaxe": 1}, 0, 1),
+            ({"iron_pickaxe": 1}, 2, 1),
+            ({"diamond": 2}, 2, 1),
+            ({"diamond_pickaxe": 1}, 2, 20),
+        ):
+            with self.subTest(items=items, xp=xp, distance=distance):
+                _, state = EnchantWorld(items=items, at_table=False, xp=xp).session()
+                memo_for(state).record_seen("lapis_ore", "lapis_ore", (distance, 64, 0))
+                self.assertFalse(rank_actionable_goals(state, (goal,)))
+
+    def test_ranked_enchant_retrieves_known_boxed_lapis_even_with_a_table(self):
+        items = {"diamond_pickaxe": 1, "enchanting_table": 1}
+        _, state = EnchantWorld(items=items, at_table=False, xp=2).session()
+        memo = memo_for(state)
+        chest = (2, 64, 0)
+        memo.record_chest(chest, role="camp", items={"lapis_lazuli": 2})
+        rules = RulePlanner(ledger=(GOAL_MAP["enchant_item"],))
+        skill, reason = rules.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual((skill.name, skill.args["mode"], skill.args["item"], skill.args["count"]),
+                         ("manage_camp_chest", "withdraw", "lapis_lazuli", 1))
+        memo.invalidate_chest(chest, reason="missing_block")
+        self.assertIsNone(rules.expand_objective_skill(state)[0])
+
 
 class EnchantTests(unittest.TestCase):
     def test_carves_shelter_worksite_without_touching_sealed_exit(self):

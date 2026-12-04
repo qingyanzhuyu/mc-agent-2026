@@ -24,6 +24,7 @@ from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
 from ..skills.enchant import known_enchanting_table
+from ..skills.enchant_lapis import GatherEnchantLapis
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
@@ -96,6 +97,8 @@ _IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
 _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 _WAX_ON_READY = "@wax_on_ready"
+_ENCHANT_LAPIS_INPUT = "lapis_lazuli>=1"
+_ENCHANT_LAPIS_SUPPLY = (_ENCHANT_LAPIS_INPUT, GatherEnchantLapis.name, ())
 PORTAL_CHAIN_GOALS = frozenset(("form_obsidian", "enter_the_nether"))
 PORTAL_ARMOR_RETRY_S = 60.0
 PORTAL_OBSIDIAN_COUNT = 10
@@ -199,8 +202,9 @@ class GoalSpec:
         if self.id == "enchant_item" and not state.inventory_dirty and (
             state.count("enchanting_table") or known_enchanting_table(state)
             or (state.count("diamond") >= 2 and (state.count("obsidian") >= 4 or diamond_pick_available(state)))
+            or (not state.count("lapis_lazuli") and (state.count("diamond") >= 2 or diamond_pick_available(state)))
         ):
-            return ()  # Direct table evidence or the means to supply one replaces advancement history.
+            return ()  # Existing supplies or lapis-only preparation need no mining advancement.
         if self.id == "lava_bucket" and state.count("bucket"):
             return tuple(pid for pid in self.prereq_goals if pid != "iron_tools")
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
@@ -260,8 +264,11 @@ class GoalSpec:
             return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
                            gather_fallbacks=(*water_prep, obsidian_fallback, *ignition_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
-            if not state.count("lapis_lazuli") or state.count("enchanting_table") or known_enchanting_table(state):
-                return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
+            if not state.count("lapis_lazuli"):
+                # Confirm lapis before spending the time and diamonds on a new station.
+                return replace(self, prereq_items=(_ENCHANT_LAPIS_INPUT,), gather_fallbacks=(_ENCHANT_LAPIS_SUPPLY,))
+            if state.count("enchanting_table") or known_enchanting_table(state):
+                return replace(self, prereq_items=(_ENCHANT_LAPIS_INPUT,), gather_fallbacks=())
         if self.id != FULL_DIAMOND_ARMOR or (item := next_diamond_armor(state)) is None:
             return self
         args = (("item", item),)
@@ -914,9 +921,10 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="enchant_item",
         prereq_goals=("mine_diamond",),
-        prereq_items=("lapis_lazuli>=1", "obsidian>=4", "diamond>=2"),
+        prereq_items=(_ENCHANT_LAPIS_INPUT, "obsidian>=4", "diamond>=2"),
         gather_when_blocked=True,
         gather_fallbacks=(
+            _ENCHANT_LAPIS_SUPPLY,
             ("obsidian>=4", "mine_obsidian", (("count", 4),)),
             ("diamond>=2", "mine_diamond", (("count", 4),)),
         ),
@@ -3153,9 +3161,17 @@ def effective_goal_cost(
             return goal.est_cost_s if check_item_expr(state, "@bed_wood>=3") else 24.0
         if same_color_wool_count(state) and wool_opportunity(state, state.snapshot()):
             return 28.0
-    if goal.id == "enchant_item" and state is not None and enchant_inputs_ready(state, state.st):
-        card_hit("C-1195", "附魔台与附魔材料齐备，排序只计制作和附魔耗时")
-        return 30.0
+    if (goal.id == "enchant_item" and state is not None and not state.inventory_dirty
+            and state.count("lapis_lazuli") >= 1 and (state.st.get("xp_level") or 0) >= 1):
+        if enchant_inputs_ready(state, state.st):
+            card_hit("C-1195", "附魔台与附魔材料齐备，排序只计制作和附魔耗时")
+            return 30.0
+        has_table = state.count("enchanting_table") > 0 or known_enchanting_table(state)
+        if has_table or (diamond_pick_available(state)
+                         and (state.count("obsidian") >= 4 or state.count("diamond") >= 2)):
+            cost = 75.0 if has_table or state.count("book") else 95.0
+            card_hit("C-1236", f"附魔准齐备按 {cost:.0f} 秒估值，不计历史未命中惩罚")
+            return cost
     if goal.id == "use_lodestone" and state is not None and lodestone_inputs_ready(state, state.st, memo_for(state)):
         card_hit("C-1228", "磁石与指南针已齐料，估值按 35 秒且不计历史未命中惩罚")
         return 35.0

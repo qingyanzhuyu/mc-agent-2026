@@ -14,6 +14,7 @@ from ..skills.combat_scene import (
     _open_retreat, gate_reason, has_open_field_kit,
 )
 from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
+from ..skills.enchant_lapis import enchant_lapis_ores
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
 from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
@@ -37,7 +38,7 @@ from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
-    diamond_milestone_reached, side_landmark_travel,
+    diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -280,16 +281,22 @@ def enchant_preparation_ready(state: State, status: Mapping[str, Any]) -> bool:
 
 
 def enchant_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> str:
-    if not enchant_preparation_ready(state, status):
-        if state.inventory_dirty:
-            return "附魔前需核对背包"
-        if state.count("lapis_lazuli"):
-            return "没有附魔经验且附近未观察到可采的经验矿"
-        # Stock retrieval remains a valid preparation step, not permission to mine table inputs.
-        if not (memo.has_chest_stock(dimension=state.world_scope()[0])
-                and next(withdraw_requests(state, {"lapis_lazuli": 1}), None)):
-            return "没有青金石或可取用的已知青金石库存"
-    return ""
+    if enchant_preparation_ready(state, status):
+        return ""
+    if state.inventory_dirty:
+        return "附魔前需核对背包"
+    if state.count("lapis_lazuli"):
+        return "没有附魔经验且附近未观察到可采的经验矿"
+    if (memo.has_chest_stock(dimension=state.world_scope()[0])
+            and next(withdraw_requests(state, {"lapis_lazuli": 1}), None)):
+        card_hit("C-1236", "缺青金石时保留已知箱存补料链")
+        return ""
+    if ((status.get("xp_level") or 0) >= 1
+            and (diamond_pick_available(state) or state.count("diamond") >= 2)
+            and enchant_lapis_ores(state, status)):
+        card_hit("C-1236", "钻石阶段已有经验和近场可采青金石，开放顺采前置")
+        return ""
+    return "没有青金石或可取用的已知青金石库存"
 
 
 def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:

@@ -262,6 +262,48 @@ class PostIronFastTrackTests(unittest.TestCase):
                 else:
                     self.assertIsNone(planner.expand_objective_skill(state)[0])
 
+    def test_near_ready_enchant_keeps_a_bounded_roi_under_zero_hit_telemetry(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 20, "hits": 0}}
+        base = {"diamond_pickaxe": 1, "diamond": 2, "lapis_lazuli": 1}
+        for extra, expected in (
+            ({"book": 1, "obsidian": 4}, 30.0),
+            ({"book": 1}, 75.0),
+            ({}, 95.0),
+        ):
+            with self.subTest(extra=extra):
+                _, state = self.world(base | extra, xp_level=1).session()
+                step, = rank_actionable_goals(state, (goal,), telemetry=telemetry)
+                self.assertEqual(step.path_cost, expected)
+                self.assertEqual(step.roi, round(goal.score / expected, 4))
+
+    def test_enchant_uses_a_held_or_known_station_without_a_diamond_pick(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 3, "hits": 0}}
+        for held in (False, True):
+            with self.subTest(held=held):
+                _, state = self.world({"lapis_lazuli": 1, "enchanting_table": int(held)}, xp_level=1).session()
+                if not held:
+                    memo_for(state).record_station("enchanting_table", (2, 64, 0))
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 75.0)
+
+    def test_enchant_cost_discount_requires_live_supplies_and_xp(self):
+        goal = GOAL_MAP["enchant_item"]
+        telemetry = {goal.id: {"episodes": 3, "hits": 0}}
+        base = {"lapis_lazuli": 1, "diamond_pickaxe": 1, "diamond": 2}
+        for extra, xp, dirty in (
+            ({}, 0, False),
+            ({}, 1, True),
+            ({"lapis_lazuli": 0}, 1, False),
+            ({"diamond": 1}, 1, False),
+            ({"diamond_pickaxe": 0}, 1, False),
+        ):
+            with self.subTest(extra=extra, xp=xp, dirty=dirty):
+                _, state = self.world(base | extra, xp_level=xp).session()
+                if dirty:
+                    state.invalidate_inventory()
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 640.0)
+
     def test_lodestone_starts_from_a_known_boxed_compass_not_random_chests(self):
         goal = GOAL_MAP["use_lodestone"]
         planner = self.planner(goal.id, completed=(_IRON_TOOLS,)).for_objective(goal.id)

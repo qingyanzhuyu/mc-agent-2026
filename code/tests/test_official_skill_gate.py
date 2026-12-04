@@ -24,6 +24,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "night_mine_branch": "C-986 仅离线验证；同层支道、补封与原地顺采待真机验收。",
     "night_mine_materials": "C-986 仅离线验证；隔离凹槽桶交互及原地掉落拾取待真机验收。",
     "gather_enchant_book_material": "C-1021 仅离线验证；成年牛干地接近及甘蔗掉落需真机验收。",
+    "gather_enchant_lapis": "C-1236 仅离线验证；待确认真机记忆矿点短距干路、采集及原路返回。",
 }
 
 
