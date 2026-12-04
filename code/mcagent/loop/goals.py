@@ -27,7 +27,9 @@ from ..skills.enchant import known_enchanting_table
 from ..skills.enchant_lapis import GatherEnchantLapis
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
-from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
+from ..skills.iron_gear import (
+    FIRST_IRON_HELMET_INGOTS, IRON_ARMOR_REINFORCEMENT, first_iron_helmet_due, iron_armor_slot_protected, next_iron_armor,
+)
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
@@ -38,7 +40,7 @@ from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import (
     BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count,
-    iron_pick_replacement_urgent,
+    iron_pick_replacement_urgent, iron_pick_reserve,
 )
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
@@ -77,7 +79,7 @@ from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
     bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
     immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
-    sniper_opportunity_ready,
+    opening_score_ready, sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
@@ -238,9 +240,15 @@ class GoalSpec:
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
+        if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and first_iron_helmet_due(state):
+            ingots = FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
+            need = f"iron_ingot>={ingots}"
+            return replace(self, skill_args=(("item", "iron_helmet"),), prereq_items=(need,),
+                           gather_fallbacks=((need, "smelt_iron", (("count", max(1, ingots - state.count("iron_ingot"))),)),))
         spends_kit_iron = (self.id == "lava_bucket"
                            or (self.id == "obtain_armor" and self.skill == "craft_iron_gear")
-                           or (self.id == "deflect_arrow" and not state.count("shield")))
+                           or (self.id == "deflect_arrow" and not state.count("shield")
+                               and (not iron_pick_count(state) or first_iron_helmet_due(state))))
         if spends_kit_iron and bucket_kit_priority(state):
             if _BUCKET_KIT_INPUT in self.prereq_items:
                 return self
@@ -4077,14 +4085,20 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
+            opening_score = opening_score_ready(step.root_goal, step.step_goal, state, status,
+                                                resolved_memo, completed_advs)
             return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",
                     step.root_goal.id == rebuild_goal or step.root_goal is restore,
-                    not defer_armor(step), prio[0], sleep_now,
+                    not defer_armor(step), prio[0], sleep_now, opening_score,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:
             first = raw_candidates[0][1]
+            if (any(step.step_goal.id == "mine_diamond" for _, step in raw_candidates)
+                    and opening_score_ready(first.root_goal, first.step_goal, state, status,
+                                            resolved_memo, completed_advs)):
+                card_hit("C-1234", f"先派 {first.root_goal.id}，后派首次采钻")
             if first.root_goal.id == first.step_goal.id == "tactical_fishing":
                 card_hit("C-780", "近岸捞鱼已就绪，战术排序优先兑现后再推进铁后主线")
             elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id, state):

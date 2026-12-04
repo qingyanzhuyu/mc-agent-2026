@@ -105,26 +105,27 @@ class ObjectiveRankingTests(unittest.TestCase):
         after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": hostile})
         # No diamond observation: the mine itself is how we get that evidence.
         candidates, suspended = collect_objective_candidates(after_pickaxe)
-        self.assertEqual([c.goal_id for c in candidates[:2]], ["crafters_crafting_crafters", "shiny_gear"])
-        self.assertFalse(candidates[1].unscouted_resource)
-        deferred = {c.goal_id for c in suspended if c.wake_on == "diamond_stage_blocked_or_done"}
-        self.assertTrue({"obtain_armor", "deflect_arrow"} <= deferred, deferred)
+        positions = {c.goal_id: i for i, c in enumerate(candidates)}
+        for cheap in ("obtain_armor", "deflect_arrow", "plant_seed", "crafters_crafting_crafters"):
+            self.assertLess(positions[cheap], positions["shiny_gear"])
+        self.assertFalse(candidates[positions["shiny_gear"]].unscouted_resource)
         lodestone = next(c for c in suspended if c.goal_id == "use_lodestone")
         self.assertIn("磁石绑定物资未齐", lodestone.message)
-        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "crafters_crafting_crafters")
-        self.assertFalse(validate_objective({"goal_id": "obtain_armor"}, after_pickaxe)[0])
+        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "deflect_arrow")
+        self.assertTrue(validate_objective({"goal_id": "obtain_armor"}, after_pickaxe)[0])
 
-        # Without the redstone, the first-diamond path is still the next objective.
-        after_pickaxe = _state(**stock)
+        # An unscouted diamond line remains executable once the short goals are done.
+        after_pickaxe = _state(**{**stock, "iron_ingot": 0})
         after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": hostile})
-        candidates, suspended = collect_objective_candidates(after_pickaxe)
+        planner.rules.completed_advancements.update({
+            "minecraft:story/obtain_armor", "minecraft:husbandry/plant_seed", "minecraft:story/deflect_arrow",
+        })
+        candidates, suspended = collect_objective_candidates(
+            after_pickaxe, completed_advs=planner.rules.completed_advancements,
+        )
         self.assertEqual(candidates[0].goal_id, "shiny_gear")
         self.assertIn("crafters_crafting_crafters", {c.goal_id for c in suspended})
         self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "shiny_gear")
-
-        # A cooling mine is not an executable diamond stage.
-        make("mine_diamond", {"count": 4}).mark_failed(cooldown_s=60)
-        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "obtain_armor")
 
         # 已有空桶，装岩浆不触碰首把铁镐的 3 锭预留。
         no_sticks = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
@@ -170,7 +171,7 @@ class ObjectiveRankingTests(unittest.TestCase):
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
         # No local table: exercise objective timeout, not the proactive crafting path.
-        state = _state(oak_log=3, iron_pickaxe=2, iron_ingot=6, stick=2, shears=1, shield=1, bucket=2)
+        state = _state(oak_log=3, iron_pickaxe=2, stick=2, shears=1, shield=1, bucket=2)
         stalled = replace(GOAL_MAP["shiny_gear"], prereq_goals=())
         quick = replace(GOAL_MAP["obtain_armor"], prereq_goals=())
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)
@@ -179,13 +180,15 @@ class ObjectiveRankingTests(unittest.TestCase):
         deep = replace(GOAL_MAP["enchant_item"], prereq_goals=(prep_b.id,), score=75, est_cost_s=20)
         planner = CampaignPlanner(strategy="rule", ledger=(stalled, quick, wax, prep_a, prep_b, deep),
                                   clock=lambda: 130.0)
-        self.assertEqual(planner.rule_objective(state, exclude_goals={stalled.id}).goal_id, quick.id)
+        funded = _state(oak_log=3, iron_pickaxe=2, iron_ingot=6, stick=2, shears=1, shield=1, bucket=2)
+        self.assertEqual(planner.rule_objective(funded, exclude_goals={stalled.id}).goal_id, quick.id)
 
         planner.set_objective(Objective(stalled.id, 120.0, started_at=130.0))
         attempt = planner.select(state, [])
         self.assertEqual(attempt.objective.goal_id, stalled.id)
         self.assertEqual(attempt.skill.name, "mine_diamond")
         planner.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=125.0)
+        state.set_inventory(funded.inventory)
         decision = planner.select(state, [])
         self.assertEqual(decision.objective_trigger, "budget_exceeded")
         self.assertEqual(decision.objective.goal_id, quick.id)

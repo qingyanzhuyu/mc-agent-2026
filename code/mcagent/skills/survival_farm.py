@@ -69,6 +69,9 @@ _FLOCK_RETRY_S = 90.0
 _FLOCK_MAX_CLUSTERS = 3
 _EMPTY_FLOCK_COOLDOWN_S = 600.0
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
+_PLANT_GRASS_RADIUS, _PLANT_GRASS_LIMIT = 32, 32
+# Aim for a small reserve after planting one seed, without prolonging the search.
+_PLANT_SEED_GOAL = 3
 MAX_APPROACH_FAILS = 3
 _SEED_MISS_TTL_S = 120
 _SEED_WAKE_DISTANCE = 12
@@ -390,6 +393,7 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描草丛")
     status = _require_seed_stance(ex, state, state.snapshot(), before)
     pending = dict.fromkeys(tuple(row["pos"]) for row in grass["blocks"] if row["name"] in _GRASS)
+    far_origin = grass["origin"] if planting and radius > _GRASS_RADIUS else None
     routes = _seed_routes(state, status)
     tried_anchors, tried_stands, failed_clusters = set(), set(), set()
     approach_fails = 0
@@ -398,7 +402,7 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
     blocked_until = math.inf
     needs_sweep = True
     wake = _SEED_WAKE if planting else "chunk_moved"
-    max_distance = min(radius, _GRASS_RADIUS)
+    max_distance = radius if planting else min(radius, _GRASS_RADIUS)
     while True:
         batch_pos, sneaking = status["pos"], status.get("sneaking")
         cut = 0
@@ -415,8 +419,12 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
                 card_hit("C-489", "采种用区块段复核当前眼距内草丛")
             before = _seed_baseline(state, status)
             terrain = None
-            cut += (yield from _dig_seed_source(ex, state, pos, collect=False))
+            dug = yield from _dig_seed_source(ex, state, pos, collect=False)
+            cut += dug
             status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), before, force=True)
+            if dug and far_origin is not None and math.dist(far_origin, pos) > _GRASS_RADIUS:
+                card_hit("C-1234", "为播种采集原 20 格范围外的草丛")
+                far_origin = None
             if cut == _GRASS_BATCH or (status["pos"], status.get("sneaking")) != (batch_pos, sneaking):
                 break
         if cut or needs_sweep:
@@ -432,8 +440,8 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
             continue
         now = monotonic()
         if routes.paused_at(status["pos"], now):
-            raise _site_missing("附近草丛的寻路仍在冷却，请离开受阻区域或补种子",
-                                "reachable_wheat_seeds", radius, limit, wake=wake)
+            missing = "附近草丛的寻路仍在冷却，请离开受阻区域或补种子"
+            break
 
         def cluster_rank(anchor):
             feet = foot_center(anchor)
@@ -472,45 +480,50 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
                     failure_origin = tuple(status["pos"])
                 approach_fails += 1
                 failure_until = until
-                if approach_fails >= MAX_APPROACH_FAILS:
-                    routes.pause = (failure_origin, failure_until)
-                    raise _site_missing(f"连续 {approach_fails} 次未能接近草丛，请换观测区",
-                                        "reachable_wheat_seeds", radius, limit, wake=wake)
             status = state.snapshot()
             break
         else:
+            if approach_fails:
+                routes.pause = (failure_origin, failure_until)
+            elif now < blocked_until < math.inf:
+                routes.pause = (tuple(status["pos"]), blocked_until)
+            else:
+                wake = "site_seen" if planting else "chunk_moved"
+            missing = f"可达草丛未凑齐 {goal_qty} 粒小麦种子，请换观测区或补种子"
             break
-    if approach_fails:
-        routes.pause = (failure_origin, failure_until)
-    elif now < blocked_until < math.inf:
-        routes.pause = (tuple(status["pos"]), blocked_until)
-    else:
-        wake = "site_seen" if planting else "chunk_moved"
-    raise _site_missing(f"可达草丛未凑齐 {goal_qty} 粒小麦种子，请换观测区或补种子",
-                        "reachable_wheat_seeds", radius, limit, wake=wake)
+        if approach_fails >= MAX_APPROACH_FAILS:
+            routes.pause = (failure_origin, failure_until)
+            missing = f"连续 {approach_fails} 次未能接近草丛，请换观测区"
+            break
+    if planting:
+        if state.inventory_dirty:
+            _fresh_inventory(ex, state)
+        if state.count(_WHEAT) > 0:
+            return  # Safe, bounded exhaustion: one verified seed still suffices for planting.
+    raise _site_missing(missing, "reachable_wheat_seeds", radius, limit, wake=wake)
 
 
 def planting_opportunity_seen(terrain, state, status, missing, after):
     if not _on_ground(status):
         return False
+
+    def observed(names, radius):
+        return terrain.cache.observed_positions(
+            names, dimension=terrain.dimension, origin=status["pos"], radius=radius, after=after,
+        )
+
     if missing == "reachable_wheat_seeds":
         if not state.inventory_dirty and (_find_seed(state) or state.count("pumpkin")):
             return True
-        names, radius = (*_GRASS, "pumpkin"), _GRASS_RADIUS
-    else:
-        base = missing.partition(":")[2]
-        names = (base, *_TILLABLE) if base == "farmland" else (base,)
-        radius = _BLOCK_RADIUS
-    candidates = terrain.cache.observed_positions(
-        names, dimension=terrain.dimension, origin=status["pos"], radius=radius, after=after,
-    )
-    if missing != "reachable_wheat_seeds":
-        return any(_planting_stand(terrain, status, pos) is not None for pos in candidates)
-    return any(
-        abs(pos[1] - status["pos"][1]) <= 6
-        and _stand_for(terrain, status, block_pos=pos, reach=FAST_DIG_REACH) is not None
-        for pos in candidates
-    )
+        return any(
+            abs(pos[1] - status["pos"][1]) <= 6
+            and _stand_for(terrain, status, block_pos=pos, reach=FAST_DIG_REACH, max_distance=radius) is not None
+            for names, radius in ((_GRASS, _PLANT_GRASS_RADIUS), (("pumpkin",), _PUMPKIN_RADIUS))
+            for pos in observed(names, radius)
+        )
+    base = missing.partition(":")[2]
+    names = (base, *_TILLABLE) if base == "farmland" else (base,)
+    return any(_planting_stand(terrain, status, pos) is not None for pos in observed(names, _BLOCK_RADIUS))
 
 
 def _planting_stand(ex, status, pos, *, for_food=False):
@@ -865,7 +878,12 @@ class PlantSeed(Skill):
                 if crafted["consumed"].get("pumpkin") != 1:
                     raise Replan("合成南瓜种子后未确认只消耗了一个南瓜")
             else:
-                yield from _gather_wheat(ex, state, 1, planting=True)
+                yield from _gather_wheat(ex, state, _PLANT_SEED_GOAL, radius=_PLANT_GRASS_RADIUS,
+                                         limit=_PLANT_GRASS_LIMIT, planting=True)
+                if state.count(_WHEAT) >= _PLANT_SEED_GOAL:
+                    card_hit("C-1234", "播种前实收至少三粒小麦种子")
+                else:
+                    card_hit("C-1234", "有界采种不足三粒，使用已实收种子继续播种")
                 seed = _WHEAT
         yield from _plant_crop(ex, state, seed)
         yield rec("verify_crop", {"crop": _CROPS[seed],

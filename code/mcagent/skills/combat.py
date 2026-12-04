@@ -19,7 +19,7 @@ from .combat_scene import (
     DEFLECT, KILL_MOB, MIN_COMBAT_HEALTH, OL_BETSY, SHOOT_ARROW, SKELETONS, SOLO_HUNT_CLEARANCE, SOLO_HUNT_DISTANCE,
     SOLO_HUNT_MOBS, SOLO_HUNT_SCAN_RADIUS,
     CrowdAmbush, check_after_action, check_solo_hunt, completed, confirm_progress, find_encounter, gate_reason,
-    has_open_field_kit, interrupted, prepared_scene, refresh_encounter, select_encounter, stop_activity,
+    has_open_field_kit, interrupted, night_hunt_opener, prepared_scene, refresh_encounter, select_encounter, stop_activity,
     UnsupportedCombatStart, solo_hunt_area_clear,
 )
 from .day_hunt import STRONG_SWORDS, SpiderApproachMiss, day_hunt_clear, living, overworld_day
@@ -114,23 +114,28 @@ def _hunt_scene_options(state, requested, allowed, *, first_kill=False):
     )
 
 
-def solo_hunt_seen(state, status):
-    """A fresh complete scan can nominate a short first-kill opportunity, not authorize swings."""
-    if gate_reason(state, status, min_health=16) or carried_sword(state) not in SWORDS[:-2]:
-        return False
+def solo_hunt_seen(state, status, *, night_only=False):
+    """Nominate an encounter; the skill still has to prove isolation and safe footing."""
     hostile = status.get("nearest_hostile") or {}
-    if bare(hostile.get("name")) not in SOLO_HUNT_MOBS:
+    name = bare(hostile.get("name"))
+    opener = night_hunt_opener(state, status, name)
+    if night_only and not opener:
+        return False
+    if not opener and (name not in SOLO_HUNT_MOBS or gate_reason(state, status, min_health=16)
+                       or carried_sword(state) not in SWORDS[:-2]):
         return False
     distance = hostile.get("dist")
-    if type(distance) not in (int, float) or not 6 < distance <= SOLO_HUNT_DISTANCE:
+    if (type(distance) not in (int, float) or not 6 <= distance <= SOLO_HUNT_DISTANCE
+            or (distance == 6 and not opener) or not status.get("pos") or type(hostile.get("id")) is not int):
         return False
     scan = next((scan for scan in state.recent_entity_observations(after=monotonic() - 3)
                  if not scan.types or "hostile" in scan.types), None)
-    if scan is None or math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius:
+    if scan is None:
+        return opener  # Coarse §3.1 hint only; select_encounter requires a complete live scan.
+    if math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius:
         return False
     target = next((row for row in scan.rows
-                   if row["id"] == hostile.get("id") and _hostile(row)
-                   and bare(row.get("name")) in SOLO_HUNT_MOBS), None)
+                   if row["id"] == hostile["id"] and _hostile(row) and bare(row.get("name")) == name), None)
     return bool(target and (
         day_hunt_clear(None, status, scan.rows, target["id"]) if overworld_day(status)
         else solo_hunt_area_clear(scan.rows, status["pos"], target)
@@ -213,7 +218,10 @@ def _melee_with_stop(ex, state, scene, *, tactic: str):
     """执行近战追击并在结束时停止攻击姿态、复核状态。"""
     guard = None
     if scene.solo_hunt:
-        card_hit("C-510", "首次怪物猎人：同高短退路已确认，无掩体迎击落单近战怪")
+        if scene.night_opener:
+            card_hit("C-1234", "首镐后夜间确认落单目标、同高接战与退路，执行有界迎击")
+        else:
+            card_hit("C-510", "首次怪物猎人：同高短退路已确认，无掩体迎击落单近战怪")
         scope = state.world_scope()
 
         def guard(target, *, status=None, entities=None):
@@ -460,7 +468,8 @@ class DeflectSkeletonArrow(Skill):
         def choose():
             return select_encounter(ex, state, _shield_source, description="有掩体退路的骷髅或沙漠骷髅",
                                     missing="safe_skeleton_arrow_lane", max_distance=12, aimed=True,
-                                    night_source=True)
+                                    night_source=True, allow_solo_hunt=bool(state.count("shield")) and
+                                    night_hunt_opener(state, state.snapshot(), "skeleton"))
 
         scene = choose()
         attempted = False
@@ -481,6 +490,8 @@ class DeflectSkeletonArrow(Skill):
                 for _ in range(3):
                     attempted = True
                     target_id = scene.target["id"]
+                    if scene.night_opener:
+                        card_hit("C-1234", "首镐后对已核验的近场落单骷髅先举盾取挡箭分")
                     try:
                         receipt = _shield_pulse(ex, scene.target)
                     except (ApiError, Replan) as exc:

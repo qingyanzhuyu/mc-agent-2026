@@ -116,18 +116,14 @@ class PostIronFastTrackTests(unittest.TestCase):
         skill = self.assert_next_skill(planner, state, "craft_iron_gear")
         self.assertEqual(skill.args["item"], "iron_boots")
 
-    def test_first_pickaxe_then_bucket_kit_and_shield_before_boots(self):
+    def test_first_pickaxe_then_helmet_without_waiting_for_bucket_kit(self):
         planner = self.planner("iron_tools", "obtain_armor")
-        world = self.world({"iron_ingot": 14, "stick": 2, "oak_planks": 6})
+        world = self.world({"iron_ingot": 8, "stick": 2, "oak_planks": 6})
 
         state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
-        self.assertEqual(state.count("iron_ingot"), 11)
-        for count in (1, 2):
-            state = self.craft(planner, world, "bucket", {"iron_ingot": 3})
-            self.assertEqual(state.count("bucket"), count)
-        state = self.craft(planner, world, "shield", {"iron_ingot": 1, "oak_planks": 6})
-        self.assertEqual(state.count("iron_ingot"), 4)
-        state = self.craft(planner, world, "iron_boots", {"iron_ingot": 4})
+        self.assertEqual(state.count("iron_ingot"), 5)
+        state = self.craft(planner, world, "iron_helmet", {"iron_ingot": 5})
+        self.assertEqual(state.count("iron_ingot"), 0)
         self.assertTrue(is_goal_achieved(_ARMOR, state))
         self.assertEqual(state.count("iron_pickaxe"), 1)
 

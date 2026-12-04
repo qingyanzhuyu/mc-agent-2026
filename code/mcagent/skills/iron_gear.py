@@ -108,9 +108,27 @@ def _has_gear(item, state) -> bool:
     return state.count(item) > 0 and not (item == "bucket" and bucket_kit_priority(state))
 
 
+FIRST_IRON_HELMET_INGOTS = dict(RECIPES["iron_helmet"].ingredients)["iron_ingot"]
+
+
+def first_iron_helmet_due(state, completed_advs=()) -> bool:
+    return (not state.inventory_dirty and state.count("iron_pickaxe") > 0 and bool(iron_pick_count(state))
+            and not state.count("diamond_pickaxe")
+            and "minecraft:story/obtain_armor" not in completed_advs
+            and "minecraft:story/obtain_armor" not in state.completed_advancements
+            and not any(state.count(piece) for piece in IRON_ARMOR))
+
+
 def iron_gear_protection_allowed(state, item) -> bool:
-    """Do not spend the next iron on optional protection before buckets."""
+    """Protect urgent pick iron and the first scoring armor; buckets precede later upgrades."""
     if item not in IRON_ARMOR and item not in ("shield", "iron_sword"):
+        return True
+    if (item == "iron_helmet" and first_iron_helmet_due(state)
+            and state.count("iron_ingot") >= FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")):
+        return True
+    if (item == "shield" and state.count("iron_pickaxe") and any(state.count(piece) for piece in IRON_ARMOR)
+            and state.count("iron_ingot") > iron_pick_reserve(state, "iron_ingot")
+            and "minecraft:story/deflect_arrow" not in state.completed_advancements):
         return True
     if bucket_kit_priority(state):
         if not state.count(item) and _affordable(item, state):
@@ -385,6 +403,7 @@ class CraftIronGear(_ExactGear):
             raise Replan("铁料先用于桶和盾牌")
         if indoor and needs_gear and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
+        first_helmet = needs_gear and item == "iron_helmet" and first_iron_helmet_due(state)
         if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
         goal_qty = 1
@@ -470,6 +489,8 @@ class CraftIronGear(_ExactGear):
                 mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
             raise
         if not reinforce and isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
+            if first_helmet:
+                card_hit("C-1234", "首镐后用下一批铁锭制作首件铁甲，保留紧急补镐预算")
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:
                 try:

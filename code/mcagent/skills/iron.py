@@ -1282,6 +1282,22 @@ def _nearby_shaft_waypoints(state: "State", shaft: dict | None, cur: Sequence[fl
     return waypoints if any(math.dist(cur, wp) <= _SHAFT_WAYPOINT_RADIUS for wp in waypoints) else []
 
 
+def mine_fuel_log_shortfall(state: "State") -> int:
+    """Departure fuel reserve, distinct from wood needed for tools and a workbench."""
+    if state.count("coal") + state.count("charcoal") + 9 * state.count("coal_block") >= 8:
+        return 0
+    return max(0, 4 - sum(state.count(item) for item in _RAW_LOG_FUEL_NAMES))
+
+
+def mine_fuel_stock_requests(state: "State", shortfall: int) -> dict[str, int]:
+    return {
+        "coal": 8 - state.count("charcoal"),
+        "charcoal": 8 - state.count("coal"),
+        "coal_block": 1,
+        **{name: state.count(name) + shortfall for name in _RAW_LOG_FUEL_NAMES},
+    }
+
+
 def _log_for_fuel(stock, fuels, count: int) -> Optional[str]:
     preferred_non_log = sum(
         stock(n) * u // 2
@@ -4856,7 +4872,7 @@ class SmeltIron(Skill):
                 previous = cell, ore, origin
 
     def _gather_fuel_wood(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        # 保留地表补砍 1 块原木的兜底；有可烧的小批次时不为它绕路。
+        # 地表最多补砍 1 块原木；调用方决定是缺燃料兜底还是补底仓。
         log_types = [f"{w}_log" for w in WOODS]
         logs = ex.client.find_blocks(types=log_types, radius=24, limit=8).get("blocks") or []
         status = state.refresh_status(ex.client, max_age_s=0)
@@ -5608,7 +5624,13 @@ class SmeltIron(Skill):
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
         elif shortage and not remaining:
             card_hit("C-196", "背包原木拆板已补足，跳过冶炼寻煤")
-        if remaining and not plan and cover is None:
+        if remaining and cover is None and (
+            not plan or (not stationary and iron_pick_count(state) and mine_fuel_log_shortfall(state)
+                         and not is_underground_in_mine(ex, state) and not is_night_pickaxe_window(state.st)
+                         and safe_for_night_work(state, state.st, clear_dist=12.0))
+        ):
+            if plan:
+                card_hit("C-1234", "地表铁批燃料部分不足，先补原木再用现有木板缩批")
             yield from self._gather_fuel_wood(ex, state)
             yield from self._prepare_fuel(ex, state, count)
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)

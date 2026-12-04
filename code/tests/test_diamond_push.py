@@ -49,11 +49,11 @@ class DiamondPushTests(unittest.TestCase):
 
     def test_first_iron_gear_then_funded_reinforcement(self):
         items, worn = {"iron_ingot": 14, "oak_planks": 6}, {}
-        for piece, cost, slot in (("bucket", 3, None), ("bucket", 3, None), ("shield", 1, None),
-                                  ("iron_helmet", 5, "head"), ("iron_chestplate", 8, "chest"),
+        for piece, cost, slot in (("iron_helmet", 5, "head"), ("bucket", 3, None), ("bucket", 3, None),
+                                  ("shield", 1, None), ("iron_chestplate", 8, "chest"),
                                   ("iron_leggings", 7, "legs")):
             with self.subTest(piece=piece):
-                reinforce = bool(worn)
+                reinforce = piece in ("iron_chestplate", "iron_leggings")
                 items["iron_ingot"] = max(items["iron_ingot"], cost)
                 state = state_with(("iron_pickaxe", 200), armor=worn, **items)
                 upgrade = next_core_gear_upgrade(state, set())

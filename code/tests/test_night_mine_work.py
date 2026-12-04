@@ -443,8 +443,8 @@ class NightMineWorkTests(unittest.TestCase):
         state.set_status(world.status())
 
         def craft_armor(world, *, item, count, **_):
-            self.assertEqual((item, count), ('iron_chestplate', 1))
-            world.items['iron_ingot'] -= 8
+            self.assertEqual((item, count), ('iron_helmet', 1))
+            world.items['iron_ingot'] -= 5
             world.items[item] = 1
             return {'crafted': item, 'gained': 1, 'used_table': True}
 
@@ -452,7 +452,7 @@ class NightMineWorkTests(unittest.TestCase):
         skill = planner.choose(state).skill
         self.assertEqual(skill.name, 'craft_iron_gear')
         drive(skill, ex, state)
-        self.assertEqual(state.count('iron_chestplate'), 1)
+        self.assertEqual(state.count('iron_helmet'), 1)
         self.assertEqual(actions(world), [])
 
     def test_food_seven_cannot_set_up_a_workbench_if_the_local_table_disappears(self):

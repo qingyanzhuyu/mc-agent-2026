@@ -784,12 +784,12 @@ class FoodAndNightIronTests(unittest.TestCase):
         planks = craft("oak_planks", {"oak_log": 1}, 4)
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
+                    craft("iron_helmet", {"iron_ingot": 5}),
                     craft("bucket", {"iron_ingot": 3}),
                     craft("bucket", {"iron_ingot": 3}),
                     planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
-                    craft("iron_helmet", {"iron_ingot": 5}),
                     craft("iron_chestplate", {"iron_ingot": 8}))
-        loadout = ("iron_pickaxe", "bucket", "bucket", "shield", "iron_helmet", "iron_chestplate")
+        loadout = ("iron_pickaxe", "iron_helmet", "bucket", "bucket", "shield", "iron_chestplate")
         for index, item in enumerate(loadout):
             if index == 1:
                 world.items["iron_ingot"] += 23  # next furnace output
@@ -802,7 +802,7 @@ class FoodAndNightIronTests(unittest.TestCase):
             self.assertEqual(state.count(item), loadout[:index + 1].count(item))
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
-        self.assertEqual(equips, [("shield", "off-hand"), ("iron_helmet", "head"), ("iron_chestplate", "torso")])
+        self.assertEqual(equips, [("iron_helmet", "head"), ("shield", "off-hand"), ("iron_chestplate", "torso")])
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
         self.assertEqual(state.count("iron_ingot"), 3)
