@@ -30,9 +30,10 @@ from .diamond_push import (
     post_iron_core_active, post_iron_core_priority,
     SIDE_TRIP_COOLDOWN_S, SIDE_TRIP_SURVEY_BUDGET_S, diamond_milestone_reached, side_trip_estimate,
 )
+from .goal_environment import absence_kinds
 from .goals import (
     CORE_MAINLINE_GOALS,
-    GoalSpec, _locality_bonus_multiplier, end_entry_priority, goal_landmarks_satisfied,
+    GoalSpec, _locality_bonus_multiplier, end_entry_priority, eval_item_expr, goal_landmarks_satisfied,
     has_taming_items, is_goal_achieved, is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
@@ -46,7 +47,8 @@ from .strategy_async import (
 )
 
 if TYPE_CHECKING:
-    from .policy import CampaignPlanner, PlanDecision, RulePlanner
+    from ..skills.base import Skill
+    from .policy import CampaignPlanner, PlanDecision, RulePlanner, _EnvironmentFailure
 
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
@@ -56,6 +58,9 @@ _EMPTY_OBJECTIVE_WAKE_DIST = 2.0
 _EXPANSION_RETRY_S = 30.0
 _POST_IRON_SIDE_RETRY_S = 300.0
 _SIDE_TRIP_CORE_REVIEW_S = 5.0
+_SIDE_TRIP_MIN_COMMIT_S = 60.0
+_SIDE_CORE_MISS_WINDOW_S = 120.0
+_SIDE_CORE_MISS_RADIUS = 48.0
 _SIDE_TRIP_SURVEY_RETRY_S = 240.0
 _SIDE_TRIP_EXITS = frozenset({"side_trip_timeout", "side_trip_failed", "side_trip_core_resumed", "side_trip_unavailable"})
 _POST_IRON_SIDE_RETRY_DIST = 32.0
@@ -105,6 +110,29 @@ class _ExpansionHold:
     gates: tuple
 
 
+@dataclass(frozen=True)
+class _SideCoreAttempt:
+    step: GoalSpec
+    skill: Skill
+    started_at: float
+    scope: tuple[str, int, int]
+    previous_failure: _EnvironmentFailure | None
+
+
+@dataclass(frozen=True)
+class _SideCoreMiss:
+    at: float
+    scope: tuple[str, int, int]
+    pos: tuple[float, float]
+    predicate: str
+    stock: tuple[tuple[str, int], ...]
+
+
+def _material_count(state: State, expr: str) -> int:
+    _, count, needed, _ = eval_item_expr(state, expr)
+    return min(count, needed)
+
+
 class StrategyOrchestrator:
     """`CampaignPlanner` 在 `rule` / `llm` 战略模式下的有状态编排内核。"""
 
@@ -124,6 +152,9 @@ class StrategyOrchestrator:
         self._side_trip_failed_once: dict[str, int] = {}
         self.side_trip_timeouts: set[str] = set()
         self._last_side_core_check = float("-inf")
+        self._side_core_attempt: _SideCoreAttempt | None = None
+        self._side_core_misses: dict[str, deque[_SideCoreMiss]] = {}
+        self._side_core_chunk_steps: set[str] = set()
         self._last_post_diamond = False
         self._last_side_survey_at = float("-inf")
         self._expansion_inventory: Optional[dict] = None
@@ -252,6 +283,69 @@ class StrategyOrchestrator:
     def records_side_attempt(self, skill_name: str) -> bool:
         return self._side_trip() is not None and skill_name == self._objective_skill_name
 
+    def _remember_side_core_miss(self, state: State) -> None:
+        attempt, self._side_core_attempt = self._side_core_attempt, None
+        if attempt is None:
+            return
+        step_id = attempt.step.id
+        self._side_core_chunk_steps.discard(step_id)
+        block = self.planner.rules._environment_blocks.get(attempt.skill.attempted_scope)
+        if (block is None or block.pending_since < attempt.started_at
+                or (miss := block.pending) is None or miss is attempt.previous_failure
+                or miss.error.wake_on != "chunk_moved" or miss.position is None
+                or state.world_scope() != attempt.scope):
+            return
+        cell, x, z = miss.position
+        if cell[0].removeprefix("minecraft:") != attempt.scope[0]:
+            return
+        history = self._side_core_misses.setdefault(step_id, deque())
+        while history and block.pending_since - history[0].at >= _SIDE_CORE_MISS_WINDOW_S:
+            history.popleft()
+        stock = ()
+        if not state.inventory_dirty and state.inventory is not None:
+            spec = attempt.step.for_state(state)
+            expressions = (*spec.prereq_items, *spec.done_items, *spec.held_items,
+                           *(expr for expr, _, _ in spec.gather_fallbacks), *absence_kinds(miss.error))
+            if miss.error.missing_predicate == "safe_obsidian_source":
+                count = attempt.skill.args["count"]
+                expressions += (f"obsidian>={count}", "water_bucket", "lava_bucket",
+                                "bucket|water_bucket|lava_bucket>=2")
+            # Virtual predicates may change just by walking into range of a workstation.
+            stock = tuple((expr, _material_count(state, expr)) for expr in dict.fromkeys(expressions)
+                          if not expr.startswith("@"))
+        history.append(_SideCoreMiss(block.pending_since, attempt.scope, (x, z), miss.error.missing_predicate, stock))
+        self._side_core_chunk_steps.add(step_id)
+
+    def _side_core_commitment_holds(self, step_id: str | None, trip: Objective, state: State, now: float) -> bool:
+        if step_id not in self._side_core_chunk_steps:
+            return False
+        history = self._side_core_misses[step_id]
+        latest = history[-1]
+        if now - latest.at >= _SIDE_CORE_MISS_WINDOW_S or state.world_scope() != latest.scope:
+            return False
+        _, pos = self._retry_location(state)
+        repeated = (pos is not None
+                    and math.hypot(pos[0] - latest.pos[0], pos[2] - latest.pos[1]) <= _SIDE_CORE_MISS_RADIUS
+                    and any(
+                        now - miss.at < _SIDE_CORE_MISS_WINDOW_S
+                        and miss.scope == latest.scope and miss.predicate == latest.predicate
+                        and math.dist(miss.pos, latest.pos) <= _SIDE_CORE_MISS_RADIUS
+                        for miss in reversed(history) if miss is not latest
+                    ))
+        committing = now - trip.started_at < _SIDE_TRIP_MIN_COMMIT_S
+        if not committing and not repeated:
+            return False
+        gained = not state.inventory_dirty and any(
+            _material_count(state, expr) > before for expr, before in latest.stock
+        )
+        if committing and not gained:
+            card_hit("C-1145", "支线保护期内忽略仅由跨区块触发的核心目标恢复")
+            return True
+        if repeated and (committing or not gained):
+            card_hit("C-1145", "同区核心重复缺环境，等待支线保护期结束且关键库存实增")
+            return True
+        return False
+
     def _side_trip_status(self, state: State, now: float, *, in_skill: bool = False) -> Optional[str]:
         if (trip := self._side_trip()) is None:
             return None
@@ -276,8 +370,16 @@ class StrategyOrchestrator:
         )
         if isinstance(estimate, str):
             return "side_trip_unavailable"
-        core_roi = objective.current_core_roi(self._rule_candidates(state, now, (), core_only=True))
-        if core_roi > max(trip.side_trip_core_floor, estimate[0] if estimate else 0.0):
+        # Keep the winner's tactical step ID while preserving objective.current_core_roi's ordering.
+        core = max(
+            (candidate for candidate in self._rule_candidates(state, now, (), core_only=True)
+             if candidate.core_step_roi is not None and not candidate.env_retry),
+            key=lambda candidate: (candidate.progression_priority or post_iron_core_priority(candidate.goal_id),
+                                   candidate.core_step_roi),
+            default=None,
+        )
+        if (core is not None and core.core_step_roi > max(trip.side_trip_core_floor, estimate[0] if estimate else 0.0)
+                and not self._side_core_commitment_holds(core.step_id, trip, state, now)):
             return "side_trip_core_resumed"
         return None
 
@@ -887,6 +989,11 @@ class StrategyOrchestrator:
             # 生存技能只有明确作为台账步骤本身派发时才记账（如睡觉进度）。
             if dec.skill.name not in _NON_OBJECTIVE_BUDGET_SKILLS or dec.skill.name == step.skill:
                 self._objective_skill_name = dec.skill.name
+                if self._last_post_diamond and self.current_objective.goal_id in POST_IRON_CORE_GOALS:
+                    block = self.planner.rules._environment_blocks.get(dec.skill.attempted_scope)
+                    self._side_core_attempt = _SideCoreAttempt(
+                        step, dec.skill, now, state.world_scope(), block.pending if block is not None else None,
+                    )
             self._objective_step = (
                 step if step.id != self.current_objective.goal_id
                 and not is_prereq_satisfied(step, state, tactical.completed_advancements) else None
@@ -904,6 +1011,8 @@ class StrategyOrchestrator:
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
         p = self.planner
         self.sync_external_objective()
+        # Keep the failure evidence before refresh can clear the pending chunk wake.
+        self._remember_side_core_miss(state)
         self._objective_skill_name = None
         now = self.clock()
         self.side_trip_holds(now)

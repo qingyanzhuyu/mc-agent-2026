@@ -7,7 +7,7 @@ from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.planner.objective import resolve_objective
-from mcagent.runtime import State
+from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.landmark_nav import _cool_landmark_route
@@ -59,6 +59,31 @@ class SideQuestTests(unittest.TestCase):
     def cool_obsidian(self, planner):
         for key in planner.rules._goal_cooldown_keys(OBSIDIAN, self.state):
             skill_base._COOLDOWN[key] = float("inf")
+
+    def dispatch_wax_after_obsidian_miss(self, planner, *, predicate="safe_obsidian_source"):
+        core = planner.select(self.state, [])
+        self.assertEqual(core.objective.goal_id, OBSIDIAN)
+        self.assertEqual(core.skill.name, "mine_obsidian")
+        planner.record_environment_block(core.skill, EnvBlocked(
+            "附近没有安全黑曜石来源", missing_predicate=predicate,
+            searched_volume="露面黑曜石和岩浆源", wake_on="chunk_moved",
+        ), self.state)
+        wax = planner.select(self.state, [])
+        self.assertEqual(wax.objective.goal_id, "wax_on")
+        self.assertEqual(wax.skill.name, "harvest_honey_wax")
+        return wax
+
+    def move(self, x, z):
+        self.state.set_status({**self.state.st, "pos": [x, 64, z]})
+
+    def start_repeated_obsidian_miss_trip(self, *, second_predicate="safe_obsidian_source"):
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, water_bucket=0)
+        planner = self.planner(OBSIDIAN, "wax_on")
+        self.dispatch_wax_after_obsidian_miss(planner)
+        self.move(24.5, 0.5)
+        self.now += 20
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, water_bucket=1)
+        return planner, self.dispatch_wax_after_obsidian_miss(planner, predicate=second_predicate)
 
     def test_far_honey_enters_menu_and_is_dispatched_while_obsidian_cools(self):
         planner = self.planner(OBSIDIAN, HONEY)
@@ -202,6 +227,66 @@ class SideQuestTests(unittest.TestCase):
         self.now += 1800
         honey, = (c for c in planner._strategy.build_context(self.state).eligible_goals if c.goal_id == HONEY)
         self.assertAlmostEqual(honey.marginal_roi, 15 * 0.75 * 0.25 / (140 + 120 / 4), places=6)
+
+    def test_chunk_wake_does_not_interrupt_wax_until_commitment_window_ends(self):
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1)
+        planner = self.planner(OBSIDIAN, "wax_on")
+        wax = self.dispatch_wax_after_obsidian_miss(planner)
+        self.move(24.5, 0.5)
+        self.now += 20
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, dirt=12)
+        self.assertIsNone(planner.side_trip_interrupt(self.state, wax))
+        self.assertIs(planner.select(self.state, []).objective, wax.objective)
+        self.now += 40
+        resumed = planner.select(self.state, [])
+        self.assertEqual(resumed.objective_trigger, "side_trip_core_resumed")
+        self.assertEqual(resumed.objective.goal_id, OBSIDIAN)
+
+    def test_core_material_gain_can_interrupt_after_one_chunk_wake_miss(self):
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, water_bucket=0)
+        planner = self.planner(OBSIDIAN, "wax_on")
+        wax = self.dispatch_wax_after_obsidian_miss(planner)
+        self.move(24.5, 0.5)
+        self.now += 20
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, water_bucket=1)
+        self.state.invalidate_inventory()
+        self.assertIsNone(planner.side_trip_interrupt(self.state, wax))
+        self.now += 5
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, water_bucket=1)
+        self.assertEqual(planner.side_trip_interrupt(self.state, wax), "side_trip_core_resumed")
+
+    def test_repeated_local_core_miss_needs_both_commitment_and_new_material(self):
+        planner, wax = self.start_repeated_obsidian_miss_trip()
+        self.move(24.5, 24.5)
+        self.now += 20
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, lava_bucket=1)
+        self.assertIsNone(planner.side_trip_interrupt(self.state, wax))
+        self.now += 40
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1)
+        self.assertIsNone(planner.side_trip_interrupt(self.state, wax))
+        self.now += 5
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, lava_bucket=1)
+        self.assertEqual(planner.side_trip_interrupt(self.state, wax), "side_trip_core_resumed")
+
+    def test_repeated_miss_expires_without_material_gain(self):
+        planner, wax = self.start_repeated_obsidian_miss_trip()
+        self.move(24.5, 24.5)
+        self.now += 60
+        self.assertIsNone(planner.side_trip_interrupt(self.state, wax))
+        self.now += 40  # The first miss is now outside the 120-second window.
+        self.assertEqual(planner.side_trip_interrupt(self.state, wax), "side_trip_core_resumed")
+
+    def test_repeat_hold_does_not_require_new_material_outside_its_region(self):
+        planner, wax = self.start_repeated_obsidian_miss_trip()
+        self.move(24.5, 56.5)
+        self.now += 60
+        self.assertEqual(planner.side_trip_interrupt(self.state, wax), "side_trip_core_resumed")
+
+    def test_different_chunk_wake_predicates_do_not_count_as_a_repeat(self):
+        planner, wax = self.start_repeated_obsidian_miss_trip(second_predicate="safe_obsidian_stance")
+        self.move(24.5, 24.5)
+        self.now += 60
+        self.assertEqual(planner.side_trip_interrupt(self.state, wax), "side_trip_core_resumed")
 
     def test_admission_margin_does_not_recall_unchanged_core(self):
         core = replace(GOAL_MAP[OBSIDIAN], est_cost_s=205.0)
