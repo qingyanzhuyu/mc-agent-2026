@@ -63,7 +63,7 @@ from ..skills.mine_return import (
 )
 from ..skills.mine_shelter import (
     KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, can_seal_mine, mine_needs_dusk_resupply, mine_night_site,
-    mine_shelter_retreat, mine_work_candidates, mine_work_scope,
+    mine_shelter_retreat, mine_work_candidates, mine_work_scope, shallow_mine_exit_ready,
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
@@ -2812,17 +2812,19 @@ class RulePlanner:
             state, stone_plus=stone_plus,
         ) is not None
         rebuild_armor = rebuild_armor and issubclass(cls, CraftIronGear)
-        if not (local_prep or rebuild_armor) and (blk := cls.blocked(state)):
-            return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
+        # Fill-only uses its own can_start check; the class gate is for mining obsidian.
+        fill_only = name == MineObsidian.name and bound["fill_bucket"]
+        if not (local_prep or rebuild_armor or fill_only) and (blk := cls.blocked(state)):
+            return None, f"技能 {name} 前置受阻（{blk}）", None
         if name == MineDiamond.name and (quota := self._post_diamond_quota(state)) is not None:
             if state.count("diamond") >= quota:
                 card_hit("C-1021", f"钻石已达计分和备用镐预算 {quota}，不派采钻")
                 return None, "钻石已达计分与备用镐预算", None
             bound["count"] = min(bound["count"], quota)
-        if (name == MineObsidian.name and not bound["fill_bucket"] and state.world_scope()[0] == "overworld"
+        if (name == MineObsidian.name and not fill_only and state.world_scope()[0] == "overworld"
                 and self._post_diamond_quota(state) is not None and state.count("obsidian") < bound["count"]
                 and not obsidian_work_evidence(state)):
             return None, "先确认现成黑曜石或带水桶赴已知岩浆点", None
@@ -4468,6 +4470,8 @@ class RulePlanner:
         active_goals = self.active_goals
         if probe_first_iron:
             active_goals = tuple(g for g in active_goals if g.id in FIRST_IRON_GOALS)
+        elif not state.inventory_dirty and state.count("bucket") and "lava_bucket" in normalize_goal_ids(self.target_goal):
+            active_goals = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
         elif self._gate_campaign_tiers and not self.target_goal:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:
@@ -4702,7 +4706,9 @@ class RulePlanner:
                 )) is not None):
             return sleep.skill.name
         work = self._select_shelter_work(state, state.snapshot(), info, now=now)
-        return work[0].name if work is not None else None
+        if work is not None:
+            return work[0].name
+        return NightShelter.name if shallow_mine_exit_ready(state, state.st, info) else None
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
@@ -4771,9 +4777,22 @@ class RulePlanner:
                     return self._choose_safety_escape(state) or PlanDecision(
                         None, "idle", "保留矿梯封口，短等复核近敌与掩体", safety_escape=True,
                     )
+                stalled = best_pickaxe(state) is None or info.get("mining_exhausted")
+                if (stalled and info.get("waited_in_sealed_mine") and state.is_in_sealed_shelter()
+                        and st.get("on_ground") is True and is_night_pickaxe_window(st)
+                        and not state.in_safe_mode and not shelter_hunger_critical(st)):
+                    card_hit("C-1268", "封口矿道已等待一次且无安全作业，改为驻留至天亮")
+                    return PlanDecision(None, "idle", "封口内无可用镐或矿面，驻留至天亮或作业就绪",
+                                        idle_wake_on="day")
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
-                    if best_pickaxe(state) is None or info.get("mining_exhausted"):
+                    if shallow_mine_exit_ready(state, st, info):
+                        wait.relocate_shallow_mine = True
+                        card_hit("C-1279", "封口内无其他就地作业，派发浅停撤离而非等待天亮")
+                        return PlanDecision(wait, "rule", "封口矿道浅层下探受阻，沿已记录上行出口撤离")
+                    if info.get("shallow_descent_blocked"):
+                        return PlanDecision(wait, "rule", "封口矿道浅层下探受阻，等待安全撤离条件")
+                    if stalled:
                         return PlanDecision(wait, "rule", "封口内无可用镐或矿面，等炉务、补给或天亮")
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
                 return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",

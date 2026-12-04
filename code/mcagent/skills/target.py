@@ -42,7 +42,7 @@ def _crossbow_has_rockets(state, weapon):
     return weapon == "crossbow" and state.count(ROCKET) > 0
 
 
-def _shooting_plan(state, *, include_missing=False):
+def _shooting_plans(state, *, include_target=False, allow_stick_supply=False):
     arrow = next((name for name in ARROWS if state.count(name)), "arrow")
     rockets = _crossbow_has_rockets(state, "crossbow")
     if state.count("bow"):
@@ -52,15 +52,22 @@ def _shooting_plan(state, *, include_missing=False):
     else:
         weapons = ("bow",) if rockets else ("bow", "crossbow")
     for weapon in weapons:
-        plan = _craft_plan(state, {weapon: 1, arrow: 1}, _WEAPON_CRAFTS, prepare_wood=True)
-        if not plan.missing:
-            return weapon, plan
-    if include_missing:
-        # Report the preferred weapon's direct inputs to the bounded supply planner.
-        # A missing stick is a wood step there, not a shortage of one exact plank species.
-        weapon = weapons[0]
-        return weapon, _craft_plan(state, {weapon: 1, arrow: 1}, _WEAPON_CRAFTS)
-    return None
+        required = {weapon: 1, arrow: 1}
+        craftable = _WEAPON_CRAFTS
+        if include_target:
+            required[_TARGET] = 1
+            craftable = _WEAPON_CRAFTS | _TARGET_CRAFTS
+        plan = _craft_plan(state, required, craftable, prepare_wood=True)
+        if (allow_stick_supply and weapon == "bow"
+                and any(item.endswith("_planks") for item, _ in plan.missing)):
+            # The supply planner can fetch the shared stick deficit for a bow and any new arrows.
+            # A crossbow still needs the combined stick and tripwire-hook plank budget.
+            plan = _craft_plan(state, required, craftable)
+        yield weapon, plan
+
+
+def _shooting_plan(state):
+    return next((kit for kit in _shooting_plans(state) if not kit[1].missing), None)
 
 
 def _target_plan(state):
@@ -379,10 +386,12 @@ class HitBullseye(Skill):
 
     @staticmethod
     def assisted_shot_missing(state, memo):
-        _, shooting = _shooting_plan(state, include_missing=True)
-        if _reusable_target(state, state.st, memo):
-            return shooting.missing
-        return shooting.missing + _target_plan(state).missing
+        include_target = not _reusable_target(state, state.st, memo)
+        plans = _shooting_plans(state, include_target=include_target, allow_stick_supply=True)
+        _, preferred = next(plans)
+        if not preferred.missing:
+            return preferred.missing
+        return next((plan.missing for _, plan in plans if not plan.missing), preferred.missing)
 
     @classmethod
     def blocked(cls, state):

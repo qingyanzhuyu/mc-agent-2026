@@ -1148,6 +1148,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         self.assertEqual(world.entities, [])
         self.assertEqual([s["item"] for s in steps if s["op"] == "craft"],
                          ["pale_oak_planks", "crafting_table", "resin_block", "creaking_heart"])
+        self.assertEqual(sum(s["op"] == "place" and s.get("item") == "crafting_table" for s in steps), 1)
         self.assertEqual(world.items["resin_clump"], 0)
         mid, = (pos for pos, name in world.blocks.items() if name == "creaking_heart")
         for dy, name in ((-1, "pale_oak_log"), (0, "creaking_heart"), (1, "pale_oak_log")):
@@ -1155,9 +1156,12 @@ class TransplantCreakingHeartTests(unittest.TestCase):
             self.assertEqual(world.get_block(cell), {"name": name, "properties": {"axis": "y"}})
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_landmark_real_hazard_hands_off_then_new_skill_continues(self):
-        for hp, severity in ((19, None), (16, None), (19, "soft"), (19, "urgent")):
-            with self.subTest(hp=hp, severity=severity):
+    def test_landmark_resumes_light_hurt_but_hands_real_hazards_to_safety(self):
+        for hp, distance, severity in (
+            (19, None, None), (16, None, None), (16, 10, "soft"),
+            (8, None, None), (16, 5, None), (16, None, "urgent"),
+        ):
+            with self.subTest(hp=hp, distance=distance, severity=severity):
                 blocks = _flat_floor(x0=0, x1=66)
                 blocks.update({(59, 64, 0): "creaking_heart", (60, 64, 1): "pale_oak_log",
                                (61, 64, 1): "pale_oak_log"})
@@ -1168,26 +1172,68 @@ class TransplantCreakingHeartTests(unittest.TestCase):
                 memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
                 move = world.move_to
 
+                tripped = False
+
                 def trip(*args, **kwargs):
+                    nonlocal tripped
                     result = move(*args, **kwargs)
-                    if world.st["health"] == 20:
+                    if not tripped:
+                        tripped = True
                         world.st["health"] = hp
+                        if hp == 16 and distance is None and severity is None:
+                            world.st["on_ground"] = False
+                        if distance is not None:
+                            world.st["nearest_hostile"] = {"name": "zombie", "dist": distance}
                         if severity:
                             state.set_safety_intent({"kind": "flee", "severity": severity})
                     return result
 
                 skill = TransplantCreakingHeart(radius=16)
-                with patch.object(world, "move_to", side_effect=trip):
-                    if hp <= 16 or severity:
+                def land(_delay):
+                    world.st["on_ground"] = True
+
+                with (patch.object(world, "move_to", side_effect=trip),
+                      patch("mcagent.skills.t2_trials_oriented.sleep", side_effect=land)):
+                    if hp < 12 or distance == 5 or severity == "urgent":
                         with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
                             drive(skill, ex, state)
                         self.assertEqual(ex.acts, ["move_to"])
                         self.assertFalse(memo_for(state).is_blocked((54, 64, 0), category="landmark"))
                         state.set_safety_intent(None)
+                        world.st["health"] = 20
+                        world.st.pop("nearest_hostile", None)
                         skill = TransplantCreakingHeart(radius=16)
                     drive(skill, ex, state)
                     self.assertEqual(ex.acts.count("place"), 3)
                     self.assertNotIn((59, 64, 0), world.blocks)
+
+    def test_soft_pauses_retry_at_most_twice_on_the_saved_leg(self):
+        world = TrialsWorld(blocks=_flat_floor(x0=0, x1=60))
+        ex, state = world.session()
+        memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
+
+        def pause_without_progress(*_args, **_kwargs):
+            state.set_safety_intent({"kind": "flee", "severity": "soft"})
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "move_to", side_effect=pause_without_progress) as move:
+            with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+                drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertEqual(move.call_args_list, [move.call_args_list[0]] * 3)
+        self.assertEqual(state.safety_intent["severity"], "soft")
+
+    def test_four_planks_make_a_table_without_consuming_the_placement_logs(self):
+        world = TrialsWorld(items={"resin_clump": 9, "pale_oak_log": 4, "pale_oak_planks": 4})
+        ex, state = world.session()
+        steps = drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"],
+                         ["crafting_table", "resin_block", "creaking_heart"])
+        self.assertEqual(world.items["pale_oak_log"], 0)
+        self.assertEqual(state.count("crafting_table"), 1)
+        mid, = (pos for pos, name in world.blocks.items() if name == "creaking_heart")
+        for dy in (-1, 1):
+            self.assertEqual(world.get_block((mid[0], mid[1] + dy, mid[2]))["name"], "pale_oak_log")
 
     def test_landmark_stays_bounded_when_mild_hurt_repeats(self):
         world = TrialsWorld(blocks=_flat_floor(x0=0, x1=60))

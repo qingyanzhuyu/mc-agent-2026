@@ -3,9 +3,7 @@ from __future__ import annotations
 
 from ..runtime import EnvBlocked, State
 from ..skills.items import bare
-from ..skills.t4_quick_exploits import CrafterChain
-from ..skills.world_memo import STRUCTURE_FINGERPRINTS, GoalEnvRank, GoalEnvScope, WorldResourceMemo, memo_for
-from .side_goal_prep import CRAFTER, dynamic_supplies
+from ..skills.world_memo import STRUCTURE_FINGERPRINTS, GoalEnvRank, GoalEnvScope, memo_for
 
 _ABSENCE_PREFIXES = {"visible_block", "visible_entity", "landmark", "biome", "structure"}
 # Older skills report some scan misses as bare predicates, rather than visible_block/entity.
@@ -32,9 +30,7 @@ def goal_env_scope(state: State) -> GoalEnvScope:
 
 def absence_kinds(error: EnvBlocked) -> tuple[str, ...]:
     prefix, _, value = error.missing_predicate.partition(":")
-    if prefix == "crafter_parts":
-        names = value if error.wake_on == "inventory_changed" else ""
-    elif error.wake_on in ("chunk_moved", "entity_seen", "site_seen"):
+    if error.wake_on in ("chunk_moved", "entity_seen", "site_seen"):
         names = value if prefix in _ABSENCE_PREFIXES else _ABSENCE_ALIASES.get(error.missing_predicate, "")
         if not names and error.missing_predicate in STRUCTURE_FINGERPRINTS:
             names = error.missing_predicate
@@ -43,24 +39,13 @@ def absence_kinds(error: EnvBlocked) -> tuple[str, ...]:
     return tuple(dict.fromkeys(bare(name) for name in names.split("|") if name))
 
 
-def goal_env_rank(memo: WorldResourceMemo, scope: GoalEnvScope, goal_id: str, state: State) -> GoalEnvRank:
-    return memo.goal_env_rank(scope, goal_id, supplied=lambda: (
-        not state.inventory_dirty and (
-            not CrafterChain.blocked(state)
-            or goal_id == CRAFTER and bool(dynamic_supplies(goal_id, state, memo))
-        )
-    ))
-
-
 def record_goal_env_failure(goal_id: str, state: State, error: EnvBlocked | None = None) -> bool:
     kinds = absence_kinds(error) if error is not None else ()
-    return memo_for(state).record_goal_env_miss(
-        goal_env_scope(state), goal_id, kinds, parts=bool(error and error.wake_on == "inventory_changed"),
-    )
+    return memo_for(state).record_goal_env_miss(goal_env_scope(state), goal_id, kinds)
 
 
 def goal_env_hold(goal_id: str, state: State) -> EnvBlocked | None:
-    if goal_env_rank(memo_for(state), goal_env_scope(state), goal_id, state) != GoalEnvRank.BLOCKED:
+    if memo_for(state).goal_env_rank(goal_env_scope(state), goal_id) != GoalEnvRank.BLOCKED:
         return None
     return EnvBlocked(
         "本局目标缺环境，等待退避结束或发现对应地标/方块",

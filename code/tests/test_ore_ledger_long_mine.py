@@ -525,10 +525,10 @@ class LongIronTripTests(unittest.TestCase):
                 self.assertNotIn('move_to', ex.acts)
                 self.assertEqual(state.count('iron_ingot'), 1)
 
-    def test_prospect_attempts_branch_at_y17_but_does_not_exhaust_y40(self):
+    def test_prospect_bounds_blocked_branches_at_y17_but_does_not_exhaust_y40(self):
         for count, start_y, length, end_y, branches in (
-            (12, 17, 0, 17, {'17': 1}),
-            (3, 17, 0, 17, {'17': 1}),
+            (12, 17, 0, 17, {'17': 2}),
+            (3, 17, 0, 17, {'17': 2}),
             (3, 50, 12, 40, {}),
         ):
             with self.subTest(count=count, end_y=end_y):

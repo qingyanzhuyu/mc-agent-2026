@@ -208,9 +208,19 @@ def mine_work_safe(state, st, info, *, in_place=False):
 
 
 def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
-    return (not info.get('mining_exhausted') and mine_work_safe(state, st, info)
+    return (not (info.get('mining_exhausted') or info.get('shallow_descent_blocked'))
+            and mine_work_safe(state, st, info)
             and state.count(_BUILDING_BLOCK) > 0
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
+
+
+def shallow_mine_exit_ready(state, st, info):
+    # Opening exposes the uphill route; covered-work threat exemptions do not apply.
+    return (info.get('kind') == KIND and info.get('shallow_descent_blocked')
+            and not state.in_safe_mode and state.hp >= 14.0
+            and hostile_clear(st, 12.0) and not shelter_hazard(state, st)
+            and mine_work_safe(state, st, info)
+            and bool(_picks(state, info['exit_pick_uses'] + 1, IRON_OR_BETTER_PICK_ORDER)))
 
 
 def _descent_target(state, info, y):
@@ -570,13 +580,14 @@ def _move_inside(ex, state, info, dest):
         raise Replan('未确认沿封闭矿道回到原路')
 
 
-def open_mine_shelter(ex, state, info):
+def open_mine_shelter(ex, state, info, *, shallow_exit=False):
     root, scope = info['pos'], info['scope']
     memo = memo_for(state)
     rear = memo.mine_shelter_exit(scope, root)
     if not rear:
         raise Replan('缺少矿道封口的已记录出口')
-    state.set_sealed_shelter({**info, 'opening': True})
+    if not shallow_exit:
+        state.set_sealed_shelter({**info, 'opening': True})
     here = block_cell(state.pos)
     while here != root:
         here = info['mine_cells'][here]
@@ -591,7 +602,7 @@ def open_mine_shelter(ex, state, info):
         for p in (tread, head)
     )):
         raise Replan('记录的上行出口不再干燥可通行')
-    plugs = rear if info.get('retreat') else info['exit_plan']['seal_cells']
+    plugs = rear if shallow_exit or info.get('retreat') else info['exit_plan']['seal_cells']
     for cell in reversed(plugs):
         block = _read(ex, (cell,))[cell]
         if is_open_air_block(block):
@@ -604,6 +615,14 @@ def open_mine_shelter(ex, state, info):
         if (state.world_scope() != scope or not st.get('pos') or block_cell(st['pos']) != root
                 or not can_reach_block(ex, st, cell)):
             raise Replan('返回矿道出口时站位或视线变化')
+        if shallow_exit:
+            if not shallow_mine_exit_ready(state, st, info) or not pick:
+                raise Replan('矿道浅停撤离前站位、敌情或镐耐久已变化')
+            # Once unsealing starts, resume the normal uphill retreat on interruption.
+            info = {**info, 'opening': True, 'retreat': True}
+            state.set_sealed_shelter(info)
+            shallow_exit = False
+            card_hit('C-1279', '浅层封口下探受阻，安全拆除上行封口避免原地重封')
         if pick is None:
             # Only dismantle the verified plug; no harvest is needed to leave.
             pick = 'hand'
@@ -859,6 +878,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     y = origin[1]
     target = _descent_target(state, info, y) if may_descend else None
     diamond = ores == DIAMOND_ORES
+    descent_blocked = False
     if may_descend and (target is not None or (
             diamond and y > _SEALED_DIAMOND_Y and deep_sealed_mine(state, state.st))):
         max_descent_steps = _DIAMOND_DESCENT_BATCH_STEPS if diamond else 1
@@ -871,6 +891,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         for step in range(1, max_descent_steps + 1):
             landing = yield from descend_one(origin, target, stair_ores)
             if landing is None:
+                descent_blocked = True
                 break
             if step == 2:
                 card_hit('C-1154', '同一采钻批次确认第二级封口矿阶并登记回程')
@@ -897,6 +918,11 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         # Rewalking old ribs, including a vetoed return, did not create new work.
         if level_only:
             card_hit('C-1189', '封口支道碰到边界且无新进展，标记耗尽以免重走')
-        info['mining_exhausted'] = True
+        if (diamond and not level_only and (descent_blocked or return_blocked) and ready(st)
+                and block_cell(st['pos'])[1] > _SEALED_DIAMOND_Y):
+            info['shallow_descent_blocked'] = True
+            card_hit('C-1279', '铁镐仍可工作但浅层封口下探无路，登记浅停而非矿段耗尽')
+        else:
+            info['mining_exhausted'] = True
         state.set_sealed_shelter(info)
     return bool(progress)

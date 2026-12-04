@@ -4,15 +4,17 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.diamond_site import _DescentRejection, _observe_excavation
+from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.items import PASSABLE_COVER, SOLID_SUPPORT
 from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column, try_craft_spare_stone_pick
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from test_diamond_mine_regression import IRON, STONE, MiningWorld
+from test_iron_prospect_surface_retry import _ProspectWorld
 
 
 class MossStairTests(unittest.TestCase):
@@ -286,6 +288,60 @@ class MineStepRecoveryTests(unittest.TestCase):
         self.assertEqual(caught.exception.stage, "budget")
         self.assertEqual(self.ex.acts, ["equip", "dig"])
         self.assertEqual(self.world.blocks[self.target], "grass_block")
+
+
+class IronStairEntryRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def prospect(ex, state):
+        return drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+
+    def test_supported_neighbor_reanchors_before_choosing_the_first_cut(self):
+        for stand_y in (64, 63):
+            with self.subTest(stand_y=stand_y):
+                landing_y = stand_y - 1
+                old_cut, new_cut = (1, 63, 0), (1, landing_y, 1)
+                ore = (2, landing_y, 1)
+                world = _ProspectWorld((0.5, 64, 0.95), {
+                    old_cut: "stone", (1, 62, 0): "stone",
+                    (0, stand_y - 1, 1): "stone", (1, landing_y - 1, 1): "stone",
+                    new_cut: "stone", ore: "iron_ore",
+                }, exposed_ore=ore)
+                ex, state = world.session()
+
+                self.prospect(ex, state)
+
+                self.assertEqual(world.move_requests[0], ((0.5, float(stand_y), 1.5), 0))
+                self.assertEqual(state.pos, [1.5, float(landing_y), 1.5])
+                self.assertNotIn(new_cut, world.blocks)
+                self.assertEqual(world.blocks[old_cut], "stone")
+                self.assertEqual(world.blocks[(0, stand_y - 1, 1)], "stone")
+
+    def test_unrecoverable_entry_waits_for_chunk_change(self):
+        for neighbor, requests in (
+            ({}, []),
+            ({(0, 62, 1): "stone", (0, 65, 1): "stone"}, []),
+            ({(0, 63, 1): "stone"}, [((0.5, 64.0, 1.5), 0)]),
+        ):
+            with self.subTest(neighbor=neighbor):
+                target = (1, 63, 0)
+                world = _ProspectWorld((0.5, 64, 0.95), {
+                    target: "stone", (1, 62, 0): "stone", **neighbor,
+                })
+                ex, state = world.session()
+                # An OK receipt on its own is not a verified reanchor.
+
+                def stopped_short(*args, pos=None, rng=1, **kwargs):
+                    world.move_requests.append((tuple(pos), rng))
+                    return {"pos": pos}
+
+                with patch.object(world, "move_to", new=stopped_short), self.assertRaises(EnvBlocked) as caught:
+                    self.prospect(ex, state)
+
+                self.assertEqual(caught.exception.missing_predicate, "dry_iron_shaft")
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                self.assertEqual(world.move_requests, requests)
+                self.assertNotIn("dig", ex.acts)
+                self.assertEqual(world.blocks[target], "stone")
 
 
 class SparePickReturnTests(unittest.TestCase):

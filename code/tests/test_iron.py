@@ -2077,6 +2077,18 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, 16, 0)], "water")
         self.assertEqual(state.count("iron_ingot"), 1)
 
+    def test_shallow_iron_band_turns_at_a_blocked_spine_and_smelts_ore(self):
+        y = 17
+        ore = (1, y, 4)
+        world = IronBranchWorld(y=y, ore=ore, exposed_by=(1, y, 3), flooded_spine=True)
+        ex, state = world.session()
+
+        steps = drive(SmeltIron(count=1, async_lease=False), ex, state, max_steps=600)
+
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertEqual(world.blocks[(1, y, 0)], "water")
+        self.assertTrue(all(block_cell(step["pos"])[1] == y for step in steps if step["op"] == "move_to"))
+
     def test_blocked_wings_and_spine_scan_and_verify_bonus_only_once(self):
         world = BlockedIronBranchWorld()
         ex, state = world.session()

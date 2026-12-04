@@ -825,7 +825,7 @@ class _GoalEnvMiss:
     retry_at: float
     kinds: tuple[str, ...]
     evidence: _GoalEnvEvidence
-    parts: bool
+    legacy_parts: bool = False  # Only read from old checkpoints; no runtime writer.
 
     @classmethod
     def from_checkpoint(cls, row: Mapping[str, Any]) -> _GoalEnvMiss:
@@ -1982,42 +1982,27 @@ class WorldResourceMemo:
             evidence.update(("block:nether_portal", cell) for cell in self._portals.get(dim, ()))
         return frozenset(evidence)
 
-    def goal_env_rank(self, scope: GoalEnvScope, goal_id: str, *, supplied: Callable[[], bool]) -> GoalEnvRank:
+    def goal_env_rank(self, scope: GoalEnvScope, goal_id: str) -> GoalEnvRank:
         key = scope, goal_id
         with self._lock:
             miss = self._goal_env_misses.get(key)
             if miss is None:
                 return GoalEnvRank.NORMAL
-            if not miss.parts:
-                return self._rank_goal_env_miss_locked(key, miss)
-
-        # Status publication holds the State lock while updating this memo.
-        # The supply probe reads State, so it must not hold the memo lock.
-        card_hit("C-1215", "材料退避在释放世界记忆锁后复核背包")
-        has_parts = supplied()
-        with self._lock:
-            current = self._goal_env_misses.get(key)
-            if current is None:
+            # Old crafter preflight stored the crafter_parts predicate as bare item names.
+            legacy_crafter_parts = goal_id == "crafters_crafting_crafters" and miss.legacy_parts
+            if legacy_crafter_parts or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
+                del self._goal_env_misses[key]
+                self.checkpoint_revision += 1
+                if legacy_crafter_parts:
+                    card_hit("C-1194", "清除旧存档的合成器链缺料退避")
                 return GoalEnvRank.NORMAL
-            return self._rank_goal_env_miss_locked(key, current, supplied=has_parts and current is miss)
+            if miss.failures < 2:
+                return GoalEnvRank.NORMAL
+            if miss.failures == 2 and time.time() >= miss.retry_at:
+                return GoalEnvRank.RETRY_LAST
+            return GoalEnvRank.BLOCKED
 
-    def _rank_goal_env_miss_locked(
-        self, key: tuple[GoalEnvScope, str], miss: _GoalEnvMiss, *, supplied: bool = False,
-    ) -> GoalEnvRank:
-        scope, _ = key
-        if supplied or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
-            del self._goal_env_misses[key]
-            self.checkpoint_revision += 1
-            return GoalEnvRank.NORMAL
-        if miss.failures < 2:
-            return GoalEnvRank.NORMAL
-        if miss.failures == 2 and time.time() >= miss.retry_at:
-            return GoalEnvRank.RETRY_LAST
-        return GoalEnvRank.BLOCKED
-
-    def record_goal_env_miss(
-        self, scope: GoalEnvScope, goal_id: str, kinds: tuple[str, ...] = (), *, parts: bool = False,
-    ) -> bool:
+    def record_goal_env_miss(self, scope: GoalEnvScope, goal_id: str, kinds: tuple[str, ...] = ()) -> bool:
         """Return whether the goal owns the hold. Empty kinds only consume the final retry."""
         key = scope, goal_id
         with self._lock:
@@ -2031,7 +2016,7 @@ class WorldResourceMemo:
             if kinds:
                 self._goal_env_misses[key] = _GoalEnvMiss(
                     failures, now + 1800.0 if failures == 2 else 0.0, kinds,
-                    self._goal_env_evidence(scope[2], kinds), parts,
+                    self._goal_env_evidence(scope[2], kinds),
                 )
             elif previous is not None:
                 self._goal_env_misses[key] = replace(previous, failures=failures, retry_at=0.0)
@@ -3636,7 +3621,7 @@ class WorldResourceMemo:
             if self._goal_env_misses:
                 payload["goal_env_misses"] = [
                     {"scope": scope, "goal": goal, "failures": miss.failures, "retry_at": miss.retry_at,
-                     "kinds": miss.kinds, "evidence": tuple(miss.evidence), "parts": miss.parts}
+                     "kinds": miss.kinds, "evidence": tuple(miss.evidence), "parts": miss.legacy_parts}
                     for (scope, goal), miss in self._goal_env_misses.items()
                 ]
         if furnace_leases is not None:

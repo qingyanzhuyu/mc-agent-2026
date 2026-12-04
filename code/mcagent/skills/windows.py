@@ -162,8 +162,7 @@ def put_window_item(
     op = {"op": "put", "item": item, "count": count, "to": to}
     if slot is not None:
         op["slot"] = slot
-    receipt = yield from _put(ex, state, target, op, allow_partial=allow_partial)
-    actual = _put_count(receipt, op) if allow_partial else count
+    receipt, actual = yield from _put_with_count(ex, state, target, op, allow_partial=allow_partial)
     view = yield from window_view(ex, target)
     # A custom verifier can replace the full-put check, but not proof of partial storage.
     confirmed = (verify is not None and actual == count) or (
@@ -172,7 +171,7 @@ def put_window_item(
     if not confirmed or (verify is not None and not verify(before, view, state)):
         raise Replan(f"投放 {item} 后窗口 {to} 未确认，请核对槽位")
     if actual < count:
-        card_hit("C-568", "按回执数量核实部分投放的背包扣除和窗口增量")
+        card_hit("C-568", "部分投放的背包扣除和窗口增量均已确认")
     if allow_partial:
         return {"receipt": receipt, "view": view, "count": actual}
     return {"receipt": receipt, "view": view}
@@ -194,25 +193,28 @@ def select_window_option(
     return {"receipt": receipt, "view": view}
 
 
-def _put_count(receipt: dict, op: dict) -> int:
-    """Only a matching single-op result can lower the expected transfer count (§4.9)."""
-    count = op["count"]
-    # Client unwraps the success envelope; an unsuccessful request raises instead.
+def _reported_put_count(receipt: dict, op: dict) -> int | None:
+    """Read the count only from a matching single-op success (§4.9)."""
     if (receipt.get("ok") is False or "failed_op" in receipt
             or receipt.get("interrupted_by") or receipt.get("dimension_changed")):
-        return count
+        return None
     done = receipt.get("done")
     if (isinstance(done, list) and len(done) == 1 and isinstance(step := done[0], dict)
             and step.get("op") == "put" and step.get("to") == op["to"]
             and bare(step.get("put") or step.get("item")) == op["item"]
-            and type(reported := step.get("count")) is int and 0 <= reported < count):
+            and type(reported := step.get("count")) is int and 0 <= reported <= op["count"]):
         return reported
-    return count
+    return None
 
 
-def _put(
-    ex: Executor, state: State, target: dict, op: dict, *, allow_partial: bool = False,
-) -> Generator[dict, None, dict]:
+def _put(ex: Executor, state: State, target: dict, op: dict) -> Generator[dict, None, dict]:
+    receipt, _ = yield from _put_with_count(ex, state, target, op, allow_partial=False)
+    return receipt
+
+
+def _put_with_count(
+    ex: Executor, state: State, target: dict, op: dict, *, allow_partial: bool,
+) -> Generator[dict, None, tuple[dict, int]]:
     item, count = op["item"], op["count"]
     state.refresh_inventory(ex.client)
     before = state.count(item)
@@ -220,10 +222,21 @@ def _put(
         raise Replan(f"窗口投放需 {count} 个 {item}，背包只有 {before} 个")
     receipt = yield from apply_window_ops(ex, state, target, [op])
     state.refresh_inventory(ex.client)
-    actual = _put_count(receipt, op) if allow_partial else count
-    if actual == 0 or before - state.count(item) < actual:
+    deducted = before - state.count(item)
+    actual = count
+    if allow_partial and (reported := _reported_put_count(receipt, op)) is not None:
+        actual = reported
+        window = receipt.get("window")
+        if actual == count and 0 < deducted < actual and (
+            isinstance(window, dict) and isinstance(window.get("sections"), dict)
+        ):
+            # The gateway can echo the request count even when the destination fills early.
+            # put_window_item still verifies this smaller amount in the target section.
+            actual = deducted
+            card_hit("C-1277", "投放回执虚报全量，按实际扣包数校准待核对的部分存入")
+    if actual == 0 or deducted < actual:
         raise Replan(f"窗口投放后背包未确认扣除 {actual or count} 个 {item}")
-    return receipt
+    return receipt, actual
 
 
 def _committed_furnace_output(receipt: dict, item: str, count: int) -> bool:

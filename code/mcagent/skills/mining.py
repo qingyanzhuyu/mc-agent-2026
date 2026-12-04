@@ -1055,6 +1055,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               ground_cover: bool = False,
               gravity_cuts: bool = False,
               explicit_pick: bool = False,
+              allow_entry_reanchor: bool = False,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -1074,6 +1075,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     ground_cover admits dry, diggable low cover in cuts and above the top cut.
     gravity_cuts allows dry sand and gravel in the cut column under a stable roof only.
     explicit_pick uses the prepared pick instead of gateway auto-selection for a guarded cut.
+    An opted-in caller must choose a new column on MineStepUnsafe(reason="entry_reanchored").
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -1359,15 +1361,65 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 return after, _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         raise Replan(f"{message}: {diagnostic(phase + '/回正后', origin, after, home_footing)}")
 
+    def reanchor_entry() -> Generator[dict, None, bool]:
+        from .nav import overlaps_player_aabb
+
+        # Do not cross the unsupported cell to reach a tread on the far side.
+        adjacent = [(cx + dx, cy, cz + dz) for dx, dz in CARDINALS]
+        for dy in (0, -1):
+            for nx, _, nz in adjacent:
+                edge = (nx, cy, nz)
+                if not overlaps_player_aabb(start["pos"], edge):
+                    continue
+                stand = (nx, cy + dy, nz)
+                if not dry_footing(ex, stand, solid, force=True, allow_cover=True, surface=surface):
+                    continue
+                if dy and mining_name(ex, (nx, cy + 1, nz), force=True, strict=True) not in _CLEAR_AIR:
+                    continue  # Swept head space before dropping to the lower tread.
+                current = state.refresh_status(ex.client, max_age_s=0, force_network=True)
+                if not (recovery_status_ok(current) and state.connection_epoch == cut_connection
+                        and overlaps_player_aabb(current["pos"], edge)):
+                    raise Replan("探矿起点短移前状态或站位已变化")
+                point = [nx + 0.5, float(stand[1]), nz + 0.5]
+                try:
+                    result = ex.move_to(pos=point, rng=0, timeout=3, retries=0, stop_on=("hurt", "death"))
+                except Replan as err:
+                    code, extra = failure(err)
+                    if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout")
+                            or extra.get("cause") in ("hurt", "death", "stop") or extra.get("dimension_changed")):
+                        raise
+                    yield rec("move_to", pos=point, reason="stair_entry_reanchor", error_code=code)
+                else:
+                    yield rec("move_to", result, pos=point, reason="stair_entry_reanchor")
+                    if result.get("interrupted_by") or result.get("dimension_changed"):
+                        raise Replan("探矿起点短移被打断或切换维度")
+                after = await_ground(state.refresh_status(ex.client, max_age_s=0, force_network=True))
+                if not guarded_status_ok(after) or state.connection_epoch != cut_connection or state.in_safe_mode:
+                    raise Replan("探矿起点短移后状态不安全")
+                if grounded_at(after, stand) and dry_footing(
+                    ex, stand, solid, force=True, allow_cover=True, surface=surface,
+                ):
+                    card_hit("C-1282", "探铁搭边起步短移后确认邻格实底，重新选择下一阶")
+                    return True
+                return False  # One move only; do not chain movement from an unconfirmed stance.
+        return False
+
     if not dry_same_world(start):
         raise Replan(f"探矿阶梯开工状态不安全: {diagnostic('前置', origin, start)}")
     # on_ground can mean the player's collision box rests on a neighboring tread.
     # Keep passable entry cover; only surface cuts admit full snow as floor.
     safe_origin, footing = origin_footing()
     if not safe_origin:
+        grounded = start.get("on_ground") is True
+        if (allow_entry_reanchor and not strict and footing[0] in _CLEAR_AIR
+                and footing[1] in _CLEAR_WITH_COVER and footing[2] in _CLEAR_WITH_COVER
+                and recovery_status_ok(start) and (yield from reanchor_entry())):
+            raise MineStepUnsafe("stance", "探矿已在邻格重锚，重新选择下一阶",
+                                 reason="entry_reanchored", origin=origin)
         card_hit("C-858", "脚格缺少干燥实底或净空，开挖前拒绝起步")
         detail = diagnostic("前置", origin, start, footing)
-        raise MineStepUnsafe("stance", f"探矿阶梯起点未确认安全支撑: {detail}")
+        raise MineStepUnsafe("stance", f"探矿阶梯起点未确认安全支撑: {detail}",
+                             reason="entry_footing" if grounded else None, origin=origin)
     if y != cy - 1 or abs(x - cx) + abs(z - cz) != 1:
         detail = diagnostic("前置", landing, start)
         raise MineStepUnsafe("stance", f"阶梯落点须位于现场站位相邻方向且低一格: {detail}")
