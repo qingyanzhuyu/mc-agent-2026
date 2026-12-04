@@ -10,12 +10,11 @@ from ..runtime import Replan, is_mine_night_window
 from .base import rec
 from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
-from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, recorded_mine_waypoints
 from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
-    prepare_mining_pick,
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
@@ -92,6 +91,12 @@ def _picks(state, uses, allowed=STONE_OR_BETTER_PICKS):
                      if isinstance(row, Mapping) and (name := bare(row.get('name'))) in allowed
                      and (offhand_slot is None or row.get('slot') != offhand_slot)
                      and (stack_remaining_durability(held if name == held_name else row) or 0) >= uses)
+
+
+def mine_plug_pick(state, uses=1):
+    # Cobblestone plugs don't require the tier used to harvest the surrounding ores.
+    available = _picks(state, uses, PICKAXE_ORDER)
+    return next((pick for pick in PICKAXE_ORDER if pick in available), None)
 
 
 def mine_needs_dusk_resupply(state, st):
@@ -417,11 +422,17 @@ def open_mine_shelter(ex, state, info):
         if bare(block.get('name')) != _BUILDING_BLOCK or is_protected_cell(cell):
             raise Replan('记录出口的圆石已变化，不拆未知块')
         state.refresh_inventory(ex.client)
-        pick = yield from prepare_mining_pick(ex, state, allowed=_picks(state, 1))
+        pick = mine_plug_pick(state)
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or not st.get('pos') or block_cell(st['pos']) != root
                 or not can_reach_block(ex, st, cell)):
             raise Replan('返回矿道出口时站位或视线变化')
+        if pick is None:
+            # Only dismantle the recorded cobblestone above; no harvest is needed to leave.
+            pick = 'hand'
+            card_hit('C-1083', '无可用镐，不换主手拆已核验的圆石封口')
+        elif pick not in STONE_OR_BETTER_PICKS:
+            card_hit('C-1083', f'以 {pick} 拆已核验的圆石封口')
         with track_local_mutation(ex, state, cell, kind='dig', dimension='overworld'):
             result = ex.dig(list(cell), tool=pick, collect=False, stop_on=('hurt', 'death'), retries=0)
         yield rec('dig', result, pos=list(cell))

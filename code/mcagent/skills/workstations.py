@@ -810,6 +810,7 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
 def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
     from .field import _fresh_block, _support_cells
     from .furnace import _take_with_space
+    from .mine_shelter import mine_plug_pick, mine_shelter_at_stance
     from .windows import window_section, window_view
 
     dim = scope[0]
@@ -858,6 +859,15 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
                 return
     now = check()
     state.refresh_inventory(ex.client)
+    if book is not None and (shelter := mine_shelter_at_stance(state, now)) is not None:
+        # Furnace pickup is optional; preserve enough uses to reopen the recorded plugs.
+        spare_tool = mine_plug_pick(state, shelter["exit_pick_uses"] + 1)
+        if spare_tool is None:
+            card_hit("C-1083", "保留矿道出口耐久，不拆临时炉")
+            return
+        if spare_tool != tool:
+            card_hit("C-1083", f"改用有余量的 {spare_tool} 回收临时炉")
+        tool = spare_tool
     before = state.count(kind)
     receipt = ex.dig(list(cell), collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
     interrupted = receipt.get("interrupted_by") or receipt.get("dimension_changed")

@@ -20,7 +20,7 @@ from mcagent.skills.world_memo import memo_for
 
 
 class MineWorld(ScriptedWorld):
-    PICK_MAX = {'stone_pickaxe': 131, 'copper_pickaxe': 190, 'iron_pickaxe': 250}
+    PICK_MAX = {'wooden_pickaxe': 59, 'stone_pickaxe': 131, 'copper_pickaxe': 190, 'iron_pickaxe': 250}
 
     def __init__(self, *, y=12, cobble=8, pick='stone_pickaxe'):
         self.y = y
@@ -60,15 +60,19 @@ class MineWorld(ScriptedWorld):
         drop = {'iron_ore': 'raw_iron', 'diamond_ore': 'diamond', 'deepslate_diamond_ore': 'diamond'}.get(name)
         # With no explicit /dig tool, the gateway takes the best suitable pick, not the hand.
         used = tool or max(self.pick_uses, key=self.PICK_MAX.__getitem__)
-        if self.pick_uses.get(used, 0) <= 0:
+        if used != 'hand' and self.pick_uses.get(used, 0) <= 0:
             raise AssertionError(f'dig at {pos} requested unavailable pick {used}')
         if drop == 'diamond' and used != 'iron_pickaxe':
             raise AssertionError(f'diamond dig at {pos} used {used}')
-        result = super().dig(pos, collect=collect and drop is None, stop_on=stop_on)
+        result = super().dig(pos, collect=collect and drop is None and used != 'hand', stop_on=stop_on)
         if name not in (None, 'air', 'cave_air', 'void_air'):
             self.dug_with.append((tuple(pos), name, collect, used))
-            self.pick_uses[used] -= 1
-            self.held = used
+            if used != 'hand':
+                self.held = used
+                self.pick_uses[used] -= 1
+                if self.pick_uses[used] == 0:
+                    del self.pick_uses[used], self.items[used]
+                    self.held = None
             result['tool'] = used
         if drop and collect and result.get('dug'):
             self.items[drop] = self.items.get(drop, 0) + 1
@@ -274,6 +278,30 @@ class UndergroundNightTests(unittest.TestCase):
         drive(planner.choose(state).skill, ex, state)
         self.assertFalse(state.is_in_sealed_shelter())
         self.assertTrue(all(cell not in world.blocks for cell in seals))
+
+    def test_dawn_reopens_when_last_iron_pick_breaks_on_first_plug(self):
+        for backup in ('wooden_pickaxe', 'hand'):
+            with self.subTest(backup=backup):
+                world = MineWorld(y=-39, pick='iron_pickaxe')
+                ex, state, planner = self.seal(world)
+                plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
+                world.pick_uses['iron_pickaxe'] = 1
+                if backup != 'hand':
+                    world.items[backup] = 1
+                    world.pick_uses[backup] = 37
+                world.st.update(is_day=True, time_of_day=0)
+                state.set_status(world.status())
+                state.set_inventory(world.inventory())
+
+                drive(planner.choose(state).skill, ex, state)
+
+                self.assertEqual(world.dug_with, [
+                    (cell, 'cobblestone', False, 'iron_pickaxe' if i == 0 else backup)
+                    for i, cell in enumerate(reversed(plugs))
+                ])
+                self.assertTrue(all(cell not in world.blocks for cell in plugs))
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertNotEqual(getattr(planner.choose(state).skill, 'name', None), 'night_shelter')
 
     def test_off_center_three_high_stair_recenters_before_sealing(self):
         world = MineWorld(y=130)

@@ -11,6 +11,7 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter, safe_for_night_work
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.workstations import temp_station
 from tests.test_night_productive_and_box import _ProductiveWorld, _rock_floor
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
 from tests.test_underground_night import MineWorld, actions
@@ -226,6 +227,34 @@ class NightMineWorkTests(unittest.TestCase):
         self.assertEqual(lease_book_for(state).get_lease(pos).expected_output, 'iron_ingot')
         self.assertEqual(actions(world), [])
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_temporary_mine_furnace_does_not_use_reserved_exit_durability(self):
+        for spare in (0, 1):
+            with self.subTest(spare=spare):
+                world = FurnaceMineWorld()
+                ex, state, planner = self.seal(world)
+                info = state.get_sealed_shelter()
+                reserve = info['exit_pick_uses']
+                world.pick_uses['stone_pickaxe'] = reserve + spare
+                world.items['furnace'] = 1
+                pos = (0, world.y, -1)
+                del world.blocks[pos]
+                info['work_air'] += (pos,)
+                state.set_sealed_shelter(info)
+                state.set_inventory(world.inventory())
+
+                drive(temp_station(
+                    ex, state, state.st, 'furnace', reuse=False, excavate=False,
+                    available=lambda cell: cell == pos, work=lambda _: iter(()),
+                ), ex)
+
+                self.assertEqual(world.pick_uses['stone_pickaxe'], reserve)
+                self.assertEqual(world.blocks.get(pos), None if spare else 'furnace')
+                world.st.update(is_day=True, time_of_day=0)
+                state.set_status(world.status())
+                drive(planner.choose(state).skill, ex, state)
+                self.assertTrue(all(p not in world.blocks for p in info['exit_plan']['seal_cells']))
+                self.assertIsNone(state.get_sealed_shelter())
 
     def test_surface_pit_without_mine_still_waits(self):
         world = _ProductiveWorld(blocks=_rock_floor(), items={})
