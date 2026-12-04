@@ -124,7 +124,7 @@ class IronShortTunnelTests(unittest.TestCase):
         self.assertFalse(world.drops)
 
     def test_short_tunnel_names_cheap_pick_without_spending_exit_reserve(self):
-        for uses, wall_tool in ((131, "stone_pickaxe"), (MIN_EXIT_USES, None)):
+        for uses, wall_tool in ((131, "stone_pickaxe"), (MIN_EXIT_USES, "iron_pickaxe")):
             with self.subTest(uses=uses):
                 world = TunnelWorld(uses=uses)
                 world.items["iron_pickaxe"] = 1
@@ -140,7 +140,7 @@ class IronShortTunnelTests(unittest.TestCase):
                     world.ore: None, world.sibling: None,
                 })
                 self.assertEqual(state.count("raw_iron"), 2)
-                if wall_tool is None:
+                if wall_tool == "iron_pickaxe":
                     self.assertEqual(world.uses, MIN_EXIT_USES)
 
     def test_dry_bypass_walks_to_pickup_range_and_does_not_cut_wall(self):

@@ -298,6 +298,17 @@ def _prepare_cut_pick(
     receipt_pick = yield from _equip_mining_pick(ex, state, inv, allowed)
     if tool is not None:
         tool = select_conservation_pick(state, name, allowed, minimum=1, guarded=guarded)
+    if tool is None and (guarded or allowed != STONE_OR_BETTER_PICKS):
+        from .ore_ledger import required_picks_for_ore
+
+        # §4.2 can select a different tool even after /equip. Pin the confirmed pick.
+        held = state.inventory.get("held") or {}
+        tool = bare(held.get("name")) or receipt_pick
+        required = required_picks_for_ore(name)
+        if (tool not in allowed or stack_remaining_durability(held) == 0
+                or (required and tool not in required)):
+            raise MiningToolUnavailable("开凿前未确认可用的允许镐")
+        card_hit("C-1062", f"受限开凿显式指定已确认的 {tool}，不让网关自动切镐")
     return tool, receipt_pick
 
 
@@ -1401,7 +1412,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     current = state.refresh_status(ex.client, max_age_s=0)
                     if not recovery_status_ok(current):
                         raise Replan("探矿补镐后站位变化或被抢占")
-                    tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=guarded)
+                    tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
                     current = state.refresh_status(ex.client, max_age_s=0)
         if not dry_same_world(current):
             raise Replan(f"探矿阶梯站位不安全: {diagnostic(phase, origin, current)}")
@@ -1469,7 +1480,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
         used = bare(result.get("tool"))
-        if tool is not None and used == tool and not (
+        if tool in CONSERVATION_PICKS and used == tool and not (
             result.get("warning") or result.get("interrupted_by") or result.get("dimension_changed")
         ):
             card_hit("C-491", f"阶梯开凿确认使用 {tool}，保留铁级镐耐久")

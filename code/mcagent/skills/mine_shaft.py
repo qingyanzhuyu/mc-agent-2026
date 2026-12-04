@@ -25,7 +25,8 @@ from .mine_return import (
     recorded_mine_waypoints,
 )
 from .mining import (
-    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
+    CARDINALS, CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, WATER_BLOCKS,
+    BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
     _CLEAR_AIR, _cut_allowed_picks, _dry_name, _footing, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
     dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig, restock_conservation_pick,
     safe_mine_column, under_feet,
@@ -133,6 +134,8 @@ def _dig_and_record(
     stop_on: tuple[str, ...] = (),
     recoverable: bool = False,
 ) -> Generator[dict, None, str | None]:
+    if guarded_picks is not None and tool not in guarded_picks:
+        raise MiningToolUnavailable("支道开凿前未指定允许的镐")
     try:
         with track_local_mutation(ex, state, pos, dimension=dim):
             if guarded_picks is not None:
@@ -151,7 +154,7 @@ def _dig_and_record(
             return code
         raise
     used = bare(res.get("tool"))
-    if tool is not None and used == tool and not (
+    if tool in CONSERVATION_PICKS and used == tool and not (
         res.get("warning") or res.get("interrupted_by") or res.get("dimension_changed")
     ):
         card_hit("C-491", f"水平掘进确认使用 {tool}，保留铁级镐耐久")
@@ -162,10 +165,8 @@ def _dig_and_record(
     elif stop_on and (res.get("interrupted_by") or res.get("dimension_changed") or res.get("warning")):
         raise Replan("水平掘进挖掘中断或工具告警")
     state.refresh_inventory(ex.client)
-    if tool is not None or guarded_picks is not None:
-        mismatch = used and (used != tool if tool is not None else used not in guarded_picks)
-        if res.get("warning") or mismatch:
-            raise MiningToolUnavailable("支道挖掘工具告警，停止开凿")
+    if tool is not None and (res.get("warning") or (used and used != tool)):
+        raise MiningToolUnavailable("支道挖掘工具告警，停止开凿")
     return None
 
 

@@ -4,6 +4,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.skills.diamond import _terrain_picks
 from mcagent.skills.iron import SmeltIron, _OreExclusions
+from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.mining import MiningToolUnavailable, mine_step
 from mcagent.skills.testing import GridWorld, drive
@@ -102,11 +103,23 @@ class ConservationDigTests(unittest.TestCase):
                         pos = (1, y, 0)
                         world = MiningWorld({pos: name, (1, y - 1, 0): "deepslate"},
                                             tools=[(IRON, 15), (STONE, 100)])
-                        expected = STONE if name in ("stone", "deepslate", "iron_ore") else None
+                        cheap = name in ("stone", "deepslate", "iron_ore")
+                        expected = STONE if cheap else IRON if guarded else None
                         cut(world, staircase=staircase, guarded=guarded)
                         self.assertEqual([(p, tool, slot) for p, tool, slot, *_ in world.digs],
-                                         [(pos, expected, int(expected is not None))])
-                        self.assertEqual(world.tools[0], (IRON, 15 if expected else 14))
+                                         [(pos, expected, int(cheap))])
+                        self.assertEqual(world.tools[0], (IRON, 15 if cheap else 14))
+
+    def test_guarded_branch_names_only_allowed_pick_even_at_exit_reserve(self):
+        pos = (1, 64, 0)
+        for held in (0, 1):
+            with self.subTest(held=held):
+                world = MiningWorld({pos: "stone", (1, 63, 0): "stone"},
+                                    tools=[(IRON, 1), (STONE, MIN_EXIT_USES)], held=held)
+                cut(world, staircase=False, guarded=True, allowed_picks=frozenset({STONE}))
+                self.assertEqual(world.digs, [(pos, STONE, 1, False, ("hurt", "death"))])
+                self.assertEqual(world.tools[0], (IRON, 1))
+                self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
 
     def test_matching_worn_hand_breaks_then_preserves_guarded_exit_spare(self):
         for guarded in (True, False):
@@ -115,7 +128,7 @@ class ConservationDigTests(unittest.TestCase):
                                     tools=[(IRON, 196), (STONE, 1), (STONE, 17)], held=1)
                 cut(world, staircase=True, guarded=guarded)
                 self.assertEqual([(tool, slot) for _, tool, slot, *_ in world.digs],
-                                 [(STONE, 1), (None, 0), (None, 0)] if guarded else
+                                 [(STONE, 1), (IRON, 0), (IRON, 0)] if guarded else
                                  [(STONE, 1), (STONE, 2), (STONE, 2)])
 
     def test_copper_priority_and_fallback_without_eligible_low_pick(self):

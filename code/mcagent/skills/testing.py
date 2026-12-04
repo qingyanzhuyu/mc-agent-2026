@@ -69,7 +69,7 @@ class GridWorld:
         self._need(item)
         return {"equipped": item, "slot": slot}
 
-    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None) -> dict:
         self.invalidate_block_cache(pos)
         self.calls.append(("dig", {"pos": list(pos)}))
         dug = self.blocks.pop(tuple(pos), "air")

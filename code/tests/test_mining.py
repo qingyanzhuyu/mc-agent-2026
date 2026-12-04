@@ -167,10 +167,11 @@ class MineStepRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state.pos, [1.5, 63.0, 0.5])
 
     def test_unchanged_block_is_dug_once_more_from_origin_without_collecting(self):
-        def second_dig(world, *, pos, collect, stop_on):
+        def second_dig(world, *, pos, collect, tool, stop_on):
             self.assertEqual(tuple(pos), self.target)
             self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
             self.assertFalse(collect)
+            self.assertEqual(tool, "stone_pickaxe")
             self.assertEqual(stop_on, ("hurt", "death"))
             return {"dug": world.blocks.pop(tuple(pos)), "tool": "stone_pickaxe"}
 

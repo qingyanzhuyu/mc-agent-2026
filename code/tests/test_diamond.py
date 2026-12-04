@@ -1947,7 +1947,10 @@ class DiamondTests(unittest.TestCase):
             if route == "inventory":
                 inventory_reads.append((gateway.sections.copy(), gateway.reads.copy()))
                 return {"items": [pick], "held": pick}
-            return gateway(route, body, method, timeout)
+            result = gateway(route, body, method, timeout)
+            if route == "dig":
+                result["tool"] = IRON  # This fixture's inventory exposes only an iron pick.
+            return result
 
         client = Client(Config("http://example.invalid", "", "", max_rps=100000,
                                block_cache_ttl_s=15), log=lambda _: None)
@@ -2669,7 +2672,7 @@ class DiamondTests(unittest.TestCase):
 
                 digs = [(tuple(req["pos"]), req["collect"], req["tool"], req["stance"])
                         for op, req in world.calls if op == "dig"]
-                self.assertEqual(digs[:3], [(cell, False, None, (0, -53, 0)) for cell in CUTS])
+                self.assertEqual(digs[:3], [(cell, False, IRON, (0, -53, 0)) for cell in CUTS])
                 self.assertEqual(digs[3:-1],
                                  [(gold, False, IRON, STAIR)] * gold_bonus
                                  + [(redstone, True, None, STAIR)] * redstone_bonus)
