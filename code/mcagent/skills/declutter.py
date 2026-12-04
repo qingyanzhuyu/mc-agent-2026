@@ -13,7 +13,7 @@ from ..runtime import Replan
 from .base import Skill, rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import empty_slot_count
-from .items import bare
+from .items import AIR, bare
 from .observations import refresh_inventory
 from .registry import register
 from .sightline import Cell, Point3, block_cell, feet_pos
@@ -177,15 +177,17 @@ def select_junk(
     return plan
 
 
-def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> float | None:
+def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> tuple[float, float] | None:
     if type(yaw) not in (float, int) or not isfinite(yaw):
         return None
 
-    def body(columns: Collection[Cell]) -> tuple[Cell, ...]:
-        return tuple((x, y + dy, z) for x, y, z in columns for dy in (0, 1))
+    def flat_clear(name: str | None) -> bool:
+        info = BLOCK_TABLE.get(name)
+        return info is not None and info.collision == "empty" and not info.fluid and not info.danger
 
     x, _, z = pos
-    fx, fy, fz = block_cell(pos)
+    bx, by, bz = block_cell(pos)
+    fx, fz = bx, bz
     dx, dz = -sin(yaw), -cos(yaw)
     sx, sz = 1 if dx > 0 else -1, 1 if dz > 0 else -1
     tx = (fx + (sx > 0) - x) / dx if abs(dx) > 1e-9 else inf
@@ -200,57 +202,76 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> flo
         else:
             fz += sz
             tz += 1 / abs(dz)
-        ahead.append((fx, fy, fz))
-    front = body(ahead)
-    bx, by, bz = block_cell(pos)
+        ahead.extend(((fx, by, fz), (fx, by + 1, fz)))
     facing = round((yaw % tau) / (pi / 2))
     axes = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
-    lanes = []
-    for offset in (2, 1, 3, 0):  # Prefer the rear of the corridor, then try the sides.
-        dx, dz, angle = axes[(facing + offset) % 4]
-        lanes.append((angle, body(((bx + dx, by, bz + dz), (bx + 2 * dx, by, bz + 2 * dz)))))
-
-    names = section_names(ex.client, (*front, *(cell for _, lane in lanes for cell in lane)),
+    directions = tuple(axes[(facing + offset) % 4] for offset in (2, 1, 3, 0))  # Rear, sides, front.
+    lanes = [
+        (angle, pitch, tuple((bx + step * dx, by + dy, bz + step * dz) for step, dy in offsets))
+        for pitch, offsets in (
+            (0.0, ((1, 0), (1, 1), (2, 0), (2, 1))),
+            # Extra headroom allows a steeper throw over the second riser.
+            (0.60, ((0, 2), (1, 1), (1, 2), (1, 3), (2, 2))),
+            (0.45, ((1, 1), (1, 2), (2, 2))),
+            (-0.35, ((1, 0), (1, 1), (2, -1), (2, 0))),
+        )
+        for dx, dz, angle in directions
+    ]
+    names = section_names(ex.client, (*ahead, *(cell for _, _, lane in lanes for cell in lane)),
                           reason="清包抛投走廊快照", dimension=state.world_scope()[0])
-    # On a section miss, bound point reads to two columns ahead and two behind.
-    missing = tuple(cell for cell in dict.fromkeys((*front, *lanes[0][1])) if cell not in names)
-    if missing:
-        for cell, block in get_cached_blocks(ex, missing, state=state).items():
+
+    def read_missing(cells: tuple[Cell, ...]) -> None:
+        for cell, block in get_cached_blocks(ex, cells, state=state).items():
             names[cell] = bare(block.get("name"))
+
+    # On a section miss, the first batch still covers only two columns ahead and two behind.
+    missing = tuple(cell for cell in dict.fromkeys((*ahead, *lanes[0][2])) if cell not in names)
+    if missing:
+        read_missing(missing)
 
     if not any((name := names.get(cell)) == OCCLUDED
                or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
-               for cell in front):
+               for cell in ahead):
         return None
-    for angle, lane in lanes:
-        if all((info := BLOCK_TABLE.get(names.get(cell))) is not None
-               and info.collision == "empty" and not info.fluid and not info.danger for cell in lane):
-            return angle
+    for angle, pitch, lane in lanes:
+        clear = flat_clear if pitch == 0.0 else AIR.__contains__
+        missing = tuple(cell for cell in lane if cell not in names)
+        if missing:
+            if any(cell in names and not clear(names[cell]) for cell in lane):
+                continue
+            read_missing(missing)
+        if all(clear(names.get(cell)) for cell in lane):
+            return angle, pitch
     return None
 
 
 def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
-    """Turn away from a wall using the caller's freshly observed stance."""
+    """Turn away from a wall and return the applied (yaw, pitch), or None if unchanged."""
     pos = _observed_pos(state)
-    yaw = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
+    aim = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
-    if yaw is None:
-        return False
+    if aim is None:
+        return None
+    yaw, pitch = aim
     try:
-        turn = ex.look(yaw=yaw, pitch=0.0)
+        turn = ex.look(yaw=yaw, pitch=pitch)
     except ApiError as err:
         if err.code != "unsupported_api":
             raise
-        return False
-    yield rec("look", turn, yaw=yaw, pitch=0.0)
+        return None
+    yield rec("look", turn, yaw=yaw, pitch=pitch)
     if turn.get("interrupted_by") or turn.get("dimension_changed"):
         raise Replan("抛投转向被安全状态或世界变更中断")
+    if pitch > 0.0:
+        card_hit("C-973", "抛投前抬头朝上阶梯转向")
+    elif pitch < 0.0:
+        card_hit("C-973", "抛投前低头朝下阶梯转向")
     # /look can return before Mineflayer sends the rotation on its next 50 ms physics tick.
     sleep(0.1)
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
-    return True
+    return aim
 
 
 def drop_with_pickup_tracking(ex: Executor, state: State, item: str, count: int, *, stop_on=None) -> dict:
@@ -294,8 +315,10 @@ def drop_junk_in_place(
             return
         if not aimed:
             aimed = True
-            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)):
-                card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+            aim = yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)
+            if aim is not None:
+                if aim[1] == 0.0:
+                    card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
                 refresh_inventory(ex, state)
                 slots = empty_slot_count(state)
                 continue

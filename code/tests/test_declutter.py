@@ -142,11 +142,55 @@ class DeclutterTests(unittest.TestCase):
             ("drop", {"item": "granite", "count": 1}),
         ])
 
-    def test_uses_section_snapshot_to_throw_along_a_side_corridor(self):
+    def test_throws_up_the_mine_stairs_after_waiting_for_rotation(self):
+        walls = {(0, 64, -1), (0, 65, -1), (-1, 64, 0), (-1, 65, 0),
+                 (1, 64, 0), (1, 65, 0), (0, 63, 0), (0, 64, 1), (0, 65, 2)}
+        for ceiling, pitch in ((67, 0.60), (66, 0.45)):
+            with self.subTest(ceiling=ceiling, pitch=pitch):
+                world = BagWorld(
+                    [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+                    blocks=dict.fromkeys(walls | {(0, ceiling + step, step) for step in range(3)}, "stone"),
+                )
+                world.st["yaw"] = 0.0
+                ex, state = world.session()
+
+                with patch("mcagent.skills.declutter.sleep",
+                           side_effect=lambda delay: world.calls.append(("settle", delay))):
+                    drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+                self.assertEqual(world.calls, [
+                    ("look", {"yaw": pi, "pitch": pitch}),
+                    ("settle", 0.1),
+                    ("drop", {"item": "diorite", "count": 1}),
+                    ("drop", {"item": "granite", "count": 1}),
+                ])
+
+    def test_throws_down_when_the_second_steps_roof_blocks_a_flat_throw(self):
+        world = BagWorld(
+            [("diorite", 1), *(("stone", 64),) * 35],
+            blocks=dict.fromkeys(((0, 64, 1), (0, 65, 1), (-1, 64, 0), (-1, 65, 0),
+                                  (1, 64, 0), (1, 65, 0), (0, 63, 0), (0, 66, 0),
+                                  (0, 62, -1), (0, 66, -1), (0, 61, -2), (0, 65, -2)), "stone"),
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        with patch("mcagent.skills.declutter.sleep",
+                   side_effect=lambda delay: world.calls.append(("settle", delay))):
+            drive(drop_junk_in_place(ex, state, target_slots=1), ex)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": 0.0, "pitch": -0.35}),
+            ("settle", 0.1),
+            ("drop", {"item": "diorite", "count": 1}),
+        ])
+
+    def test_section_snapshot_prefers_a_flat_side_corridor_to_stairs_behind(self):
         world = BagWorld([("diorite", 1), *(("stone", 64),) * 35], pos=(5.5, 64, 5.5))
         world.st["yaw"] = 0.0
         terrain = _Gateway()
-        terrain.blocks.update({(5, 65, 4): "stone", (5, 65, 6): "stone", (4, 65, 5): "stone"})
+        terrain.blocks.update({(5, 65, 4): "stone", (5, 64, 6): "stone",
+                               (5, 65, 7): "stone", (4, 65, 5): "stone"})
 
         def request(path, body=None, method="POST", timeout=30):
             if path == "look":
@@ -173,8 +217,9 @@ class DeclutterTests(unittest.TestCase):
     def test_does_not_turn_into_a_one_cell_recess(self):
         world = BagWorld(
             [("diorite", 1), *(("stone", 64),) * 35],
-            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone",
-                    (-1, 64, 0): "stone", (1, 64, 0): "stone"},
+            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone", (0, 66, 1): "stone",
+                    (-1, 64, 0): "stone", (-1, 65, 0): "stone",
+                    (1, 64, 0): "stone", (1, 65, 0): "stone"},
         )
         world.st["yaw"] = 0.0
         ex, state = world.session()
