@@ -32,6 +32,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
 from ..skills.corpse_recovery import defer_corpse_for_safety
+from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
 from ..skills.diamond import (
@@ -646,6 +647,10 @@ def _is_urgent_escape_hazard(
 def _material_plan(skill: Skill, state: State):
     plan = getattr(type(skill), "material_plan", None)
     return plan(skill.args, state) if callable(plan) else ()
+
+
+def _mining_or_craft_skill(name: str) -> bool:
+    return name.startswith(("mine_", "craft_", "smelt_"))
 
 
 def _uses_pick_reserve(skill: Skill) -> bool:
@@ -6319,6 +6324,15 @@ class CampaignPlanner:
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:
             self.reservations.reset(state)
+        slots = _camp_plan.empty_slot_count(state)
+        if (slots is not None and slots <= PRESSURE_SLOTS and not state.inventory_dirty
+                and not self.reservations.stale and self.reservations.entries):
+            if (_mining_or_craft_skill(self.focus_skill or "") if self.mode == "focus" else any(
+                _mining_or_craft_skill(goal.skill) and goal.id not in self.rules._abandoned_goals
+                and not is_prereq_satisfied(goal, state, self.rules.completed_advancements)
+                for goal in self.rules.active_goals
+            )):
+                self.reservations.trim_background_shelter_stock()
         _camp_plan.observe_camp_advancements(state, self.rules.completed_advancements)
         self._latch_mine_failure(state, recent_failures)
         choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
