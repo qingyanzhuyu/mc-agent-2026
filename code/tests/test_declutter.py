@@ -608,7 +608,8 @@ class PickupBackoffTests(unittest.TestCase):
         self.refill("granite")  # The original pickup is gone, but the site is still locked.
         self.now += 24
         self.assertTrue(DropJunk.blocked(self.state))
-        drive(drop_junk_in_place(self.ex, self.state, target_slots=4, aggressive=True), self.ex)
+        drive(drop_junk_in_place(self.ex, self.state, target_slots=4), self.ex)
+        drive(DropJunk(), self.ex, self.state)  # The emergency-quota fallback must also stay locked.
         self.assertEqual(self.ex.acts, ["drop"])
 
         self.now += 1
@@ -624,6 +625,75 @@ class PickupBackoffTests(unittest.TestCase):
         self.assertTrue(DropJunk.blocked(self.state))
         self.now += 1
         self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_wood_frees_a_slot_from_other_junk_during_site_cooldown(self):
+        self.refill("diorite", "granite")
+        self.world.st["yaw"] = 0.0
+        self.world.blocks[(0, 63, 0)] = "stone"
+        self.world.stacks[0]["count"] = 1  # Normally selected before granite.
+        self.state.set_inventory(self.world.inventory())
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now += 12
+
+        with patch("mcagent.skills.declutter.sleep"):
+            drive(_ensure_wood_space(self.ex, self.state, "oak_log", phase="开砍前"), self.ex)
+
+        self.assertEqual(self.world.calls[1:], [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "granite", "count": 64}),
+        ])
+        self.assertEqual(self.state.count("diorite"), 1)
+        self.assertEqual(self.state.inventory["empty_slots"], 1)
+        self.assertTrue(DropJunk.blocked(self.state))
+
+    def test_emergency_drop_can_become_a_second_cooled_item_without_extending_site_lock(self):
+        self.refill("diorite", "granite")
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now += 12
+        drive(drop_junk_in_place(self.ex, self.state, target_slots=1, aggressive=True), self.ex)
+        self.assertEqual(self.state.inventory["empty_slots"], 1)
+
+        self.refill("diorite", "granite")
+        self.now += 2
+        drive(drop_junk_in_place(self.ex, self.state, target_slots=1, aggressive=True), self.ex)
+        self.assertEqual(self.state.inventory["empty_slots"], 0)
+        self.assertEqual([args["item"] for op, args in self.world.calls if op == "drop"],
+                         ["diorite", "granite"])
+        self.now += 11
+        self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_after_cooldown_retries_with_flat_turn_and_new_item_first(self):
+        self.refill("diorite", "granite", "tuff")
+        self.world.st["yaw"] = 0.0
+        self.world.stacks[0]["count"] = 1
+        self.state.set_inventory(self.world.inventory())
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now += 25
+
+        with patch("mcagent.skills.declutter.sleep"):
+            drive(drop_junk_in_place(self.ex, self.state, target_slots=2), self.ex)
+
+        self.assertEqual(self.world.calls[1:], [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "granite", "count": 64}),
+            ("drop", {"item": "tuff", "count": 64}),
+        ])
+        self.assertEqual(self.state.inventory["empty_slots"], 2)
+
+    def test_low_roof_keeps_existing_aim_rules_during_emergency_clear(self):
+        self.refill("diorite", "granite")
+        self.world.st["yaw"] = 0.0
+        self.world.blocks[(0, 66, 0)] = "stone"
+        self.assertTrue(DropJunk.blocked(self.state))
+
+        with patch("mcagent.skills.declutter.sleep"):
+            drive(drop_junk_in_place(self.ex, self.state, target_slots=1, aggressive=True), self.ex)
+
+        self.assertEqual(self.world.calls[1:], [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "granite", "count": 64}),
+        ])
+        self.assertEqual(self.state.inventory["empty_slots"], 1)
 
     def test_new_drop_does_not_refresh_an_old_items_pickup_window(self):
         self.now += 38
