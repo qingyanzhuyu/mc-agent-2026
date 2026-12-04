@@ -545,14 +545,13 @@ def try_craft_spare_stone_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]] = (),
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
     replace_worn: bool = False, night_local: bool = False,
-    portable_table: bool = False,
 ) -> Generator[dict, None, bool]:
     if night_local:
         return (yield from _try_craft_night_gear(ex, state, "stone_pickaxe", reserved_columns=reserved_columns))
     return (yield from _try_craft_spare_pick(
         ex, state, "stone_pickaxe", reserved_columns=reserved_columns, surface_spare=surface_spare,
         can_carve=can_carve, preemptive=preemptive,
-        replace_worn=replace_worn, portable_table=portable_table,
+        replace_worn=replace_worn,
     ))
 
 
@@ -584,7 +583,7 @@ def try_craft_spare_iron_pick(
 def _try_craft_spare_pick(
     ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
-    replace_worn: bool = False, portable_table: bool = False,
+    replace_worn: bool = False,
 ) -> Generator[dict, None, bool]:
     """Make one pick without moving or blocking the shaft."""
     from .mine_return import (
@@ -782,8 +781,7 @@ def _try_craft_spare_pick(
         try:
             # Recheck after the reclaim helper's axe equip before it can dig.
             yield from at_worksite(
-                reclaim_field_station(ex, state, _TABLE, table, dimension=dim, newly_placed=True,
-                                      portable_table=portable_table),
+                reclaim_field_station(ex, state, _TABLE, table, dimension=dim, newly_placed=True),
                 table_pos=table, reclaiming=True,
             )
         except WorksiteChanged:
