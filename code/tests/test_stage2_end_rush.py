@@ -6,13 +6,18 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import RulePlanner
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors
 import mcagent.skills.end_rush as end_rush
 from mcagent.skills.end_rush import (
     EnterEndGateway, EnterTheEnd, FindEndCity, LevitateFifty, bridge_segment,
 )
+from mcagent.skills.mine_shaft import _scan_and_collect_bonus
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.survey import _sweep_blocks
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
@@ -74,6 +79,12 @@ class EndWorld(ScriptedWorld):
                     row["properties"] = deepcopy(self.block_props[(bx, by, bz)])
                 hits.append(row)
         hits.sort(key=lambda b: b["dist"])
+        if types is None:
+            summary = {}
+            for hit in hits:
+                row = summary.setdefault(hit["name"], {"count": 0, "nearest": hit["pos"], "dist": hit["dist"]})
+                row["count"] += 1
+            return {"blocks": summary}
         return {"blocks": hits[:limit]}
 
     def get_entities(self, radius=32, types=None):
@@ -205,6 +216,120 @@ class EnterTheEndTests(EndRushTestBase):
         w_nether = EndWorld(dimension="the_nether", items={"ender_eye": 4})
         _, st_nether = w_nether.session()
         self.assertTrue(EnterTheEnd.blocked(st_nether))
+
+    def test_rule_and_campaign_take_known_active_portal_without_eyes(self):
+        _, state = EndWorld(dimension="overworld", items={"stone_pickaxe": 1}).session()
+        goal = GOAL_MAP["enter_the_end"]
+        ledger = (GOAL_MAP["follow_ender_eye"], GOAL_MAP["mine_stone"], goal)
+        planner = RulePlanner(REGISTRY, ledger=ledger, gate_campaign_tiers=True)
+        self.assertFalse(any(step.step_goal.id == goal.id for step in planner._rank(state)))
+
+        memo_for(state).record_landmark("end_portal", (2, 64, 0))
+        self.assertEqual(planner._rank(state)[0].step_goal.id, goal.id)
+        candidates, _ = collect_objective_candidates(state, ledger=ledger)
+        candidate = next(c for c in candidates if c.goal_id == goal.id)
+        self.assertTrue(candidate.prereqs_met)
+        self.assertEqual(state.count("ender_eye"), 0)
+
+    def test_mining_scan_records_structures_without_treating_them_as_ore(self):
+        for blocks, expected in (
+            ({(2, 64, 0): "end_portal_frame"}, ("stronghold", "end_portal_frame")),
+            ({(2, 64, 0): "stone_bricks", (3, 64, 0): "cracked_stone_bricks",
+              (3, 65, 0): "mossy_stone_bricks", (2, 65, 0): "stone_bricks"}, ("stronghold",)),
+            ({(2, 64, 0): "stone_bricks", (5, 64, 0): "stone_bricks"}, ()),
+        ):
+            with self.subTest(blocks=blocks):
+                blocks = {**blocks, (1, 64, 0): "iron_ore"}
+                ex, state = EndWorld(dimension="overworld", blocks=blocks).session()
+                scans = _scan_and_collect_bonus(
+                    ex, state, state.st, (0, 64, 0), target_ores=("iron_ore",), bonus_ores=(),
+                    allowed_picks=frozenset(), scan_radius=8, dimension="overworld",
+                    excluded_set=set(), tried_bonus=set(), collect_bonus=False, skip_target=None,
+                    excluded_bonus_ores=(), solid=frozenset(), protected=(), before_dig=None, side_sweep=None,
+                )
+                with self.assertRaises(StopIteration) as done:
+                    next(scans)
+                self.assertEqual(done.exception.value, ([[1, 64, 0]], False))
+                memo = memo_for(state)
+                self.assertEqual({tag for tag in ("stronghold", "end_portal_frame") if memo.has_landmark(tag)},
+                                 set(expected))
+
+    def test_survey_complete_ring_prioritizes_entry_but_requires_live_portal_to_cross(self):
+        center = (4, 64, 0)
+        ring = {(4 + dx, 64, dz): "end_portal_frame"
+                for dx in range(-2, 3) for dz in range(-2, 3)
+                if sorted((abs(dx), abs(dz)))[0] <= 1 and max(abs(dx), abs(dz)) == 2}
+        props = {cell: {"eye": True} for cell in ring}
+        world = EndWorld(dimension="overworld", blocks={**_flat(-2, 8, -4, 4, block="stone_bricks"), **ring},
+                         block_props=props, items={"stone_pickaxe": 1})
+
+        incomplete = next(iter(ring))
+        world.block_props[incomplete]["eye"] = False
+        ex, state = world.session()
+        _sweep_blocks(ex, state, radius=16)
+        memo = memo_for(state)
+        self.assertFalse(memo.has_landmark("end_portal_ring"))
+        world.block_props[incomplete]["eye"] = True
+        _sweep_blocks(ex, state, radius=16)
+        self.assertTrue(memo.has_landmark("end_portal_frame"))
+        self.assertEqual(memo.landmarks("end_portal_ring"), [center])
+        self.assertFalse(memo.has_landmark("end_portal"))
+        planner = RulePlanner(REGISTRY, ledger=(GOAL_MAP["mine_stone"], GOAL_MAP["enter_the_end"]),
+                              gate_campaign_tiers=True)
+        self.assertEqual(planner._rank(state)[0].step_goal.id, "enter_the_end")
+        focused = planner.for_objective("enter_the_end")
+        skill, _ = focused.expand_objective_skill(state)
+        self.assertIsInstance(skill, EnterTheEnd)
+        with self.assertRaises(EnvBlocked) as missing:
+            drive(skill, ex, state)
+        focused.record_environment_block(skill, missing.exception, state)
+        focused.refresh_environment_blocks(state)
+        self.assertIsNone(focused.expand_objective_skill(state)[0])
+        self.assertEqual(ex.acts, [])
+
+        world.blocks[center] = "end_portal"
+        _sweep_blocks(ex, state, radius=16)
+        focused.refresh_environment_blocks(state)
+        skill, _ = focused.expand_objective_skill(state)
+        self.assertIsInstance(skill, EnterTheEnd)
+
+        def on_move_to(w, *, pos, **kwargs):
+            if pos and tuple(map(math.floor, pos)) == center:
+                w.st.update(dimension="minecraft:the_end", pos=[100.5, 49., 0.5], ready=True, on_ground=True)
+                w.blocks[(100, 48, 0)] = "obsidian"
+                return {"dimension_changed": True, "pos": w.st["pos"]}
+            return None
+
+        world.on_move_to = on_move_to
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertTrue(memo.has_landmark("end_spawn", dimension="the_end"))
+        self.assertFalse(any(op == "interact" for op, _ in world.calls))
+
+    def test_active_portal_reuses_recorded_dry_stairs_from_upper_level(self):
+        route = tuple((x, 64 - x, 0) for x in range(8))
+        portal = (8, 57, 0)
+        blocks = {(x, y - 1, z): "stone_bricks" for x, y, z in route}
+        blocks[portal] = "end_portal"
+        world = EndWorld(dimension="overworld", blocks=blocks)
+        ex, state = world.session()
+        memo_for(state).record_landmark("stronghold", portal, meta={"access_route": route, "access_complete": True})
+
+        def on_move_to(w, *, pos, **kwargs):
+            current, dest = tuple(map(math.floor, w.st["pos"])), tuple(map(math.floor, pos))
+            if dest == portal:
+                self.assertEqual(current, route[-1])
+                w.st.update(dimension="the_end", pos=[100.5, 49., 0.5], ready=True, on_ground=True)
+                w.blocks[(100, 48, 0)] = "obsidian"
+                return {"dimension_changed": True, "pos": w.st["pos"]}
+            self.assertEqual(dest, route[route.index(current) + 1])
+            return None
+
+        world.on_move_to = on_move_to
+        skill = EnterTheEnd()
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(state.world_scope()[0], "the_end")
 
     def test_already_in_the_end_fast_path(self):
         world = EndWorld(dimension="the_end", blocks=_flat(-2, 2, -2, 2))

@@ -24,6 +24,7 @@ from .observations import observe_block
 from .pick_budget import iron_pick_count
 from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
+from .stronghold import BRICKS, STRONGHOLD_SCAN_BLOCKS
 from .terrain_scan import OCCLUDED
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
@@ -36,7 +37,7 @@ CAVE_LANDMARK_FINGERPRINTS = {
 }
 FINGERPRINTS = {
     "trial_chambers": (*STRUCTURE_FINGERPRINTS["trial_chambers"], "tuff_bricks"),
-    "stronghold": (*STRUCTURE_FINGERPRINTS["stronghold"], "stone_bricks", "mossy_stone_bricks"),
+    "stronghold": (*STRONGHOLD_SCAN_BLOCKS, "infested_stone_bricks"),
     **CAVE_LANDMARK_FINGERPRINTS,
 }
 _ROOM_SHELL = {
@@ -46,7 +47,7 @@ _ROOM_SHELL = {
           for stage in ("", "exposed_", "weathered_", "oxidized_")
           for block in ("cut_copper", "copper_grate")),
     }),
-    "stronghold": frozenset({"stone_bricks", "cracked_stone_bricks", "mossy_stone_bricks"}),
+    "stronghold": frozenset(BRICKS),
     "lush_caves": frozenset({"moss_block", "clay", "stone", "deepslate", "tuff"}),
     "deep_dark": frozenset({"sculk", "deepslate", "tuff", "deepslate_bricks"}),
     "amethyst_geode": frozenset({"smooth_basalt", "calcite", "amethyst_block"}),

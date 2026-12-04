@@ -23,6 +23,7 @@ from .registry import register
 from .scout_breakout import forward_waypoint
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .stronghold import BRICKS, PORTAL_SCAN_BLOCKS
 from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -141,6 +142,7 @@ def _sweep_blocks(
         res = scan_blocks(ex, state, types=types, radius=eff_r, limit=eff_l, verify=False)
         if res.get("ready") is False:
             return [], set(), 0
+        dim, origin = _norm_dim(res.get("dimension")), res.get("origin")
         hits = list(res.get("blocks") or [])
     except TypeError:
         for fn in (lambda: find_fn(types=type_list, radius=eff_r, limit=eff_l), lambda: find_fn(types=type_list, radius=eff_r), find_fn):
@@ -166,7 +168,23 @@ def _sweep_blocks(
                     new_tags.add(tag)
             except (Replan, ValueError):
                 continue
-    return hits, new_tags, memo.ingest_find_blocks(payload, dimension=dim, origin=origin)
+    ingested = memo.ingest_find_blocks(payload, dimension=dim, origin=origin, discoveries=new_tags)
+    if dim == "overworld" and types is None:
+        names = {hit["name"] for hit in hits}
+        # §3.3 summaries give one position per kind; count clusters or eyes
+        # in a detail scan. Dense masonry must not crowd out nearby frames.
+        detail = ()
+        if "end_portal" not in names:
+            if "end_portal_frame" in names:
+                detail = PORTAL_SCAN_BLOCKS
+            elif not names.isdisjoint(BRICKS):
+                detail = BRICKS
+        if detail:
+            _, confirmed, extra = _sweep_blocks(ex, state, types=detail, radius=eff_r, limit=eff_l,
+                                                landmark_meta=landmark_meta)
+            new_tags.update(confirmed)
+            ingested += extra
+    return hits, new_tags, ingested
 
 def _sweep_entities(ex: Any, state: Any, dim: str) -> set[str]:
     """扫描周边实体并把结构/群系相关实体地标写入 WorldResourceMemo。"""

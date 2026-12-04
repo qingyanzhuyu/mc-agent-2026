@@ -355,7 +355,7 @@ def campaign_tier_exclusions(
     state: State, ledger_map: Mapping[str, "GoalSpec"], completed_advs: Collection[str],
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
-    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied, goal_opportunity_available
+    from ..loop.goals import IRON_OR_BETTER_PICKS, end_goal_bypasses_iron, goal_landmarks_satisfied, goal_opportunity_available
     from ..skills.t2_overworld import MakeSignGlow
 
     pick = best_pickaxe(state)
@@ -409,7 +409,7 @@ def campaign_tier_exclusions(
                 card_hit("C-512", f"石器期屏蔽已有地标的支线 {goal.id} 及其下游")
         elif goal.tier == "T1" and goal.id != "upgrade_tools" and goal.id in after_stone:
             blocked[goal.id] = "石器阶段未解锁（需石及以上镐或石镐进度）"
-    return blocked
+    return {gid: reason for gid, reason in blocked.items() if not end_goal_bypasses_iron(gid, state)}
 
 
 def collect_objective_candidates(
@@ -454,6 +454,7 @@ def collect_objective_candidates(
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
     status = state.snapshot()
     diamond_ready = focus_ids is None and diamond_push_ready(state, is_daytime(state))
+    direct_end_entry = goals_mod.end_entry_priority(state, memo)
     probe = _make_probe_planner(
         state, ledger=all_goals, registry=registry, min_verified=min_verified,
         include_stages=eff_stages, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
@@ -511,13 +512,19 @@ def collect_objective_candidates(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
         ):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
+        if direct_end_entry and g.id == "enter_the_end" and prereqs_met:
+            progression_priority = QUICK_OPPORTUNITY_PRIORITY
+            card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
             progression_priority=progression_priority,
             env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
         ))
-    core_candidates = [c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry]
+    core_candidates = [
+        c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry
+        and not (direct_end_entry and c.goal_id == "enter_the_end")
+    ]
     diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
     if diamond_active or core_active or restore_pick:
@@ -560,6 +567,8 @@ def collect_objective_candidates(
                 break
     if any(c.env_retry for c in eligible):
         eligible.sort(key=lambda c: c.env_retry)
+    if direct_end_entry:
+        eligible.sort(key=lambda c: not c.env_retry and c.goal_id == "enter_the_end", reverse=True)
     # Keep recorded wake conditions ahead of transient checks in compact prompts.
     suspended.sort(key=lambda item: not item.wake_on)
     return eligible, suspended

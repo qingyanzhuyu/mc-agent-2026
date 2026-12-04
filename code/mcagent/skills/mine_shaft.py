@@ -51,6 +51,7 @@ from .sightline import (
     DIG_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
     ray_clear_to_point, voxel_line_cells,
 )
+from .stronghold import STRONGHOLD_SCAN_BLOCKS
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
@@ -1434,7 +1435,10 @@ def _scan_and_collect_bonus(
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
     if not types:
         return [], False
-    found = ex.client.find_blocks(types=types, radius=scan_radius, limit=32) or {}
+    overworld = bare(dimension) == "overworld"
+    if overworld:
+        types.extend(STRONGHOLD_SCAN_BLOCKS)
+    found = ex.client.find_blocks(types=types, radius=scan_radius, limit=64 if overworld else 32) or {}
     cur_pos, stance = st.get("pos") or state.pos, (st if st.get("pos") is not None else state.pos)
     dim = str(st.get("dimension") or dimension)
     blocks_list = [

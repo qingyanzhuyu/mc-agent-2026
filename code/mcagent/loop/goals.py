@@ -38,6 +38,7 @@ from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
+from ..skills.stronghold import known_end_entry
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
@@ -190,6 +191,9 @@ class GoalSpec:
             if bare(state.st.get("dimension") or "overworld") == "overworld" and obsidian_pick_ready(state):
                 # Held tools can pursue frame stock before acquiring iron for ignition.
                 return tuple(pid for pid in self.prereq_goals if pid != "smelt_iron")
+        if self.id == "enter_the_end" and known_end_entry(memo_for(state)):
+            card_hit("C-1078", "已有要塞或末地门地标，规划无需前置定位进度")
+            return ()
         if self.id == "netherite_armor" and not state.count("netherite_upgrade_smithing_template"):
             return ("prep_netherite_upgrade_set", FULL_DIAMOND_ARMOR)
         return self.prereq_goals
@@ -2576,10 +2580,28 @@ def string_goal_weight(goal_id: str, state: State, memo: Any, *, is_day: Optiona
     return weight
 
 
+def end_goal_bypasses_iron(goal_id: str, state: State) -> bool:
+    if goal_id not in ("enter_the_end", "enter_end_gateway", "find_end_city", "levitate", "elytra"):
+        return False
+    dim = state.world_scope()[0]
+    return dim == "the_end" or (
+        goal_id == "enter_the_end" and dim == "overworld" and known_end_entry(memo_for(state))
+    )
+
+
+def end_entry_priority(state: State, memo) -> bool:
+    return (state.world_scope()[0] == "overworld" and state.ready and state.hp >= 8
+            and known_end_entry(memo, confirmed_only=True))
+
+
 def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
     allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id == "enter_the_end":
+        if state.world_scope()[0] == "the_end" or state.count("ender_eye"):
+            return True
+        return known_end_entry(memo if memo is not None else memo_for(state))
     if "trial_chambers" in goal.requires_landmarks and (
         goal.id == "minecraft_trials_edition" or "minecraft_trials_edition" in goal.prereq_goals
     ):
@@ -3636,7 +3658,8 @@ def rank_actionable_goals(
         def allow_first_iron_node(node: GoalSpec) -> bool:
             nonlocal deferred_for_rush
             if (node.id in FIRST_IRON_GOALS or (node.id == "sleep_in_bed" and sleep_ready)
-                    or (node.id == "enter_the_nether" and frame_ready)):
+                    or (node.id == "enter_the_nether" and frame_ready)
+                    or end_goal_bypasses_iron(node.id, state)):
                 return allow_node(node)
             if not deferred_for_rush:
                 card_hit("C-372", "规则排序推迟非首镐目标")
@@ -3719,6 +3742,7 @@ def rank_actionable_goals(
 
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
     raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
+    direct_end_entry = not target_ids and end_entry_priority(state, resolved_memo)
     for g, chain in actionable_chains:
         env_retry = any(env_ranks[node.id] == GoalEnvRank.RETRY_LAST for node in chain)
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
@@ -3835,7 +3859,8 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
-            return (step.root_goal is restore, not defer_armor(step), prio[0], sleep_now,
+            return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",
+                    step.root_goal is restore, not defer_armor(step), prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
@@ -3851,7 +3876,10 @@ def rank_actionable_goals(
                     card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
     else:
         raw_candidates.sort(
-            key=lambda item: (item[1].root_goal is restore, not defer_armor(item[1]), item[0]), reverse=True,
+            key=lambda item: (
+                direct_end_entry and item[0][0] and item[1].root_goal.id == item[1].step_goal.id == "enter_the_end",
+                item[1].root_goal is restore, not defer_armor(item[1]), item[0],
+            ), reverse=True,
         )
 
     deduped: list[GoalPlanStep] = []

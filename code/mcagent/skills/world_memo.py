@@ -31,6 +31,7 @@ from .items import bare
 from .items import norm_dim as _norm_dim
 from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
+from .stronghold import record_stronghold
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
@@ -85,7 +86,7 @@ _TRIAL_CHAMBER_COPPER_BULB = "waxed_oxidized_copper_bulb"
 _BEE_NEST_BLOCKS = ("bee_nest", "beehive")
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
-    "stronghold": ("end_portal_frame", "infested_stone_bricks"),
+    "stronghold": ("end_portal_frame", "end_portal", "infested_stone_bricks"),
     "ruined_portal": ("crying_obsidian", "gold_block"),
     "bee_nest": _BEE_NEST_BLOCKS,
     "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB),
@@ -2266,6 +2267,8 @@ class WorldResourceMemo:
         if rows is None:
             return 0
         dim, ingested = _norm_dim(dimension), 0
+        record_stronghold(self, ((name, pos, props) for name, pos, _, props in rows),
+                          dimension=dim, discoveries=discoveries)
         with self._lock:
             prot_depl_cells = {
                 ec for (ed, _, ec), e in self._entries.items()

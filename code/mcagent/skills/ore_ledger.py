@@ -31,6 +31,7 @@ from .sightline import (
     DIG_EYE_REACH, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
     sight_envelope, voxel_line_cells,
 )
+from .stronghold import STRONGHOLD_SCAN_BLOCKS, record_stronghold
 from .terrain_scan import OCCLUDED, terrain_blocks
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
@@ -1271,7 +1272,8 @@ def mine_reachable_ores_and_record(
         find = getattr(ex.client, "find_blocks", None)
         if ore_types and callable(find):
             try:
-                found = find(types=list(ore_types), radius=max(1, int(scan_radius)), limit=24)
+                types = [*ore_types, *STRONGHOLD_SCAN_BLOCKS] if anchored and dim == "overworld" else list(ore_types)
+                found = find(types=types, radius=max(1, int(scan_radius)), limit=24)
             except ApiError as exc:
                 if _interrupted(exc, exc.code, exc.extra):
                     raise
@@ -1284,6 +1286,11 @@ def mine_reachable_ores_and_record(
             if (name := bare(raw).strip().lower()) in _BLOCK_TO_ORE_CAT and (cell := _cell(pos)) is not None}
     if blocks is not None:
         rows = blocks if isinstance(blocks, Sequence) else tuple(blocks)
+        if anchored and dim == "overworld":
+            record_stronghold(memo_for(state), (
+                (row.get("name"), row.get("pos"), row.get("properties"))
+                for row in rows if isinstance(row, Mapping)
+            ), dimension=dim)
         record_ore_observations(state, rows, dimension=dim, origin=snapshot)
         for row in rows:
             if isinstance(row, Mapping) and (name := _name(row)) in _BLOCK_TO_ORE_CAT:

@@ -29,7 +29,7 @@ from .diamond_push import (
 )
 from .goals import (
     CORE_MAINLINE_GOALS,
-    GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
+    GoalSpec, _locality_bonus_multiplier, end_entry_priority, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
@@ -543,6 +543,14 @@ class StrategyOrchestrator:
         ) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if landmark is not None:
+            portal_goal = p.rules.ledger_map.get("enter_the_end")
+            if (spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state) and not p.target_goal
+                    and portal_goal in p.rules.active_goals
+                    and end_entry_priority(state, memo_for(state))
+                    and not is_goal_achieved(portal_goal, state, p.rules.completed_advancements)
+                    and self.rule_objective(state, now=now, direct_goal="enter_the_end") is not None):
+                card_hit("C-1078", "矿道内新地标机会可直接进末地，不推迟到返表")
+                return "landmark_opportunity", "switched", "none"
             if spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state):
                 if landmark is not self._deferred_landmark:
                     self._deferred_landmark = landmark

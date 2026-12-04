@@ -12,6 +12,7 @@ from ..skills.survival_farm import animal_pair_seen, pair_observation_types, pla
 from ..skills.survival_fish import cast_water_seen
 from ..skills.t2_overworld import bucket_fish_seen, fish_observation_types
 from ..skills.voxel_cache import voxel_cache_for
+from ..skills.world_memo import memo_for
 from .goals import is_goal_achieved, is_goal_stopped_out
 
 OBSERVATION_WAKES = ("entity_seen", "site_seen")
@@ -34,17 +35,26 @@ def choose_open_hunt_priority(rules, state, status):
     return None
 
 
+def _landmarks(state, target):
+    memo, dim = memo_for(state), state.world_scope()[0]
+    return frozenset((kind, cell) for kind in target.split("|") if kind
+                     for cell in memo.landmarks(kind, dimension=dim))
+
+
 @dataclass(frozen=True)
 class OpportunityWait:
     missing: str
     radius: int
     after: float
     first_kill: bool = False
+    landmark_baseline: frozenset[tuple[str, tuple[int, int, int]]] | None = None
 
     @classmethod
-    def for_failure(cls, error, skill):
+    def for_failure(cls, error, skill, state):
+        kind, _, target = error.missing_predicate.partition(":")
         return cls(error.missing_predicate, skill.args.get("radius", 32), time.monotonic(),
-                   first_kill=skill.name == "hunt_mob" and skill.args.get("drop") == "none")
+                   first_kill=skill.name == "hunt_mob" and skill.args.get("drop") == "none",
+                   landmark_baseline=_landmarks(state, target) if kind == "landmark" else None)
 
     def entity_types(self):
         kind, _, target = self.missing.partition(":")
@@ -62,8 +72,13 @@ class OpportunityWait:
                 or not isinstance(origin, (list, tuple)) or len(origin) != 3
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in origin)):
             return False
-        terrain = CachedTerrain(voxel_cache_for(state), status.get("dimension") or "overworld")
         kind, _, target = self.missing.partition(":")
+        if self.landmark_baseline is not None:
+            fresh = bool(_landmarks(state, target) - self.landmark_baseline)
+            if fresh:
+                card_hit("C-1078", "新末地门证据解除原地缺环境挂起")
+            return fresh
+        terrain = CachedTerrain(voxel_cache_for(state), status.get("dimension") or "overworld")
         if self.missing == "reachable_open_water":
             return cast_water_seen(terrain, status, self.after)
         if kind in ("reachable_wheat_seeds", "reachable_planting_site"):

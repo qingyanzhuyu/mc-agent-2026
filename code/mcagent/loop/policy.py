@@ -149,6 +149,7 @@ from .goals import (
     PICKAXE_PREP_GOAL, PORTAL_CHAIN_GOALS, PORTAL_OBSIDIAN_COUNT,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
+    end_entry_priority, end_goal_bypasses_iron,
     first_iron_can_sleep, first_iron_needs_food,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
@@ -1502,7 +1503,7 @@ class RulePlanner:
             block.blocked_cells.clear()
             block.blocked_sites.clear()
             block.record(_EnvironmentFailure(
-                error, False, _environment_position(state.snapshot()), OpportunityWait.for_failure(error, skill),
+                error, False, _environment_position(state.snapshot()), OpportunityWait.for_failure(error, skill, state),
             ))
             block.observation_goal_id = self._last_selected_goal_id or {
                 "acq:combat:any:none": "kill_a_mob", "t2:aquatic_fish": "tactical_fishing",
@@ -3227,7 +3228,7 @@ class RulePlanner:
     def first_iron_exclusions(self, state: State) -> set[str]:
         if not self.first_iron_rush(state):
             return set()
-        deferred = self.ledger_map.keys() - FIRST_IRON_GOALS
+        deferred = {gid for gid in self.ledger_map.keys() - FIRST_IRON_GOALS if not end_goal_bypasses_iron(gid, state)}
         if first_iron_can_sleep(state):
             deferred.discard("sleep_in_bed")
         if portal_frame_supplied(state):
@@ -5196,6 +5197,8 @@ class RulePlanner:
                         if inst.name == ReturnToOverworld.name:
                             card_hit("C-609", "规则队列的主世界目标先执行返门")
                             return self._goal_decision(inst, f"先经下界门返回主世界，再推进 {g.id}")
+                        if g.id == "enter_the_end" and end_entry_priority(state, memo_for(state)):
+                            card_hit("C-1078", "规则派发先兑现已知活动门或满眼门框")
                         if iron_cooling and g.id not in FIRST_IRON_GOALS:
                             card_hit("C-372", f"首镐环境冷却，推进支线 {g.id}")
                         return self._goal_decision(inst, why_not or f"推进目标 {g.id}（{g.title}）")

@@ -679,7 +679,10 @@ def approach_buried_structure(
         excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
-    local_start = excavate and not (access and current in access[1]) and underground_start(ex, current, target)
+    local_start = excavate and not (access and current in access[1]) and (
+        underground_start(ex, current, target)
+        or (kind == "stronghold" and is_underground_in_mine(ex, state) and _horizontal_distance(current, target) <= 128)
+    )
     cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and is_underground_in_mine(ex, state)
     if not (cave_underground or local_geode_descent or local_start or access or is_buried(kind, st, target)):
         return None

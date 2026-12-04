@@ -11,12 +11,13 @@ from . import nav
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
 from .interaction import use_item_on
-from .items import AIR, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
-from .nether_portal import Entry
+from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
+from .landmark_nav import LandmarkRouteBlocked, approach_buried_structure, walk_to_landmark_anchor
 from .nether_site import _center, _hazard, _neighbors
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block, eye_to_block_dist, feet_pos
+from .stronghold import END_ENTRY_LANDMARKS, PORTAL_SCAN_BLOCKS, known_end_entry
 from .t_common import chunk_env_blocked as _env_blocked, portal_skill_dim as _dim, reset_posture
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
@@ -25,6 +26,7 @@ _NON_FLOOR = frozenset({"end_portal", "nether_portal", "end_gateway"})
 _RESCUE_ITEMS = ("potion", "chorus_fruit", "ender_pearl", "water_bucket", "hay_block", "cobweb")
 _END_SOLID = ("end_stone", "purpur_block", "purpur_pillar", "end_stone_bricks", "obsidian", "cobblestone")
 _PORTAL_POLLS, _GATEWAY_POLLS, _LEVITATE_POLLS, _POLL_SLEEP_S = 12, 6, 24, 0.05
+_END_ENTRY_EVIDENCE = "landmark:" + "|".join(END_ENTRY_LANDMARKS)
 
 def _floor_cell(terrain: SkillTerrain, cell) -> bool:
     evidence = terrain.geometry(cell)
@@ -46,10 +48,7 @@ def _standable(ex, cell, *, allow_portal: bool = False, terrain=None) -> bool:
         terrain = SkillTerrain(ex, standing_cells((cell,)))
     head, floor = (x, y + 1, z), (x, y - 1, z)
     if allow_portal:
-        allowed = AIR | {"end_portal"}
-        if terrain.name(cell) == "end_portal":
-            return terrain.name(head) in allowed
-        return _floor_cell(terrain, floor) and terrain.name(cell) in allowed and terrain.name(head) in allowed
+        return terrain.name(cell) == "end_portal" and terrain.name(head) in AIR
     return _floor_cell(terrain, floor) and terrain.is_air(cell) and terrain.is_air(head)
 def _move_safe(ex, state, dest, *, rng: int = 1, max_distance: int = 32):
     before = state.refresh_status(ex.client, max_age_s=0)
@@ -177,7 +176,7 @@ class EnterTheEnd(_EndSkill):
         if (dim := _dim(state)) == "the_end": return ""
         if dim != "overworld": return f"当前位于 {dim}，需在主世界寻找要塞传送门"
         if state.hp < 8: return "生命值过低，暂不进入末地"
-        return "" if (state.count("ender_eye") >= 1 or memo_for(state).has_landmark("end_portal", dimension="overworld")) else "背包缺少末影之眼"
+        return "" if state.count("ender_eye") or known_end_entry(memo_for(state)) else "未发现要塞且背包缺少末影之眼"
     def verify_done(self, state, before_counts=None) -> str:
         return "" if getattr(self, "_done", False) or _dim(state) == "the_end" else self._done_msg
 
@@ -185,21 +184,33 @@ class EnterTheEnd(_EndSkill):
         st = self._begin(ex, state)
         if _dim(st) == "the_end": self._done = True; return
         radius, memo = self.args["radius"], memo_for(state)
-        blocks = _scan_ready(ex, state, ("end_portal_frame", "end_portal"), radius, limit=32)
-        portals, frames = [b for b in blocks if b["name"] == "end_portal"], [b for b in blocks if b["name"] == "end_portal_frame"]
-        if not portals and not frames:
-            cells = memo.landmarks("end_portal", dimension="overworld")
-            terrain = SkillTerrain(ex, cells)
-            portals = [{"pos": list(pos), "name": "end_portal"} for pos in cells if terrain.name(pos) == "end_portal"]
-            if terrain.used_section:
-                card_hit("C-489", "末地活动传送门台账批量核验")
-            for pos in memo.landmarks("end_portal_frame", dimension="overworld"):
-                # The eye property is needed below; a section name cannot answer it.
-                if bare((blk := observe_block(ex, list(pos))).get("name")) == "end_portal_frame":
-                    frames.append({**blk, "pos": list(pos), "name": "end_portal_frame"})
-        if not portals and not frames: raise _env_blocked(f"半径 {radius} 格内未发现末地传送门框或激活门", "end_portal_frame", f"半径 {radius} 格")
-        if frames: memo.record_landmark("end_portal_frame", frames[0]["pos"], dimension="overworld")
+        portals, frames = self._scan_portal(ex, state)
+        if not portals and (not frames or not state.count("ender_eye")):
+            for kind in END_ENTRY_LANDMARKS:
+                anchors = memo.landmarks(kind, dimension="overworld")
+                anchor = min((cell for cell in anchors if not memo.is_blocked(cell, dimension="overworld",
+                                                                             category="landmark")),
+                             key=lambda cell: eye_to_block_dist(st, cell), default=None)
+                if anchor is None:
+                    continue
+                distance = eye_to_block_dist(st, anchor)
+                if kind == "end_portal" and distance <= radius:
+                    seen = bare(observe_block(ex, list(anchor), force=True).get("name"))
+                    if seen == "end_portal":
+                        portals = [{"pos": anchor}]
+                        break
+                    if seen and seen != "occluded":
+                        memo.forget_landmarks(("end_portal",), {anchor}, dimension="overworld")
+                        continue
+                if not frames or distance > 6:
+                    yield from self._approach_known(ex, state, anchor, radius)
+                    portals, frames = self._scan_portal(ex, state)
+                break
         if not portals:
+            if not frames or not state.count("ender_eye"):
+                raise _env_blocked("尚未在要塞观察到活动末地门，且没有末影之眼可补框" if frames else
+                                   f"半径 {radius} 格内未发现末地传送门框或激活门",
+                                   _END_ENTRY_EVIDENCE, f"就近核验要塞与半径 {radius} 格", wake_on="site_seen")
             unfilled = sorted((b for b in frames if str((b.get("properties") or {}).get("eye", "")).lower() != "true"), key=lambda b: eye_to_block_dist(st, b["pos"]))
             for frame in unfilled:
                 refresh_inventory(ex, state)
@@ -212,24 +223,72 @@ class EnterTheEnd(_EndSkill):
                 if not (str((blk_after.get("properties") or {}).get("eye", "")).lower() == "true" or state.count("ender_eye") < before_eyes or ev["receipt"].get("changed") is True):
                     raise Replan(f"向 {list(fpos)} 嵌入末影之眼后未确认生效")
             if not (portals := _scan_ready(ex, state, "end_portal", radius)): raise Replan("补齐末影之眼后未观察到激活的末地传送门")
+        elif not state.count("ender_eye"):
+            card_hit("C-1078", "无需补眼，使用已观测到的活动末地门")
         st = state.refresh_status(ex.client, max_age_s=0)
         pcell = block_cell(min(portals, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
         memo.record_landmark("end_portal", pcell, dimension="overworld")
         yield from self._traverse_end_portal(ex, state, pcell, radius)
         self._done = True
 
+    def _scan_portal(self, ex, state):
+        radius = self.args["radius"]
+        blocks = _scan_ready(ex, state, PORTAL_SCAN_BLOCKS, radius, limit=32)
+        if _dim(state) != "overworld":
+            raise Replan("扫描末地门时离开主世界")
+        memo_for(state).ingest_find_blocks({"blocks": blocks}, dimension="overworld", origin=state.st)
+        return ([b for b in blocks if b["name"] == "end_portal"],
+                [b for b in blocks if b["name"] == "end_portal_frame"])
+
+    def _approach_known(self, ex, state, anchor, radius):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if abs(feet_pos(st)[1] - anchor[1]) <= 4:
+            dest = _standable_near(ex, anchor, st, max_eye=6, max_r=4, need_los=True)
+            if dest is not None:
+                try:
+                    if math.dist(feet_pos(st), dest) <= 0.09 and _has_solid_footing(ex, st):
+                        return
+                    card_hit("C-1078", "沿已可行走的通路接近要塞地标")
+                    if math.dist(feet_pos(st), dest) <= radius:
+                        yield from _move_safe(ex, state, dest, rng=0, max_distance=radius)
+                    else:
+                        yield from walk_to_landmark_anchor(ex, state, st, anchor, label="stronghold",
+                                                          approach=block_cell(dest), rng=0)
+                    return
+                except Replan as exc:
+                    if (not isinstance(exc, (LandmarkRouteBlocked, nav.NavRouteBlocked))
+                            and failure(exc)[0] not in (*NAV_FAIL_CODES, "timeout")):
+                        raise
+                    st = state.refresh_status(ex.client, max_age_s=0)
+        card_hit("C-1078", "直达要塞不可行，复用矿道或安全开凿地下入口")
+        if (yield from approach_buried_structure(ex, state, st, "stronghold", anchor, excavate=True)) is None:
+            raise _env_blocked("要塞地标没有已确认的安全通路", _END_ENTRY_EVIDENCE, "就近核验地下通路")
+
     def _traverse_end_portal(self, ex, state, pcell, radius: int):
         st = state.refresh_status(ex.client, max_age_s=0)
         start = block_cell(feet_pos(st))
         neighbors = [n for dy in (0, 1) for n in _neighbors((pcell[0], pcell[1] + dy, pcell[2]))]
-        terrain = SkillTerrain(ex, standing_cells((pcell, *neighbors)))
-        if not _standable(ex, pcell, allow_portal=True, terrain=terrain): raise Replan("末地传送门上方净空不足")
-        adj = [n for n in neighbors if _standable(ex, n, terrain=terrain)]
+        terrain = SkillTerrain(ex, standing_cells((pcell, *neighbors)), fresh=True)
+        if not _standable(ex, pcell, allow_portal=True, terrain=terrain): raise Replan("未确认活动末地门与上方净空")
+        adj = min((n for n in neighbors if _standable(ex, n, terrain=terrain)),
+                  key=lambda n: math.dist(start, n), default=None)
         if terrain.used_section:
             card_hit("C-489", "末地传送门与相邻入口净空批查")
-        entry = Entry(pcell, () if start == pcell else tuple(adj[:1]))
-        if start != pcell and entry.route and start != entry.route[0]:
-            yield from _move_safe(ex, state, _center(entry.route[0]), rng=1, max_distance=radius)
+        if start != pcell and start != adj:
+            if adj is None or math.dist(start, adj) > radius or abs(start[1] - adj[1]) > 4:
+                yield from self._approach_known(ex, state, pcell, radius)
+            else:
+                try:
+                    yield from _move_safe(ex, state, _center(adj), rng=0, max_distance=radius)
+                except Replan as exc:
+                    if failure(exc)[0] not in (*NAV_FAIL_CODES, "timeout"):
+                        raise
+                    yield from self._approach_known(ex, state, pcell, radius)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if (math.dist(feet_pos(st), _center(pcell)) > 5 or not _has_solid_footing(ex, st)
+                    or not _standable(ex, pcell, allow_portal=True,
+                                      terrain=SkillTerrain(ex, standing_cells((pcell,)), fresh=True))):
+                raise Replan("未复核到安全近场站位和活动末地门")
         st, stopped = state.refresh_status(ex.client, max_age_s=0), False
         try:
             if block_cell(feet_pos(st)) != pcell:
@@ -244,12 +303,11 @@ class EnterTheEnd(_EndSkill):
             else:
                 if _dim(now) == "the_end": raise Replan("已进入末地但区块尚未就绪（ready=false）")
                 raise _env_blocked("步入末地传送门后未确认切入末地", "end_transition", f"1 次进门，{_PORTAL_POLLS} 次状态读取")
-            try: stop_rcpt = ex.client.stop()
+            try: ex.stop(raise_on_error=True)
             except Exception as exc:
                 raise Replan("末地切维度期间 /stop 返回 not_ready" if failure(exc)[0] == "not_ready" else f"穿门后 /stop 失败: {exc}") from exc
             stopped = True
-            yield rec("stop", stop_rcpt, purpose="end_portal_landing")
-            if isinstance(stop_rcpt, dict) and stop_rcpt.get("released") is False: raise Replan("穿门后 /stop 未释放动作锁，暂停后续动作")
+            yield rec("stop", purpose="end_portal_landing")
             landed = state.refresh_status(ex.client, max_age_s=0)
             if _dim(landed) != "the_end" or landed.get("busy") or not _has_solid_footing(ex, landed): raise Replan("末地落点维度、姿态或实体承重未确认")
             memo_for(state).record_landmark("end_spawn", landed["pos"], dimension="the_end")

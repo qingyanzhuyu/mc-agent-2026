@@ -80,6 +80,7 @@ from .shelter_work import (
     shelter_mining_safety_pause, shelter_seals_intact,
 )
 from .sightline import DIG_EYE_REACH, eye_to_block_dist, feet_pos
+from .stronghold import STRONGHOLD_SCAN_BLOCKS
 from .voxel_cache import VoxelCache
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import temp_station
@@ -1872,7 +1873,8 @@ class MineDiamond(Skill):
                 return True
 
             if blocks is None:
-                observed = scan_blocks(ex, state, DESCENT_SIDE_ORES, radius=5, limit=24, verify=False)
+                observed = scan_blocks(ex, state, (*DESCENT_SIDE_ORES, *STRONGHOLD_SCAN_BLOCKS),
+                                       radius=5, limit=24, verify=False)
                 if bare(observed["dimension"]) != "overworld":
                     raise Replan("阶梯扫矿期间切换维度")
                 blocks = observed["blocks"]
