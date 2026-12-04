@@ -489,6 +489,54 @@ class UndergroundNightTests(unittest.TestCase):
                 ])
                 self.assertIsNone(state.get_sealed_shelter())
 
+    def test_sealed_branch_revalidates_air_after_delayed_dig_confirmation(self):
+        for case in ('pending_cut', 'unregistered_air', 'open_side'):
+            with self.subTest(case=case):
+                world = MineWorld(y=19)
+                ex, state, _ = self.seal(world)
+                info = state.get_sealed_shelter()
+                sx, y, sz = info['pos']
+                hx, hz = info['heading']
+                x, _, z = root = (sx + hx, y, sz + hz)
+                tread = (root, (x, y + 1, z))
+                for cell in tread:
+                    del world.blocks[cell]
+                info['work_air'] += tread
+                info['mine_cells'][root] = info['pos']
+                world.st['pos'] = [x + 0.5, float(y), z + 0.5]
+                state.refresh_status(ex.client, max_age_s=0)
+                dest = (x - hz, y, z + hx)  # First fishbone rib.
+                head = (dest[0], y + 1, dest[2])
+                del world.blocks[dest], world.blocks[head]
+                # The gateway reported dig_unconfirmed for the foot block before it became air.
+                if case == 'pending_cut':
+                    info['work_air'] += (head,)
+                    info['pending_cut'] = dest
+                elif case == 'open_side':
+                    del world.blocks[dest[0] + hx, y, dest[2] + hz]
+                state.set_sealed_shelter(info)
+                world.calls.clear()
+
+                drive(mine_enclosed_branch(ex, state, info, ores=frozenset({'iron_ore'}),
+                                           picks=frozenset({'stone_pickaxe'}), level_only=True), ex)
+
+                saved = state.get_sealed_shelter()
+                self.assertNotIn('pending_cut', saved)
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in info['exit_plan']['seal_cells']))
+                moves = [pos for op, pos in actions(world) if op == 'move_to']
+                landing = (dest[0] + 0.5, float(y), dest[2] + 0.5)
+                if case == 'open_side':
+                    self.assertNotIn(landing, moves)
+                    self.assertNotIn(dest, saved['work_air'])
+                    self.assertNotIn(head, saved['work_air'])
+                    self.assertEqual(moves[0], (x + hz + 0.5, float(y), z - hx + 0.5))
+                else:
+                    self.assertEqual(moves[0], landing)
+                    self.assertEqual(saved['mine_cells'][dest], root)
+                    self.assertTrue({dest, head}.issubset(saved['work_air']))
+                    self.assertFalse({('dig', dest), ('dig', head)}.intersection(actions(world)))
+
     def sealed_diamond_stair(self):
         world = MineWorld(y=61, pick='iron_pickaxe')
         y = world.y
