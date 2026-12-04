@@ -415,6 +415,31 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
             self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
         self.assertIn("C-1260", [call.args[0] for call in hits.call_args_list])
 
+    def test_focused_lava_with_distant_lead_defers_exploration_until_day(self):
+        state = State()
+        status = {"pos": [0.5, 129, 0.5], "ready": True, "on_ground": True,
+                  "is_day": False, "time_of_day": 14900, "alive": True,
+                  "health": 20, "food": 20, "armor_points": 6, "dimension": "overworld"}
+        state.set_status(status)
+        state.set_inventory({"items": [{"name": "bucket", "count": 2},
+                                       {"name": "iron_pickaxe", "count": 1},
+                                       {"name": "iron_sword", "count": 1},
+                                       {"name": "cobblestone", "count": 16}]})
+        memo_for(state).observe_lava((12, 52, 0), {"name": "lava", "properties": {"level": 0}})
+        planner = RulePlanner(ledger=(GOAL_MAP["lava_bucket"],), target_goal="lava_bucket")
+
+        for choose in (planner.choose, planner.choose_for_objective):
+            with self.subTest(choose=choose.__name__):
+                night = choose(state)
+                self.assertIsNone(night.skill, night.reason)
+                self.assertEqual(night.idle_wake_on, "day", night.reason)
+                self.assertTrue(night.objective_deferred)
+                self.assertFalse(night.stop_episode)
+
+        state.set_status({**status, "is_day": True, "time_of_day": 1000})
+        day = planner.choose_for_objective(state)
+        self.assertEqual(getattr(day.skill, "name", None), "fill_lava_bucket", day.reason)
+
     def test_focused_lava_does_not_spend_iron_on_a_second_bucket(self):
         state = State()
         state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,

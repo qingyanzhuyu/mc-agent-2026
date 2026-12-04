@@ -53,6 +53,7 @@ from ..skills.iron import (
     mine_fuel_log_shortfall, mine_fuel_stock_requests,
 )
 from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR, CraftIronGear, iron_pick_lost, opening_iron_armor
+from ..skills.iron_lava import surface_lava_waits_for_dawn
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, landmark_route_cooling, landmark_travel_ready,
@@ -2097,6 +2098,17 @@ class RulePlanner:
         return name in _SURFACE_SKILLS and (
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
+
+    def _focused_lava_dawn_wait(self, state: State) -> Optional[PlanDecision]:
+        if (self.target_goal == "lava_bucket" and not self._autonomous_target
+                and (goal := self.ledger_map.get("lava_bucket")) is not None
+                and not is_goal_achieved(goal, state, self.completed_advancements)
+                and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                and surface_lava_waits_for_dawn(state)):
+            card_hit("C-1398", "已知岩浆远行等天亮，保留定向目标且不派夜间盲探")
+            return PlanDecision(None, "idle", "等待天亮后赴已知岩浆点",
+                                objective_deferred=True, idle_wake_on="day")
+        return None
 
     def _night_mine_surface_wait(
         self, state: State, skill_name: str, *, food_return: bool,
@@ -4676,6 +4688,8 @@ class RulePlanner:
             return wait
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
+        if (wait := self._focused_lava_dawn_wait(state)) is not None:
+            return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
             return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
         gid, remaining = self._last_expand_cooldown or (None, None)
@@ -6295,6 +6309,9 @@ class RulePlanner:
 
             if shelter_fallback is not None:
                 return shelter_fallback
+
+            if (wait := self._focused_lava_dawn_wait(state)) is not None:
+                return wait
 
             post_diamond_surface = (
                 quota is not None and state.world_scope()[0] == "overworld" and not is_underground(state)

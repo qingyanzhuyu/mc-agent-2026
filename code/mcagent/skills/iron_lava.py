@@ -638,6 +638,27 @@ def _lava_anchors(memo, dimension):
     return anchors, {p for p in cells if p not in covered and (p in known_surface or p[1] >= SURFACE_LAVA_MIN_Y)}
 
 
+def _night_lava_bank_ready(memo, status, anchors, surface_anchors):
+    nearby = (cell for cell in anchors if _in_local_range(status, cell)
+              and (anchors[cell] == "lava_source" or cell in surface_anchors))
+    dim = status.get("dimension") or "overworld"
+    return next(available_landmark_anchors(memo, nearby, dimension=dim), None) is not None
+
+
+def surface_lava_waits_for_dawn(state):
+    """A known lead that needs travel is not a reason for blind nighttime exploration."""
+    st = state.st
+    if (state.inventory_dirty or not state.count("bucket") or not st.get("pos")
+            or not is_night_shelter_window(st) or is_underground(state)):
+        return False
+    memo = memo_for(state)
+    dim = state.world_scope()[0]
+    anchors, surface_anchors = _lava_anchors(memo, dim)
+    leads = (cell for cell in anchors if eye_to_block_dist(st, cell) <= _MEMO_RANGE)
+    return (next(available_landmark_anchors(memo, leads, dimension=dim), None) is not None
+            and not _night_lava_bank_ready(memo, st, anchors, surface_anchors))
+
+
 def _scan_region(state, status):
     x, y, z = block_cell(status["pos"])
     return (state.world_scope(), x // 16, y // 16, z // 16)
@@ -1473,9 +1494,7 @@ class FillLavaBucket(Skill):
         memo = memo_for(state)
         anchors, surface_anchors = _lava_anchors(memo, dimension)
         if night:
-            nearby = (cell for cell in anchors if _in_local_range(status, cell)
-                      and (anchors[cell] == "lava_source" or cell in surface_anchors))
-            if next(available_landmark_anchors(memo, nearby, dimension=dimension), None) is None:
+            if not _night_lava_bank_ready(memo, status, anchors, surface_anchors):
                 card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
                 return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
         elif (anchors and all(memo.is_blocked(cell, dimension=dimension, category="landmark") for cell in anchors)
