@@ -42,7 +42,7 @@ from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_
 from .structure_loot import RUINED_PORTAL_LOOTED
 from .water_source import (
     WATER_SEARCH_RADIUS, WATER_TYPES, is_water_source, remember_scoop, remembered_water, scan_surface_water,
-    verified_water_source,
+    surface_water_stands, verified_water_source,
 )
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for, nearest_water_source
@@ -382,6 +382,10 @@ def _try_memo_cast_water(ex, state, *, local_only=False):
 def _require_cast_water(ex, state):
     if state.count("water_bucket"):
         return
+    if not state.count("bucket"):
+        card_hit("C-1245", "浇铸缺空桶，跳过水源扫描与远行")
+        raise EnvBlocked("浇铸备水需要至少一个空桶", missing_predicate="bucket",
+                         searched_volume="背包", wake_on="inventory_changed")
     if state.count("bucket") > 1 and empty_slot_count(state) == 0:
         yield from drop_junk_in_place(ex, state, target_slots=1)
         if empty_slot_count(state) == 0:
@@ -456,15 +460,21 @@ def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False, led
         if len(cluster) > 1:
             card_hit("C-1113", "远距水源按水平簇只选一个代表格")
         arrived = False
+        wide_bank = False
         try:
             if buried:
                 arrived = yield from walk_recorded_lava_route(ex, state, cell)
             else:
                 yield from walk_to_landmark_anchor(
                     ex, state, state.st, cell, label="water_source", surface=True,
+                    final_stands=lambda _: surface_water_stands(cell),
                     follow_surface_grade=scanned or ledger or not _near(state.st, cell, radius=_MAX_LEG),
                     cool_on_failure=False,
                 )
+                at = _cell(_pos(state.st))
+                wide_bank = max(abs(at[0] - x), abs(at[2] - z)) > 3
+                if wide_bank:
+                    card_hit("C-1245", "抵达水源线索三格搜索范围外的干岸，复核近岸水源")
                 arrived = True
         except (LandmarkRouteBlocked, NavRouteBlocked):
             pass
@@ -478,7 +488,7 @@ def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False, led
             # A scoop timeout is not a route miss. Let Executor's ambiguous
             # outcome stop this trip instead of interacting at another bank.
             if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
-                                       source=cell, source_only=ledger)):
+                                       source=cell, source_only=ledger and not wide_bank)):
                 card_hit("C-1077", "抵达水源附近并确认水桶入包")
                 if not buried and not scanned:
                     card_hit("C-1219", "复核台账水域线索并装好水桶")
@@ -652,10 +662,36 @@ def _can_pour(ex, status, pos, water, *, reach=3.75):
 
 def _cast_step_clear(ex, start, ledge, *, force=False):
     lower = ledge if ledge[1] < start[1] else start
-    headroom = _above(_above(lower))
-    evidence = section_mining_blocks(ex, (*_stance_cells(ledge), headroom), force=force)
+    high_y = max(start[1], ledge[1])
+    headroom = [(lower[0], y, lower[2]) for y in range(lower[1] + 2, high_y + 2)]
+    evidence = section_mining_blocks(ex, (*_stance_cells(ledge), *headroom), force=force)
     return (_standable(ex, ledge, evidence, force=force)
-            and mining_name(ex, headroom, snapshot=evidence, force=force) in AIR)
+            and all(mining_name(ex, cell, snapshot=evidence, force=force) in AIR for cell in headroom))
+
+
+def _shallow_cast_bank(ex, status, start, pos, waters):
+    """Find a dry bank at lava height or one above, within two cardinal steps."""
+    seen = {start}
+    frontier = [(start, [])]
+    for depth in range(2):
+        next_frontier = []
+        for here, path in frontier:
+            for y in range(here[1], pos[1] - 1, -1):
+                for ledge in _neighbors((here[0], y, here[2])):
+                    if ledge in seen or not _cast_step_clear(ex, here, ledge):
+                        continue
+                    seen.add(ledge)
+                    view = {**status, "pos": _center(ledge)}
+                    if lava_at_stance_edge(ex, view):
+                        continue
+                    if y < start[1]:
+                        water = next((p for p in waters if _can_pour(ex, view, pos, p)), None)
+                        if water is not None:
+                            return [*path, ledge], water
+                    if depth == 0:
+                        next_frontier.append((ledge, [ledge]))
+        frontier = next_frontier
+    return None
 
 
 def _cast_site(ex, status, pos):
@@ -694,6 +730,8 @@ def _cast_site(ex, status, pos):
             route = _work_route_to(ex, start, (stand,), max_steps=2 * _LAVA_RADIUS)
             if route is not None:
                 return route, water
+    if height == 2:
+        return _shallow_cast_bank(ex, status, start, pos, waters)
     return None
 
 
@@ -705,22 +743,29 @@ def _cast_status(ex, state, stance, health):
     return status
 
 
-def _walk_to_cast_site(ex, state, status, route):
+def _walk_to_cast_site(ex, state, status, route, *, lava_y):
     start = _cell(_pos(status))
     if not route or route[-1][1] == start[1]:
         yield from _walk(ex, state, route, "overworld")
         return
-    ledge, = route
     health = status.get("health", 20)
-    _cast_status(ex, state, start, health)
-    if not _cast_step_clear(ex, start, ledge, force=True):
-        raise Replan("浇铸换层前未确认邻格承重和净空")
-    card_hit("C-898", "从原先高差门槛外经干燥单阶进入可浇铸站位")
-    receipt = ex.move_to(pos=_center(ledge), rng=0, retries=0, stop_on=("hurt", "death"))
-    yield rec("move_to", receipt, pos=list(ledge))
-    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        raise Replan("浇铸换层移动被打断或切换维度")
-    _cast_status(ex, state, ledge, health)
+    here = start
+    fresh = _cast_status(ex, state, here, health)
+    for ledge in route:
+        if (not _cast_step_clear(ex, here, ledge, force=True)
+                or lava_at_stance_edge(ex, {**fresh, "pos": _center(ledge)})):
+            raise Replan("浇铸换层前未确认邻格承重、净空和无近身岩浆")
+        if ledge[1] != here[1] and here[1] == start[1]:
+            if start[1] == lava_y + 2:
+                card_hit("C-1245", "从高两格的地表下已核验短阶进入干燥浇铸岸")
+            else:
+                card_hit("C-898", "从原先高差门槛外经干燥单阶进入可浇铸站位")
+        receipt = ex.move_to(pos=_center(ledge), rng=0, retries=0, stop_on=("hurt", "death"))
+        yield rec("move_to", receipt, pos=list(ledge))
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("浇铸换层移动被打断或切换维度")
+        fresh = _cast_status(ex, state, ledge, health)
+        here = ledge
 
 
 def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75):
@@ -1016,7 +1061,7 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
                     continue
                 route, water = site
                 stance = route[-1] if route else _cell(_pos(status))
-            yield from _walk_to_cast_site(ex, state, status, route)
+            yield from _walk_to_cast_site(ex, state, status, route, lava_y=pos[1])
             health = status.get("health", 20)
             status = _cast_status(ex, state, stance, health)
             yield from sweep.collect(ex, state, status, excluded=(pos, water))
