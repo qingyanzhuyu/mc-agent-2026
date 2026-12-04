@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.lodestone import AttuneLodestone
+from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone
 from mcagent.skills.recipes import RECIPES, _ingredient_items
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -26,19 +26,20 @@ def _progress(done=False):
 
 
 class LodestoneWorld(ScriptedWorld):
-    def __init__(self, *, items=None, placed=True):
+    def __init__(self, *, items=None, placed=True, expose_tracker=True):
         ground = {(x, 63, z): "stone" for x in range(-2, 5) for z in range(-2, 5)}
         if placed:
             ground[_STONE] = "lodestone"
         super().__init__(blocks=ground, items={"compass": 1} if items is None else items)
         self.st["dimension"] = "overworld"
         self.binding = None
+        self.expose_tracker = expose_tracker
         self.selected = None
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
         for row in inv["items"]:
-            if row["name"] == "compass" and self.binding is not None:
+            if row["name"] == "compass" and self.expose_tracker and self.binding is not None:
                 row["components"] = {"minecraft:lodestone_tracker": {
                     "tracked": True, "target": {"pos": list(self.binding), "dimension": "minecraft:overworld"}}}
             if row["name"] == self.selected:
@@ -125,7 +126,7 @@ class LodestoneTests(unittest.TestCase):
                     return {"done": [{"op": "take", "from": "output", "took": {"stone": 12}}]}
 
                 loaded, smelted = [], False
-                world.queue("advancements", _progress(), _progress(True))
+                world.queue("advancements", _progress())
                 world.queue("window_view", furnace_view, furnace_view, furnace_view)
                 world.queue("window_act", put, put, take)
                 world.queue("equip", *([_equip] if reuse else [_equip, _equip]))
@@ -139,7 +140,7 @@ class LodestoneTests(unittest.TestCase):
                     self.assertIn(("oak_log", 2, "consume"), plan)
                 steps = drive(AttuneLodestone(), ex, state)
 
-                self.assertTrue(steps[-1]["advancement_confirmed"])
+                self.assertTrue(steps[-1]["variant_confirmed"])
                 self.assertEqual(world.blocks[world.binding], "lodestone")
                 self.assertEqual(state.count("furnace"), 0 if reuse else 1)
                 self.assertEqual([pos for pos, name in world.blocks.items() if name == "furnace"],
@@ -175,9 +176,9 @@ class LodestoneTests(unittest.TestCase):
         self.assertEqual(state.count("compass"), 1)
         self.assertEqual(state.count("lodestone"), 1)
 
-    def test_existing_world_stone_checks_held_and_binds_then_confirms_progress(self):
+    def test_existing_world_stone_checks_held_and_confirms_binding_without_progress(self):
         world = LodestoneWorld()
-        world.queue("advancements", _progress(), _progress(True))
+        world.queue("advancements", _progress())
         world.queue("find_blocks", _find(("lodestone", _STONE)))
         world.queue("equip", _equip)
         world.queue("interact", _bind)
@@ -185,13 +186,31 @@ class LodestoneTests(unittest.TestCase):
         got = drive(AttuneLodestone(), ex, state)
         self.assertEqual(ex.acts, ["equip", "interact"])
         self.assertEqual(world.binding, _STONE)
-        self.assertTrue(got[-1]["advancement_confirmed"])
+        self.assertTrue(got[-1]["variant_confirmed"])
+        world.assert_exhausted()
+
+    def test_gateway_without_tracker_confirms_binding_by_advancement(self):
+        world = LodestoneWorld(expose_tracker=False)
+        world.queue("advancements", _progress(), lambda world, **_: _progress(world.binding == _STONE))
+        world.queue("find_blocks", _find(("lodestone", _STONE)))
+        world.queue("equip", _equip)
+
+        def interact(world, *, item, pos, **_):
+            self.assertEqual(item, "compass")
+            world.binding = tuple(pos)
+            return {"block": "lodestone", "changed": False}
+
+        world.queue("interact", interact)
+        ex, state = world.session()
+        steps = drive(AttuneLodestone(), ex, state)
+        self.assertEqual(ex.acts, ["equip", "interact"])
+        self.assertTrue(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
 
     def test_existing_container_stone_is_taken_as_a_single_verified_item(self):
         world = LodestoneWorld(placed=False)
         world.blocks[_CHEST] = "chest"
-        world.queue("advancements", _progress(), _progress(True))
+        world.queue("advancements", _progress())
         world.queue("find_blocks", _find(), _find(("chest", _CHEST)))
         world.queue(
             "window_view",
@@ -217,7 +236,7 @@ class LodestoneTests(unittest.TestCase):
         world = LodestoneWorld(items={"iron_ingot": 5, "redstone": 1, "chiseled_stone_bricks": 8}, placed=False)
         world.blocks[_CHEST] = "crafting_table"
         table = _find(("crafting_table", _CHEST))
-        world.queue("advancements", _progress(), _progress(True))
+        world.queue("advancements", _progress())
         world.queue("find_blocks", _find(), _find(), table, table)
         world.queue("craft", _craft, _craft)
         world.queue("equip", _equip)
@@ -240,6 +259,65 @@ class LodestoneTests(unittest.TestCase):
             ("stone_brick_slab", 4, "consume"), ("chiseled_stone_bricks", 2, "consume"),
         })
 
+    def test_stone_budget_prefers_eight_stone_with_existing_cutter(self):
+        world = LodestoneWorld(items={"compass": 1, "iron_ingot": 1, "stonecutter": 1,
+                                      "cobblestone": 12, "coal": 2}, placed=False)
+        _, state = world.session()
+        plan = AttuneLodestone.material_plan({}, state)
+        self.assertIn(("cobblestone", 8, "consume"), plan)
+        self.assertIn(("coal", 1, "consume"), plan)
+        self.assertIn(("stonecutter", 1, "borrow"), plan)
+
+    @patch("mcagent.skills.lodestone.time")
+    def test_fire_stone_collects_eight_at_sixty_seconds(self, clock):
+        world = LodestoneWorld(items={"cobblestone": 8, "coal": 1}, placed=False)
+        world.blocks[_STONE] = "furnace"
+        world.blocks[_CHEST] = "crafting_table"
+        world.queue("find_blocks", _find(("furnace", _STONE)))
+        elapsed = 0
+        polls = []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock.monotonic.side_effect = lambda: elapsed
+        clock.sleep.side_effect = sleep
+
+        def view(world, **_):
+            polls.append(elapsed)
+            burning = 0 < elapsed < 60
+            produced = 8 if elapsed >= 60 and not world.items.get("stone") else 0
+            return {
+                "window": "furnace",
+                "sections": {
+                    "input": [{"name": "cobblestone", "count": 8}] if burning else [],
+                    "fuel": [],
+                    "output": [{"name": "stone", "count": produced}] if produced else [],
+                },
+                "info": {"burning": burning},
+            }
+
+        def put(world, *, ops, **_):
+            op, = ops
+            world.items[op["item"]] -= op["count"]
+            return {"done": ops}
+
+        def take(world, *, ops, **_):
+            self.assertEqual(ops, [{"op": "take", "from": "output", "item": "stone", "count": 8}])
+            self.assertEqual(elapsed, 60)
+            world.items["stone"] = 8
+            return {"done": [{"op": "take", "from": "output", "took": {"stone": 8}}]}
+
+        world.queue("window_view", *[view] * 14)  # Empty check, 12 polls, and verification after take.
+        world.queue("window_act", put, put, take)
+        ex, state = world.session()
+        fuel = _StoneFuel("coal", 1, (("coal", 1),))
+        drive(_fire_stone(ex, state, 8, fuel, table_pos=_CHEST), ex)
+        self.assertEqual(state.count("stone"), 8)
+        self.assertEqual(polls, [*range(0, 61, 5), 60])
+        world.assert_exhausted()
+
     def test_missing_compass_and_inputs_replans(self):
         world = LodestoneWorld(items={})
         world.queue("advancements", _progress())
@@ -260,11 +338,12 @@ class LodestoneTests(unittest.TestCase):
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertEqual(ex.acts, [])
 
-    def test_fake_interaction_success_cannot_replace_new_binding(self):
+    @patch("mcagent.skills.encounter.time.sleep")
+    def test_fake_interaction_success_cannot_replace_new_binding_or_progress(self, _sleep):
         for point in (None, (9, 64, 0)):
             with self.subTest(point=point):
                 world = LodestoneWorld()
-                world.queue("advancements", _progress())
+                world.queue("advancements", *[_progress()] * 4)
                 world.queue("find_blocks", _find(("lodestone", _STONE)))
                 world.queue("equip", _equip)
 
@@ -274,7 +353,7 @@ class LodestoneTests(unittest.TestCase):
 
                 world.queue("interact", wrong_binding)
                 ex, state = world.session()
-                with self.assertRaisesRegex(Replan, "尚未确认预期结果"):
+                with self.assertRaisesRegex(Replan, "进度.*未确认"):
                     drive(AttuneLodestone(), ex, state)
                 self.assertEqual(ex.acts, ["equip", "interact"])
                 world.assert_exhausted()
@@ -289,20 +368,6 @@ class LodestoneTests(unittest.TestCase):
         self.assertFalse(step["advancement_confirmed"])
         self.assertEqual(ex.acts, [])
         self.assertEqual(AttuneLodestone.material_plan({}, state), ())
-
-    @patch("mcagent.skills.encounter.time.sleep")
-    def test_binding_without_progress_ends_in_bounded_replan(self, sleep):
-        world = LodestoneWorld()
-        world.queue("advancements", *[_progress()] * 4)
-        world.queue("find_blocks", _find(("lodestone", _STONE)))
-        world.queue("equip", _equip)
-        world.queue("interact", _bind)
-        ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "进度.*未确认"):
-            drive(AttuneLodestone(), ex, state)
-        sleep.assert_called()
-        self.assertEqual(world.binding, _STONE)
-        world.assert_exhausted()
 
     def test_abort_after_equip_never_sends_interaction(self):
         world = LodestoneWorld()

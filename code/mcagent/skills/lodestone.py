@@ -289,20 +289,25 @@ def _fire_stone(ex, state, count, fuel, *, table_pos):
     card_hit("C-622", "使用普通熔炉将圆石烧成磁石所需石头")
     yield from load_furnace(ex, state, target, raw_item="cobblestone", raw_count=count,
                            fuel_item=fuel.item, fuel_count=fuel.count, view=view, output_item="stone")
-    expected_s = int(count * smelt_seconds_per_item("furnace"))
-    for elapsed in range(expected_s + 21):
-        if elapsed >= expected_s and (elapsed - expected_s) % 2 == 0:
-            _site_state(ex, state)
-            view = yield from inspect_furnace(ex, target)
-            if window_amount(view, "output", "stone") >= count:
-                taken = yield from collect_furnace(ex, state, target, item="stone", count=count,
-                                                   view=view, require_empty=True)
-                emptied = not (window_section(taken["view"], "input") or window_section(taken["view"], "fuel"))
-                yield from reclaim_field_station(ex, state, "furnace", pos,
-                                                 newly_placed=newly_placed, furnace_emptied=emptied)
-                return
-        yield rec("wait_lodestone_stone", pos=pos)
-        time.sleep(1)
+    expected_at = time.monotonic() + count * smelt_seconds_per_item("furnace")
+    deadline = expected_at + 20
+    output = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(5, remaining))
+        _site_state(ex, state)
+        # Consecutive window_view records let the auditor see real furnace progress.
+        view = yield from inspect_furnace(ex, target)
+        produced = window_amount(view, "output", "stone")
+        if output == 0 and produced > 0 and time.monotonic() < expected_at:
+            card_hit("C-954", "未到熔炉预计完成时间，轮询已看到石头产出")
+        output = produced
+        if output >= count:
+            taken = yield from collect_furnace(ex, state, target, item="stone", count=count,
+                                               view=view, require_empty=True)
+            emptied = not (window_section(taken["view"], "input") or window_section(taken["view"], "fuel"))
+            yield from reclaim_field_station(ex, state, "furnace", pos,
+                                             newly_placed=newly_placed, furnace_emptied=emptied)
+            return
     raise Replan(f"熔炉未在观测窗口内烧成 {count} 块石头")
 
 
@@ -372,15 +377,17 @@ def _attune(ex, state, pos):
     yield from equip_item(ex, state, _COMPASS)
     yield from _approach_block(ex, state, (pos, _STONE, None))
 
-    def bound(evidence):
-        before, after = evidence["before"], evidence["after"]
-        return (bare(after["block"].get("name")) == _STONE
-                and after["status"].get("dimension") == dimension
-                and _bound_count(after["inventory"], pos, dimension) > _bound_count(before["inventory"], pos, dimension))
-
-    yield from use_item_on(ex, state, pos, _COMPASS, verify=bound)
-    yield rec("lodestone_binding_evidence", None, variant_confirmed=True)
+    before_bound = _bound_count(state.inventory, pos, dimension)
+    evidence = yield from use_item_on(ex, state, pos, _COMPASS, verify=None)
+    after = evidence["after"]
+    if (bare(after["block"].get("name")) == _STONE
+            and after["status"].get("dimension") == dimension
+            and _bound_count(after["inventory"], pos, dimension) > before_bound):
+        yield rec("lodestone_binding_evidence", None, variant_confirmed=True)
+        return
+    # §3.2 不保证磁石组件；§3.7 可独立确认绑定获得的进度。
     confirmed = yield from _verify_advancement(ex, _ADVANCEMENT, 3)
+    card_hit("C-954", "指南针未暴露本次绑定，已用磁石进度确认成功")
     yield rec("lodestone_advancement_evidence", None, advancement_confirmed=confirmed)
 
 

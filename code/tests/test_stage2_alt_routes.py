@@ -766,7 +766,7 @@ class LodestoneAltRoutesTests(unittest.TestCase):
             items={"compass": 1, "iron_ingot": 1, "stone_bricks": 3, "stone": 5},
             blocks={sc_pos: "stonecutter", table_pos: "crafting_table"},
         )
-        world.queue("advancements", _adv("minecraft:adventure/use_lodestone", False), _adv("minecraft:adventure/use_lodestone", True))
+        world.queue("advancements", _adv("minecraft:adventure/use_lodestone", False))
         world.queue(
             "find_blocks",
             _find(),                              # lodestone -> none
@@ -832,7 +832,7 @@ class LodestoneAltRoutesTests(unittest.TestCase):
         self.assertEqual(state.count("stone"), 0)
         self.assertEqual(state.count("chiseled_stone_bricks"), 0)
         self.assertIn(sc_pos, memo_for(state).stations("stonecutter", dimension="overworld"))
-        self.assertTrue(steps[-1]["advancement_confirmed"])
+        self.assertTrue(steps[-1]["variant_confirmed"])
         world.assert_exhausted()
 
     def test_held_stonecutter_placed_and_handles_option_unavailable_discovery(self):
