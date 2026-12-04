@@ -15,8 +15,10 @@ from mcagent.loop.night_prep import FOOD_RECHECK_WAKE, choose_critical_food, cho
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
+from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.world_memo import SPIRAL_RING_RADII, memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -243,6 +245,17 @@ class CriticalFoodDispatchTests(unittest.TestCase):
         drive(decision.skill, self.ex, self.state)
         self.assertGreaterEqual(hypot(self.state.pos[0] - start[0], self.state.pos[2] - start[2]), 32)
 
+    def test_relocation_uses_food_survey_during_repeated_short_scout_backoff(self):
+        for wait in (0, 60):
+            self.clock.advance(wait)
+            scout = self.planner.make_relocate_skill(self.state)
+            self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+
+        self.clock.advance(20)
+        survey = self.planner.make_relocate_skill(self.state)
+        self.assertEqual((survey.name, survey.minimum_distance), ("survey_island", 32))
+        self.assertIsNone(self.planner.make_relocate_skill(self.state))
+
     def test_area_banned_short_scout_allows_bounded_food_survey(self):
         with patch("mcagent.loop.brake_ledger.area_banned", side_effect=lambda name, *_a, **_k: name == "scout_island"):
             survey = self.rules.make_relocate_skill(self.state, minimum_distance=24)
@@ -252,6 +265,83 @@ class CriticalFoodDispatchTests(unittest.TestCase):
             self.assertIsNone(choose_critical_food(self.rules, self.state).skill)
             self.clock.advance(1)
             self.assertEqual(choose_critical_food(self.rules, self.state).skill.name, "survey_island")
+
+    def test_failed_food_survey_retries_from_a_new_sector_after_finishing_the_global_spiral(self):
+        self.world.st.update(health=8.63, food=17)
+        self.state.set_status(self.world.status())
+        memo = memo_for(self.state)
+        for sector in range(4):
+            memo.mark_sector_done(sector)
+        # G-2396 used the outer ring: sector 5, 6, 7, then 0 without landing 32 blocks away.
+        memo.advance_spiral_cursor(steps=(len(SPIRAL_RING_RADII) - 1) * 8 + 5)
+        self.assertIsNotNone(self._scout())
+        self.clock.advance(60)
+        self.assertIsNotNone(self._scout())
+        self.clock.advance(25)
+
+        bearings = []
+
+        def sample(_ex, _state, *, sector_idx, **_kwargs):
+            bearings.append(sector_idx)
+            yield rec("survey_sample")
+            return {"landmarks": ["village"]}  # A scan can advance the global spiral without moving.
+
+        def miss(survey):
+            self.assertIsInstance(survey, SurveyIsland)
+            self.assertEqual(survey.minimum_distance, 32)
+            with self.assertRaisesRegex(Replan, "至少 32 格"):
+                drive(survey, self.ex, self.state)
+
+        with patch("mcagent.skills.survey.survey_sector", side_effect=sample):
+            miss(self.planner.make_relocate_skill(self.state))
+            first_failure = self.clock.now
+            self.assertEqual(bearings, [5, 6, 7, 0])
+            self.assertTrue(memo.is_island_survey_exhausted())
+            self.assertFalse(SurveyIsland().can_start(self.state))
+
+            for expected_sector in (1, 5):
+                self.clock.advance(155)
+                self.assertIsNotNone(self._scout())
+                self.clock.advance(24)
+                self.assertIsNone(self.planner.make_relocate_skill(self.state))
+                self.clock.advance(1)
+                if expected_sector == 1:
+                    self.state.set_status({**self.world.status(), "is_day": False, "time_of_day": 16000})
+                    self.assertIsNone(self.planner.make_relocate_skill(self.state))
+                    self.state.set_status(self.world.status())
+                    self.state.safe_mode_until = float("inf")
+                    self.assertIsNone(self.planner.make_relocate_skill(self.state))
+                    self.state.safe_mode_until = 0.0
+                    with patch("mcagent.loop.brake_ledger.area_banned",
+                               side_effect=lambda name, *_a, **_k: name == SurveyIsland.name):
+                        self.assertIsNone(self.planner.make_relocate_skill(self.state))
+                bearings.clear()
+                miss(self.planner.make_relocate_skill(self.state))
+                self.assertEqual(bearings[0], expected_sector)
+                self.assertFalse(SurveyIsland().can_start(self.state))
+
+            self.clock.advance(155)
+            self.assertIsNotNone(self._scout())
+            self.clock.advance(25)
+            self.assertIsNone(self.planner.make_relocate_skill(self.state))
+            self.clock.advance(first_failure + 599 - self.clock.now)
+            self.assertIsNone(self.planner.make_relocate_skill(self.state))
+            self.clock.advance(1)
+            self.assertIsInstance(self.planner.make_relocate_skill(self.state), SurveyIsland)
+
+    def test_factory_records_scout_backoff_and_survey_exhaustion(self):
+        with tempfile.TemporaryDirectory() as log_dir:
+            observer = SoakObserver(log_dir, ledger=())
+            MainLoop(self.world, self.state, self.ex, self.planner, observer=observer, clock=self.clock)
+            self.assertIsNotNone(self._scout())
+            memo_for(self.state).advance_spiral_cursor(steps=len(SPIRAL_RING_RADII) * 8)
+            self.assertIsNone(self.planner.make_relocate_skill(self.state))
+            rows = [json.loads(line) for line in observer.timeline_path.read_text(encoding="utf-8").splitlines()]
+            reasons = [r for r in rows if r["event"] == "relocate_none"]
+            self.assertEqual([(r["source"], r["why"]) for r in reasons], [
+                ("scout_island", "scout_retry"), ("survey_island", "try_make_none"), ("factory", "food_search"),
+            ])
+            self.assertEqual(reasons[1]["blocker"], "survey_exhausted")
 
     def test_no_food_survey_at_night_or_on_unsafe_footing(self):
         for status in ({"is_day": False, "time_of_day": 16000}, {"on_ground": False}, {"in_water": True}):

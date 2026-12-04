@@ -262,6 +262,7 @@ class MainLoop:
         self.planner = planner
         if isinstance(planner, CampaignPlanner):
             planner.rules.station_client = client
+            planner.rules._food_search.on_relocate_none = getattr(observer, "on_relocate_none", None)
         self.config = config or LoopConfig(mode=planner.mode)
         self.observer = observer
         if observer is not None and isinstance(executor, Executor):

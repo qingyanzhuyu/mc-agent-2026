@@ -1,14 +1,18 @@
 """Discretionary dusk and mine-departure food work, based on carried supplies."""
-from dataclasses import dataclass, replace
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from math import dist, inf, isfinite
 
 from ..cardhit import card_hit
 from ..runtime import Replan
+from ..skills.base import rec
 from ..skills.field import _drop_name
-from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
+from ..skills.night_shelter import is_night_shelter_window, night_work_safety, safe_for_night_work
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.sightline import feet_pos
 from ..skills.surface_return import is_underground
+from ..skills.survey import SurveyIsland
 from ..skills.survival_food import (
     FOOD_RESERVE_LOW_WATER, FOOD_RESTORE, FOOD_SOURCE_SCAN_RADIUS, PASSIVE_FOOD_MOBS, TWO_DAY_FOOD_RESTORE, GatherFood,
     _FOOD_LANDMARK_KEY, _STATIC_FOOD_KEY, _STATIC_FOOD_RADIUS, _is_food_prey,
@@ -28,6 +32,8 @@ _KNOWN_FOOD_LANDMARKS = (*PASSIVE_FOOD_MOBS, "sheep_flock")
 _FOOD_SCOUT_BACKOFF_S = 60.0
 _FOOD_SCOUT_REPEAT_BACKOFF_S = 180.0
 _FOOD_SURVEY_BACKOFF_S = 180.0
+_FOOD_SURVEY_FAILURE_WINDOW_S = 600.0
+_FOOD_SURVEY_FAILURE_LIMIT = 3
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
 
@@ -61,6 +67,20 @@ class FoodSearchBudget:
     scout_retry: tuple[str, float] | None = None
     scout_attempts: int = 0
     survey_retry: tuple[str, float] | None = None
+    survey_retry_sector: int | None = None
+    survey_shortfalls: deque[float] = field(default_factory=deque)
+    on_relocate_none: Callable[[dict], None] | None = None
+
+    def record_none(self, source: str, why: str, **details) -> None:
+        if self.on_relocate_none is not None:
+            self.on_relocate_none(rec("relocate_none", {"source": source, "why": why, **details}))
+            if source == "factory":
+                card_hit("C-1055", "外迁工厂返回空时记录拦截原因")
+
+    def record_survey_result(self, now: float, next_sector: int | None) -> None:
+        self.survey_retry_sector = next_sector
+        if next_sector is not None:
+            self.survey_shortfalls.append(now)
 
     def observe(self, state):
         if (self.scout_attempts and not state.inventory_dirty
@@ -69,13 +89,43 @@ class FoodSearchBudget:
             self.scout_retry = None
 
 
-def _can_search_for_food(state, st, dim):
+def _food_search_blocker(state, st, dim) -> str:
     from .policy import _is_urgent_escape_hazard
 
-    return (dim == "overworld" and is_daytime(state) is True and not is_night_shelter_window(st)
-            and not st.get("is_sleeping") and not state.is_in_sealed_shelter() and not is_underground(state)
-            and not state.active_escape_intent and food_hunt_stance_ready(st) and state.get_in_wall() is None
-            and safe_for_night_work(state, st, clear_dist=12, min_hp=0) and not _is_urgent_escape_hazard(state))
+    if dim != "overworld":
+        return "dimension"
+    if is_daytime(state) is not True or is_night_shelter_window(st):
+        return "night_window"
+    if st.get("is_sleeping"):
+        return "sleeping"
+    if state.is_in_sealed_shelter():
+        return "sealed_shelter"
+    if is_underground(state):
+        return "underground"
+    if state.active_escape_intent:
+        return "escape_intent"
+    if not food_hunt_stance_ready(st):
+        return "hunt_stance"
+    if state.get_in_wall() is not None:
+        return "in_wall"
+    reason, waived = night_work_safety(state, st, clear_dist=12, min_hp=0)
+    if waived:
+        card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
+    return reason or ("urgent_escape" if _is_urgent_escape_hazard(state) else "")
+
+
+def try_relocation_skill(rules, state, name, args):
+    budget = rules._food_search
+    if budget.on_relocate_none is None:
+        return rules._try_make(name, args, state)
+
+    def blocked(why, detail=""):
+        if (why == "can_start" and name == SurveyIsland.name and "retry_sector" not in args
+                and memo_for(state).is_island_survey_exhausted(dimension=state.world_scope()[0])):
+            why = "survey_exhausted"
+        budget.record_none(name, "try_make_none", blocker=why, detail=detail)
+
+    return rules._try_make(name, args, state, on_blocked=blocked)
 
 
 def daytime_food_shortage(state, st) -> bool:
@@ -122,14 +172,14 @@ def choose_day_food(rules, state, st):
 
 def choose_food_scout(rules, state, st):
     dim = state.world_scope()[0]
-    if not _can_search_for_food(state, st, dim):
-        return None
-    now = rules._clock()
     budget = rules._food_search
+    if blocker := _food_search_blocker(state, st, dim):
+        return budget.record_none("scout_island", "cant_search", blocker=blocker)
+    now = rules._clock()
     if (last := budget.scout_retry) is not None and dim == last[0] and now < last[1]:
         card_hit("C-931", "同维度寻粮短探仍冷却，换脚格也不重派")
-        return None
-    scout = rules._try_make("scout_island", {"radius": 12}, state)
+        return budget.record_none("scout_island", "scout_retry", remaining_s=last[1] - now)
+    scout = try_relocation_skill(rules, state, "scout_island", {"radius": 12})
     if scout is not None:
         budget.scout_attempts += 1
         backoff = _FOOD_SCOUT_BACKOFF_S
@@ -144,15 +194,29 @@ def choose_food_scout(rules, state, st):
 
 def choose_food_survey(rules, state, st):
     dim = state.world_scope()[0]
-    if not _can_search_for_food(state, st, dim):
-        return None
-    now = rules._clock()
     budget = rules._food_search
+    if blocker := _food_search_blocker(state, st, dim):
+        return budget.record_none(SurveyIsland.name, "cant_search", blocker=blocker)
+    now = rules._clock()
     if (last := budget.survey_retry) is not None and dim == last[0] and now < last[1]:
-        return None
-    survey = rules._try_make("survey_island", {"minimum_distance": 32}, state)
+        return budget.record_none(SurveyIsland.name, "survey_retry", remaining_s=last[1] - now)
+    critical = critical_food_shortage(state)
+    if critical:
+        shortfalls = budget.survey_shortfalls
+        while shortfalls and now - shortfalls[0] >= _FOOD_SURVEY_FAILURE_WINDOW_S:
+            shortfalls.popleft()
+        if len(shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT:
+            return budget.record_none(SurveyIsland.name, "survey_shortfall_limit",
+                                      remaining_s=shortfalls[0] + _FOOD_SURVEY_FAILURE_WINDOW_S - now)
+
+    args = {"minimum_distance": 32}
+    if critical and budget.survey_retry_sector is not None:
+        args["retry_sector"] = budget.survey_retry_sector
+    survey = try_relocation_skill(rules, state, SurveyIsland.name, args)
     if survey is not None:
         budget.survey_retry = dim, now + _FOOD_SURVEY_BACKOFF_S
+        if critical and isinstance(survey, SurveyIsland):
+            survey.on_relocation_result = lambda sector: budget.record_survey_result(rules._clock(), sector)
         card_hit("C-931", "寻粮短探不可用，派发 32 格扇区外迁")
     return survey
 

@@ -152,6 +152,7 @@ from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mi
 from .night_prep import (
     FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey,
     critical_food_shortage, daytime_food_shortage, food_sensitive_departure, in_dusk_food_window,
+    try_relocation_skill,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -1966,49 +1967,62 @@ class RulePlanner:
 
     def make_relocate_skill(self, state: State, *, minimum_distance: float = 0.0) -> Optional[Skill]:
         """构造单次外迁：常规探路、同坑挂起后的近场脱困或扇区换向、应急撤退。"""
+        budget = self._food_search
         if night_respawn_eligible(state):
             card_hit("C-664", "夜死重生阻止通用外迁，改走生存避险")
             choice = self.choose_urgent_survival_or_safe_mode(state) or self._choose_respawn_refuge(state)
+            if choice.skill is None:
+                budget.record_none("factory", "night_respawn", detail=choice.reason)
             return choice.skill
         if is_underground(state):
-            return (self.choose_urgent_survival_or_safe_mode(state)
-                    or self._choose_surface_return(state, "地下不能用地表外迁技能")).skill
+            choice = (self.choose_urgent_survival_or_safe_mode(state)
+                      or self._choose_surface_return(state, "地下不能用地表外迁技能"))
+            if choice.skill is None:
+                budget.record_none("factory", "underground", detail=choice.reason)
+            return choice.skill
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
-            return None
+            return budget.record_none("factory", "mine_exit")
         food_search = critical_food_shortage(state)
         if food_search:
             if is_night_shelter_window(state.st) or state.in_safe_mode:
-                return None  # Keep the night shelter/safe-mode recovery budget authoritative.
+                return budget.record_none("factory", "safe_mode" if state.in_safe_mode else "night_window")
             sc = choose_food_scout(self, state, state.snapshot())
         else:
             if self._hold_diamond_shaft(state) is not None:
                 if not minimum_distance and safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
-                    return self._build_emergency_escape("flee", state)
-                return None
+                    if (escape := self._build_emergency_escape("flee", state)) is not None:
+                        return escape
+                    return budget.record_none("factory", "escape_unavailable")
+                return budget.record_none("factory", "hold_diamond_shaft")
             if not minimum_distance:
                 self.clear_tactical_cooldowns(state, include_relocate=True)
             sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
-            sc = self._try_make("scout_island", {"radius": sc_radius}, state)
+            sc = try_relocation_skill(self, state, "scout_island", {"radius": sc_radius})
         if sc is not None:
             if minimum_distance and isinstance(sc, ScoutIsland):
                 sc.chunk_wake_distance = minimum_distance
                 sc.brake_relocation_distance = minimum_distance
             return sc
         if minimum_distance and not food_search:
-            return self._try_make(SurveyIsland.name, {
+            survey = try_relocation_skill(self, state, SurveyIsland.name, {
                 "dimension": state.world_scope()[0], "sectors": 2, "radius": sc_radius,
-            }, state)
+            })
+            if survey is None:
+                budget.record_none("factory", "survey_unavailable")
+            return survey
         blocked = self.environment_block(ScoutIsland.goal)
         pit_blocked = (blocked is not None and blocked.missing_predicate == "safe_scout_route"
                        and blocked.wake_on == "pit_exit_or_inventory_changed")
         if pit_blocked:
             if (recovery := self._choose_idle_unstick(state, None, pit_block=blocked)) is not None:
+                if recovery.skill is None:
+                    budget.record_none("factory", "pit_recovery", detail=recovery.reason)
                 return recovery.skill
             st = state.snapshot()
             if (not food_search and not safety_proximity_hostile(state, st, filter_neutral=False)
                     and _on_ground(st) and not state.in_safe_mode and not state.is_in_sealed_shelter()):
-                survey = self._try_make(SurveyIsland.name, {"sectors": 2, "radius": sc_radius}, state)
+                survey = try_relocation_skill(self, state, SurveyIsland.name, {"sectors": 2, "radius": sc_radius})
                 if isinstance(survey, SurveyIsland):
                     survey.require_relocation = True
                     card_hit("C-630", "同坑探路挂起且无敌怪，改派必须确认位移的扇区换向")
@@ -2018,10 +2032,12 @@ class RulePlanner:
             return survey
         if pit_blocked:
             card_hit("C-631", "同坑探路仍挂起且无新的近场外迁，不用逃敌技能填补 Tier 2/3")
-            return None
+            return budget.record_none("factory", "pit_blocked")
         if safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
-            return self._build_emergency_escape("flee", state)
-        return None
+            if (escape := self._build_emergency_escape("flee", state)) is not None:
+                return escape
+            return budget.record_none("factory", "escape_unavailable")
+        return budget.record_none("factory", "food_search" if food_search else "no_candidate")
 
     def _choose_brake_response(self, state: State, *, pick_only: bool = False) -> Optional[PlanDecision]:
         while (response := brake_ledger.take_response(state, now=self._clock(), pick_only=pick_only)) is not None:
@@ -2418,31 +2434,52 @@ class RulePlanner:
         brake_remedy: bool = False,
         retry_error: EnvBlocked | None = None,
         ignore_environment: bool = False,
+        on_blocked: Callable[..., None] | None = None,
     ) -> Optional[Skill]:
         if self._requires_surface_skill(name, state) and self._surface_dispatch_deferred(state):
+            if on_blocked is not None:
+                on_blocked("surface_deferred")
             return None
         cls = self.registry.get(name)
         if cls is None:
+            if on_blocked is not None:
+                on_blocked("unregistered")
             return None
         # C-782 may dispatch this internal repair even though the model menu must not.
         internal_remedy = brake_remedy and cls is RemedyCondition
-        if not internal_remedy and (
-            not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state)
-        ):
-            return None
+        if not internal_remedy:
+            if not skill_choice.meets_verification(cls, self.min_verified):
+                if on_blocked is not None:
+                    on_blocked("verification", cls.verified)
+                return None
+            if blocked := cls.blocked(state):
+                if on_blocked is not None:
+                    on_blocked("blocked", blocked)
+                return None
         if self.brake_blocks(name, state):
+            if on_blocked is not None:
+                on_blocked("brake", "同地同因区域禁用")
             return None
         inst = cls(**(args or {}))
         block = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
-        if ((block is not None and block is not retry_error)
-                or (not ignore_cooldown and inst.is_cooling(state))
-                or (not internal_remedy and not inst.can_start(state))
-                or not self._materials_ready(inst, state)):
+        if block is not None and block is not retry_error:
+            if on_blocked is not None:
+                on_blocked("environment", str(block))
             return None
-        if _night_open_mine_blocked(inst, state):
-            return None
-        self.configure_dispatch(inst, state)
-        return inst
+        if not ignore_cooldown and inst.is_cooling(state):
+            reason = "skill_cooldown"
+        elif not internal_remedy and not inst.can_start(state):
+            reason = "can_start"
+        elif not self._materials_ready(inst, state):
+            reason = "materials"
+        elif _night_open_mine_blocked(inst, state):
+            reason = "night_open_mine"
+        else:
+            self.configure_dispatch(inst, state)
+            return inst
+        if on_blocked is not None:
+            on_blocked(reason)
+        return None
 
     def brake_blocks(self, name: str, state: State, *, safety_return: bool = False) -> bool:
         if brake_ledger.area_banned(name, state, now=self._clock(), safety_return=safety_return):
