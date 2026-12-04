@@ -9,7 +9,7 @@ from weakref import WeakKeyDictionary, WeakSet
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from .items import AXE_ORDER, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, best_pickaxe
+from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .pick_budget import PRE_MINE_LOG_EQUIV, iron_pick_reserve, pre_mine_wood_equivalent
 from .recipes import RECIPES, _ingredient_items
 from .sightline import Cell, STATION_EYE_REACH, block_cell, point3
@@ -408,62 +408,6 @@ def compute_deposit_plan(
                 avail = cnt - kept - reserved.get(log, 0)
                 if avail > 0:
                     plan.append((log, avail))
-    return plan
-
-
-_FIELD_MISC = frozenset({
-    "andesite", "diorite", "granite", "tuff", "calcite", "dripstone_block",
-    "basalt", "smooth_basalt", "polished_basalt", "blackstone", "gravel",
-    "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "chiseled_stone_bricks",
-    "deepslate_bricks", "deepslate_tiles", "mossy_cobblestone",
-    "dirt", "coarse_dirt", "sand", "red_sand", "flint", "bone",
-})
-
-
-def compute_field_deposit_plan(state: State) -> list[tuple[str, int]]:
-    """Only replaceable/surplus stock; the main camp's banking quotas do not apply."""
-    reserved = _reserved_item_counts(state, None)
-    contents: dict[str, int] = {}
-    protected = set()
-    for stack in state.inventory.get("items") or ():
-        item = bare(stack.get("name"))
-        contents[item] = contents.get(item, 0) + int(stack.get("count", 0))
-        if stack.keys() - (_PLAIN_STACK_FIELDS | {"durability", "durability_used", "max_durability"}):
-            protected.add(item)  # Name-addressed put must not select a custom or enchanted copy.
-    plan = []
-
-    def store(item: str, keep: int = 0) -> None:
-        qty = contents.get(item, 0) - max(keep, reserved.get(item, 0))
-        if qty > 0 and item not in protected:
-            plan.append((item, qty))
-
-    pick_keep = contents.get("stone_pickaxe", 0) - _usable_bag_picks(state, "stone_pickaxe", 1) + 1
-    if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
-        store("wooden_pickaxe")
-        store("golden_pickaxe")
-        store("stone_pickaxe", pick_keep)
-    for order in (SWORD_ORDER, AXE_ORDER):
-        best = next((i for i, item in enumerate(order) if contents.get(item) and item not in protected), len(order))
-        for item in order[max(best + 1, 3):]:
-            store(item)
-    for item in ("lapis_lazuli", "redstone"):
-        store(item, 64)
-    for item in ("raw_gold", "raw_copper"):
-        if not reserved.get(item):
-            store(item)
-    # A bread batch is a food reserve even before it has been scheduled.
-    store("wheat", 3 if sum(state.count(item) for item in EDIBLE_FOODS) < 6 else 0)
-    for item in contents:
-        if item in _FIELD_MISC or item.endswith(("_stairs", "_slab")):
-            store(item)
-    for items in (("cobblestone", "cobbled_deepslate"), (*ALL_LOG_BLOCKS, *PLANK_ITEMS)):
-        remaining = 64
-        for item in items:
-            keep = min(remaining, contents.get(item, 0))
-            remaining -= keep
-            store(item, keep)
-    # Entire names clear slots; partial 64-stack surpluses go after them.
-    plan.sort(key=lambda row: row[1] != contents[row[0]])
     return plan
 
 
