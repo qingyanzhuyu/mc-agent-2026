@@ -241,12 +241,12 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
 
 def _local_opportunity_suspension(
     goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
-    completed_advs=(), record_env_miss: bool = False,
+    completed_advs=(),
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import local_opportunity_reason
 
     if not (reason := local_opportunity_reason(
-        node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
+        node, state, status, memo, completed_advs=completed_advs,
     )):
         return None
     if node is not goal:
@@ -320,8 +320,7 @@ def _unavailable_opportunity_suspension(
 def _objective_suspension(
     probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
     status: dict, hub_suspensions: Mapping[str, Any],
-    *, record_env_miss: bool = False,
-    focused: bool = False, gear_prereq: str | None = None,
+    *, focused: bool = False, gear_prereq: str | None = None,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import objective_opportunity_reason
 
@@ -347,13 +346,12 @@ def _objective_suspension(
     for node in reversed(chain[:-1] if gear_prereq else chain):
         if info := _local_opportunity_suspension(
             goal, node, state, status, memo, completed_advs=probe.completed_advancements,
-            record_env_miss=record_env_miss,
         ):
             return info
 
     goals_mod, _ = _loop_modules()
     probe.active_goals = goals_mod.resolve_active_goals(probe.ledger, include_stages=probe.include_stages, target_goal=goal.id)
-    skill, reason = probe.expand_objective_skill(state, record_env_miss=record_env_miss)
+    skill, reason = probe.expand_objective_skill(state)
     # A survival-only fallback is not a step that advances this objective.
     if skill is None or probe._last_selected_goal_id is None:
         cooldown = probe._last_expand_cooldown
@@ -763,7 +761,6 @@ def resolve_objective(
     side_trip_timeouts: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
     check_night_risk: bool = False,
-    record_env_miss: bool = False,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
@@ -843,7 +840,7 @@ def resolve_objective(
     probe = _make_probe_planner(state, **common_kw)
     probe._allow_diamond_prereqs = bool(focus_goals)
     if info := _objective_suspension(
-        probe, state, goal, chain, memo, status, hub_suspensions or {}, record_env_miss=record_env_miss,
+        probe, state, goal, chain, memo, status, hub_suspensions or {},
         focused=bool(focus_goals), gear_prereq=gear,
     ):
         from ..loop.context import scrub_sensitive_text

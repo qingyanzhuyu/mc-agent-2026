@@ -73,7 +73,7 @@ class BullseyeOpportunityTests(unittest.TestCase):
                 step = next(step for step in steps if step.root_goal.id == "bullseye")
                 self.assertEqual(step.step_goal.id, "bullseye")
 
-    def test_no_ready_kit_means_no_objective_or_cheap_target_estimate(self):
+    def test_no_available_supply_route_means_no_objective_or_cheap_target_estimate(self):
         goal = GOAL_MAP["bullseye"]
         ready = {"iron_pickaxe": 1, "bow": 1, "arrow": 1}
         _, prepared = TargetWorld(items={**ready, "target": 1}).session()
@@ -82,7 +82,6 @@ class BullseyeOpportunityTests(unittest.TestCase):
             {**ready, "redstone": 3, "hay_block": 1},
             {**ready, "redstone": 4, "wheat": 8},
             {"iron_pickaxe": 1, "target": 1, "bow": 1},
-            {"iron_pickaxe": 1, "target": 1, "arrow": 1, "string": 3, "stick": 2},
             {"iron_pickaxe": 1, "target": 1, "bow": 1, "firework_rocket": 1},
             {"iron_pickaxe": 1, "target": 1, "string": 3, "stick": 3, "flint": 1, "feather": 1},
             {"iron_pickaxe": 1, "target": 1, "string": 2, "stick": 3, "flint": 1, "feather": 1,
@@ -94,6 +93,13 @@ class BullseyeOpportunityTests(unittest.TestCase):
                 self.assertEqual(rank_actionable_goals(state, (goal,)), [])
                 if "iron_pickaxe" in stock:
                     self.assertGreater(effective_goal_cost(goal, state=state), effective_goal_cost(goal, state=prepared))
+
+    def test_one_missing_stick_can_trigger_bounded_wood_prep(self):
+        _, state = TargetWorld(items={"iron_pickaxe": 1, "target": 1, "arrow": 1,
+                                      "string": 3, "stick": 2}, target=None).session()
+        self.assertEqual(self.offered(state), {"bullseye"})
+        goal = GOAL_MAP["bullseye"]
+        self.assertGreater(effective_goal_cost(goal, state=state), goal.est_cost_s)
 
     def test_confirmed_nearby_camp_stock_is_withdrawn_then_used(self):
         chest = (0, 64, 2)

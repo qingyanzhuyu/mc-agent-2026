@@ -382,7 +382,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
     def test_redstone_goals_rank_iron_tools_before_the_direct_step(self):
         state = self._empty_state()
         completed = {"minecraft:story/smelt_iron"}
-        for goal_id, cost in (("use_lodestone", 35.0), ("crafters_crafting_crafters", 300.0)):
+        for goal_id, cost in (("use_lodestone", 35.0), ("crafters_crafting_crafters", 120.0)):
             active = resolve_active_goals(GOALS, target_goal=goal_id)
             for pick, chain in (("stone_pickaxe", ["iron_tools", goal_id]), ("diamond_pickaxe", [goal_id])):
                 with self.subTest(goal=goal_id, pick=pick):

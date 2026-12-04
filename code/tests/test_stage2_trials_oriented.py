@@ -999,10 +999,8 @@ class ReadChiseledBookshelfTests(unittest.TestCase):
         })
         ex, state = world.session()
         self.assertEqual(ReadChiseledBookshelf.blocked(state), "")
-        nether = GOAL_MAP["enter_the_nether"]
         bookshelf = GOAL_MAP["read_power_of_chiseled_bookshelf"]
-        planner = RulePlanner(ledger=(nether, bookshelf))
-        planner.completed_advancements.update(nether.done_advancements)
+        planner = RulePlanner(ledger=(bookshelf,))
         skill, why = planner.expand_objective_skill(state)
         self.assertIsInstance(skill, ReadChiseledBookshelf, why)
         drive(skill, ex, state)
