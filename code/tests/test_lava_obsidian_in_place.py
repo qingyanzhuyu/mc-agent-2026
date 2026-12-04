@@ -6,6 +6,7 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates
+from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.iron_lava import FillLavaBucket, try_fill_mine_lava
 from mcagent.skills.mine_return import record_mine_trail
@@ -213,6 +214,58 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         self.assertEqual(ex.acts[:17], ["move_to"] * 17)
         self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
+
+    def test_fill_uses_dry_recorded_route_with_neutral_enderman_but_not_real_threat(self):
+        route = [(x, 49, 0) for x in range(3)]
+        source = (5, 49, 0)
+        enderman = {"id": 31, "name": "minecraft:enderman", "dist": 7.8}
+        for threat in ("neutral", "attacking", "creeper_behind_enderman"):
+            with self.subTest(threat=threat):
+                world = NetherWorld(items={"bucket": 1})
+                world.st.update(pos=[.5, 49, .5], on_ground=True, is_day=True,
+                                time_of_day=6000, nearest_hostile=enderman)
+                world.blocks = {(x, 48, 0): "stone" for x in range(6)}
+                world.blocks[source] = "lava"
+                world.properties[source] = {"level": 0}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("lava_source", "lava", source)
+                memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+                if threat == "attacking":
+                    state.drain(world)  # Prime the event cursor before the live hit.
+                    world.queue("events", {"last_seq": 1, "events": [
+                        {"seq": 1, "type": "hurt", "source": "mob_attack", "health": 18, "damage": 2,
+                         "source_entity": {"id": 31, "name": "enderman"}},
+                    ]})
+                    state.drain(world)
+                    world.st["health"] = 18
+                    state.set_status(world.st)
+                elif threat == "creeper_behind_enderman":
+                    state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos,
+                                                    14, ("hostile",), [
+                        {"id": 32, "name": "creeper", "type": "hostile", "pos": [8.4, 49, .5]},
+                    ])
+
+                def scoop(w, *, pos, item, **_):
+                    self.assertEqual((tuple(pos), item), (source, "bucket"))
+                    self.assertEqual(block_cell(w.st["pos"]), route[-1])
+                    w.items.update(bucket=0, lava_bucket=1)
+                    del w.blocks[source]
+                    return {"changed": True}
+
+                available, control = self.control_steps()
+                with available, control:
+                    if threat == "neutral":
+                        world.queue("move_to", _move, _move)
+                        world.queue("interact", scoop)
+                        world.queue("advancements", {"ready": True, "advancements": []})
+                        drive(FillLavaBucket(), ex, state)
+                        self.assertEqual(state.count("lava_bucket"), 1)
+                    else:
+                        with self.assertRaisesRegex(Replan, "复走矿道未确认安全干燥落脚"):
+                            drive(FillLavaBucket(), ex, state)
+                        self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
 
     def test_cast_recovers_water_before_digging(self):
         for spare in ("bucket", "lava_bucket"):
