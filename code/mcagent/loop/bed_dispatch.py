@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from time import time
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
@@ -25,6 +26,9 @@ from .objective_opportunities import immediate_opportunity_ready
 
 
 _MAX_SLEEP_WAIT_S = 20.0
+_SLEEP_SKIP_FAILED_S = 15.0
+# §3.1 gives time of day, not elapsed player ticks. Use two nominal days at 20 TPS.
+_RECENT_BED_TOUCH_S = 2 * 24000 / 20
 _SLEEP_MOVE_DIST = 2.0
 _SLEEP_BED_RADIUS = 4
 
@@ -47,6 +51,22 @@ class SleepWait:
     def __init__(self, clock):
         self._clock = clock
         self._episode: _SleepEpisode | None = None
+        self._skip_failed = set()
+        self._last_sleep_at = {}
+
+    @staticmethod
+    def _bed_history_key(state, st):
+        # Keep match evidence across relogs, deaths and dimension changes, not across servers.
+        return state, st.get("server"), st.get("username")
+
+    def repeat_skip_reason(self, state, st, bound):
+        key = self._bed_history_key(state, st)
+        if key in self._skip_failed:
+            return "本局曾确认入睡超过 15 秒仍未跳夜"
+        last_touch = max(bound["bound_at"], self._last_sleep_at.get(key, 0.0))
+        if time() - last_touch < _RECENT_BED_TOUCH_S:
+            return "距上次确认点床不足两个标称游戏日"
+        return ""
 
     @staticmethod
     def _scope(state):
@@ -61,6 +81,10 @@ class SleepWait:
         episode = self._episode
         if episode is None or episode.scope != scope:
             episode = self._episode = _SleepEpisode(scope, now)
+        if (not episode.timed_out and now - episode.started_at > _SLEEP_SKIP_FAILED_S
+                and self._live_sleep_window(st, episode)
+                and (episode.confirmed or state.has_live_sleep_event())):
+            self._skip_failed.add(self._bed_history_key(state, st))
         # A rejected true streak never re-arms through moving back or another night.
         if episode.rejected:
             return
@@ -92,6 +116,7 @@ class SleepWait:
             self._episode.rejected = "点床回执未确认仍在睡眠"
         else:
             self._episode.confirmed = True
+            self._last_sleep_at[self._bed_history_key(state, state.st)] = time()
 
     @staticmethod
     def _find_bed(client):
@@ -235,6 +260,9 @@ def choose_sleep_priority(
         except Replan:
             return None
         else:
+            if repeat and bound is not None and (reason := rules._sleep_wait.repeat_skip_reason(state, st, bound)):
+                card_hit("C-1064", f"{reason}，跳过已得分且已绑床的重复睡眠")
+                return None
             if (skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state)) is not None:
                 if collect_food_first and has_ready_food_lease(state):
                     pickup = rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "hunt": False}, state)
