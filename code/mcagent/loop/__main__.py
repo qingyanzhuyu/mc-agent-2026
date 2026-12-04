@@ -96,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="解锁全部 draft 阶段目标进入规划器与战略菜单（等价全阶段 GOAL_STAGES；仍严格受 --min-verified 约束）")
     p.add_argument("--goal-stages", default=None,
                    help="逗号分隔的目标阶段白名单（可选: draft,candidate,graduated,live；未传时沿用默认门禁）")
-    p.add_argument("--no-stop-on-goal", action="store_true", help="与 --goal 同用时达成目标后不提前结束，继续跑完预算")
+    p.add_argument("--no-stop-on-goal", action="store_true", help="与 --goal 同用：目标达成或止损后解除聚焦，按常规规划继续跑完预算")
     p.add_argument("--goal-telemetry", type=Path, default=None, help="可选实测成本 JSON 路径（用于动态调整目标排序）")
     p.add_argument("--strategy", choices=("legacy", "rule", "llm"), default="rule", action=_ExplicitStrategyAction,
                    help="战略层目标选择实现：默认 rule；若带 --llm 且未显式指定则自动收敛为 llm，显式 --strategy rule --llm 保留兼容")
@@ -357,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         disconnect_on_exit=args.disconnect_on_exit,
         target_goal=args.goal,
         stop_on_goal=stop_on_goal,
+        continue_after_focus=args.no_stop_on_goal,
         checkpoint_path=args.checkpoint,
         failure_cooldown_cap_s=cooldown_cap,
         enable_mob_relog=not args.no_mob_relog,  # 赛中按敌情断线重连清怪已获允许（docs/04 A17，2026-12-01 用户确认）
