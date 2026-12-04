@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat import _HUNT_DISTANCE
-from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
+from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead_distance
@@ -632,7 +632,6 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             _BOW_STOCK,
-            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
             *_stick_fallbacks(3, ranged_weapon_ok=True),
         ),
         budget_s=150.0,
@@ -2586,15 +2585,14 @@ def goal_opportunity_available(
             else:
                 card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
             return False
-    if goal.id == "ol_betsy" and not any(state.count(item) for item in AMMO):
+    if goal.id == "ol_betsy":
+        st = state.st
         # Match the existing skeleton hunt fallback; other hostiles don't unlock it.
-        if not nearby_hostile_observed(
-            state, state.st, memo_for(state) if memo is None else memo, names=("skeleton",), radius=_HUNT_DISTANCE,
+        if not any(state.count(item) for item in AMMO) and not nearby_hostile_observed(
+            state, st, memo_for(state) if memo is None else memo, names=("skeleton",), radius=_HUNT_DISTANCE,
         ):
-            if not craftable_arrow_ready(state):
-                card_hit("C-760", "弩无可用弹药且近场未见可猎取箭的骷髅，暂缓扣下悬刀")
-                return False
-            card_hit("C-949", "无箭无近场骷髅，原地合箭放行扣下悬刀")
+            card_hit("C-760", "弩无可用弹药且近场未见可猎取箭的骷髅，暂缓扣下悬刀")
+            return False
     if goal.id == "trade":
         distance = village_lead_distance(state, state.st, memo)
         if distance is not None and distance > VILLAGE_HANDOFF:

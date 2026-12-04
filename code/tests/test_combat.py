@@ -764,7 +764,7 @@ class RangedTests(CombatTestCase):
         self.assertEqual(request["entity_id"], spider["id"])
         self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
 
-    def test_crafts_bow_before_dispatching_skeleton_hunt_for_missing_ammo(self):
+    def test_crafts_bow_but_does_not_dispatch_skeleton_hunt_without_ammo(self):
         from mcagent.loop.goals import GOAL_MAP, is_goal_achieved
 
         world = CombatWorld({"string": 3, "stick": 3, "flint": 1, "feather": 1, "stone_sword": 1},
@@ -786,9 +786,7 @@ class RangedTests(CombatTestCase):
         self.assertEqual((state.count("bow"), state.count("arrow")), (1, 0))
         self.assertEqual(progress_records(records), [])
         self.assertFalse(is_goal_achieved(goal, state, world.seen))
-        resupply, reason = planner.expand_objective_skill(state)
-        self.assertIsNotNone(resupply, reason)
-        self.assertEqual(resupply.name, "hunt_mob")
+        self.assertIsNone(planner.expand_objective_skill(state)[0])
 
     def test_shoot_mob_keeps_last_arrow_when_only_backstop_is_available(self):
         for weapon in ("bow", "crossbow"):
