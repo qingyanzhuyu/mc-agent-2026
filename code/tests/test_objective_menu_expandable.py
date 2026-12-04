@@ -193,10 +193,12 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         planner.completed_advancements.update(completed)
         for supplies, expected in (
             ({}, {}),
-            (dict(redstone=1, **components), {lodestone: "attune_lodestone"}),
-            (dict(compass=1), {lodestone: "attune_lodestone"}),
-            (dict(redstone=2), {lodestone: "attune_lodestone"}),
-            (dict(redstone=2, **components), {lodestone: "attune_lodestone", crafter: "crafter_chain"}),
+            (dict(redstone=1, **components), {}),
+            (dict(compass=1, chiseled_stone_bricks=8), {lodestone: "attune_lodestone"}),
+            (dict(redstone=2, chiseled_stone_bricks=8), {lodestone: "attune_lodestone"}),
+            (dict(redstone=2, **components), {crafter: "crafter_chain"}),
+            (dict(redstone=2, chiseled_stone_bricks=8, **components),
+             {lodestone: "attune_lodestone", crafter: "crafter_chain"}),
             (dict(iron_ingot=15, redstone=6, cobblestone=15, oak_log=6, coal=2),
              {lodestone: "attune_lodestone", crafter: "crafter_chain"}),
         ):
@@ -205,7 +207,9 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 eligible, suspended = collect_objective_candidates(self.state, completed_advs=completed)
                 self.assertEqual({row.goal_id for row in eligible} & {lodestone, crafter}, expected.keys())
                 reasons = {row.goal_id: row.message for row in suspended}
-                for gid, missing in ((lodestone, "尚未获取红石或指南针"), (crafter, "缺少红石或合成器前置组件")):
+                lodestone_missing = ("物资被预留、数量不足" if "redstone" in supplies
+                                     else "尚未获取红石或指南针")
+                for gid, missing in ((lodestone, lodestone_missing), (crafter, "缺少红石或合成器前置组件")):
                     skill, reason = planner.for_objective(gid).expand_objective_skill(self.state)
                     if gid in expected:
                         self.assertIsNotNone(skill, reason)

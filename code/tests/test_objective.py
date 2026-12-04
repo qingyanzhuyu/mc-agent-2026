@@ -108,7 +108,9 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertEqual([c.goal_id for c in candidates[:2]], ["crafters_crafting_crafters", "shiny_gear"])
         self.assertFalse(candidates[1].unscouted_resource)
         deferred = {c.goal_id for c in suspended if c.wake_on == "diamond_stage_blocked_or_done"}
-        self.assertTrue({"obtain_armor", "deflect_arrow", "use_lodestone"} <= deferred, deferred)
+        self.assertTrue({"obtain_armor", "deflect_arrow"} <= deferred, deferred)
+        lodestone = next(c for c in suspended if c.goal_id == "use_lodestone")
+        self.assertIn("物资被预留、数量不足", lodestone.message)
         self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "crafters_crafting_crafters")
         self.assertFalse(validate_objective({"goal_id": "obtain_armor"}, after_pickaxe)[0])
 
