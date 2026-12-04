@@ -383,6 +383,8 @@ def _copy_death(death: Mapping[str, Any]) -> dict[str, Any]:
     }
     if route := death.get("mine_route"):
         copied["mine_route"] = [list(cell) for cell in route]
+    if "recovery_retry_at" in death:
+        copied["recovery_retry_at"] = death["recovery_retry_at"]
     return copied
 
 
@@ -2187,6 +2189,16 @@ class WorldResourceMemo:
         with self._lock:
             self._last_deaths.pop(dim, None)
 
+    def defer_corpse_recovery(self, *, dimension: str, recorded_at: float, cooldown_s: float) -> bool:
+        """只延后本次尝试对应的死亡记录；新死亡不继承旧退避。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            death = self._last_deaths.get(dim)
+            if death is None or death["recorded_at"] != recorded_at:
+                return False
+            death["recovery_retry_at"] = max(death.get("recovery_retry_at", recorded_at), self._clock() + cooldown_s)
+            return True
+
     def should_attempt_corpse_recovery(
         self,
         cur_pos: Any,
@@ -2196,7 +2208,7 @@ class WorldResourceMemo:
         max_dist: float = 160.0,
         max_age_s: float = 240.0,
     ) -> tuple[bool, str]:
-        """判断是否应当尝试可控捡尸：校验记录存在、非岩浆/虚空/火焰死因、时效、距离与铁级以上高价值掉落。"""
+        """判断是否应当尝试可控捡尸：校验记录、死因、时效、退避、距离与高价值掉落。"""
         dim = _norm_dim(dimension)
         with self._lock:
             death = self._last_deaths.get(dim)
@@ -2211,6 +2223,8 @@ class WorldResourceMemo:
                 raise ValueError(f"非法时间戳: {raw_time!r}")
             if not 0 <= cur_time - float(death["recorded_at"]) < float(max_age_s):
                 return (False, "expired")
+            if cur_time < death.get("recovery_retry_at", death["recorded_at"]):
+                return (False, "recovery_deferred")
             cur_pt = point3(cur_pos)
             death_pt = tuple(float(v) for v in death["pos"])
             if math.dist(cur_pt, death_pt) > float(max_dist):
