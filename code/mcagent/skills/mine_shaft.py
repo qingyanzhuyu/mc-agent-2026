@@ -1560,7 +1560,6 @@ def sweep_descent_side_ores(
     target_ores: Collection[str], eligible_ores: Collection[str], allowed_picks: Collection[str],
     min_high_uses: int, blocks: Sequence[Mapping[str, Any]] | None = None,
     before_dig: BeforeMiningDig | None = None, skip_ore: Callable[[Cell], bool] | None = None,
-    previous_tread: Cell | None = None,
 ) -> Generator[dict, None, int]:
     """Dig exposed ore from the landing; use the ledger's dry paths only for pickup."""
     def side_picks(name: str) -> tuple[str, ...]:
@@ -1590,7 +1589,7 @@ def sweep_descent_side_ores(
         ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=5, dimension="overworld",
         excluded=protected, target_ores=target_ores, eligible_ores=eligible_ores, allowed_picks=allowed_picks,
         allow_step=False, pickup_origin=origin, max_mine=6, pick_order=side_picks,
-        before_dig=before_dig, skip_ore=skip_ore, previous_tread=previous_tread,
+        before_dig=before_dig, skip_ore=skip_ore,
     ))
 
 

@@ -1257,7 +1257,6 @@ def mine_reachable_ores_and_record(
     dig_guard: Callable[[Cell, str], bool] | None = None, dig_reason: str = "opportunistic_ore",
     collect_on_dig: str | None = None,
     pickup_origin: Cell | None = None, pick_order: Callable[[str], Iterable[str]] | None = None,
-    previous_tread: Cell | None = None,
     skip_ore: Callable[[Cell], bool] | None = None,
     in_place_hostile_clearance: float = 8.0,
 ) -> Generator[dict, None, int]:
@@ -1273,8 +1272,6 @@ def mine_reachable_ores_and_record(
     ``pickup_origin`` anchors digs to a confirmed dry landing but permits a short
     pickup and immediate return. If a dig drifts to a freshly verified landing
     on a recorded Overworld mine route, stop there and keep the confirmed breaks.
-    ``previous_tread`` supplies the descent caller's last verified tread before
-    it reaches the next checkpoint; post-dig geometry is still checked fresh.
     Skip an anchored side ore if its drop cannot fit after safe local decluttering.
     ``pick_order`` ranks and restricts the tools passed to /dig by ore name,
     independently of the current hand.
@@ -1418,16 +1415,11 @@ def mine_reachable_ores_and_record(
                         # Digs from entry may also slip off the original stance.
                         _check_local_ore_drift(ex, st, dim, expected)
                         current = feet_pos(st)
-                        if anchored and (landing := block_cell(current)) != block_cell(expected):
-                            if dim != "overworld":
-                                raise Replan(message)
-                            if is_in_known_mine(state, current, recorded_only=True):
-                                card_hit("C-875", "锚定顺采挖后偏移至已记录的干燥矿道，原地收手并保留已采数量")
-                            elif landing == previous_tread:
-                                card_hit("C-1213", "顺采退回本趟尚未存档的上一干阶，保留行程并交回阶梯下探")
-                            else:
+                        if anchored and block_cell(current) != block_cell(expected):
+                            if dim != "overworld" or not is_in_known_mine(state, current, recorded_only=True):
                                 raise Replan(message)
                             trail[:] = [current]
+                            card_hit("C-875", "锚定顺采挖后偏移至已记录的干燥矿道，原地收手并保留已采数量")
                         dry = True
                     if dry:
                         inv = state.refresh_inventory(ex.client)
