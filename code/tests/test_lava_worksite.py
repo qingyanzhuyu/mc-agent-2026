@@ -194,6 +194,52 @@ class LavaWorksiteTests(unittest.TestCase):
         self.assertEqual(world.calls[-1][1]["pos"], list(source))
         self.assertEqual(state.count("lava_bucket"), 1)
 
+    def test_surface_landmark_above_buried_source_switches_to_staircase(self):
+        start, source = (0, 94, 0), (5, 57, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        for x in range(6):
+            world.open_stance((x, 94, 0), headroom=6)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", source)
+        memo.observe_lava(source, world.get_block(source))
+        memo.set_mine_shaft((24, 94, 0), lowest_pos=(25, 93, 0), route=[(24, 94, 0), (25, 93, 0)])
+
+        drive(FillLavaBucket(), ex, state, max_steps=500)
+
+        self.assertLess(next(req["pos"][0] for op, req in world.calls if op == "dig"), 10)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [source])
+        self.assertIs(memo.lava_pools(include_unavailable=True)[0].sky, False)
+
+    def test_remembered_covered_high_source_can_resume_without_surface_landmark(self):
+        start, source = (0, 78, 0), (3, 57, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        ex, state = world.session()
+        memo_for(state).observe_lava(source, world.get_block(source), fresh=True, sky=False)
+
+        drive(FillLavaBucket(), ex, state, max_steps=300)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "interact"], [source])
+
+    def test_surface_hint_without_confirmed_roof_does_not_trigger_excavation(self):
+        start, source = (0, 94, 0), (5, 57, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        for x in range(6):
+            world.open_stance((x, 94, 0), headroom=6)
+        world.blocks[5, 61, 0] = "occluded"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", source)
+        memo.observe_lava(source, world.get_block(source))
+
+        with self.assertRaisesRegex(Replan, "未确认岩浆源格"):
+            drive(FillLavaBucket(), ex, state)
+
+        self.assertNotIn("dig", ex.acts)
+        self.assertNotIn("interact", ex.acts)
+
     def test_refills_dam_stock_and_plugs_flow_before_using_bucket(self):
         start, source, flow = (0, -54, 0), (2, -54, 0), (1, -54, 0)
         world = ExpeditionWorld(start, source, rock=False, bucket=1, cobblestone=0, iron_pickaxe=1)
