@@ -26,6 +26,7 @@ class PortalWorld(GridWorld):
         self.st["dimension"] = dimension
         self.landing = (80, 70, -30)
         self.landing_floor = "obsidian"
+        self.landing_health = 20
         self.loading_reads = 0
 
     def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
@@ -34,12 +35,17 @@ class PortalWorld(GridWorld):
                            if name in types and math.dist(pos, self.st["pos"]) <= radius][:limit]}
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        before = tuple(map(math.floor, self.st["pos"]))
+        dest = tuple(map(math.floor, pos))
+        if abs(before[0] - dest[0]) + abs(before[2] - dest[2]) != 1 or abs(before[1] - dest[1]) > 1:
+            raise AssertionError(f"返门不得让服务器跨过未经核验的中间格：{before} → {dest}")
         self.assert_safe_move(pos, rng, stop_on)
         result = super().move_to(pos=pos, rng=rng, stop_on=stop_on)
         if tuple(map(math.floor, pos)) == self.door:
             lx, ly, lz = self.landing
             source = self.st["dimension"]
-            self.st.update(dimension="minecraft:overworld", ready=False, pos=[lx + 0.5, ly, lz + 0.5])
+            self.st.update(dimension="minecraft:overworld", ready=False, health=self.landing_health,
+                           pos=[lx + 0.5, ly, lz + 0.5])
             self.blocks = {self.landing: "nether_portal", (lx, ly + 1, lz): "nether_portal",
                            (lx, ly - 1, lz): self.landing_floor}
             self.loading_reads = 2
@@ -118,6 +124,42 @@ class NetherReturnTests(unittest.TestCase):
                 with self.assertRaises(Replan):
                     drive(ReturnToOverworld(), ex, state)
                 self.assertFalse(ex.acts)
+
+    def test_refuses_remote_portal_across_lava_without_a_dry_route(self):
+        world = PortalWorld(door_x=36)
+        # Both shores and the portal are solid; only the gap makes the route unsafe.
+        world.blocks[(3, 63, 0)] = "lava"
+        world.blocks[(4, 63, 0)] = "lava"
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        with self.assertRaises(Replan):
+            drive(ReturnToOverworld(), ex, state)
+        self.assertLess(state.pos[0], 3)
+        self.assertFalse(memo_for(state).has_active_portal(dimension="overworld"))
+
+    @patch("mcagent.skills.nether_return.sleep", return_value=None)
+    def test_remote_route_can_detour_around_lava_on_a_dry_step(self, _sleep):
+        world = PortalWorld(door_x=36)
+        world.blocks[(3, 63, 0)] = "lava"
+        for x in (2, 3, 4):
+            world.blocks[(x, 64, 1)] = "netherrack"
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        drive(ReturnToOverworld(), ex, state)
+        moves = [tuple(map(math.floor, r["pos"])) for name, r in world.calls if name == "move_to"]
+        self.assertIn((3, 65, 1), moves)
+        self.assertEqual(memo_for(state).active_portals(dimension="overworld"), (world.landing,))
+
+    @patch("mcagent.skills.nether_return.sleep", return_value=None)
+    def test_stops_after_ready_but_does_not_record_a_damaged_landing(self, _sleep):
+        world = PortalWorld()
+        world.landing_health = 18
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        with self.assertRaisesRegex(Replan, "落点"):
+            drive(ReturnToOverworld(), ex, state)
+        self.assertEqual(world.calls[-1][0], "stop")
+        self.assertFalse(memo_for(state).has_active_portal(dimension="overworld"))
 
     @patch("mcagent.skills.nether_return.sleep", return_value=None)
     def test_rescans_known_gate_by_coordinate_when_exposed_scan_misses(self, _sleep):
