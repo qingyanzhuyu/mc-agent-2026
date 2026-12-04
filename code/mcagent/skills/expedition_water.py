@@ -99,7 +99,8 @@ def _clear_rows(ex: Executor, state: State, origin: Cell, direction: Direction, 
                and _air(blocks.get(_at_y(c, 1), {})) for c in columns)
 
 
-def _width(ex: Executor, state: State, origin: Cell, direction: Direction) -> int | None:
+def water_crossing_width(ex: Executor, state: State, origin: Cell, direction: Direction) -> int | None:
+    """Read-only proof of a three-column water lane with two dry banks."""
     first = _step(origin, direction, dy=-1)
     if not _source(observe_block(ex, first, force=True)):
         return None
@@ -431,7 +432,7 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
 
     try:
         gate(st)
-        width = _width(ex, state, origin, direction)
+        width = water_crossing_width(ex, state, origin, direction)
         if width is None:
             return False
         launch = _step(origin, direction, 2)
@@ -442,7 +443,7 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
         boat = next((b for b in BOAT_PLANKS if state.count(b)), None)
         if boat is None:
             boat = yield from _prepare_boat(ex, state, origin, direction, departure)
-            if boat is None or _width(ex, state, origin, direction) != width:
+            if boat is None or water_crossing_width(ex, state, origin, direction) != width:
                 return False
             inventory = refresh_inventory(ex, state)
         old = {i for i, _ in _boats(ex, boat)}

@@ -123,6 +123,23 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertTrue(any(r["op"] == "lava_tunnel" for r in records))
         world.assert_exhausted()
 
+    def test_roofed_lava_above_surface_cutoff_uses_shallow_tunnel(self):
+        source = (14, 58, 0)
+        terrain = {(x, y + 94, z): name for (x, y, z), name in _stair_terrain().items()}
+        terrain[(14, 62, 0)] = "stone"
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 64.0, 0.5]
+        world.expect_fill()
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", source)
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(block_cell(state.pos), (12, 58, 0))
+        self.assertEqual(world.blocks[(14, 62, 0)], "stone")  # No vertical break into the pool.
+        world.assert_exhausted()
+
     def test_fluid_ahead_or_above_causes_dry_detour(self):
         for fluid in ("lava", "water"):
             for y in (-30, -28):

@@ -3893,7 +3893,7 @@ class GatherWood(Skill):
         skipped_submerged = False
         stalled_site: Optional[tuple[str, tuple[int, int, int]]] = None
         move_stall_site: Optional[tuple[str, tuple[int, int, int]]] = None
-        no_path_cell: Optional[tuple[int, int, int]] = None
+        no_path_site = None
         no_path_count = 0
         retry_nearest = False
         scan_pos: Optional[tuple[float, ...]] = None
@@ -4167,10 +4167,11 @@ class GatherWood(Skill):
                         bad_positions.update((raw_key, t_key))
                         skipped_across_water = True
                         continue
-                    move_site = (dim, block_cell(cur))
-                    high_target = t_key[1] - move_site[1][1] > 2
+                    move_scope, move_cell = state.world_scope(), block_cell(cur)
+                    move_site = (dim, move_cell)
+                    high_target = t_key[1] - move_cell[1] > 2
                     canopy_scope = (
-                        state.world_scope() if bare(dim) == "overworld" and cur[1] - t_key[1] >= 4
+                        move_scope if bare(dim) == "overworld" and cur[1] - t_key[1] >= 4
                         and wood_canopy.dry_landed(st) else None
                     )
                     try:
@@ -4224,12 +4225,17 @@ class GatherWood(Skill):
                         retry_nearest = True
                         if code == "stalled":
                             stalled_site = move_site
-                        if code == "path_not_found" and not submerged:
-                            move_cell = block_cell(cur)
-                            no_path_count = no_path_count + 1 if no_path_cell == move_cell else 1
-                            no_path_cell = move_cell
+                        if (code == "path_not_found" and not submerged
+                                and state.world_scope() == move_scope and block_cell(after_pos) == move_cell):
+                            path_site = (move_scope, move_cell)
+                            no_path_count = no_path_count + 1 if no_path_site == path_site else 1
+                            no_path_site = path_site
                         else:
-                            no_path_cell, no_path_count = None, 0
+                            no_path_site, no_path_count = None, 0
+                        if no_path_count == 2:
+                            if (blocked := wood_canopy.block_after_path_misses(ex, state, after)) is not None:
+                                card_hit("C-1040", "树冠同格两次原木寻路无路，挂起补木而非试第三条路线")
+                                raise blocked from e
                         recover_step = no_path_count == 2 and not used_recovery
                         recover_stance = (code == "stalled" and not used_recovery and not high_target
                                           and state.st.get("on_ground") is not False)
@@ -4297,7 +4303,7 @@ class GatherWood(Skill):
                                 # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
                                 consecutive_stalls, move_stall_site = 0, None
                                 stalled_site = None
-                                no_path_cell, no_path_count = None, 0
+                                no_path_site, no_path_count = None, 0
                                 scan_pos = None
                                 continue
                             last_nav_err = e
@@ -4317,7 +4323,7 @@ class GatherWood(Skill):
                     else:
                         _check_local_action(result)
                         consecutive_stalls, move_stall_site = 0, None
-                        no_path_cell, no_path_count = None, 0
+                        no_path_site, no_path_count = None, 0
                         st, cur = _refresh_stance(ex, state)
                         if nav._wet(st):
                             yield from leave_unexpected_water(st, cur, before, t_key)
@@ -4356,7 +4362,7 @@ class GatherWood(Skill):
                     continue
                 target_name = probed
 
-            no_path_cell, no_path_count = None, 0
+            no_path_site, no_path_count = None, 0
             dig_key, batched = t_key, False
             try:
                 if reobserve_target:
@@ -4465,7 +4471,7 @@ class GatherWood(Skill):
                     raise last_nav_err
                 if end_st.get("on_ground") is True and (
                     end_site == repeated_move_stall or end_site == stalled_site
-                    or (no_path_count >= 2 and end_site == (dim, no_path_cell))
+                    or (no_path_count >= 2 and no_path_site == (state.world_scope(), end_site[1]))
                 ):
                     if was_airborne:
                         card_hit("C-268", "补木寻路结束后复查落地，同格无产出，挂起补木")

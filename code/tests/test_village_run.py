@@ -146,6 +146,43 @@ class VillageRunTests(unittest.TestCase):
                 self.assertEqual(trade.verify_done(state), "")
                 self.assertEqual((state.count("coal"), state.count("emerald")), (0, 1))
 
+    def test_moving_villager_gets_one_short_chase_then_try_the_other_side_of_village(self):
+        for departures, trader in ((1, 1), (2, 2)):
+            with self.subTest(departures=departures):
+                world = VillageWorld(
+                    items={"stick": 4}, offers=[offer(0, "stick", 4)],
+                    blocks={(x, 63, z): "stone" for x in range(-28, 24) for z in range(-2, 3)},
+                )
+                first = world.villagers[0]
+                first["pos"] = [-19.5, 64, 0.5]  # 20 blocks from the initial scan.
+                world.villagers.append({"id": 2, "name": "villager", "pos": [20.5, 64, 0.5]})
+                move = world.move_to
+                landings = []
+
+                def walk(*args, **kwargs):
+                    receipt = move(*args, **kwargs)
+                    x = world.st["pos"][0]
+                    landings.append(x)
+                    if len(landings) <= departures:
+                        first["pos"] = [x - 4.4, 64, 0.5]
+                    return receipt
+
+                world.move_to = walk
+                ex, state = world.session()
+                memo_for(state).record_landmark("village", (0, 64, 0))
+
+                records = drive(TradeVillager(), ex, state)
+
+                self.assertEqual(landings[:2], [-18.5, -21.5])
+                if departures == 1:
+                    self.assertEqual(len(landings), 2)
+                else:
+                    # After the short chase, the second villager is 42 blocks away.
+                    self.assertGreater(landings[2], landings[1])
+                self.assertEqual(world.viewed_merchants, [trader])
+                self.assertEqual([r["entity_id"] for r in records if r["op"] == "trade_evidence"], [trader])
+                self.assertEqual(state.count("emerald"), 1)
+
     def test_chest_miss_keeps_hay_and_never_clicks_over_existing_respawn_bed(self):
         world = ChecklistWorld()
         world.fail_chest = True
