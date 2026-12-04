@@ -164,11 +164,16 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
             self.assertIsNone(nearest_wool_landmark(state, state.pos))
-            clock.return_value = 279.0
+            self.assertEqual(memo.landmarks("sheep"), [(100, 64, 0)])
+            self.assertEqual(memo.landmarks("sheep_flock"), [])
+            self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [(27, 64, 0)])
+            clock.return_value = 280.0
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (100, 64, 0))
-            clock.return_value = 280.0
-            self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
+            clock.return_value = 699.0
+            memo.record_landmark("sheep", flock)  # The same cell can be observed again after cleanup.
+            self.assertIsNone(nearest_wool_landmark(state, state.pos))
+            clock.return_value = 700.0
             self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
         calls = world.calls[before:]
         self.assertEqual([tuple(args["pos"]) for op, args in calls if op == "move_to"], [(35.5, 64, 0.5)])
@@ -176,6 +181,54 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertTrue(any(op == "get_entities" and args["radius"] == 36
                             for op, args in calls[after_move + 1:]))
         self.assertFalse(world.attacked)
+
+    def test_flock_rescan_accepts_dry_landing_2_15_blocks_from_target(self):
+        flock = (35, 64, 0)
+        world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000,
+                          blocks={(33, 63, 0): "stone", (35, 63, 0): "stone"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", flock)
+
+        def stop_within_tolerance(*_, pos, rng, **__):
+            self.assertEqual((pos, rng), ((35.5, 64, 0.5), 2))
+            world.st["pos"] = [33.35, 64.0, 0.5]
+            return {"pos": list(world.st["pos"]), "dist": 2.15}
+
+        with (patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock,
+              patch.object(world, "move_to", side_effect=stop_within_tolerance)):
+            with self.assertRaises(EnvBlocked):
+                drive(make("gather_food", {"for_wool": True}), ex, state)
+            clock.return_value = 150.0
+            self.assertFalse(memo.has_landmark("sheep_flock"))
+            self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
+
+    def test_failed_or_short_flock_leg_does_not_trigger_a_rescan(self):
+        for outcome in ("path_not_found", "read_timeout", "stopped_short"):
+            with self.subTest(outcome=outcome):
+                world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000, blocks={(35, 63, 0): "stone"})
+                ex, state = world.session()
+                memo = memo_for(state)
+                flock = (35, 64, 0)
+                memo.record_landmark("sheep", flock)
+
+                def move(*_, **__):
+                    if outcome != "stopped_short":
+                        raise ApiError(outcome, "flock approach failed")
+                    world.st["pos"] = [32.9, 64.0, 0.5]
+                    return {"pos": list(world.st["pos"]), "dist": 2.6}
+
+                with (patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock,
+                      patch.object(world, "move_to", side_effect=move) as attempt):
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("gather_food", {"for_wool": True}), ex, state)
+                    attempt.assert_called_once()
+                    scans = [args["radius"] for op, args in world.calls
+                             if op == "get_entities" and "sheep" in (args["types"] or ())]
+                    self.assertEqual(scans, [36])
+                    self.assertIsNone(nearest_wool_landmark(state, state.pos))
+                    clock.return_value = 150.0
+                    self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
 
     def test_flock_cools_only_the_target_if_unreached_unsafe_or_rescan_sees_sheep(self):
         flock, neighbor = (35, 64, 0), (47, 64, 0)

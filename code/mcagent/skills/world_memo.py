@@ -1175,6 +1175,28 @@ class WorldResourceMemo:
         with self._lock:
             return self._record_landmark_locked(k, cell, dim, meta)
 
+    def forget_landmarks(self, kinds: Collection[str], cells: set[Cell], *, dimension: str = "overworld") -> None:
+        """Remove exact landmark cells invalidated by a fresh observation."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            changed = False
+            for kind in kinds:
+                key = dim, bare(kind).strip().lower()
+                items = self._landmarks.get(key)
+                if not items:
+                    continue
+                kept = [(cell, meta) for cell, meta in items if cell not in cells]
+                if len(kept) == len(items):
+                    continue
+                if kept:
+                    self._landmarks[key] = kept
+                else:
+                    del self._landmarks[key]
+                changed = True
+            if changed:
+                self.landmark_version += 1
+                self.checkpoint_revision += 1
+
     def has_landmark(self, kind: Optional[str] = None, *, dimension: str = "overworld") -> bool:
         """判断指定维度是否已记录（指定类型的）地标。"""
         dim = _norm_dim(dimension)

@@ -23,6 +23,7 @@ from .wool_surface import (
 
 _STOP_ON = ("hurt", "death")
 _TOP_UP_RADIUS = 32
+_FLOCK_ARRIVAL_SLACK = 0.5
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _SHEAR_UNAVAILABLE = frozenset({"missing_item", "unsupported_api"})
 _SWING_CLEAR = AIR | PASSABLE_COVER
@@ -153,7 +154,7 @@ def collect_wool_drops(ex, state, targets, *, deadline, refresh, move=None):
 
 
 def _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate):
-    """Return the requested arrival radius if a leg was attempted, so the rescan can verify arrival."""
+    """Return the requested radius only after the move and fresh feet position confirm arrival."""
     here, target = feet_pos(st), flock_stance(flock)
     distance = dist(here, target)
     if distance <= 2:
@@ -170,9 +171,13 @@ def _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate):
             or monotonic() - seen_at >= WOOL_SIGHTING_S or monotonic() >= deadline):
         return None
     validate(st)
-    card_hit("C-430", "近场无羊，向台账羊群走一段后复扫")
     rng = WOOL_CLEARANCE if distance > WOOL_RADIUS else 2
-    yield from move(target, rng, 14.0, "wool_landmark")
+    ok, after = yield from move(target, rng, 14.0, "wool_landmark")
+    if not ok or dist(feet_pos(after), target) > rng + _FLOCK_ARRIVAL_SLACK:
+        card_hit("C-912", "羊群地标未到达，只短冷却目标，不发起复扫")
+        cool_wool_landmark(state, flock, reason="移动未到达羊群地标")
+        return None
+    card_hit("C-430", "近场无羊，已接近台账羊群地标，准备复扫")
     return rng
 
 
@@ -380,9 +385,12 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                  and (distance := dist(here, e["pos"])) <= radius]
         if rescan_range is not None:
             if not sheep and seen_at is not None and not is_in_known_mine(state, here):
-                arrived = dist(here, flock_stance(followed_flock)) <= rescan_range
+                flock_dist = dist(here, flock_stance(followed_flock))
+                arrived = flock_dist <= rescan_range + _FLOCK_ARRIVAL_SLACK
                 empty = not any(bare(row.get("name")) == "sheep" for row in rows)
                 scan_origin = here if arrived and empty and surface_cell(state, ex.client, here) else None
+                if scan_origin is not None and flock_dist > rescan_range:
+                    card_hit("C-912", "落脚略超寻路半径，仍采纳干地无羊复扫")
                 cool_wool_landmark(state, followed_flock, reason="接近后复扫未发现可取毛的羊",
                                    scan_origin=scan_origin)
             rescan_range = None

@@ -21,7 +21,7 @@ WOOL_SCAN_RADIUS = WOOL_RADIUS + WOOL_CLEARANCE
 WOOL_SIGHTING_S = 10.0
 _FLOCK_RADIUS = 64
 _FLOCK_RETRY_S = 50.0
-_FLOCK_EMPTY_RETRY_S = 180.0
+_FLOCK_EMPTY_RETRY_S = 600.0
 _FLOCK_KINDS = ("sheep", "sheep_flock")
 _FLOCK_KEY = "wool_landmark"
 
@@ -118,7 +118,7 @@ def nearest_wool_landmark(state, here: Point3) -> Cell | None:
 
 
 def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | None = None) -> None:
-    """Broaden the cooldown only when given the origin of a confirmed empty surface scan."""
+    """Forget stale flock anchors only after a confirmed empty surface scan."""
     cache = voxel_cache_for(state)
     if scan_origin is None:
         cache.mark_unreachable(_FLOCK_KEY, cell, dimension="overworld", ttl_s=_FLOCK_RETRY_S)
@@ -130,6 +130,8 @@ def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | 
                          if dist(scan_origin, flock_stance(p)) <= WOOL_SCAN_RADIUS)
         for p in cells:
             cache.mark_unreachable(_FLOCK_KEY, p, dimension="overworld", ttl_s=_FLOCK_EMPTY_RETRY_S)
+        memo.forget_landmarks(_FLOCK_KINDS, cells, dimension="overworld")
+        card_hit("C-912", f"清理复扫范围内的旧羊群地标并冷却 {_FLOCK_EMPTY_RETRY_S:g} 秒")
         card_hit("C-567", f"复扫无羊，暂缓扫描范围内 {len(cells)} 个羊群地标 {_FLOCK_EMPTY_RETRY_S:g} 秒")
     card_hit("C-430", f"暂缓羊群地标：{reason}")
 
