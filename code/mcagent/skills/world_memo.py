@@ -1465,11 +1465,22 @@ class WorldResourceMemo:
             if self._lava.failure(dim, cell, self._clock(), self._default_cooldown_s):
                 self.checkpoint_revision += 1
 
+    def cool_lava_source(self, pos: Any, *, dimension: str = "overworld", cooldown_s: float) -> None:
+        """A bucket approach miss says nothing about the other cells in a lava pool."""
+        self.mark_unreachable(pos, dimension=dimension, category="landmark",
+                              error_code="no_safe_lava_access", cooldown_s=cooldown_s)
+
+    def _lava_source_cooling(self, dim: str, cell: Cell, now: float) -> bool:
+        entry = self._entries.get((dim, "landmark", cell))
+        return (entry is not None and entry.error_code in ("no_safe_lava_access", "route_blocked")
+                and self._is_entry_blocked(entry, now, self._default_cooldown_s))
+
     def lava_cooling(self, pos: Any, *, dimension: str = "overworld") -> bool:
-        """Whether this sighting belongs to a pool in active approach cooldown, not depletion."""
+        """Whether this exact source or its pool is cooling, not whether it is depleted."""
         dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
-            return self._lava.cooling(dim, cell, self._clock())
+            now = self._clock()
+            return self._lava_source_cooling(dim, cell, now) or self._lava.cooling(dim, cell, now)
 
     def lava_pools(self, *, dimension: str = "overworld", origin: Any = None,
                    include_unavailable: bool = False) -> list[LavaPool]:

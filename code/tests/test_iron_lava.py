@@ -345,7 +345,7 @@ class LavaExpeditionTests(unittest.TestCase):
             drive(FillLavaBucket(), ex, state)
         self.assertEqual(ex.acts, [])
 
-    def test_third_route_miss_cools_source_and_uses_second_candidate(self):
+    def test_first_route_miss_cools_source_and_uses_second_candidate(self):
         start, blocked, usable = (0, -59, 0), (4, -60, 0), (0, -60, 35)
         world = ExpeditionWorld(start, usable, bucket=1, iron_pickaxe=1)
         for x in range(1, 12):
@@ -356,14 +356,10 @@ class LavaExpeditionTests(unittest.TestCase):
         memo.record_seen("lava_source", "lava", blocked)
         memo.record_seen("lava", "lava", usable)
 
-        for _ in range(2):
-            with self.assertRaises(EnvBlocked):
-                drive(FillLavaBucket(), ex, state, max_steps=400)
         drive(FillLavaBucket(), ex, state, max_steps=400)
 
-        entries = memo.query("lava_expedition", include_unreachable=True)
-        self.assertEqual([(e.pos, e.attempts, e.status) for e in entries], [(blocked, 3, "unreachable")])
-        self.assertTrue(memo.is_blocked(blocked, category="lava_expedition", unreachable_cooldown_s=600))
+        self.assertTrue(memo.lava_cooling(blocked))
+        self.assertFalse(memo.lava_cooling(usable))
         self.assertEqual(state.count("lava_bucket"), 1)
 
     def test_visible_surface_source_keeps_near_field_priority(self):

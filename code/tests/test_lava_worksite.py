@@ -1,5 +1,6 @@
 import unittest
 
+from mcagent.runtime import Replan
 from mcagent.skills.iron_lava import FillLavaBucket, survey_lava_stance, try_fill_mine_lava
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -43,6 +44,81 @@ class LavaWorksiteTests(unittest.TestCase):
         self.assertEqual(state.count('lava_bucket'), 1)
         pool, = memo_for(state).lava_pools(include_unavailable=True)
         self.assertEqual((pool.stance, pool.successes, pool.status), ((1, 64, 0), 1, 'depleted'))
+
+    def test_braces_diagonal_high_bank_and_dams_flow_before_entering(self):
+        start, source = (0, 64, 0), (4, 63, 1)
+        stance, floor, flow = (1, 64, 0), (1, 63, 0), (1, 64, 1)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.blocks.update({flow: "lava", (1, 63, 1): "stone"})
+        original = world.get_block
+        world.get_block = lambda pos: ({**original(pos), "properties": {"level": 2}}
+                                       if tuple(pos) == flow and world.blocks[flow] == "lava" else original(pos))
+        world.find_blocks = lambda **_: {"blocks": [{**original(source), "pos": source}]}
+        world.move_to = lambda *a, **kw: GridWorld.move_to(world, *a, **kw)
+        ex, state = world.session()
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(ex.acts, ["place", "place", "move_to", "interact"])
+        self.assertEqual({tuple(req["pos"]) for op, req in world.calls if op == "place"}, {floor, flow})
+        self.assertEqual(tuple(map(int, state.st["pos"])), stance)
+        self.assertEqual(world.blocks[0, 63, 0], "stone")
+
+    def test_steps_out_of_water_then_fills_from_dry_bank(self):
+        start, source = (0, 64, 0), (3, 64, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.blocks[start] = "water"
+        world.st.update(in_water=True, submerged=False, on_ground=False)
+        world.open_stance((1, 64, 0))
+        world.open_stance((0, 64, 2))
+        world.find_blocks = lambda **_: {"blocks": [{**world.get_block(source), "pos": source}]}
+        move = world.move_to
+
+        def leave_water(*args, **kwargs):
+            self.assertEqual(kwargs["pos"], [1.5, 64, 0.5])
+            receipt = move(*args, **kwargs)
+            world.st.update(in_water=False, on_ground=True)
+            return receipt
+
+        world.move_to = leave_water
+        ex, state = world.session()
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_fills_an_upstream_source_missing_from_both_scans(self):
+        start, source, flow = (0, 64, 0), (0, 64, 2), (1, 64, 2)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.blocks.update({flow: "lava", (1, 63, 2): "stone"})
+        original = world.get_block
+        world.get_block = lambda pos: ({**original(pos), "properties": {"level": 2}}
+                                       if tuple(pos) == flow and world.blocks[flow] == "lava" else original(pos))
+        world.find_blocks = lambda *, properties, **_: {
+            "blocks": [] if properties else [{**world.get_block(flow), "pos": flow}],
+        }
+        ex, state = world.session()
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, ["place", "interact"])
+        self.assertEqual(tuple(world.calls[-1][1]["pos"]), source)
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_does_not_cross_a_wet_lane_with_lava_underfoot(self):
+        start, source = (0, 64, 0), (4, 64, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.st.update(in_water=True, on_ground=False)
+        world.open_stance((2, 64, 0))
+        world.blocks.update({start: "water", (1, 64, 0): "water", (1, 63, 0): "lava"})
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "未确认干岸"):
+            drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, [])
 
     def test_verified_bank_supplies_bucket_without_wide_scan(self):
         start, source, used = (0, 64, 0), (2, 64, 0), (3, 64, 0)
