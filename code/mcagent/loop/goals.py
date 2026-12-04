@@ -3646,6 +3646,12 @@ def survival_readiness_multiplier(
     if betsy_ready:
         card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
         mult *= 3.5
+    if (dim == "overworld" and step_goal.id == root_goal.id and not state.inventory_dirty
+            and root_goal.id in ("ol_betsy", "bullseye")):
+        target_stock = state.count("target") or (state.count("hay_block") >= 1 and state.count("redstone") >= 4)
+        if target_stock or (root_goal.id == "ol_betsy" and state.count("arrow")):
+            card_hit("C-1208", f"有标靶备料或弩射有箭，{root_goal.id} 的当前步骤排序乘 2")
+            mult *= 2.0
     if (step_goal.id == root_goal.id == "charge_respawn_anchor"
             and dim in ("nether", "the_nether") and state.count("crying_obsidian") >= 6):
         card_hit("C-618", "下界已有六块哭泣黑曜石，直接充能目标提权")

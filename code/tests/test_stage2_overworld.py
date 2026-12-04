@@ -12,6 +12,7 @@ from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors
+from mcagent.skills.string_gather import string_source_observed
 import mcagent.skills.t2_overworld as t2
 from mcagent.skills.t2_overworld import (
     BiomeQuickAction, CatchAquaticMob, HarvestHoneyAndWax, MakeSignGlow,
@@ -19,6 +20,7 @@ from mcagent.skills.t2_overworld import (
 )
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
+from test_stage2_workstations import WorkstationWorld
 
 
 def _flat_floor(x0=-5, x1=5, z0=-5, z1=5, y=63, block="stone"):
@@ -323,6 +325,66 @@ class OverworldTestWorld(GridWorld):
         if self.items.get("arrow", 0) > 0:
             self.items["arrow"] -= 1
         return {"fired": True, "weapon": weapon}
+
+
+class RangedSuppliesTests(unittest.TestCase):
+    def test_village_trade_spends_emeralds_on_missing_ranged_supplies(self):
+        for item, price in (("crossbow", 3), ("bow", 2), ("arrow", 1), ("fishing_rod", 2)):
+            with self.subTest(item=item):
+                world = WorkstationWorld(
+                    items={"emerald": price, "stick": 32},
+                    entities=[{"id": 101, "name": "villager", "type": "villager", "pos": [2.5, 64, 0.5]}],
+                    merchant_options=[
+                        {"index": 0, "give": [{"name": "stick", "count": 32}],
+                         "get": {"name": "emerald", "count": 1}},
+                        {"index": 1, "give": [{"name": "emerald", "count": price}],
+                         "get": {"name": item, "count": 1}},
+                    ],
+                )
+                world.st["is_day"] = True
+                ex, state = world.session()
+                drive(REGISTRY["trade_villager"](), ex, state)
+                self.assertEqual((state.count(item), state.count("emerald"), state.count("stick")), (1, 0, 32))
+
+    def test_village_trade_sells_for_emeralds_when_short_or_already_supplied(self):
+        for items in ({"emerald": 1}, {"emerald": 2, "crossbow": 1}):
+            with self.subTest(items=items):
+                world = WorkstationWorld(
+                    items={**items, "stick": 32},
+                    entities=[{"id": 101, "name": "villager", "type": "villager", "pos": [2.5, 64, 0.5]}],
+                    merchant_options=[
+                        {"index": 0, "give": [{"name": "stick", "count": 32}],
+                         "get": {"name": "emerald", "count": 1}},
+                        {"index": 1, "give": [{"name": "emerald", "count": 2}],
+                         "get": {"name": "crossbow", "count": 1}},
+                    ],
+                )
+                world.st["is_day"] = True
+                ex, state = world.session()
+                drive(REGISTRY["trade_villager"](), ex, state)
+                self.assertEqual(state.count("emerald"), items["emerald"] + 1)
+                self.assertEqual(state.count("crossbow"), items.get("crossbow", 0))
+
+    def test_protected_player_can_use_older_local_spider_sighting(self):
+        for y, is_day, age, spider_dy, hostile, expected in (
+            (64, True, 180, 0, False, True),
+            (30, False, 180, 0, False, True),
+            (64, True, 181, 0, True, False),
+            (64, True, 120, -6, True, False),
+            (64, False, 120, 0, False, False),
+        ):
+            with self.subTest(y=y, is_day=is_day, age=age, spider_dy=spider_dy):
+                world = OverworldTestWorld(pos=(0.5, y, 0.5), items={"string": 1, "stone_sword": 1, "shield": 1})
+                if hostile:
+                    world.st["nearest_hostile"] = {"id": 7, "name": "spider", "dist": 4}
+                _, state = world.session()
+                now = 100.0
+                memo = WorldResourceMemo(clock=lambda: now)
+                memo.record_objective_entities(state.world_scope(), [
+                    {"id": 7, "name": "spider", "type": "hostile", "pos": [4.5, y + spider_dy, 0.5]},
+                ])
+                now += age
+                self.assertIs(string_source_observed(state, memo, is_day=is_day), expected)
 
 
 class RegistryContractTests(unittest.TestCase):

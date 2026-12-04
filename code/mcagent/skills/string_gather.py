@@ -49,6 +49,9 @@ _MINE_STAIR_STEPS = 32
 _MINE_STAIR_SEARCH = 64
 _WEB_REACH = 4.2
 _NO_SOURCE_RETRY_S = 180
+_TWO_STRING_TARGET = 2
+_PROTECTED_SPIDER_SIGHTING_S = 180
+_IRON_PLUS_SWORDS = frozenset(("iron_sword", "diamond_sword", "netherite_sword"))
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _CLEAR = AIR | PASSABLE_COVER
 _TABLE = "crafting_table"
@@ -157,25 +160,46 @@ def string_source_observed(state, memo, *, is_day):
     elif next(_mineshaft_leads(state, st, memo), None) is not None and _can_prepare_web_sword(state, st, memo):
         card_hit("C-977", "已登记矿井且安全近场可制剑，开放缺剑采线")
         return True
-    if state.count("string") >= ACTIVE_STOCK or gate_reason(state, st, min_health=12):
+    held = state.count("string")
+    if held >= ACTIVE_STOCK or gate_reason(state, st, min_health=12):
         return False
     try:
         origin = feet_pos(st)
     except Replan:
         return False
     scope = state.world_scope()
-    if underground_spider_context(state, st) and mine_weapon(state):
-        rows = memo.recent_objective_entities(scope, max_age_s=12)
-        return lone_mine_spider(state, st, rows, origin=origin) is not None
-    if is_day is not True or bare(st.get("dimension")) != "overworld" or sword not in _STRONG_SWORDS:
+    protected = (held < _TWO_STRING_TARGET and (sword in _IRON_PLUS_SWORDS or state.count("shield"))
+                 and not state.safety_intent and not state.get_active_escape()
+                 and state.get_in_wall() is None and not state.has_contact_fire(st))
+    mine = underground_spider_context(state, st)
+    if mine:
+        if not mine_weapon(state):
+            return False
+        max_age_s = 12
+    elif is_day is True and bare(st.get("dimension")) == "overworld" and sword in _STRONG_SWORDS:
+        max_age_s = 60
+    else:
         return False
-    rows = memo.recent_objective_entities(scope, max_age_s=60)
-    for row in rows:
-        if (spider_candidate(row, origin) and not spider_cooling(state, row["id"])
-                and day_hunt_clear(None, st, rows, row["id"])):
-            if not memo.recent_objective_entities(scope, max_age_s=12):
-                card_hit("C-977", "白天采线门禁接受超过 12 秒的蜘蛛观测")
-            return True
+
+    rows = memo.recent_objective_entities(scope, max_age_s=max_age_s)
+    extended_sighting = protected and not rows
+    if extended_sighting:
+        rows = memo.recent_objective_entities(scope, max_age_s=_PROTECTED_SPIDER_SIGHTING_S)
+
+    if mine:
+        spider = lone_mine_spider(state, st, rows, origin=origin)
+    else:
+        spider = next((row for row in rows if spider_candidate(row, origin)
+                       and not spider_cooling(state, row["id"]) and day_hunt_clear(None, st, rows, row["id"])), None)
+    if spider is not None:
+        if extended_sighting:
+            card_hit("C-1208", "有盾或铁级剑，采用 180 秒内通过原安全门禁的蜘蛛线索凑两根线")
+        if not mine and not memo.recent_objective_entities(scope, max_age_s=12):
+            card_hit("C-977", "白天采线门禁接受超过 12 秒的蜘蛛观测")
+        return True
+    if protected and held == 1 and sword and hostile_clear(st, _SPIDER_RADIUS) and not state.is_in_sealed_shelter():
+        card_hit("C-1208", "已有一根线且近场无敌，放行有退避的采网探测补齐两根")
+        return True
     return False
 
 

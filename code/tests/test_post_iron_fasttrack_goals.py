@@ -1,4 +1,5 @@
 """Offline goal expansion for early iron equipment and the fish-bucket route."""
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
@@ -233,6 +234,33 @@ class PostIronFastTrackTests(unittest.TestCase):
                 self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
+
+    def test_betsy_ranks_above_comparable_work_with_target_materials_or_arrow(self):
+        betsy = GOAL_MAP["ol_betsy"]
+        other = replace(GOAL_MAP["plant_seed"], score=15, est_cost_s=110.0)
+        items = {"iron_pickaxe": 1, "iron_sword": 1, "cooked_beef": 6,
+                 "string": 1, "flint": 1, "feather": 1, "stick": 4}
+        for supplies, first in (({}, other.id), ({"hay_block": 1, "redstone": 3}, other.id),
+                                ({"hay_block": 1, "redstone": 4}, betsy.id), ({"arrow": 1}, betsy.id)):
+            with self.subTest(supplies=supplies):
+                _, state = self.world({**items, **supplies}).session()
+                memo_for(state).record_objective_entities(state.world_scope(), [
+                    {"id": 7, "name": "spider", "pos": [4.5, 64, 0.5]},
+                ])
+                ranked = rank_actionable_goals(state, (betsy, other), completed_advs=(_SMELTED, _IRON_TOOLS))
+                self.assertEqual([step.root_goal.id for step in ranked],
+                                 [first, other.id if first == betsy.id else betsy.id])
+
+    def test_funded_target_ranks_above_comparable_work_but_does_not_bypass_weapon_gate(self):
+        bullseye = GOAL_MAP["bullseye"]
+        other = replace(GOAL_MAP["plant_seed"], score=15, est_cost_s=50.0)
+        supplies = {"iron_pickaxe": 1, "iron_sword": 1, "cooked_beef": 6, "hay_block": 1, "redstone": 4}
+        for weapon in ({}, {"crossbow": 1, "arrow": 1}):
+            with self.subTest(weapon=weapon):
+                _, state = self.world({**supplies, **weapon}).session()
+                ranked = rank_actionable_goals(state, (bullseye, other), completed_advs=(_SMELTED, _IRON_TOOLS))
+                self.assertEqual([step.root_goal.id for step in ranked],
+                                 [bullseye.id, other.id] if weapon else [other.id])
 
     def natural_world(self, goal, *, supplies=None, nest=(20, 64, 0), tadpole_pos=(16.5, 64, 0.5),
                       tadpole_health=None, **status):

@@ -43,6 +43,7 @@ _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _BREW_INGREDIENTS = {"mundane": "redstone", "weakness": "fermented_spider_eye", "weakness_splash": "fermented_spider_eye"}
 _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_LABEL = "村民或流浪商人"
+_RANGED_TRADE_ITEMS = ("crossbow", "bow", "arrow", "fishing_rod")
 _MERCHANT_RECHECK_RADIUS = 8
 _MERCHANT_RETRY_S = 45.0
 _MERCHANT_NO_WINDOW_RETRY_S = 120.0
@@ -526,7 +527,15 @@ class TradeVillager(Skill):
                     if not _merchant_visible(ex, st, current):
                         yield from _approach_merchant(ex, state, current, local_radius, scope, guard=guard)
 
-                transaction = trade_once(ex, state, eid, preferred_items=("emerald",) if village else (),
+                preferred = missing_ranged = ()
+                if village:
+                    state.refresh_inventory(ex.client)
+                    funded = state.count("emerald") > 0
+                    if funded or local_visit is not None:
+                        missing_ranged = tuple(item for item in _RANGED_TRADE_ITEMS if not state.count(item))
+                    # The fresh quote decides whether the emerald stack covers a purchase.
+                    preferred = (*missing_ranged, "emerald") if funded else ("emerald", *missing_ranged)
+                transaction = trade_once(ex, state, eid, preferred_items=preferred,
                                          check_start=check_start, prepare_emerald=prepare if local_visit else None)
                 result = yield from (run.within_budget(transaction) if run is not None else transaction)
                 if result is None:
@@ -548,6 +557,8 @@ class TradeVillager(Skill):
                 card_hit("C-988", "进村交易一笔")
             if village and "emerald" in result["got"]:
                 card_hit("C-258", "核实村庄交易换得绿宝石")
+            if any(item in result["got"] for item in missing_ranged):
+                card_hit("C-1208", "村民报价可支付，核实缺少的弓弩、箭或钓竿入包")
             yield rec("trade_evidence", result, entity_id=eid, option=result["option"])
             break
 
