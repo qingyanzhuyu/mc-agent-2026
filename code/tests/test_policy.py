@@ -1,5 +1,4 @@
 from dataclasses import replace
-from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -10,10 +9,8 @@ from mcagent.runtime import Replan, State
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import withdraw_targets
-from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
-from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock
@@ -188,54 +185,6 @@ class DeferredMinePolicyTests(unittest.TestCase):
                 choice = planner.select(state, [])
 
                 self.assertIsInstance(choice.skill, SmeltIron, choice.reason)
-
-    def _wait_in_stalled_mine(self, *, exhausted):
-        world = MineWorld(y=60)
-        ex, state = world.underground_session()
-        drive(NightShelter(max_wait_s=0), ex, state)
-        if exhausted:
-            state.set_sealed_shelter({**state.get_sealed_shelter(), "mining_exhausted": True})
-        else:
-            del world.items["stone_pickaxe"]
-            state.set_inventory(world.inventory())
-        planner = RulePlanner(ledger=())
-        self.assertEqual(planner.choose(state).skill.name, "night_shelter")
-        wait = NightShelter(max_wait_s=2)
-        planner.configure_dispatch(wait, state)
-        clock = _FakeClock(monotonic())
-        with patch("mcagent.skills.night_shelter.time.monotonic", clock), \
-                patch("mcagent.skills.night_shelter.time.sleep", clock.sleep):
-            drive(wait, ex, state)
-        self.assertEqual(clock.total_slept, 2)
-        return planner, world, state
-
-    def test_stalled_sealed_mine_does_not_redispatch_wait_before_dawn(self):
-        for exhausted in (True, False):
-            with self.subTest(exhausted=exhausted):
-                planner, world, state = self._wait_in_stalled_mine(exhausted=exhausted)
-                for tod in range(14200, 23401, 1000):
-                    state.set_status({**world.st, "time_of_day": tod})
-                    choice = planner.choose(state)
-                    self.assertIsNone(choice.skill, choice.reason)
-                    self.assertEqual(choice.idle_wake_on, "day")
-                self.assertTrue(state.is_in_sealed_shelter())
-
-                state.set_status({**world.st, "time_of_day": 23500})
-                choice = planner.choose(state)
-                self.assertIsInstance(choice.skill, NightShelter)
-                self.assertIsNone(choice.idle_wake_on)
-
-    def test_stalled_sealed_mine_can_collect_iron_before_dawn(self):
-        planner, world, state = self._wait_in_stalled_mine(exhausted=True)
-        station = (0, world.y, -1)
-        world.blocks[station] = "furnace"
-        lease_book_for(state).register_lease(
-            station, input_item="raw_iron", count=1, consumer=SmeltIron.name, ready_at=0,
-        )
-
-        choice = planner.choose(state)
-        self.assertIsNotNone(choice.skill, choice.reason)
-        self.assertEqual(choice.skill.name, "smelt_shelter_iron")
 
     def test_surface_only_focus_waits_until_return_area_ban_expires(self):
         world = MineWorld(pick="iron_pickaxe")

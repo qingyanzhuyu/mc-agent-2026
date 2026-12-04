@@ -4771,16 +4771,9 @@ class RulePlanner:
                     return self._choose_safety_escape(state) or PlanDecision(
                         None, "idle", "保留矿梯封口，短等复核近敌与掩体", safety_escape=True,
                     )
-                stalled = best_pickaxe(state) is None or info.get("mining_exhausted")
-                if (stalled and info.get("waited_in_sealed_mine") and state.is_in_sealed_shelter()
-                        and st.get("on_ground") is True and is_night_pickaxe_window(st)
-                        and not state.in_safe_mode and not shelter_hunger_critical(st)):
-                    card_hit("C-1268", "封口矿道已等待一次且无安全作业，改为驻留至天亮")
-                    return PlanDecision(None, "idle", "封口内无可用镐或矿面，驻留至天亮或作业就绪",
-                                        idle_wake_on="day")
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
-                    if stalled:
+                    if best_pickaxe(state) is None or info.get("mining_exhausted"):
                         return PlanDecision(wait, "rule", "封口内无可用镐或矿面，等炉务、补给或天亮")
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
                 return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",
