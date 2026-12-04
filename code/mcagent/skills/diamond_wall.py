@@ -148,10 +148,11 @@ def _hazard(ex, st, ore):
             return True
         if name in _SCULK and math.dist(ore, pos) <= _WATCH:
             return True
-    result = ex.client.find_blocks(types=list(LAVA_TYPES), radius=radius, limit=256)
+    result = ex.client.find_blocks(types=LAVA_TYPES, radius=radius, limit=256)
     lava = result.get("blocks")
     if not isinstance(lava, list) or result.get("total", len(lava)) > len(lava):
         return True
+    card_hit("C-1336", "洞壁开口前已用 lava 完成岩浆扫描")
     return any(not (pos := hit.get("pos")) or math.dist(ore, pos) <= ORE_LAVA_RADIUS
                for hit in lava) or _hostiles(ex, st, ore)
 

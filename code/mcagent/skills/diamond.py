@@ -660,20 +660,6 @@ def _recover_ore_drop(
             if state.count(item) > before:
                 break
 
-        if len(steps) > 1 and state.count(item) <= before and monotonic() < deadline:
-            closest = steps[-1]
-            status = checked_stance(closest)
-            night = is_night_shelter_window(status)
-            if ((not night or check_night_worksite is not None) and safe_cell(closest, night)
-                    and (remaining := min(0.45, deadline - monotonic())) > 0):
-                card_hit("C-1037", "矿石掉落迈近后仍未入包，在最近安全脚格等拾取再回撤")
-                sleep(remaining)
-                status = checked_stance(closest)
-                night = is_night_shelter_window(status)
-                if (night and check_night_worksite is None) or not safe_cell(closest, night):
-                    raise Replan(f"{label}拾取等待期间站位已不安全")
-                _fresh_inventory(ex, state)
-
         # Retrace even if the item never entered the bag. Safety interruptions still take priority.
         while len(steps) > 1:
             current = steps.pop()

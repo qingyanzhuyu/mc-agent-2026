@@ -196,6 +196,8 @@ class UndergroundTrialAccessTests(unittest.TestCase):
                     (0, -40, -1): "deepslate", (0, -40, 1): "deepslate",
                     (20, -41, 1): "deepslate", target: "vault"},
         )
+        # The only fingerprint is 20 blocks away, outside the excavation scan.
+        world.find_blocks = lambda **_: {"blocks": []}
         ex, state = self._start(world, target)
         with self.assertRaises(EnvBlocked) as blocked:
             drive(self._excavate(ex, state, target), ex)

@@ -46,6 +46,8 @@ _MAX_ANCHOR_CLUSTERS = 3
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
 _BURIED_ENTRY_RADIUS = 8
 _NEARBY_DESCENT_RADIUS = 4
+_LOCAL_MINE_RADIUS = 128
+_TRIAL_ANCHOR_RISE = 3  # BuriedTravel's room check can see fingerprints this far above the tread.
 SURFACE_LAVA_MIN_Y = 50  # Matches passive surface_lava registration in world_memo.
 _GEODE_DESCENT_RADIUS = 48
 _GEODE_INTERRUPTION_COOLDOWN_S = 180.0
@@ -273,6 +275,11 @@ def _landmark_leg(
 
 def _horizontal_distance(a: Point3, b: Point3) -> float:
     return math.hypot(a[0] - b[0], a[2] - b[2])
+
+
+def _near_trial_level(kind: str | None, current: Cell, target: Cell) -> bool:
+    return (kind == "trial_chambers" and 0 <= target[1] - current[1] <= _TRIAL_ANCHOR_RISE
+            and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
 
 
 def _surface_waypoint(
@@ -934,11 +941,17 @@ def approach_buried_structure(
     covered = covered_landmark_mine(state, st)
     in_mine = covered or is_underground_in_mine(ex, state)
     cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and in_mine
-    local_start = excavate and target[1] <= current[1] and not (access and current in access[1]) and (
-        (cave_underground and _horizontal_distance(current, target) <= 128)
+    can_start_locally = excavate and not (access and current in access[1])
+    local_start = can_start_locally and (target[1] <= current[1] or _near_trial_level(kind, current, target)) and (
+        (cave_underground and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
         or underground_start(ex, current, target)
-        or (kind == "stronghold" and in_mine and not covered and _horizontal_distance(current, target) <= 128)
+        or (kind == "stronghold" and in_mine and not covered
+            and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
     )
+    trial_mine_start = (can_start_locally and not local_start and kind == "trial_chambers" and in_mine and not covered
+                        and target[1] <= current[1] + _TRIAL_ANCHOR_RISE
+                        and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
+    local_start = local_start or trial_mine_start
     buried = is_buried(kind, st, target) and (excavate or not shallow)
     if not (in_mine or local_geode_descent or local_start or access or buried
             or (excavate and force_descent and target[1] < current[1])):
@@ -978,6 +991,10 @@ def approach_buried_structure(
                 raise travel.blocked(f"地下结构 {kind} 无同层或矿井接入，待出井后重试", route_failed=False)
     current = yield from travel.ready(st)
     st = state.st
+    if (shaft and connection is None and local_start and current != shaft[-1] and current in shaft
+            and _near_trial_level(kind, current, target)):
+        shaft = path = ()
+        card_hit("C-1301", "试炼密室：从当前矿梯踏格水平开凿，不继续走到井底")
     local_only = connection is not None and not joins_path
     if not (complete or local_only):
         state.refresh_inventory(ex.client)
@@ -1045,6 +1062,8 @@ def approach_buried_structure(
         elif local_start:
             travel.require_dry_entry(current)
             route = [current]
+            if trial_mine_start or (kind == "trial_chambers" and target[1] > current[1]):
+                card_hit("C-1301", "试炼密室：从当前矿道开凿，允许同层或略高的指纹")
             if cave_underground and target[1] == current[1]:
                 card_hit("C-1079", f"{kind} 井下无已知衔接，在目标同层开路")
             card_hit("C-705", f"{kind} 从低处有顶板的干燥站位就地开挖")
@@ -1111,7 +1130,7 @@ def walk_or_excavate_landmark(
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
     wading_ready: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
-    """Use buried routing in a mine; otherwise try walking before a downhill dig."""
+    """Use buried routing in a mine; otherwise try walking before a buried approach."""
     dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
     kind = dig_kind or label
     if dim == "overworld" and kind in FINGERPRINTS and (
@@ -1121,7 +1140,9 @@ def walk_or_excavate_landmark(
         return bool((yield from approach_buried_structure(
             ex, state, st, kind, cell, excavate=dig_kind is not None, strict_cave_entry=strict_cave_entry,
         )))
-    may_dig = dig_kind in FINGERPRINTS and dim == "overworld" and feet_pos(st)[1] > cell[1]
+    may_dig = dig_kind in FINGERPRINTS and dim == "overworld" and (
+        (pos := feet_pos(st))[1] > cell[1] or _near_trial_level(dig_kind, block_cell(pos), cell)
+    )
     try:
         yield from walk_to_landmark_anchor(
             ex, state, st, cell, label=label, rng=rng, approach=approach, passive_geode=passive_geode,
@@ -1135,11 +1156,16 @@ def walk_or_excavate_landmark(
         pause = lambda: Replan(_SAFETY_PAUSE)
         _check_landmark_interruption(ex, state, scope, epoch, pause)
         _check_landmark_damage(st, after, pause)
-        if feet_pos(after)[1] > cell[1]:
-            card_hit("C-1079", f"{dig_kind} 直达路线受阻，先尝试开凿阶梯再冷却")
+        pos = feet_pos(after)
+        downhill = pos[1] > cell[1]
+        if downhill or _near_trial_level(dig_kind, block_cell(pos), cell):
+            if downhill:
+                card_hit("C-1079", f"{dig_kind} 直达路线受阻，先尝试开凿阶梯再冷却")
             entered = yield from approach_buried_structure(ex, state, after, dig_kind, cell, excavate=True,
-                                                          force_descent=True, strict_cave_entry=strict_cave_entry)
+                                                          force_descent=downhill, strict_cave_entry=strict_cave_entry)
             if entered is not None:
+                if not downhill:
+                    card_hit("C-1301", "试炼密室：直达路线受阻后改用近层地下通路")
                 return entered
         raise _cool_landmark_route(state, after, cell, dim, label, anchor_cooldown_s=anchor_cooldown_s) from err
     return True

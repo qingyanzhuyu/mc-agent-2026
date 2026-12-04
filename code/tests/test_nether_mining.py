@@ -290,16 +290,17 @@ class ObsidianExpeditionTests(unittest.TestCase):
         with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
               patch.object(lava_mine_route.nav_control, "control_step_to", step),
               patch.object(lava_mine_route, "sleep"),
-              patch.object(lava_expedition, "monotonic", side_effect=lambda: now)):
+              patch.object(lava_expedition, "monotonic", side_effect=lambda: now),
+              patch.object(memo, "_clock", lambda: now)):
             for now in (100.0, 500.0, 701.0):
                 with self.assertRaises(EnvBlocked):
                     drive(MineObsidian(), ex, state)
                 self.assertFalse(lava_expedition.expedition_cooling(memo, world.source))
-            now = 702.0
+            now = 821.0  # The 120 s resource cooldown has elapsed; the last route miss still counts.
             drive(MineObsidian(), ex, state, max_steps=400)
+            self.assertTrue(lava_expedition.expedition_cooling(memo, world.source))
+            self.assertFalse(lava_expedition.expedition_cooling(memo, alternate))
         self.assertEqual(attempts, 9)
-        self.assertTrue(lava_expedition.expedition_cooling(memo, world.source))
-        self.assertFalse(lava_expedition.expedition_cooling(memo, alternate))
         self.assertGreaterEqual(state.count("obsidian"), 1)
 
 

@@ -23,7 +23,7 @@ _RADIUS = 128
 _SCAN_SPACING = 12
 GUIDANCE_RADIUS = 64
 ORE_LAVA_RADIUS = 16
-LAVA_TYPES = ("lava", "flowing_lava")
+LAVA_TYPES = ("lava",)  # The block ID is lava even when its level is nonzero (§3.3).
 _FIND_LIMIT = 128
 _LAVA_LIMIT = 1024
 _SECTION_BUDGET = 3  # Stance section plus up to two relevant hit/neighbor sections.
@@ -189,11 +189,12 @@ class OreRadar:
         center = block_center(ore)
         if self._lava_scan is None or dist(origin, self._lava_scan[0]) >= _SCAN_SPACING:
             radius = GUIDANCE_RADIUS + ORE_LAVA_RADIUS + _SCAN_SPACING + 1
-            result = ex.client.find_blocks(types=list(LAVA_TYPES), radius=radius, limit=_LAVA_LIMIT)
+            result = ex.client.find_blocks(types=LAVA_TYPES, radius=radius, limit=_LAVA_LIMIT)
             rows = result.get("blocks")
             hits = tuple(_find_hits(result, LAVA_TYPES, origin, limit=_LAVA_LIMIT))
             if not isinstance(rows, list) or len(hits) != len(rows):
                 return False
+            card_hit("C-1336", "露钻雷达已用 lava 完成岩浆扫描")
             # A capped result only covers the ball inside its last (furthest) hit.
             coverage = radius
             if result.get("total", len(rows)) > len(rows):

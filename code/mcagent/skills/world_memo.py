@@ -1488,6 +1488,15 @@ class WorldResourceMemo:
         with self._lock:
             return self._lava.snapshots(dim, self._clock(), reference, include_unavailable)
 
+    def _lava_route_blocked(self, dim: str, cell: Cell, now: float, cd: float) -> bool:
+        # Route failures live in resources, separately from the observed pool cells.
+        for category, reason in (("landmark", "no_safe_lava_access"), ("lava_expedition", "deep_lava_route_miss")):
+            entry = self._entries.get((dim, category, cell))
+            if entry is not None and entry.error_code == reason and self._is_entry_blocked(entry, now, cd):
+                card_hit("C-1334", "岩浆源格仍在路线冷却，不返回候选")
+                return True
+        return False
+
     def _lava_entry_blocked(self, dim: str, cell: Cell, now: float, cd: float, *,
                             categories: Collection[str] = LAVA_CATEGORIES, include_unreachable: bool = False) -> bool:
         for cat in (*categories, _FALLBACK_CAT):
@@ -1537,13 +1546,15 @@ class WorldResourceMemo:
             if is_lava:
                 # Direct callers retain their explicit ResourceEntry metadata. Scans are
                 # projected on demand from pools, never stored as generic rows.
-                out = [e for e in out if not self._lava.suppresses_legacy(dim, e.pos, now)]
+                out = [e for e in out if not self._lava.suppresses_legacy(dim, e.pos, now)
+                       and not self._lava_route_blocked(dim, e.pos, now, cd)]
                 seen = {e.pos for e in out}
                 for cell, hit, seen_at, has_stance in self._lava.candidates(
                     dim, now, reference, sources_only=category == "lava_source",
                 ):
-                    if cell in seen or self._lava_entry_blocked(dim, cell, now, cd, categories=(category,),
-                                                               include_unreachable=include_unreachable):
+                    if (cell in seen or self._lava_route_blocked(dim, cell, now, cd)
+                            or self._lava_entry_blocked(dim, cell, now, cd, categories=(category,),
+                                                        include_unreachable=include_unreachable)):
                         continue
                     old = self._entries.get((dim, _FALLBACK_CAT, cell))
                     status = "reachable" if has_stance or (old and old.status == "reachable") else "untested"

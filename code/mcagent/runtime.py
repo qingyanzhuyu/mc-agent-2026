@@ -2855,6 +2855,9 @@ def _accepts_keyword(fn: Any, keyword: str) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
+STALLED_COUNTER_ESCAPE = "stalled_counter"
+
+
 def _same_escape_kind(active_escape: Optional[str], hazard_kind: str) -> bool:
     """避免后台 SafetyMonitor 重复 /stop 打断正在执行的同类紧急脱险（如 flee 被 flee 抢占）。"""
     if not active_escape or not active_escape.strip():
@@ -2867,6 +2870,9 @@ def _same_escape_kind(active_escape: Optional[str], hazard_kind: str) -> bool:
         return True
     if a == "fight" and h == "flee":
         return True  # Counterattack handles the hostile, but must not mask a fall.
+    if a == STALLED_COUNTER_ESCAPE and h == "heal":
+        card_hit("C-1328", "锁敌反击接管血量止损，普通低血警报不抢占单次挥击")
+        return True
     douse_group = {"douse", "escape_lava"}
     surface_group = {"surface", "escape_water"}
     flee_group = {"flee", "void_risk"}
