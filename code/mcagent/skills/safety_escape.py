@@ -19,6 +19,7 @@ from .registry import register
 from .sightline import block_cell
 from .terrain_scan import OCCLUDED, has_terrain_view, terrain_block
 from .voxel_cache import get_block_snapshot
+from .water_low_roof import repeated_shore_failure, shore_failure_site, try_low_roof_exit
 
 if TYPE_CHECKING:
     from .stalled_defense import StalledDefense
@@ -423,6 +424,7 @@ class EmergencyEscape(Skill):
 
                 night_surface = is_daytime(state) is False
                 self._surface_started_wet = bool(st.get("in_water") or st.get("submerged"))
+                shore_site = shore_failure_site(state, st) if isinstance(state, State) else None
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
                 ))
@@ -544,7 +546,16 @@ class EmergencyEscape(Skill):
                     card_hit("C-1033", "夜间开阔水面只恢复呼吸，未证实登岸或水平脱险")
                 if not ok:
                     self._surface_boat_id = None
-                if reason := self.verify_done(state):
+                reason = self.verify_done(state)
+                if isinstance(state, State) and repeated_shore_failure(
+                    state, shore_site, st,
+                    failed=bool(reason and (self._night_open_water or not self._surface_from_below)),
+                ) and (yield from try_low_roof_exit(ex, state, st)):
+                    st = _state_dict(state)
+                    self._cooling_resurface_stalled = False
+                    ok = True
+                    reason = self.verify_done(state)
+                if reason:
                     if self._cooling_resurface_stalled:
                         card_hit("C-913", "冷却期再次露头但未脱离原位，不记为上浮完成")
                     raise Replan(reason)

@@ -9,6 +9,7 @@ from mcagent.loop.breakout_dispatch import choose_breakout_defense
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import breakout
 from mcagent.skills.night_shelter import BURY_MODE, NightShelter, shelter_at_stance
+from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -34,6 +35,40 @@ class TravelWorld(GridWorld):
         if self.stall_after is not None and self.moves > self.stall_after:
             return {"pos": self.st["pos"].copy()}
         return super().move_to(*args, **kwargs)
+
+
+class LowRoofWorld(TravelWorld):
+    """Script control outcomes, not Minecraft physics; keep real action/geometry guards."""
+
+    def __init__(self, roof, *, above="stone", pickaxe=False, second_shore=False, flood=False):
+        blocks = {(0, 63, 0): "dirt", (0, 64, 0): "water", (0, 66, 0): roof,
+                  (0, 67, 0): above, (1, 63, 0): "dirt", (1, 64, 0): "grass_block",
+                  (2, 63, 0): "dirt", (2, 64, 0): "dirt"}
+        if second_shore:
+            blocks[-1, 64, 0] = "grass_block"
+        super().__init__(blocks)
+        self.st.update(in_water=True, submerged=False, on_ground=False)
+        if pickaxe:
+            self.items["stone_pickaxe"] = 1
+        self.flood = flood
+        self.digs = []
+        self.presses = []
+        self.landings = []
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        self.digs.append((tuple(pos), tool, collect))
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        if self.flood and tuple(pos) == (1, 64, 0):
+            self.blocks[1, 64, 0] = "water"
+        return result
+
+    def control(self, **keys):
+        if keys.get("forward"):
+            self.presses.append((keys["jump"], round(math.sin(keys["yaw"]))))
+            if self.landings:
+                pos, wet = self.landings.pop(0)
+                self.st.update(pos=list(pos), in_water=wet, on_ground=not wet)
+        return {}
 
 
 def road(length=72):
@@ -223,6 +258,102 @@ class BreakoutTests(unittest.TestCase):
         self.assertTrue(skill.unstuck)
         self.assertEqual(world.moves, 0)
         self.hit.assert_called_once()
+
+    def test_surface_cuts_copper_on_third_failed_dispatch_and_confirms_dry_ground(self):
+        world = LowRoofWorld("copper_ore", pickaxe=True)
+        ex, state = world.session()
+
+        def blocked_shore(*args, **kwargs):
+            yield {"op": "blocked_shore"}
+            return False
+
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=blocked_shore):
+            for _ in range(2):
+                with self.assertRaisesRegex(Replan, "仍处于水中"):
+                    drive(EmergencyEscape(intent="surface"), ex, state)
+                self.assertFalse(world.digs)
+            world.landings.append(((1.5, 65, 0.5), False))
+            drive(EmergencyEscape(intent="surface"), ex, state)
+        self.assertEqual(world.digs, [((0, 66, 0), "stone_pickaxe", False)])
+        self.assertEqual(world.presses, [(True, -1)])
+        self.assertIs(state.st["in_water"], False)
+        self.assertEqual(world.moves, 0)
+
+    def test_surface_does_not_carry_failures_into_another_water_cell(self):
+        old = LowRoofWorld("copper_ore")
+        world = LowRoofWorld("copper_ore")
+        world.blocks.update({(x, y, z + 4): name for (x, y, z), name in old.blocks.items()})
+        ex, state = world.session()
+
+        def blocked_shore(*args, **kwargs):
+            yield {"op": "blocked_shore"}
+            return False
+
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=blocked_shore):
+            for z in (0.5, 0.5, 4.5, 4.5):
+                world.st["pos"][2] = z
+                state.refresh_status(world, max_age_s=0)
+                with self.assertRaisesRegex(Replan, "仍处于水中"):
+                    drive(EmergencyEscape(intent="surface"), ex, state)
+            self.assertFalse(world.digs)
+            world.landings = [((1.5, 65, 4.5), False)]
+            drive(EmergencyEscape(intent="surface"), ex, state)
+        self.assertEqual(world.digs, [((0, 66, 4), "hand", False)])
+
+    def test_l4_clears_the_bank_side_jump_blocker(self):
+        world = LowRoofWorld("air")
+        world.blocks[1, 66, 0] = "copper_ore"
+        world.landings.append(((1.5, 65, 0.5), False))
+        ex, state = world.session()
+        drive(breakout.BreakoutTerrain(), ex, state)
+        self.assertEqual(world.digs, [((1, 66, 0), "hand", False)])
+        self.assertIs(state.st["in_water"], False)
+
+    def test_l4_uses_level_notch_when_roof_falls_or_has_lava_above_it(self):
+        for roof, above, flood in (("gravel", "stone", False), ("copper_ore", "lava", True)):
+            with self.subTest(roof=roof, above=above):
+                world = LowRoofWorld(roof, above=above, flood=flood)
+                world.landings.append(((1.5, 64, 0.5), flood))
+                if flood:
+                    world.landings.append(((2.5, 65, 0.5), False))
+                ex, state = world.session()
+                skill = breakout.BreakoutTerrain()
+                drive(skill, ex, state)
+                self.assertEqual(world.digs, [((1, 64, 0), "hand", False)])
+                self.assertEqual(world.blocks[0, 66, 0], roof)
+                self.assertEqual(world.presses, [(False, -1), (True, -1)] if flood else [(False, -1)])
+                self.assertTrue(skill.unstuck)
+                self.assertIs(state.st["in_water"], False)
+
+    def test_l4_tries_opposite_shore_after_first_control_stays_wet(self):
+        world = LowRoofWorld("copper_ore", second_shore=True)
+        world.landings = [((0.5, 64, 0.5), True), ((-0.5, 65, 0.5), False)]
+        ex, state = world.session()
+        drive(breakout.BreakoutTerrain(), ex, state)
+        self.assertEqual(world.digs, [((0, 66, 0), "hand", False)])
+        self.assertEqual(world.presses, [(True, -1), (True, 1)])
+        self.assertEqual(block_cell(state.pos), (-1, 65, 0))
+
+    def test_l4_will_not_dig_at_known_void_edge_or_enter_lava_after_edit(self):
+        for void in (True, False):
+            with self.subTest(void=void):
+                world = LowRoofWorld("copper_ore")
+                ex, state = world.session()
+                if void:
+                    memo_for(state).record_void_edge((0, 64, 0))
+                else:
+                    dig = world.dig
+
+                    def expose_lava(*args, **kwargs):
+                        result = dig(*args, **kwargs)
+                        world.blocks[1, 65, 0] = "lava"
+                        return result
+
+                    world.dig = expose_lava
+                with self.assertRaises(EnvBlocked):
+                    drive(breakout.BreakoutTerrain(), ex, state)
+                self.assertEqual(len(world.digs), 0 if void else 1)
+                self.assertFalse(world.presses)
 
     def test_underground_local_step_cuts_or_pads_one_dry_side_column(self):
         dest = (1, 64, 0)

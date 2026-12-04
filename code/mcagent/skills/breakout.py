@@ -20,6 +20,7 @@ from .recipes import _craft_needs_empty_slot, _ingredient_items, RECIPES, craft_
 from .sightline import block_cell, can_reach_block, feet_pos
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_blocks
 from .voxel_cache import voxel_cache_for
+from .water_low_roof import try_low_roof_exit
 from .world_memo import memo_for
 
 _CELL_BUFFER = 3  # Segmented navigation may offset an intermediate waypoint by a block.
@@ -424,6 +425,9 @@ def _water_exit(ex, state, st, scope, protected):
 
     if not nav_control.available(ex):
         return False
+    repaired = yield from try_low_roof_exit(ex, state, st, protected_fn=protected)
+    if repaired is not None:
+        return repaired
     cache = voxel_cache_for(state)
     pos = tuple(st["pos"])
     x, y, z = block_cell(pos)
