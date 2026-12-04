@@ -44,7 +44,7 @@ from .diamond_push import (
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
     diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
-from .side_goal_prep import dynamic_supplies
+from .goal_environment import record_goal_env_failure
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -83,7 +83,8 @@ def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: Wo
 def sniper_opportunity_ready(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> bool:
-    if (state.inventory_dirty or state.world_scope()[0] != "overworld"
+    if (state.inventory_dirty or not state.count("bow") or SniperDuel.blocked(state)
+            or state.world_scope()[0] != "overworld"
             or state.safety_intent or state.active_escape_intent
             or gate_reason(state, status)
             or not safe_for_night_work(state, status, clear_dist=_SNIPER_CLEARANCE)):
@@ -93,8 +94,6 @@ def sniper_opportunity_ready(
     except Replan:
         return False
     if state.is_in_sealed_shelter() or is_in_known_mine(state, origin, recorded_only=True):
-        return False
-    if SniperDuel.blocked(state) and not dynamic_supplies(goal.id, state, memo):
         return False
 
     radius = goal.args_dict.get("radius", SniperDuel.params["radius"].default)
@@ -398,6 +397,7 @@ def has_ominous_bottle_source(state: State, status: Mapping[str, Any], memo: Wor
 
 def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
+    record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
         if (diamond_milestone_reached(state, completed_advs)
@@ -457,12 +457,11 @@ def local_opportunity_reason(
     if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
         return lodestone_goal_blocker(state, status, memo)
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
-        if not _ready_score_site(state, status):
-            return "当前站位不适合安全备料或搭建合成器"
-        if state.ready and CrafterChain.blocked(state) and not dynamic_supplies(goal.id, state, memo):
-            # An inventory deficit is not a failed visit and must not poison the site.
-            card_hit("C-1254", "合成器缺料只挂起候选，不写永久环境失败")
-            return "缺少红石或合成器前置组件，待备料后再做"
+        if state.ready and (blocked := CrafterChain.blocked(state)):
+            if record_env_miss and not state.inventory_dirty:
+                record_goal_env_failure(goal.id, state, CrafterChain.missing_environment(state, blocked))
+            card_hit("C-460", "缺合成器材料或激活源，挂起 crafters_crafting_crafters")
+            return "缺少红石或合成器前置组件，待深矿备料后再做"
         return ""
 
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
@@ -574,11 +573,12 @@ def opening_score_ready(goal, step, state, status, memo, completed_advs):
 
 def chain_opportunity_reason(
     chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
+    record_env_miss: bool = False,
 ) -> tuple[str, str] | None:
-    """返回阻塞节点 id 和诊断；库存缺口不是环境失败。"""
+    """返回阻塞节点 id 和诊断；仅实际选取时登记合成器链缺件。"""
     for node in reversed(chain):
         reason = objective_opportunity_reason(node, status) or local_opportunity_reason(
-            node, state, status, memo, completed_advs=completed_advs,
+            node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
         )
         if reason:
             root = chain[-1]

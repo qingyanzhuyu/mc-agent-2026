@@ -372,10 +372,6 @@ class HitBullseye(Skill):
     goal = "adventure:bullseye"
     verified = "live"
 
-    @staticmethod
-    def assisted_shot_plan(state, memo):
-        return _craft_plan(state, _requirements(state, target=not _reusable_target(state, state.st, memo)), _CRAFTABLE)
-
     @classmethod
     def blocked(cls, state):
         if _shooting_plan(state) is None:

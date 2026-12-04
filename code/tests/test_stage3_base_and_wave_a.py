@@ -2102,12 +2102,6 @@ class WaveALedgerAndROIContractTests(_WaveATestBase):
                 {"name": "diamond_pickaxe", "count": 1},
                 {"name": "furnace", "count": 1},
                 {"name": "iron_ingot", "count": 8},
-                {"name": "crafter", "count": 1},
-                {"name": "hopper", "count": 1},
-                {"name": "crafting_table", "count": 2},
-                {"name": "dropper", "count": 1},
-                {"name": "redstone", "count": 2},
-                {"name": "lever", "count": 1},
             ],
         )
         memo = memo_for(st)

@@ -21,7 +21,6 @@ from .deep_dark import (
     AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
     entry_block as deep_dark_entry_block, underground_trip,
 )
-from .enchant import _craft_plan
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
@@ -1133,19 +1132,6 @@ class SummonIronGolem(_OverworldSkill):
         return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
 
     @classmethod
-    def carving_iron_shortfall(cls, state, memo=None):
-        if (state.count("shears") or state.count("carved_pumpkin") or cls._surplus_ingots(state) < 0
-                or _dim(state) != "overworld" or state.is_in_sealed_shelter()
-                or best_pickaxe(state) not in STONE_OR_BETTER_PICKS):
-            return 0
-        pumpkin = bool(state.count("pumpkin"))
-        for row in cls._pumpkin_targets(state, memo):
-            if row.block == "carved_pumpkin":
-                return 0
-            pumpkin |= row.block == "pumpkin"
-        return max(0, 2 - cls._surplus_ingots(state)) if pumpkin else 0
-
-    @classmethod
     def blocked(cls, state, *, memo=None) -> str:
         if _dim(state) != "overworld" or state.is_in_sealed_shelter():
             return "铁傀儡需要主世界开阔站位"
@@ -1366,20 +1352,11 @@ class SniperDuel(_OverworldSkill):
     _min_range = 51
     _max_range = 60
 
-    @staticmethod
-    def loadout_plan(state):
-        weapon = "crossbow" if state.count("crossbow") and not state.count("bow") else "bow"
-        required = {weapon: 1}
-        need = 4 - sum(state.count(item) for item in _ARROWS if item != "arrow")
-        if need > 0:
-            required["arrow"] = need
-        return _craft_plan(state, required, {"bow", "arrow"})
-
     @classmethod
     def blocked(cls, state) -> str:
-        if state.count("crossbow") and not state.count("bow") and state.count("firework_rocket"):
-            return "无法确认弩的弹药选择，请移除烟花"
-        return "缺弓弩、四支箭或对应合成材料" if cls.loadout_plan(state).missing else ""
+        if not (state.count("bow") or state.count("crossbow")):
+            return "背包缺少弓或弩"
+        return "" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支"
 
     def _step_back_site(self, ex, st, target_pos, *, short):
         px, py, pz = st["pos"]
@@ -1440,11 +1417,6 @@ class SniperDuel(_OverworldSkill):
             raise _blocked(f"半径 {radius} 格内没有射程内的活骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
         target = min(candidates, key=lambda e: (max(0, self._min_range - _hdist(st["pos"], e["pos"])),
                                                 abs(_hdist(st["pos"], e["pos"]) - 52)))
-        if (loadout := self.loadout_plan(state)).steps:
-            yield from loadout.run(ex, state)
-            card_hit("C-1254", "确认远处骷髅后就地补齐狙击弓箭")
-            st = state.refresh_status(ex.client, max_age_s=0)
-            self._check_safety(state, st, scope, hp, started)
         eid = target["id"]
         weapon = "bow" if state.count("bow") else "crossbow"
 
@@ -2197,7 +2169,6 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 result = yield from craft_recipe(ex, state, "glass_bottle", table_pos=table)
                 if result["gained"] > 0:
                     card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
-                    card_hit("C-1254", "采蜜前把备料链回收的玻璃合成瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach_full_nest(ex, state, npos, radius)
             yield from _prepare_smoked_nest(ex, state, npos, radius)
@@ -2303,8 +2274,7 @@ class BiomeQuickAction(_OverworldSkill):
         if not _has_leather_boots(state):
             if state.count("leather") < 4:
                 raise Replan("背包缺少皮革靴或 4 块皮革")
-            yield from craft_recipe(ex, state, "leather_boots")
-            card_hit("C-1254", "用备齐的四份皮革合成细雪皮靴")
+            yield from _craft_with_table(ex, state, "leather_boots", "合成皮革靴子未增加数量")
         yield from equip_item(ex, state, "leather_boots", slot="feet")
         hits = yield from _scan_req_or_landmark(ex, state, "powder_snow", radius, "未找到细雪方块", "visible_block:powder_snow", landmark="powder_snow")
         memo_for(state).record_landmark("powder_snow", hits[0]["pos"], dimension=_dim(state))

@@ -10,7 +10,6 @@ from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
 from .buried_landmark import access_route, filter_buried_hits, is_buried
 from .encounter import combat_melee
-from .enchant import _craft_plan
 from .entity_search import search_entities
 from .field import DropPickupUnconfirmed, collect_drops, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
@@ -22,7 +21,7 @@ from .landmark_nav import (
 from .night_shelter import is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, WOODEN_SLAB_PLANKS, _ingredient_items, craft_item_verified, craft_recipe
+from .recipes import RECIPES, WOODEN_SLAB_PLANKS, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -566,83 +565,45 @@ class ScrapeLitCopperBulb(_TrialSkill):
         self._done = True
 
 
-def _bookshelf_opening_plan(state):
-    required = {"comparator": 1}
-    if not any(state.count(book) for book in _BOOKS):
-        required["book"] = 1
-    return _craft_plan(state, required, {"comparator", "redstone_torch", "book", "paper"})
-
-
-def bookshelf_opening_stock(state):
-    return not _bookshelf_opening_plan(state).missing
-
-
-def _bookshelf_wood_plan(state):
-    if state.count("chiseled_bookshelf"):
-        return ()
-    planks = {name: state.count(name) for name in _ingredient_items("#planks")}
-    slabs_needed = sum(state.count(name) for name in WOODEN_SLAB_PLANKS) < 3
-    plank_goal = 9 if slabs_needed else 6
-    # First find a matched slab recipe; then fill the remaining mixed-plank deficit.
-    logs = {p: (sum(state.count(item) for item in _ingredient_items(RECIPES[p].ingredients[0][0])),
-                RECIPES[p].output) for p in planks if p in RECIPES}
-    slab = next((name for name, plank in WOODEN_SLAB_PLANKS.items() if planks.get(plank, 0) >= 3), None)
-    if slabs_needed and slab is None:
-        slab = next((name for name, plank in WOODEN_SLAB_PLANKS.items()
-                     if plank in logs and planks[plank] + math.prod(logs[plank]) >= 3), None)
-        if slab is None:
-            return None
-    selected = WOODEN_SLAB_PLANKS[slab] if slabs_needed else None
+def _bookshelf_craft_plan(state: State) -> tuple[list[tuple[str, int]], str]:
     steps = []
-    total = sum(planks.values())
-    for plank in sorted(logs, key=lambda p: p != selected):
-        available, output = logs[plank]
-        missing = max(plank_goal - total, 3 - planks[plank] if plank == selected else 0)
-        gained = min(available, math.ceil(missing / output)) * output if missing > 0 else 0
-        if gained:
-            steps.append((plank, planks[plank] + gained))
-            total += gained
-    if total < plank_goal:
-        return None
-    if slabs_needed:
-        steps.append((slab, 3))
-    return (*steps, ("chiseled_bookshelf", 1))
+    if not state.count("comparator"):
+        if state.count("stone") < 3 or not state.count("quartz"):
+            return [], "合成比较器需要 3 块石头和 1 颗下界石英"
+        short = 3 - state.count("redstone_torch")
+        if short > 0:
+            if state.count("redstone") < short or state.count("stick") < short:
+                return [], f"合成比较器还需 {short} 支红石火把（每支需 1 红石和 1 木棍）"
+            steps.append(("redstone_torch", 3))
+        steps.append(("comparator", 1))
+    if not state.count("chiseled_bookshelf"):
+        planks = 0
+        slab = None
+        for product, material in WOODEN_SLAB_PLANKS.items():
+            count = state.count(material)
+            planks += count
+            if slab is None and count >= 3:
+                slab = product
+        if planks < 6:
+            return [], "合成雕纹书架需要 6 块木板"
+        if sum(state.count(item) for item in WOODEN_SLAB_PLANKS) < 3:
+            if slab is None or planks < 9:
+                return [], "缺少 3 块木台阶；须另有 3 块同种木板制作"
+            steps.append((slab, 1))
+        steps.append(("chiseled_bookshelf", 1))
+    return steps, ""
 
 
-def bookshelf_wood_ready(state):
-    return _bookshelf_wood_plan(state) is not None
-
-
-def _bookshelf_craft_plan(state):
-    opening = _bookshelf_opening_plan(state)
-    if opening.missing:
-        missing = "、".join(f"{item} ×{count}" for item, count in opening.missing)
-        return [], f"书架试验缺少比较器或书籍材料：{missing}"
-    wood = _bookshelf_wood_plan(state)
-    if wood is None:
-        return [], "缺少制作雕纹书架及同种木台阶的木材"
-    return (*opening.steps, *wood), ""
-
-
-def _craft_bookshelf_parts(ex: Executor, state: State, st: dict, steps):
+def _craft_bookshelf_parts(ex: Executor, state: State, st: dict, steps: list[tuple[str, int]]):
     reserve = sum(
         count for item, _ in steps for name, count in RECIPES[item].ingredients
         if name == "#planks" or name == WOODEN_SLAB_PLANKS.get(item)
     )
-    for item, qty in steps:
-        if not RECIPES[item].requires_table:
-            yield from craft_recipe(ex, state, item, goal_qty=qty)
-    if not any(RECIPES[item].requires_table for item, _ in steps):
-        return
-    st = state.refresh_status(ex.client, max_age_s=0)
 
     def craft_at(table):
         card_hit("C-965", "工作台已就位，按库存缺额自合比较器或雕纹书架")
         for item, qty in steps:
-            if RECIPES[item].requires_table:
-                yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table)
-                if item == "chiseled_bookshelf":
-                    card_hit("C-1254", "木板与木台阶自合雕纹书架，无下界进度依赖")
+            yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table)
 
     yield from temp_station(ex, state, st, work=craft_at, reserve_planks=reserve)
 
@@ -657,6 +618,8 @@ class ReadChiseledBookshelf(_TrialSkill):
     def blocked(cls, state: State) -> str:
         if not state.ready:
             return "世界尚未就绪（ready=false）"
+        if not any(state.count(book) for book in _BOOKS):
+            return "背包缺少可放入书架的书籍"
         return _bookshelf_craft_plan(state)[1]
     def _find_pair(self, ex: Executor, st: dict, radius: int) -> tuple[tuple[int, int, int], str | None] | None:
         ox, oy, oz = block_cell(st["pos"])

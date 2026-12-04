@@ -136,7 +136,7 @@ class GoalEnvBackoffTest(unittest.TestCase):
         memo_for(self.state).record_landmark("bee_nest", (200, 64, 0))
         self.assertEqual(self.ranked_ids(), [NEST.id, OTHER.id])
 
-    def test_crafter_preflight_does_not_record_missing_inventory_as_environment_failure(self):
+    def test_crafter_preflight_counts_real_attempts_not_menu_probes(self):
         crafter = GoalSpec("crafters_crafting_crafters", "合成器链", "T1", 30, CrafterChain.name, stage="graduated")
         rules = self.make_rules(crafter, target=crafter.id)
         for _ in range(3):
@@ -146,9 +146,9 @@ class GoalEnvBackoffTest(unittest.TestCase):
         self.assertIsNone(rules.choose_for_objective(self.state).skill)
         self.assertFalse(rules.blocked_targets(self.state, crafter.id))
         chosen, _ = resolve_objective({"goal_id": crafter.id, "why": "test"}, self.state,
-                                      ledger=(crafter,), registry=REGISTRY)
+                                      ledger=(crafter,), registry=REGISTRY, record_env_miss=True)
         self.assertIsNone(chosen)
-        self.assertFalse(rules.blocked_targets(self.state, crafter.id))
+        self.assertIn(crafter.id, rules.blocked_targets(self.state, crafter.id))
         self.state.set_inventory({"items": [{"name": item, "count": count} for item, count in (
             ("crafter", 1), ("hopper", 1), ("iron_ingot", 8), ("crafting_table", 1),
             ("redstone", 2), ("dropper", 1), ("lever", 1),

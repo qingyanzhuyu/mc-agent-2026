@@ -49,7 +49,6 @@ _COW_RADIUS = 12
 _COW_SCAN_RADIUS = _COW_RADIUS + 8  # Check for hostiles at both ends of the approach.
 _COW_SIGHTING_S = 15.0
 _COW_SCAN_TYPES = ("cow", "hostile")
-_COW_OBSERVATION_TYPES = frozenset({"cow", "animal", "passive"})
 _STOP_ON_HARM = ("hurt", "death")
 _COW_ATTACK_MISSES = frozenset({"not_found", "no_such_entity", "out_of_reach", "blocked_by_wall"})
 _BOOK_LANDMARKS = ("village", "trial_chambers")
@@ -774,7 +773,7 @@ def _seen_cows(state, origin):
 
     for scan in scans:
         add(scan.rows)
-        if not scan.types or scan.types & _COW_OBSERVATION_TYPES:
+        if not scan.types or scan.types.intersection(("cow", "passive")):
             covered.append(scan)
     add(memo_for(state).recent_objective_entities(scope, max_age_s=_COW_SIGHTING_S))
     return tuple(eid for _, eid in sorted(candidates))
