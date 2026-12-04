@@ -1027,9 +1027,7 @@ def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
     except Replan:
         return None
     dim = state.world_scope()[0]
-    if (dim != "overworld" or state.is_in_sealed_shelter() or is_in_known_mine(state, origin)
-            or state.safety_intent
-            or not landmark_travel_ready(state, status, night=is_night_shelter_window(status))):
+    if dim != "overworld":
         return None
     key, chunk = _landmark_region(state, status, _FLOCK_ROUTE)
     if memo.is_region_blocked(key, chunk):
@@ -1043,7 +1041,14 @@ def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
         dist = math.dist(origin, (x + 0.5, y, z + 0.5))
         if dist <= max_dist and (best is None or dist < best[0]):
             best = dist, cell
-    return (dim, best[1]) if best is not None else None
+    if best is None:
+        return None
+    if (state.safety_intent or state.is_in_sealed_shelter()
+            or not landmark_travel_ready(state, status, night=is_night_shelter_window(status))
+            or is_in_known_mine(state, origin)):
+        card_hit("C-698", "已有可用羊群地标，但矿井、封口或出行风险阻止导航")
+        return None
+    return dim, best[1]
 
 
 def _unpack_breeding_hay(ex, state):

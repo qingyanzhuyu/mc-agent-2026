@@ -520,6 +520,36 @@ class SurvivalTests(unittest.TestCase):
                                  [(21, "wheat"), (22, "wheat")])
                 self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
+    def test_breed_does_not_leave_unsafe_positions_for_a_known_flock(self):
+        anchor = (20, 64, 0)
+        for case, status in (
+            ("mine", {"pos": [0.5, 61, 0.5]}),
+            ("sealed shelter", {}),
+            ("safety intent", {}),
+            ("weak at night", {"time_of_day": 15000, "is_day": False, "health": 13}),
+        ):
+            with self.subTest(case=case):
+                day = {"is_day": True, "time_of_day": 6000}
+                world = SurvivalWorld({"wheat": 2}, extra={(20, 63, 0): "stone"}, **(day | status))
+                world.queue("advancements", progress())
+                world.queue("get_entities", entities())
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("sheep_flock", anchor)
+                if case == "mine":
+                    memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, 61, 0))
+                elif case == "sealed shelter":
+                    state.set_sealed_shelter({"pos": world.st["pos"]})
+                elif case == "safety intent":
+                    state.set_safety_intent({"kind": "flee"})
+
+                with self.assertRaises(EnvBlocked) as ctx:
+                    drive(make("breed_animal", {}), ex, state)
+                self.assertEqual((ctx.exception.missing_predicate, ctx.exception.wake_on),
+                                 ("reachable_pair:auto", "entity_seen"))
+                self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
+
     def test_breed_skips_the_recently_empty_flock_and_feeds_at_the_next_anchor(self):
         empty, occupied = (10, 64, 0), (20, 64, 0)
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,

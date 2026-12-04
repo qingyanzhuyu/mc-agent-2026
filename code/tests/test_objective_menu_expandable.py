@@ -984,6 +984,9 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 self.assertIsNone(skill)
                 self.assertIn("没观察到成对动物", reason)
 
+        self.state.set_sealed_shelter(None)
+        self.assert_breeding_menu_and_expansion(goal)
+
     def assert_breeding_menu_and_expansion(self, goal):
         eligible, _ = collect_objective_candidates(self.state, ledger=(goal,))
         self.assertEqual([row.goal_id for row in eligible], [goal.id])
