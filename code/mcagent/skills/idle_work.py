@@ -1,6 +1,8 @@
 """Local work variants reserved for the campaign's idle dispatcher."""
 from __future__ import annotations
 
+from contextlib import closing
+
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
@@ -8,7 +10,7 @@ from .base import Param, Skill, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
 from .field import scan_blocks
-from .items import bare
+from .items import bare, best_pickaxe
 from .mine_return import is_underground_in_mine
 from .mining import try_craft_spare_stone_pick
 from .night_shelter import hostile_clear, is_night_shelter_window, shelter_at_stance
@@ -127,8 +129,23 @@ class IdleGear(Skill):
             state.refresh_inventory(ex.client)
             yield from craft_recipe(ex, state, item, goal_qty=state.count(item) + 1, shelter_only=True,
                                     allow_slot_clear=False)
-        elif item != "stone_pickaxe" or not (yield from try_craft_spare_stone_pick(ex, state, preemptive=True)):
-            raise Replan("无可达工作台或安全工位，未补备用石镐")
+            return
+        if item == "stone_pickaxe":
+            with closing(try_craft_spare_stone_pick(
+                ex, state, preemptive=True, can_carve=bool(best_pickaxe(state)),
+                portable_table=True,
+            )) as work:
+                while True:
+                    try:
+                        step = next(work)
+                    except StopIteration as done:
+                        if done.value:
+                            return
+                        break
+                    if step.get("reason") == "carve_crafting_table_recess":
+                        card_hit("C-890", "填充补镐在矿道侧壁开出工作台凹位")
+                    yield step
+        raise Replan("无可达工作台或安全工位，未补备用石镐")
 
 
 class IdleCook(GatherFood):

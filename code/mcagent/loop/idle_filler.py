@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import math
 import time
+from types import SimpleNamespace
 
 from ..cardhit import card_hit
+from ..client import ApiError
 from ..planner.skill_choice import meets_verification
 from ..skills.camp_plan import empty_slot_count
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.idle_work import IdleCook, IdleGear, IdleOre, IdleSeeds, IdleWood, idle_surface_threat_clear
 from ..skills.items import bare, best_pickaxe, stack_remaining_durability
 from ..skills.mine_return import mine_exit_recovery_active
+from ..skills.mining import _local_craft_planks, _nearby_work_tables
 from ..skills.night_shelter import (hostile_clear, is_night_shelter_window, pending_shelter_entry,
                                    shelter_at_stance, shelter_static_allowed)
-from ..skills.recipes import craft_window_backoff_reason
+from ..skills.recipes import _at_table, craft_table_cooling, craft_window_backoff_reason
 from ..skills.shelter_work import shelter_food_ready
 from ..skills.sightline import block_cell
 from ..skills.surface_return import is_underground
@@ -92,6 +95,23 @@ def _low_stone_pick(state):
     return total < 30
 
 
+def _nearby_spare_pick_table(client, state, st):
+    if client is None:
+        return False
+    terrain = SimpleNamespace(client=client, state=state)
+    scope = state.world_scope()
+    try:
+        return any(
+            not craft_table_cooling(state, cell) and _at_table(terrain, state, cell)
+            and state.world_scope() == scope and state.pos == st["pos"]
+            for cell in _nearby_work_tables(terrain, st)
+        )
+    except ApiError as exc:
+        if exc.code not in ("not_loaded", "not_ready"):
+            raise
+        return False
+
+
 def _nearby_prey(state, pos):
     return any(_is_food_prey(row) and abs(row["pos"][1] - pos[1]) <= 2
                and math.dist(row["pos"], pos) <= _NEAR_PREY
@@ -166,10 +186,18 @@ def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
     if night_hold or not hostile_clear(st, 12):
         return None
     if is_underground(state):
-        if can_add and needs_pick and (skill := gear("stone_pickaxe")) is not None:
-            card_hit("C-795", "无可派技能时地下补低耐久石镐")
-            return skill
-        if can_add and best_pickaxe(state):
+        pick = best_pickaxe(state) if can_add else None
+        if can_add and needs_pick:
+            can_make_site = pick and (state.count("crafting_table") or _local_craft_planks(
+                state, make_table=True, make_sticks=False,
+            ) is not None)
+            if can_make_site or _nearby_spare_pick_table(rules.station_client, state, st):
+                if (skill := gear("stone_pickaxe")) is not None:
+                    card_hit("C-795", "无可派技能时地下补低耐久石镐")
+                    return skill
+            else:
+                card_hit("C-890", "无可达工作台且不能就地备台，跳过填充补镐")
+        if pick:
             return _internal(rules, state, IdleOre())
         return None
 
