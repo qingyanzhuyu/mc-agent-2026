@@ -1,6 +1,6 @@
 """Work a single verified mine stance, without starting a route or opening its seals."""
 from contextlib import closing
-from time import sleep
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -29,6 +29,10 @@ _ITEMS = ('lava_bucket', 'obsidian', 'flint')
 _OBSIDIAN_PICKS = frozenset({'diamond_pickaxe', 'netherite_pickaxe'})
 _STOP = ('hurt', 'death')
 _GRAVEL_TRIES = 8
+_FLINT_RETRY_S = 120.0
+_RECESS_ROCK = frozenset({'stone', 'deepslate', 'cobblestone', 'cobbled_deepslate',
+                          'andesite', 'diorite', 'granite', 'tuff', 'calcite'})
+_SEARCHED_VOLUME = '与当前封闭矿段净空相邻、原地眼距 3.5 格内的材料面或安全凹槽'
 
 
 def _ready(state, st, info, item=None):
@@ -68,6 +72,8 @@ def _frontier(st, air, protected, *, pickup):
 
 
 def _has_hint(state, st, info, item):
+    if item == 'flint' and monotonic() < info.get('flint_retry_at', 0.0):
+        return False
     if item == 'lava_bucket' or (item == 'flint' and state.count('gravel')):
         return True  # A bucket needs no prior lava memo in this verified chamber.
     cache = voxel_cache_for(state)
@@ -88,6 +94,10 @@ def _has_hint(state, st, info, item):
 
 def _stance_scope(goal, info, st):
     return f'{mine_work_scope(goal, info)}:stance:{block_cell(st["pos"])}'
+
+
+def _holding_pick(held):
+    return bare((held or {}).get('name')).endswith('_pickaxe')
 
 
 def _fresh_bag(ex, state):
@@ -120,12 +130,13 @@ def _wall(snap, cell):
     return _bury_full(snap[cell]) or bare(snap[cell].get('name')) in ('obsidian', 'crying_obsidian')
 
 
-def _enclosed(ex, cell, air):
+def _enclosed(ex, cell, air, *, low_roof=False):
     faces = _faces(cell)
     snap = _read(ex, (cell, *faces))
     return snap[cell] if (
         _wall(snap, _up(cell, -1))
         and any(p in air and _air(snap[p]) for p in faces)
+        and (not low_roof or _bury_full(snap[_up(cell)]))
         and all(_wall(snap, p) or (p in air and _air(snap[p])) for p in faces)
     ) else {}
 
@@ -257,8 +268,7 @@ class _Worksite:
     def place_gravel(self, st, cell):
         ex, state = self.ex, self.state
         # A one-high recess off the route remains safe even if the place is the last action.
-        if (overlaps_player_aabb(st['pos'], cell) or not _air(_enclosed(ex, cell, self.air))
-                or not _bury_full(_read(ex, (_up(cell),))[_up(cell)])
+        if (overlaps_player_aabb(st['pos'], cell) or not _air(_enclosed(ex, cell, self.air, low_roof=True))
                 or not _reach(ex, st, cell, self.air)):
             return False
         with track_local_mutation(ex, state, cell, kind='place'):
@@ -270,40 +280,84 @@ class _Worksite:
             raise Replan('未确认砂砾留在干燥的离路凹槽')
         return True
 
-    def dig(self, cell, item, material):
+    def roll_gravel(self, st, info, cells, snap):
+        pockets = [cell for cell in cells if _air(snap[cell])]
+        if pockets:
+            for cell in pockets:
+                if (yield from self.place_gravel(st, cell)):
+                    return (yield from self.dig(cell, 'flint', 'gravel'))
+            return False
+        if not _picks(self.state, info['exit_pick_uses'] + 1):
+            return False
+        # Keep the eye-distance ordering within each level, but prefer foot-level walls.
+        for cell in sorted(cells, key=lambda cell: cell[1] != self.here[1]):
+            name = bare(snap[cell].get('name'))
+            if name in _RECESS_ROCK and (yield from self.dig(cell, 'flint', name, recess=True)):
+                st, _ = self.live('flint')
+                return ((yield from self.place_gravel(st, cell))
+                        and (yield from self.dig(cell, 'flint', 'gravel')))
+        return False
+
+    def flint_miss(self, info):
+        # Keep this observation with the active seal, not just the attempted stance.
+        info['flint_retry_at'] = monotonic() + _FLINT_RETRY_S
+        self.state.set_sealed_shelter(info)
+        card_hit('C-1108', '本封口矿段未能补燧石，挂起 120 秒')
+        return EnvBlocked('封口矿段原地未能补足 flint', missing_predicate='night_mine_flint',
+                          searched_volume=_SEARCHED_VOLUME, wake_on='cooldown', retry_after_s=_FLINT_RETRY_S)
+
+    def dig(self, cell, item, material, *, recess=False):
         ex, state = self.ex, self.state
         st, info = self.live(item)
-        before = _enclosed(ex, cell, self.air)
+        before = _enclosed(ex, cell, self.air, low_roof=recess)
         if (bare(before.get('name')) != material or before.get('diggable') is False
+                or (recess and overlaps_player_aabb(st['pos'], cell))
                 or not _reach(ex, st, cell, self.air)):
             return False
         inv = _fresh_bag(ex, state)
-        if item == 'obsidian':
-            picks = _picks(state, info['exit_pick_uses'] + 1, _OBSIDIAN_PICKS)
+        using_pick = item == 'obsidian' or recess
+        if using_pick:
+            reserve = info['exit_pick_uses'] + 1
+            picks = _picks(state, reserve) if recess else _picks(state, reserve, _OBSIDIAN_PICKS)
             if not picks:
+                if recess:
+                    return False
                 raise Replan('没有保留出口耐久后仍可用的钻石级镐')
             tool = yield from prepare_mining_pick(ex, state, allowed=picks, stop_on=lambda: _STOP)
         else:
             tool = 'hand'  # Use the current hand without auto-selecting a Silk Touch shovel.
-            if _has_silk_touch(inv.get('held')):
+            held = inv.get('held')
+            silk = _has_silk_touch(held)
+            if silk or _holding_pick(held):
+                if not silk:
+                    card_hit('C-1108', '挖砂砾前换下镐，保留撤离耐久')
                 result = ex.equip('cobblestone', stop_on=_STOP)
                 yield rec('equip', result, item='cobblestone')
                 _uninterrupted(result)
                 if bare((_fresh_bag(ex, state).get('held') or {}).get('name')) != 'cobblestone':
-                    raise Replan('采燧石前未确认换下精准采集工具')
+                    raise Replan('采燧石前未确认换下镐或精准采集工具')
         st, info = self.live(item)
-        if item == 'obsidian':
+        if using_pick:
             held = state.inventory.get('held') or {}
             if (bare(held.get('name')) != tool
                     or (stack_remaining_durability(held) or 0) <= info['exit_pick_uses']):
-                raise Replan('未确认主手钻石级镐仍可保留出口耐久')
-        elif _has_silk_touch(state.inventory.get('held')):
-            raise Replan('采燧石前主手仍带有精准采集')
-        block = _enclosed(ex, cell, self.air)
+                raise Replan('未确认主手镐仍可保留出口耐久')
+        elif _holding_pick(state.inventory.get('held')) or _has_silk_touch(state.inventory.get('held')):
+            raise Replan('采燧石前主手仍持有镐或精准采集工具')
+        block = _enclosed(ex, cell, self.air, low_roof=recess)
         if (bare(block.get('name')) != material or block.get('diggable') is False
                 or block.get('harvest_tool_ok') is False or not _reach(ex, st, cell, self.air)):
             return False
-        before = state.count(item), state.count(material)
+        if recess:
+            # Section reads can omit dig/harvest metadata. Confirm it with the equipped pick.
+            target = observe_block(ex, cell, force=True)
+            if (bare(target.get('name')) != material or target.get('diggable') is not True
+                    or target.get('harvest_tool_ok') is not True or not _bury_full(target)
+                    or overlaps_player_aabb(st['pos'], cell) or is_protected_cell(cell)):
+                return False
+            card_hit('C-1108', '原地开凿一格高的封闭砂砾凹槽')
+        if not recess:
+            counts = state.count(item), state.count(material)
         with track_local_mutation(ex, state, cell, kind='dig'):
             result = ex.dig(list(cell), tool=tool, collect=False, stop_on=_STOP, retries=0)
         yield rec('dig', result, pos=list(cell), item=material)
@@ -311,17 +365,21 @@ class _Worksite:
         self.record_open_cell(cell)
         if result.get('warning'):
             raise Replan(f'材料挖掘工具未确认：{result["warning"]}')
+        if recess:
+            return True
         for attempt in range(7):
-            self.live()
+            _, info = self.live()
             _fresh_bag(ex, state)
-            if state.count(item) > before[0]:
+            if state.count(item) > counts[0]:
                 card_hit('C-986', f'未离开封闭落脚格并确认 {item} 入包')
                 return True
-            if state.count(material) > before[1]:
+            if state.count(material) > counts[1]:
                 return True  # A gravel roll, not a flint success; only reuse recovered stock.
             if attempt < 6:
                 yield rec('wait_mine_material_drop', pos=list(cell), item=item)
                 sleep(.15)
+        if item == 'flint' and not state.count(material):
+            raise self.flint_miss(info)
         raise Replan(f'目标格已清空，未确认原地拾取 {item} 或 {material}')
 
 
@@ -396,16 +454,16 @@ class NightMineMaterials(Skill):
                             progressed = yield from work.dig(cell, item, material)
                         break
             if not progressed and item == 'flint' and state.count('gravel'):
-                for cell in cells:
-                    if _air(snap[cell]) and (yield from work.place_gravel(st, cell)):
-                        progressed = yield from work.dig(cell, item, material)
-                        break
+                progressed = yield from work.roll_gravel(st, info, cells, snap)
             if state.count(item) >= count:
                 return
             if not progressed:
                 break
+        if item == 'flint':
+            _, info = work.live()
+            raise work.flint_miss(info)
         raise EnvBlocked(f'封口矿段原地未能补足 {item}', missing_predicate=f'night_mine_{item}',
-                         searched_volume='与当前封闭矿段净空相邻、原地眼距 3.5 格内的材料面或安全凹槽',
+                         searched_volume=_SEARCHED_VOLUME,
                          wake_on='cooldown', retry_after_s=self.cooldown_s)
 
     def verify_done(self, state, before_counts):
