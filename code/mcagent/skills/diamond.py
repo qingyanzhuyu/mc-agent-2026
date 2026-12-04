@@ -1034,8 +1034,9 @@ _StanceKey = tuple[tuple[str, int, int], Cell]
 _STANCE_COOLDOWN_S = 120.0
 _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
-# Only the immediately preceding attempt can form a streak; tie it to the session cache.
-_LAST_SHALLOW_STALL: WeakKeyDictionary[VoxelCache, tuple[tuple[str, int, int], Cell, int]] = WeakKeyDictionary()
+# Keep unresolved stalls across skill switches, scoped to the same shaft depth and world.
+_ShallowStallKey = tuple[tuple[str, int, int], Cell, int]
+_SHALLOW_STALL_COUNTS: WeakKeyDictionary[VoxelCache, dict[_ShallowStallKey, int]] = WeakKeyDictionary()
 
 
 def _stance_key(state) -> _StanceKey | None:
@@ -1199,7 +1200,6 @@ class MineDiamond(Skill):
     def _mine(self, ex, state):
         deadline = monotonic() + _PROSPECT_BUDGET_S
         vc = _voxel_cache(state)
-        previous_shallow_stall = _LAST_SHALLOW_STALL.pop(vc, None) if vc is not None else None
         shelter = None
         night_work = False
         dry_waypoints = []
@@ -1276,22 +1276,23 @@ class MineDiamond(Skill):
                     night_work = False
                     card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
                 return
-            if shelter is None:
-                if mine_shelter_at_stance(state, status) is not None:
-                    raise _SealAtNightfall("入夜已在封口矿道，切入封闭矿段作业")
-                pos = status.get("pos")
-                if (not night_work and pos and pos[1] < DEEP_MINE_WORK_MAX_Y
-                        and status.get("health", 0) >= DEEP_MINE_WORK_MIN_HP
-                        and status.get("food", 0) >= DEEP_MINE_WORK_MIN_FOOD and can_seal_mine(state, status)):
-                    raise _SealAtNightfall("已沿深层矿道下行至黄昏，验证封口后接着挖")
+            if shelter is None and mine_shelter_at_stance(state, status) is not None:
+                raise _SealAtNightfall("入夜已在封口矿道，切入封闭矿段作业")
             min_hp = 10.0 if covered_work and not self.start_from_shelter else 14.0
+            if not night_work and can_seal_mine(state, status):
+                pos = status["pos"]
+                if (shelter is None and pos[1] < DEEP_MINE_WORK_MAX_Y
+                        and status.get("health", 0) >= DEEP_MINE_WORK_MIN_HP
+                        and status.get("food", 0) >= DEEP_MINE_WORK_MIN_FOOD):
+                    raise _SealAtNightfall("已沿深层矿道下行至黄昏，验证封口后接着挖")
+                if status.get("health", 20.0) < min_hp:
+                    card_hit("C-962", "血量未达敞口续挖门槛，仍可在已知矿道封口")
+                card_hit("C-646", "采钻遇入夜，在记录矿道停下封口而非继续下探")
+                raise _SealAtNightfall("已沿自家矿道下行至黄昏，先封口再续挖")
             if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp):
                 stop_night_work(status, reason)
             if night_work:
                 return
-            if can_seal_mine(state, status):
-                card_hit("C-646", "采钻遇入夜，在记录矿道停下封口而非继续下探")
-                raise _SealAtNightfall("已沿自家矿道下行至黄昏，先封口再续挖")
             if not _diamond_night_enclosure(state, status):
                 if (_world_block(status) or not status.get("pos") or status.get("on_ground") is not True
                         or not dry_waypoints):
@@ -1427,6 +1428,7 @@ class MineDiamond(Skill):
         if state.count("diamond") >= goal_qty:
             return
         prospect_epoch = ex._preempt_epoch
+        approached_shaft_tip = False
 
         def same_prospect():
             return _same_descent_context(ex, state, trail_scope, prospect_epoch)
@@ -1592,6 +1594,8 @@ class MineDiamond(Skill):
                         start = _safe_status(ex, state, "overworld")
                         check_worksite(start)
                         here = _cell(start["pos"])
+                        approached_shaft_tip = (existing_shaft is not None and here != start_cell
+                                                and here == _cell(existing_shaft["lowest_pos"]))
                         resume_shallow = (not night_work and existing_shaft is not None and here[1] > _MIN_Y
                                           and here == _cell(existing_shaft["lowest_pos"]))
                         if resume_shallow or (here[1] <= _MIN_Y and here in shaft_anchors):
@@ -1602,6 +1606,8 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         shaft_start = (_cell(existing_shaft["entry"]), existing_shaft["lowest_y"]) if existing_shaft else None
+        stall_key = (trail_scope, *shaft_start) if shaft_start is not None else None
+        stall_counts = _SHALLOW_STALL_COUNTS.get(vc) if vc is not None else None
         path = [_cell(start["pos"])]
         night_shaft = night_work and shelter is None
         verified_air = (
@@ -3092,6 +3098,9 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         finally:
+            if (stall_counts is not None and stall_key is not None and track_primary
+                    and not bypass_shaft and lowest_y < stall_key[2]):
+                stall_counts.pop(stall_key, None)
             if deep_spine and state.world_scope() == trail_scope and deep_spine[-1] in path:
                 face = path[path.index(deep_spine[-1]):]
                 if len(face) > 1:
@@ -3111,14 +3120,21 @@ class MineDiamond(Skill):
         shallow_entry_cooled = False
         if (shallow_stopped and track_primary and not bypass_shaft and shaft_start is not None
                 and origin == path[-1] and origin[1] == shaft_start[1] == lowest_y > _DIAMOND_MAX_GEN_Y
-                and vc is not None and same_prospect()):
-            stall = (trail_scope, *shaft_start)
-            if stall == previous_shallow_stall:
+                and vc is not None and stall_key is not None and same_prospect()):
+            if stall_counts is None:
+                stall_counts = _SHALLOW_STALL_COUNTS[vc] = {}
+            stall_count = stall_counts.get(stall_key, 0) + 1
+            if approached_shaft_tip or start_y - origin[1] >= 8 or stall_count >= 2:
                 cool_shaft_entry(state, shaft_start[0], dimension="overworld", ttl_s=300.0)
+                stall_counts.pop(stall_key, None)
                 shallow_entry_cooled = True
-                card_hit("C-896", f"Y={lowest_y} 浅井连续两次下探无进展，冷却入口 300 秒")
+                if stall_count >= 2:
+                    card_hit("C-896", f"Y={lowest_y} 浅井连续两次下探无进展，冷却入口 300 秒")
+                    card_hit("C-962", f"Y={lowest_y} 同井深累计两次浅停，冷却井口")
+                else:
+                    card_hit("C-962", f"Y={lowest_y} 沿井抵达浅端后首趟受阻，直接冷却井口 300 秒")
             else:
-                _LAST_SHALLOW_STALL[vc] = stall
+                stall_counts[stall_key] = stall_count
 
         collected = state.count("diamond")
         if collected:
@@ -3127,7 +3143,7 @@ class MineDiamond(Skill):
                             if descent_reasons else "")
         wait_for_retry = shallow_stopped and not shallow_entry_cooled
         if shallow_entry_cooled:
-            next_step = "浅层下探连续受阻，井口已冷却，请换区块另开干燥井道"
+            next_step = "浅层下探受阻，井口已冷却，请换区块另开干燥井道"
         elif wait_for_retry:
             next_step = "浅层下探受阻，保留现有井道待续挖"
         else:

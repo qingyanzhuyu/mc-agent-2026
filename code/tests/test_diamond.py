@@ -1664,6 +1664,54 @@ class DiamondTests(unittest.TestCase):
             clock.return_value = 732.0
             self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
 
+    def test_first_stall_after_following_shaft_cools_entry_for_five_minutes(self):
+        world = self._blocked_stair_world(y=27)
+        route = [(x, 27 - x, 0) for x in range(-9, 1)]
+        entry, tip = route[0], route[-1]
+        for x, y, z in route:
+            world.blocks[x, y - 1, z] = "stone"
+            for dy in (0, 1, 2):
+                world.blocks[x, y + dy, z] = "air"
+        world.st["pos"] = [entry[0] + 0.5, entry[1], 0.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(entry, lowest_pos=tip, route=route)
+
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual(tuple(map(floor, state.pos)), tip)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertIn("井口已冷却", str(blocked.exception))
+            clock.return_value = 399.0
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+            clock.return_value = 401.0
+            self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+    def test_shallow_stall_count_survives_an_intervening_replan_away_from_tip(self):
+        entry, tip = (-3, 30, 0), (0, 27, 0)
+        world = self._blocked_stair_world(y=tip[1])
+        world.blocks[5, 26, 0] = "stone"
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=tip)
+
+        with self.assertRaises(EnvBlocked) as first:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(first.exception.wake_on, "cooldown")
+        self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+        world.st["pos"] = [5.5, 27.0, 0.5]
+        del world.items[IRON]
+        with self.assertRaisesRegex(Replan, "开采暴露钻矿前请补有耐久"):
+            drive(MineDiamond(count=1), ex, state)
+
+        world.st["pos"] = [0.5, 27.0, 0.5]
+        world.items[IRON] = 1
+        with self.assertRaises(EnvBlocked) as second:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(second.exception.wake_on, "chunk_moved")
+        self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+
     def test_stalled_tip_does_not_cool_shaft_after_a_lower_tread_is_reached(self):
         entry, tip, lower = (-3, 58, 0), (0, 55, 0), (1, 54, 0)
         world = self._blocked_stair_world(y=tip[1])
@@ -2911,6 +2959,41 @@ class DiamondTests(unittest.TestCase):
                     landings = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
                     self.assertEqual(landings, [first_landing, (2, -57, 0), bottom])
                     self.assertEqual(state.count("diamond"), 1)
+
+    def test_dusk_below_mining_health_threshold_still_seals_a_safe_recorded_tread(self):
+        route = ((-2, 4, 0), (-1, 3, 0), (0, 3, 0))
+        rear_plugs = ((-1, 3, 0), (-1, 4, 0))
+        for hostile in (False, True):
+            with self.subTest(hostile=hostile):
+                blocks = {(x, y, z): "stone" for x in range(-4, 4)
+                          for y in range(0, 10) for z in range(-3, 4)}
+                for x, y, z in route:
+                    blocks[x, y, z] = blocks[x, y + 1, z] = "air"
+                world = ProspectWorld(start=(0.5, 3, 0.5), blocks=blocks, exposures={})
+                world.items["cobblestone"] = 8
+                # Enough food to seal, but below the deep sealed-work threshold.
+                world.st.update(is_day=True, time_of_day=12599, health=13.8, food=13)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+
+                skill = MineDiamond(count=1)
+                self.assertFalse(skill.step(ex, state))
+                self.assertEqual(ex.acts, ["dig"])
+                world.st.update(is_day=False, time_of_day=12600)
+                if hostile:
+                    world.st["nearest_hostile"] = {"name": "zombie", "dist": 11.0}
+                state.set_status(world.status())
+
+                if hostile:
+                    with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["dig"])
+                    self.assertIsNone(state.get_sealed_shelter())
+                else:
+                    drive(skill, ex, state)
+                    self.assertTrue(state.is_in_sealed_shelter())
+                    self.assertEqual([world.blocks[cell] for cell in rear_plugs], ["cobblestone"] * 2)
+                    self.assertEqual(set(ex.acts[1:]), {"place"})
 
     def test_dusk_at_exposed_stair_entrance_stops_before_next_cut(self):
         world = ProspectWorld(start=(0.5, 64, 0.5), blocks={
