@@ -21,7 +21,7 @@ from .landmark_nav import goto_known_landmark_or_biome
 from .nav import NavRouteBlocked, UnsafeSegmentedRoute, move_segmented
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback, within_dry_segment_retry
-from .recipes import RECIPES, craft_item_verified, craft_recipe
+from .recipes import RECIPES, craft_bag_counts, craft_item_verified, craft_recipe, has_craft_materials
 from .registry import register
 from .sightline import (
     ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
@@ -35,7 +35,7 @@ from .village_run import (
 )
 from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
 from .world_memo import memo_for
-from .workstations import reclaim_field_station, verify_or_prune_station
+from .workstations import TempStationUnavailable, reclaim_field_station, verify_or_prune_station
 
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _TRIM_MATERIALS = ("iron_ingot", "copper_ingot", "gold_ingot", "lapis_lazuli", "emerald", "diamond", "redstone", "quartz", "amethyst_shard", "netherite_ingot")
@@ -114,7 +114,10 @@ def _find_station_nearby(ex, state, station: str, radius: int, *, skill_name: st
     return None
 
 
-def _ensure_station_tracked(ex, state, station: str, radius: int, *, skill_name: str = "", landmark: Optional[str] = None):
+def _ensure_station_tracked(
+    ex, state, station: str, radius: int, *, skill_name: str = "",
+    landmark: Optional[str] = None, reserve_item: Optional[str] = None,
+):
     if (found := (yield from _find_station_nearby(ex, state, station, radius, skill_name=skill_name))) is not None:
         return found, False
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -133,9 +136,25 @@ def _ensure_station_tracked(ex, state, station: str, radius: int, *, skill_name:
         )):
             return list(known), False
         status = state.st
-    refresh_inventory(ex, state)
-    status = state.refresh_status(ex.client, max_age_s=0)
+    inventory = refresh_inventory(ex, state)
+    if not state.count(station) and station in ("smithing_table", "brewing_stand"):
+        stock = craft_bag_counts(state, inventory)
+        if reserve_item and stock.get(reserve_item, 0):
+            stock[reserve_item] -= 1
+        if has_craft_materials(station, stock):
+            try:
+                yield from craft_recipe(ex, state, station)
+            except TempStationUnavailable as exc:
+                if not landmark or exc.nearby_hostile:
+                    raise
+            except EnvBlocked as exc:
+                if not landmark or exc.missing_predicate != "station_ready:crafting_table":
+                    raise
+            else:
+                card_hit("C-652", f"缺少可达及随身工作站，就地合成 {station}")
     if state.count(station) >= 1:
+        status = state.refresh_status(ex.client, max_age_s=0)
+        dim = str(status.get("dimension") or "overworld")
         px, py, pz = _cell(status.get("pos"))
         for dx, dz in _ADJACENT:
             cand = (px + dx, py, pz + dz)
@@ -596,7 +615,18 @@ class TrimArmor(Skill):
         template, armor, material = _trim_inputs(state)
         if not (template and armor and material):
             raise Replan(self.blocked(state) or "缺少纹饰锻造所需材料")
-        pos, newly_placed = yield from _ensure_station_tracked(ex, state, "smithing_table", self.args["radius"], skill_name=self.name)
+        # 合台可以用掉铁锭，但没有替代矿物时要保留最后一枚作纹饰。
+        iron_only = material == "iron_ingot" and not any(
+            state.count(m) for m in _TRIM_MATERIALS if m != material
+        )
+        pos, newly_placed = yield from _ensure_station_tracked(
+            ex, state, "smithing_table", self.args["radius"], skill_name=self.name,
+            reserve_item="iron_ingot" if iron_only else None,
+        )
+        if state.count(material) < 1:
+            _, _, material = _trim_inputs(state)
+            if material is None:
+                raise Replan("锻造前背包缺少可用的纹饰矿物材料")
         res = yield from smith_once(ex, state, pos, template=template, base=armor, addition=material, expected_output=armor)
         self._smith_result = res
         yield rec("trim_armor_evidence", res, template=template, armor=armor, material=material)
@@ -695,7 +725,16 @@ class BrewPotion(Skill):
             already_weak = _has_weakness_potion(state.inventory)
             if state.count("potion") < 1 or state.count("gunpowder") < 1 or (not already_weak and state.count("fermented_spider_eye") < 1):
                 raise Replan("缺少酿造 weakness_splash 所需的 potion、fermented_spider_eye 或 gunpowder")
-            pos, newly_placed = yield from _ensure_station_tracked(ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village")
+        elif state.count("potion") < 1 or state.count(ing) < 1:
+            raise Replan(f"缺少酿造 {recipe} 所需的 potion 或 {ing}")
+        pos, newly_placed = yield from _ensure_station_tracked(
+            ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village",
+            reserve_item="blaze_rod" if not state.count("blaze_powder") else None,
+        )
+        if not state.count("blaze_powder") and state.count("blaze_rod"):
+            yield from craft_recipe(ex, state, "blaze_powder", goal_qty=2)
+            card_hit("C-652", "缺酿造燃料，用烈焰棒合成烈焰粉")
+        if recipe == "weakness_splash":
             if not already_weak:
                 yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="fermented_spider_eye", **kw)
                 refresh_inventory(ex, state)
@@ -709,9 +748,6 @@ class BrewPotion(Skill):
             yield rec("brew_potion_evidence", res, recipe=recipe, output=res["output"], potion=res.get("potion"))
             yield from reclaim_field_station(ex, state, "brewing_stand", pos, newly_placed=newly_placed)
             return
-        if state.count("potion") < 1 or state.count(ing) < 1:
-            raise Replan(f"缺少酿造 {recipe} 所需的 potion 或 {ing}")
-        pos, newly_placed = yield from _ensure_station_tracked(ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village")
         res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient=ing, **kw)
         if recipe == "weakness":
             refresh_inventory(ex, state)

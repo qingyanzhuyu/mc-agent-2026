@@ -77,6 +77,10 @@ RECIPES: dict[str, Recipe] = {
     **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
+    "smithing_table": Recipe((("iron_ingot", 2), ("#planks", 4))),
+    "brewing_stand": Recipe((("blaze_rod", 1), ("#stone_crafting_materials", 3))),
+    "blaze_powder": Recipe((("blaze_rod", 1),), output=2, requires_table=False),
+    "ender_eye": Recipe((("blaze_powder", 1), ("ender_pearl", 1)), requires_table=False),
     "campfire": Recipe((("stick", 3), ("#logs", 3), ("#coals", 1))),
     "glass_bottle": Recipe((("glass", 3),), output=3),
     "copper_block": Recipe((("copper_ingot", 9),)),
@@ -214,6 +218,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
     "chest", "stonecutter", "dropper", "hopper", "crafter", "lever", "redstone_torch", "stone_button",
     "gold_ingot", "campfire", "glass_bottle", "copper_block",
+    "smithing_table", "brewing_stand", "blaze_powder", "ender_eye",
     "resin_block", "creaking_heart",
     "comparator", "chiseled_bookshelf", *WOODEN_SLAB_PLANKS,
 })
