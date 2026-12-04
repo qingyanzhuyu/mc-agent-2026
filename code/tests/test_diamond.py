@@ -692,6 +692,92 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(tuple(world.st["pos"]), START)
                 world.assert_exhausted()
 
+    def test_main_diamond_retraces_three_dry_steps_to_pick_up_diagonal_drop(self):
+        start = (23055.6, -18, -25602.5)
+        stand_center = (23055.5, -18, -25602.5)
+        ore = (23053, -18, -25600)
+        drop = (23053.9, -18, -25600.1)
+        route = ((23055.5, -18, -25601.5), (23054.5, -18, -25601.5), (23054.5, -18, -25600.5))
+        blocks = {(x, y, z): "deepslate" for x in range(23052, 23057)
+                  for y in range(-19, -14) for z in range(-25604, -25598)}
+        for x, _, z in (start, *route, drop, ore):
+            blocks[(floor(x), -18, floor(z))] = blocks[(floor(x), -17, floor(z))] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = PackedDiamondWorld(free_slots=3, items={IRON: 1}, held=IRON, picks={IRON: 30},
+                                   blocks=blocks, exposed=(ore,))
+        world.st["pos"] = list(start)
+        world.queue("dig", _dig())
+        world.queue("get_entities", {"entities": [{"id": 7, "name": "item", "item": "diamondx1", "pos": drop}]})
+
+        def walk(world, *, pos, **kwargs):
+            world.st["pos"] = list(pos)
+            if tuple(pos) == route[-1]:
+                world.items["diamond"] = 1
+            return {"pos": pos}
+
+        world.queue("move_to", *[walk] * 6)
+        ex, state = world.session()
+        with patch("mcagent.skills.diamond.sleep"):
+            drive(MineDiamond(count=1), ex, state)
+
+        moves = [tuple(call["pos"]) for op, call in world.calls if op == "move_to"]
+        self.assertEqual(moves, [*route, *reversed(route[:-1]), stand_center])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(tuple(state.pos), stand_center)
+        world.assert_exhausted()
+
+    def test_night_diamond_pickup_stays_in_roofed_mine_and_retraces(self):
+        ore = (1, -53, 0)
+        route = ((0.5, -53, 1.5), (0.5, -53, 2.5), (0.5, -53, 3.5))
+        for outcome in ("collected", "open_roof", "hostile"):
+            with self.subTest(outcome=outcome):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 4)
+                          for y in range(-54, -49) for z in range(-2, 6)}
+                for x, _, z in (START, *route, ore):
+                    blocks[(floor(x), -53, floor(z))] = blocks[(floor(x), -52, floor(z))] = "air"
+                blocks[ore] = "deepslate_diamond_ore"
+                if outcome == "open_roof":
+                    blocks[(0, -51, 2)] = blocks[(0, -50, 2)] = "air"
+                world = PackedDiamondWorld(free_slots=3, items={IRON: 1}, held=IRON, picks={IRON: 30},
+                                           blocks=blocks, exposed=(ore,))
+                world.st.update(is_day=False, time_of_day=15000)
+                world.queue("dig", _dig())
+                world.queue("get_entities", {"entities": [
+                    {"id": 7, "name": "item", "item": "diamondx1", "pos": list(route[-1])},
+                ]})
+
+                def walk(world, *, pos, **kwargs):
+                    world.st["pos"] = list(pos)
+                    if outcome == "hostile":
+                        world.st["nearest_hostile"] = {"name": "zombie", "dist": 5}
+                    if tuple(pos) == route[1]:
+                        world.items["diamond"] = 1
+                    return {"pos": pos}
+
+                expected_moves = {
+                    "collected": [route[0], route[1], route[0], START],
+                    "open_roof": [route[0], START],
+                    "hostile": [route[0]],
+                }[outcome]
+                world.queue("move_to", *[walk] * len(expected_moves))
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, -50, -1), lowest_pos=START, heading=(0, 1))
+                with patch("mcagent.skills.diamond.sleep"):
+                    if outcome == "collected":
+                        drive(MineDiamond(count=1), ex, state)
+                    elif outcome == "open_roof":
+                        with self.assertRaises(DropNotCollected):
+                            drive(MineDiamond(count=1), ex, state)
+                    else:
+                        with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+                            drive(MineDiamond(count=1), ex, state)
+
+                moves = [tuple(call["pos"]) for op, call in world.calls if op == "move_to"]
+                self.assertEqual(moves, expected_moves)
+                self.assertEqual(state.count("diamond"), int(outcome == "collected"))
+                self.assertEqual(tuple(state.pos), route[0] if outcome == "hostile" else START)
+                world.assert_exhausted()
+
     def test_mine_collects_diamond_when_clearing_junk_leaves_only_one_slot(self):
         world = PackedDiamondWorld(
             free_slots=0, items={IRON: 1, "granite": 64}, held=IRON, picks={IRON: 20},

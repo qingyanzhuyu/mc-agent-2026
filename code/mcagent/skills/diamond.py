@@ -448,8 +448,16 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
                 view = taken["view"]
 
 
+def _roofed_ore_cell(ex, cell):
+    roof = _dry_name(mining_block(ex, _above(cell, 2), force=True))
+    return roof in _BONUS_STABLE or (
+        roof == "air" and _dry_name(mining_block(ex, _above(cell, 3), force=True)) in _BONUS_STABLE
+    )
+
+
 def _recover_ore_drop(
-    ex, state, pos, item, before, stand_cell, protected, *, scope, epoch, hp, last_hurt, allow_step=True,
+    ex, state, pos, item, before, stand_cell, protected, *, scope, epoch, hp, last_hurt,
+    allow_step=True, check_night_worksite=None,
 ):
     primary = item == "diamond"
     label = "主钻" if primary else "副矿"
@@ -462,7 +470,9 @@ def _recover_ore_drop(
                 or state.hp < hp or state.last_hurt_at > last_hurt
                 or not all(_standing(ex, step) for step in protected[-2:])):
             raise Replan(f"{label}掉落未入包，挖掘后安全站位或健康状态已变化")
-        return cell
+        if check_night_worksite is not None and is_night_shelter_window(status):
+            check_night_worksite(status)
+        return status
 
     checked_stance(stand_cell)
     if not primary:
@@ -478,42 +488,78 @@ def _recover_ore_drop(
         return False
     deadline = monotonic() + 4.0
 
+    def safe_cell(cell, night):
+        return _standing(ex, cell, force=True) and (
+            not night or (_roofed_ore_cell(ex, cell) and safe_horizontal_cell(
+                ex, cell, solid=_BONUS_STABLE, avoid_caves=True, force=True, require_observed=True,
+            ))
+        )
+
+    def clear_edge(current, target):
+        if current[1] == target[1]:
+            return True
+        lower = current if current[1] < target[1] else target
+        return _dry_name(mining_block(ex, _above(lower, 2), force=True)) in AIR
+
     def approach(drop_pos):
-        checked_stance(stand_cell)
-        if is_night_shelter_window(state.st) or not _standing(ex, stand_cell, force=True):
-            return False
-        x, y, z = _cell(drop_pos)
+        status = checked_stance(stand_cell)
+        x, y, z = drop_cell = _cell(drop_pos)
         sx, sy, sz = stand_cell
-        if math.dist(pos, (x, y, z)) > 2 or not (1 <= abs(x - sx) + abs(z - sz) <= 2):
+        gap = abs(x - sx) + abs(z - sz)
+        ore_dist = math.dist(pos, drop_cell)
+        if not (1 <= gap <= 5 and ore_dist <= 3.5 and sy - 1 <= y <= sy + 1):
             return False
-        if not sy - 1 <= y <= sy + 1:
-            return False
-        for dx, dz in CARDINALS:
-            target = (sx + dx, min(y, sy), sz + dz)
-            if abs(target[0] - x) + abs(target[2] - z) >= abs(sx - x) + abs(sz - z):
-                continue
-            if not _standing(ex, target, force=True):
-                continue
-            if target[1] < sy and _dry_name(mining_block(ex, _above(target, 2), force=True)) not in AIR:
-                continue
-            break
-        else:
-            return False
-        timeout = deadline - monotonic()
-        if timeout <= 0:
-            return False
-        if not primary:
-            card_hit("C-792", f"向已观测的 {item} 掉落迈一格拾取")
-        yield from forage_move(ex, _center(target), rng=0, timeout=timeout,
-                               reason=f"{kind}_pickup", stop_on=("hurt", "death"))
-        if checked_stance(stand_cell, target) == target:
-            # The next cut must resume on the same verified staircase or branch.
-            if not _standing(ex, stand_cell, force=True):
-                raise Replan(f"{label}拾取后原站位已不安全")
-            yield from forage_move(ex, _center(stand_cell), rng=0, timeout=4.0,
+
+        steps = [stand_cell]
+        attempted = False
+        for _ in range(3):
+            night = is_night_shelter_window(status)
+            current = steps[-1]
+            if (night and check_night_worksite is None) or not safe_cell(current, night):
+                break
+            cx, cy, cz = current
+            remaining = abs(x - cx) + abs(z - cz)
+            candidates = sorted(
+                ((cx + dx, ty, cz + dz) for dx, dz in CARDINALS
+                 if abs(x - cx - dx) + abs(z - cz - dz) < remaining
+                 for ty in range(min(y, cy), cy + 1)),
+                key=lambda cell: math.dist(_center(cell), drop_pos),
+            )
+            target = next((cell for cell in candidates if safe_cell(cell, night) and clear_edge(current, cell)), None)
+            timeout = deadline - monotonic()
+            if target is None or timeout <= 0:
+                break
+            if not attempted:
+                if not primary:
+                    card_hit("C-792", f"向已观测的 {item} 掉落迈一格拾取")
+                if gap > 2 or ore_dist > 2:
+                    card_hit("C-883", "向超出旧近场限制的已观测矿石掉落迈步")
+            if night:
+                card_hit("C-883", "夜间从核验有顶干燥矿道迈步拾取")
+            if len(steps) == 2:
+                card_hit("C-883", "首步尚未确认入包，沿安全矿道继续迈步拾取")
+            attempted = True
+            yield from forage_move(ex, _center(target), rng=0, timeout=timeout,
+                                   reason=f"{kind}_pickup", stop_on=("hurt", "death"))
+            status = checked_stance(current, target)
+            if _cell(status["pos"]) != target:
+                break
+            steps.append(target)
+            _fresh_inventory(ex, state)
+            if state.count(item) > before:
+                break
+
+        # Retrace even if the item never entered the bag. Safety interruptions still take priority.
+        while len(steps) > 1:
+            current = steps.pop()
+            target = steps[-1]
+            night = check_night_worksite is not None and is_night_shelter_window(status)
+            if not safe_cell(target, night) or not clear_edge(current, target):
+                raise Replan(f"{label}拾取后原路已不安全")
+            yield from forage_move(ex, _center(target), rng=0, timeout=4.0,
                                    reason=f"{kind}_pickup_return", stop_on=("hurt", "death"))
-            checked_stance(stand_cell)
-        return True
+            status = checked_stance(target)
+        return attempted
 
     yield from collect_visible_drops(ex, state, {item}, deadline=deadline, radius=4, max_targets=1, approach=approach)
     checked_stance(stand_cell)
@@ -975,11 +1021,7 @@ class MineDiamond(Skill):
             return verified_air.union(_above(cell, dy) for cell in path for dy in (0, 1))
 
         def enclosed_ore_stance(origin):
-            roof = _dry_name(mining_block(ex, _above(origin, 2), force=True))
-            roofed = roof in _BONUS_STABLE or (
-                roof == "air" and _dry_name(mining_block(ex, _above(origin, 3), force=True)) in _BONUS_STABLE
-            )
-            return (roofed
+            return (_roofed_ore_cell(ex, origin)
                     and safe_horizontal_cell(
                         ex, origin, avoid_caves=True, known_air=known_work_air(), player_cell=origin,
                         force=True, require_observed=True,
@@ -2202,7 +2244,8 @@ class MineDiamond(Skill):
                     except DropNotCollected:
                         if not (yield from _recover_ore_drop(
                             ex, state, ore, "diamond", before, _cell(stand["pos"]), path,
-                            scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt, allow_step=not night_work,
+                            scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt, allow_step=shelter is None,
+                            check_night_worksite=check_worksite if shelter is None else None,
                         )):
                             raise
                         card_hit("C-801", "主钻掉落经延迟复核或迈步拾取入包")
