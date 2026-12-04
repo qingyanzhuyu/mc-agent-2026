@@ -40,6 +40,7 @@ _NETHER_TUNNEL_ROCK = frozenset({
     "netherrack", "basalt", "blackstone", "soul_sand", "soul_soil", "crimson_nylium", "warped_nylium",
 })
 _NETHER_TUNNEL_CLEARABLE = AIR | _NETHER_TUNNEL_ROCK
+_NETHER_PORTAL_SIGHT = AIR | {"nether_portal"}
 _NETHER_TUNNEL_SUPPORT = _NETHER_TUNNEL_ROCK | SOLID_SUPPORT | {"bedrock", "obsidian", "nether_bricks", "red_nether_bricks"}
 _NETHER_TUNNEL_PICKS = frozenset({"stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"})
 _SURVEY_ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"timeout"}
@@ -268,6 +269,9 @@ def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str)
     if dim != "the_nether":
         card_hit("C-671", "下界维度别名应用落脚点岩浆与悬崖检查")
     overhead = read((wx, wy + 2, wz), False)
+    if overhead in ("", OCCLUDED):
+        card_hit("C-671", "下界落点因顶板证据缺失而拒绝")
+        return False
     if overhead in _NETHER_OVERHEAD_HAZARDS:
         return False
     supported_neighbors = 0
@@ -276,6 +280,11 @@ def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str)
         nb_body = read((nx, wy, nz), False)
         nb_floor = read((nx, wy - 1, nz), False)
         if nb_body in _NETHER_ADJ_HAZARDS or nb_floor in _NETHER_ADJ_HAZARDS:
+            return False
+        nb_head = read((nx, wy + 1, nz), False)
+        if (nb_head in _NETHER_ADJ_HAZARDS or nb_head in ("", OCCLUDED)
+                or nb_body in ("", OCCLUDED) or nb_floor in ("", OCCLUDED)):
+            card_hit("C-671", "下界落点因侧邻头高危险或缺少邻格证据而拒绝")
             return False
         if (nb_floor and nb_floor not in _HAZARD_BLOCKS and nb_floor not in PASSABLE_COVER) or (
             (nb_low := read((nx, wy - 2, nz), False))
@@ -288,7 +297,7 @@ def _stand_cells(wx: int, wy: int, wz: int, dim: str):
     yield from ((wx, wy + k, wz) for k in (-1, 0, 1))
     if _is_nether_dim(dim):
         yield wx, wy + 2, wz
-        yield from ((wx + dx, wy + k, wz + dz) for dx, dz in _CARDINALS for k in (0, -1, -2))
+        yield from ((wx + dx, wy + k, wz + dz) for dx, dz in _CARDINALS for k in (1, 0, -1, -2))
 
 
 def _pick_ray_waypoint(
@@ -683,9 +692,14 @@ def _nether_tunnel_step(
             if checked is None:
                 raise MineStepUnsafe("cut" if cut is not None else "move", "下界短巷安全包络变化")
             if cut is not None:
+                # The portal interior does not obstruct the ray; the frame remains solid.
+                in_portal = bare(checked[(here[0], y + 1, here[2])]["name"]) == "nether_portal"
                 if (bare(checked[cut]["name"]) not in _NETHER_TUNNEL_ROCK
-                        or not can_reach_block(ex, status, cut, cache=checked, reject_waterlogged=True)):
+                        or not can_reach_block(ex, status, cut, cache=checked, reject_waterlogged=True,
+                                               passable=_NETHER_PORTAL_SIGHT if in_portal else AIR)):
                     raise MineStepUnsafe("cut", "下界短巷切点岩性或视线变化")
+                if in_portal:
+                    card_hit("C-671", "从传送门内部确认挖掘视线，凿开相邻下界岩壁")
             elif any(bare(checked[cell]["name"]) not in AIR for cell in cuts):
                 raise MineStepUnsafe("move", "下界短巷移动前净空变化")
             require_stance(state.st, here)
