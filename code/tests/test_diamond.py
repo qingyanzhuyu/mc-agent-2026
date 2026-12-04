@@ -2684,6 +2684,115 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(0, -51, 0)], "cobblestone")
                 world.assert_exhausted()
 
+    def test_sealed_pit_registers_a_deep_staircase_without_opening_the_cap(self):
+        root = (0, 28, 0)
+        cap = (0, 30, 0)
+        route = [root, *((0, 28 - step, step) for step in range(1, 13))]
+        ore = (1, 16, 12)
+        for covered in (False, True):
+            with self.subTest(covered=covered):
+                width = 1 if covered else 2
+                blocks = {(x, y, z): "stone" for x in range(-width, width + 1)
+                          for y in range(14, 33) for z in range(-2, 15)}
+                blocks.update({root: "air", (0, 29, 0): "air", cap: "cobblestone", ore: "deepslate_diamond_ore",
+                               (2, 16, 12): "stone"})
+                world = ProspectWorld(start=(0.5, 28, 0.5), blocks=blocks, exposures={route[-1]: (ore,)})
+                world.st.update(is_day=False, time_of_day=14000)
+                ex, state = world.session()
+                state.set_sealed_shelter({
+                    "kind": "dig2", "dim": "overworld", "pos": root, "cap": cap,
+                    "exit_cells": ((1, 29, 0), (2, 30, 0)), "exit_pick_uses": 5, "mining_exhausted": True,
+                })
+                world.queue("get_entities", {"entities": []})
+                skill = MineDiamond(count=1)
+                skill.covered_mining = skill.start_from_shelter = covered
+
+                drive(skill, ex, state)
+
+                shaft = memo_for(state).get_mine_shaft()
+                saved = saved_shaft_route(shaft)
+                self.assertEqual(saved[:len(route)], route)
+                self.assertLessEqual(shaft["lowest_y"], 16)
+                self.assertEqual(shaft["lowest_pos"], list(saved[-1]))
+                self.assertEqual(world.blocks[cap], "cobblestone")
+                self.assertEqual(state.count("diamond"), 1)
+
+    def test_surface_reenters_deep_shaft_a_hundred_blocks_away(self):
+        start, entry = (0.5, 72, 0.5), (100, 72, 0)
+        route = [(100 + n, 72 - n, 0) for n in range(72)]
+        tip = route[-1]
+        ore = (tip[0], tip[1], 1)
+        blocks = {(x, 71, 0): "stone" for x in range(101)}
+        blocks.update({(x, y - 1, z): "stone" for x, y, z in route})
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=start, blocks=blocks, exposures={tip: (ore,)})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=tip, route=route)
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        landings = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertIn(entry, landings)
+        self.assertEqual(landings[-1], tip)
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [ore])
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_surface_approaches_distant_camp_mouth_without_discarding_another_shaft(self):
+        entry = (100, 72, 0)
+        for recorded in (None, entry, (200, 72, 0)):
+            with self.subTest(recorded=recorded):
+                world = ProspectWorld(start=(0.5, 72, 0.5),
+                                      blocks={(x, 71, 0): "stone" for x in range(101)}, exposures={})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_camp(entry, mine_entry=entry)
+                if recorded == entry:
+                    memo.set_mine_shaft(entry)
+                elif recorded is not None:
+                    memo.set_mine_shaft(recorded, lowest_pos=(201, 1, 0))
+                old_shaft = memo.get_mine_shaft()
+
+                def approach_only():
+                    with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                        for step in flow:
+                            yield step
+                            if step["op"] == "move_to" and dist(state.pos, (100.5, 72, 0.5)) <= 2:
+                                return
+
+                drive(approach_only(), ex)
+
+                self.assertLessEqual(dist(state.pos, (100.5, 72, 0.5)), 2)
+                self.assertNotIn("dig", ex.acts)
+                if old_shaft is not None:
+                    self.assertEqual(memo.get_mine_shaft(), old_shaft)
+
+    def test_diamond_cooldown_holds_outward_relocation_near_deep_shaft(self):
+        world = ProspectWorld(start=(0.5, 72, 0.5), blocks={(0, 71, 0): "stone"}, exposures={})
+        _, state = world.session()
+        memo_for(state).set_mine_shaft((100, 72, 0), lowest_pos=(101, 1, 0))
+        now = 100.0
+        planner = RulePlanner(clock=lambda: now)
+        error = EnvBlocked("浅层起井受阻", missing_predicate="reachable_diamond",
+                           searched_volume="当前地表站位", wake_on="cooldown", retry_after_s=30)
+        planner.record_environment_block(MineDiamond(count=1), error, state)
+        scout = make("scout_island", {"radius": 36})
+
+        choice = planner._campaign_explore_decision(state, scout, "外迁", None)
+
+        self.assertIsNone(choice.skill)
+        self.assertEqual(choice.cooldown_remaining_s, 30)
+        self.assertEqual(choice.idle_wake_on, "cooldown_expired")
+        self.assertIsNone(planner.make_relocate_skill(state))
+
+        world.st["pos"] = [-60.5, 72.0, 0.5]
+        state.set_status(world.status())
+        self.assertIs(planner._campaign_explore_decision(state, scout, "外迁", None).skill, scout)
+
+        world.st["pos"] = [0.5, 72.0, 0.5]
+        state.set_status(world.status())
+        now = 130.0
+        self.assertIs(planner._campaign_explore_decision(state, scout, "外迁", None).skill, scout)
+
     def test_sealed_pit_checks_cap_at_dispatch_and_between_cuts(self):
         cap = (0, -51, 0)
         for broken_at_start in (True, False):

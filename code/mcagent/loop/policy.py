@@ -31,7 +31,9 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
-from ..skills.diamond import MineDiamond, diamond_craft_hold_released
+from ..skills.diamond import (
+    MineDiamond, diamond_craft_hold_released, diamond_stance_retry_remaining, nearby_deep_diamond_shaft,
+)
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
@@ -228,6 +230,7 @@ _SURFACE_SKILLS = frozenset({
     "tame_animal", "harvest_honey_wax", "trade_villager",
     DepartOceanSpawn.name,
 })
+_OUTWARD_EXPLORATION = frozenset({ScoutIsland.name, SurveyIsland.name, OverworldExpedition.name})
 MINE_RETURN_WAKE = "mine_exit_route_changed"
 
 # These failures rule out the current stance, not the entire chunk.
@@ -1882,6 +1885,11 @@ class RulePlanner:
             gated = self._required_surface_return(state)
         else:
             gated = None
+        if (gated is None and not choice.safety_escape and skill.name in _OUTWARD_EXPLORATION
+                and not (isinstance(skill, ScoutIsland) and skill._idle_recovery is not None)
+                and (hold := self._hold_diamond_shaft(state)) is not None):
+            return replace(hold, objective=choice.objective, objective_source=choice.objective_source,
+                           objective_trigger=choice.objective_trigger)
         if gated is None:
             drops = _PICKUP_STACK_ITEMS.get(skill.name)
             if (drops is None or choice.safety_escape or state.in_safe_mode
@@ -1903,6 +1911,21 @@ class RulePlanner:
             goal_work_for=None, brake_safety_return=gated.brake_safety_return,
         )
 
+    def _hold_diamond_shaft(self, state: State) -> Optional[PlanDecision]:
+        failure_delay = skill_base._COOLDOWN.get(MineDiamond.goal, 0.0) - time.time()
+        remaining = max(failure_delay if failure_delay <= MineDiamond.cooldown_s else 0.0,
+                        diamond_stance_retry_remaining(state))
+        env = self.environment_block(MineDiamond.goal)
+        if env is not None and env.wake_on == "cooldown" and env.retry_after_s <= MineDiamond.cooldown_s:
+            remaining = max(remaining, self._env_cooldown_remaining(env) or 0.0)
+        if remaining <= 0.0 or not nearby_deep_diamond_shaft(state):
+            return None
+        # Scout/survey radii bound scans, not landings; they cannot promise to stay within 64 blocks.
+        card_hit("C-867", "采钻短冷却且附近有深井，暂停非紧急外迁")
+        return PlanDecision(None, "idle", "保留已登记深井，等待采钻冷却",
+                            blocked_goal_id=MineDiamond.name, cooldown_blocked=True,
+                            cooldown_remaining_s=remaining, idle_wake_on=MINE_RETRY_WAKE)
+
     def make_relocate_skill(self, state: State, *, minimum_distance: float = 0.0) -> Optional[Skill]:
         """构造单次外迁：常规探路、同坑挂起后的近场脱困或扇区换向、应急撤退。"""
         if night_respawn_eligible(state):
@@ -1921,6 +1944,10 @@ class RulePlanner:
                 return None  # Keep the night shelter/safe-mode recovery budget authoritative.
             sc = choose_food_scout(self, state, state.snapshot())
         else:
+            if self._hold_diamond_shaft(state) is not None:
+                if not minimum_distance and safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
+                    return self._build_emergency_escape("flee", state)
+                return None
             if not minimum_distance:
                 self.clear_tactical_cooldowns(state, include_relocate=True)
             sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
@@ -4600,6 +4627,8 @@ class RulePlanner:
         # A terrain-confirmed islet can explain dry_ground blocks that aren't relocation targets.
         if (ocean := self._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
             return ocean
+        if (hold := self._hold_diamond_shaft(state)) is not None:
+            return hold
         candidate = self._routine_explore_candidate
         if target is None:
             streak = self._goal_routine_explore_streak.get(ranked_goal_id, 0) if ranked_goal_id is not None else 0
