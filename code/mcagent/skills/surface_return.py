@@ -11,18 +11,25 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist
+from ..runtime import (
+    EnvBlocked, Replan, _move_coordinate, _same_hostile, effective_hostile_flee_dist,
+    lower_melee_out_of_reach, safety_proximity_hostile,
+)
 from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return, nav_control
 from .action_cell_backoff import attempt_cell_action, cell_action_blocked, next_cell_retry
 from .base import Skill, failure, rec
 from .brake_remedies import secure_footing
-from .items import AIR, bare, total_placeable
+from .combat_eval import _RELOG_THROUGH_COVER_MOBS
+from .escape import _ranged_threat_pos
+from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, total_placeable
 from .mine_shaft import saved_shaft_route
+from .nether_gold import wearing_gold_armor
 from .ocean_surface import SEA_SURFACE_Y
 from .registry import register
-from .sightline import Cell, block_cell, feet_pos
+from .sightline import Cell, block_cell, eye_pos, feet_pos, ray_clear_to_point, voxel_line_cells
 from .terrain_scan import (
-    READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block,
+    OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS,
+    has_terrain_view, section_names, terrain_block,
 )
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
@@ -36,6 +43,9 @@ _STALL_MAX_Y_SPAN = 3
 _STALL_RADIUS = 6
 _RELOCATION_LIMIT = 6
 _REPAIR_LIMIT = 2
+_CLOSE_HOSTILE_DIST = 4.0
+_SAFETY_RETRY_S = 15.0
+_ROCK_COVER = SOLID_SUPPORT | {OCCLUDED}
 _REPAIR_ERRORS = steps.MOVE_ERRORS | mine_return._STEP_PLACE_ERRORS | {
     "replan", "missing_item", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
 }
@@ -113,6 +123,13 @@ class _Hold:
                                           f"（满足水底条件时最多 {steps.RIVER_BYPASS_HOPS} 格）")
 
 
+@dataclass(frozen=True, slots=True)
+class _SafetyStop:
+    cell: Cell
+    at: float
+    repeated: bool
+
+
 @dataclass(slots=True)
 class _Mine:
     scope: tuple
@@ -138,6 +155,7 @@ class _Mine:
     return_trip: tuple[Cell, tuple[steps.Step, ...], tuple[str, ...]] | None = None
     last_link_used: bool = False
     breach_rims: dict[tuple[int, int], int] = field(default_factory=dict)
+    safety_stop: _SafetyStop | None = None
 
 
 _MINES = WeakKeyDictionary()
@@ -178,17 +196,83 @@ def _overworld(state):
     return state.world_scope()[0] == "overworld" and not state.is_in_sealed_shelter()
 
 
-def _unsafe(state, st):
-    hostile = st.get("nearest_hostile") or {}
-    dist = hostile.get("dist")
+def _environment_unsafe(state, st):
     return (state.in_safe_mode or state.is_in_sealed_shelter() or steps.exit_environment_unsafe(state, st)
-            or (steps.starving(st) and steps.starvation_exit_unsafe(st))
-            or (isinstance(dist, (int, float)) and dist < effective_hostile_flee_dist(state, bare(hostile.get("name")))))
+            or (steps.starving(st) and steps.starvation_exit_unsafe(st)))
 
 
-def _danger(state, st):
+def _in_flee_range(state, hostile):
+    dist = hostile.get("dist")
+    return _move_coordinate(dist) and 0 <= dist < effective_hostile_flee_dist(state, bare(hostile.get("name")))
+
+
+def _near_return_hostile(state, st):
+    hostile = safety_proximity_hostile(state, st)
+    if not _in_flee_range(state, hostile):
+        raw = st.get("nearest_hostile")
+        if isinstance(raw, dict) and _in_flee_range(state, raw):
+            card_hit("C-951", "返表沿用安全层过滤无威胁的最近敌怪")
+        return {}
+    name = bare(hostile.get("name"))
+    day = st.get("is_day")
+    if name == "spider" and not isinstance(day, bool) and _move_coordinate(tod := st.get("time_of_day")):
+        day = not (state.config.night_start <= tod % 24000 < state.config.night_end)
+    if name == "zombified_piglin" or (name == "piglin" and wearing_gold_armor(state)) or (name == "spider" and day is True):
+        attacker = state.confirmed_hurt_entity()
+        if not attacker or not _same_hostile(hostile, attacker):
+            card_hit("C-951", "返表不因未致伤的中立猪灵或白天蜘蛛中断")
+            return {}
+    return hostile
+
+
+def _needs_hostile_probe(hostile):
+    name = bare(hostile.get("name"))
+    return (hostile["dist"] >= _CLOSE_HOSTILE_DIST
+            and name != "creeper" and name not in _RELOG_THROUGH_COVER_MOBS)
+
+
+def _hostile_unsafe(state, st, *, ex=None):
+    if not (hostile := _near_return_hostile(state, st)):
+        return False
+    if ex is None or not _needs_hostile_probe(hostile) or (pos := _position(st)) is None:
+        return True
+    mob = _ranged_threat_pos(ex, pos, hostile)
+    if mob is None:
+        return True
+    if lower_melee_out_of_reach(state, st, {**hostile, "pos": mob}):
+        card_hit("C-951", "实体观测确认纯近战怪在脚下不可达，继续返表")
+        return False
+    # Height alone does not stop arrows. Only observed full blocks count as cover.
+    eye, aim = eye_pos(st), eye_pos(mob)
+
+    def rock_only(cell):
+        name = terrain.geometry_name(cell)
+        return {"name": name if name in _ROCK_COVER else "air"}
+
+    try:
+        terrain = SkillTerrain(ex, voxel_line_cells(eye, aim))
+        clear = ray_clear_to_point(ex, eye, aim, read_block=rock_only)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return True
+    if clear:
+        return True
+    card_hit("C-951", "近敌眼线被整格岩体隔开，无伤继续返表")
+    return False
+
+
+def _unsafe(state, st, *, ex=None):
+    return _environment_unsafe(state, st) or _hostile_unsafe(state, st, ex=ex)
+
+
+def _hurt_blocks_exit(st, hurt):
+    return hurt is not None and not (steps.starving(st) and steps.is_starvation_hurt(hurt))
+
+
+def _danger(state, st, *, ex=None):
     hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
-    return _unsafe(state, st) or (hurt is not None and not (steps.starving(st) and steps.is_starvation_hurt(hurt)))
+    return _hurt_blocks_exit(st, hurt) or _unsafe(state, st, ex=ex if hurt is None else None)
 
 
 def _clear_surface(mine: _Mine) -> None:
@@ -224,6 +308,7 @@ def reset_pending_return(state) -> bool:
     mine.refuge_entry_y = None
     mine.hold = mine.return_trip = mine.probe_cell = None
     mine.last_stalled_band = None
+    mine.safety_stop = None
     return True
 
 
@@ -303,6 +388,18 @@ def landing_retry_remaining(state) -> float | None:
     mine = _mine(state)
     if mine and (hold := mine.hold) is not None and hold.landing:
         return max(0.0, hold.retry_at - monotonic())
+    return _safety_retry_remaining(state, mine, state.st)
+
+
+def _safety_retry_remaining(state, mine, st):
+    if mine is None or (stop := mine.safety_stop) is None:
+        return None
+    remaining = stop.at + _SAFETY_RETRY_S - monotonic()
+    cell = _rest_cell(st)
+    if remaining <= 0 or (cell is not None and cell != stop.cell):
+        mine.safety_stop = None
+    elif stop.repeated and cell == stop.cell and _near_return_hostile(state, st):
+        return remaining
     return None
 
 
@@ -722,14 +819,16 @@ class _LandingUnavailable(Replan):
 
 
 class _Guard:
-    def __init__(self, ex, state, *, breach_rims=None):
+    def __init__(self, ex, state, *, mine=None):
         self.ex, self.state = ex, state
         self.scope, self.hp, self.preempt = _scope(state), state.hp, ex._preempt_epoch
         self.hurt_seq = state.last_hurt_seq
         self.low_y: int | None = None
         self.high_y: int | None = None
         self.cut_tread = False
-        self.breach_rims = {} if breach_rims is None else breach_rims
+        self.mine = mine
+        self.start_cell = _rest_cell(state.st) if mine is not None else None
+        self.breach_rims = {} if mine is None else mine.breach_rims
         self.landed_on_cap = False
 
     def sky_open(self, air):
@@ -743,8 +842,14 @@ class _Guard:
         hurt_seq = state.last_hurt_seq
         recent_hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
         hurt = loss > 0 or recent_hurt is not None or interrupted_by_hurt
-        unsafe = (self.scope[0][0] != "overworld" or self.scope != _scope(state) or _position(st) is None
-                  or self.ex._preempt_epoch != self.preempt or _unsafe(state, st))
+        other_unsafe = (self.scope[0][0] != "overworld" or self.scope != _scope(state) or _position(st) is None
+                        or self.ex._preempt_epoch != self.preempt or _environment_unsafe(state, st))
+        hostile_unsafe = not other_unsafe and _hostile_unsafe(state, st, ex=None if hurt else self.ex)
+        # An observation can overlap with an emergency preemption or a fresh hurt event.
+        other_unsafe |= self.ex._preempt_epoch != self.preempt or self.scope != _scope(state)
+        if not hurt and state.last_hurt_seq != hurt_seq:
+            hurt = other_unsafe = True
+        unsafe = other_unsafe or hostile_unsafe
         # Status can show the 1 HP tick before /events sees it. An explicit hurt
         # interruption needs both a matching event and a new loss, not an old tick.
         starvation_tick = (hurt and not unsafe and steps.starving(st) and loss <= steps.STARVATION_TICK_LIMIT
@@ -752,12 +857,29 @@ class _Guard:
                                                            and hurt_seq != self.hurt_seq))
                            and (recent_hurt is None or steps.is_starvation_hurt(recent_hurt)))
         if unsafe or (hurt and not starvation_tick):
+            self._record_safety_stop(st, hostile_only=hostile_unsafe and not other_unsafe and not hurt)
             cause = "hurt" if hurt else "death" if st.get("alive") is False else "safety"
             raise Replan("返表遇险，交还安全调度") from ApiError("interrupted", cause, {"cause": cause})
         if starvation_tick and loss > 0:
             card_hit("C-925", "已核验饥饿小额扣血，更新返表血量基线并继续")
+        if self.mine is not None:
+            self.mine.safety_stop = None
+            if (cell := _rest_cell(st)) is not None and cell != self.start_cell:
+                self.start_cell = None
         self.hp, self.hurt_seq = hp, hurt_seq
         return st
+
+    def _record_safety_stop(self, st, *, hostile_only):
+        if self.mine is None:
+            return
+        previous, self.mine.safety_stop = self.mine.safety_stop, None
+        if not hostile_only or self.start_cell is None or _rest_cell(st) != self.start_cell:
+            return
+        now = monotonic()
+        repeated = previous is not None and previous.cell == self.start_cell and now - previous.at < _SAFETY_RETRY_S
+        self.mine.safety_stop = _SafetyStop(self.start_cell, now, repeated)
+        if repeated:
+            card_hit("C-951", "原脚格两次仅因敌怪中断返表，退避15秒")
 
     def landing(self):
         extended_delay = 0.30
@@ -1021,8 +1143,13 @@ class ReturnToSurface(Skill):
         if not is_underground(state):
             return "不在已知地下矿道"
         mine = _mine(state)
-        if _danger(state, state.st):
+        st = state.st
+        if (_environment_unsafe(state, st) or _hurt_blocks_exit(st, state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S))
+                or ((hostile := _near_return_hostile(state, st)) and not _needs_hostile_probe(hostile))):
             return "尚未确认安全落地"
+        if _safety_retry_remaining(state, mine, st):
+            return "返表遇敌短暂退避"
+        # A probe-eligible enemy is checked by the guard before any ascent action.
         if mine and (hold := mine.hold) is not None and (not hold.landing or monotonic() < hold.retry_at):
             return hold.reason
         # An in-progress ascent may sample again, but cannot act without _Guard.landing().
@@ -1038,7 +1165,7 @@ class ReturnToSurface(Skill):
             mine.hold = None
         _clear_surface(mine)
         mine.pending = True
-        guard = _Guard(ex, state, breach_rims=mine.breach_rims)
+        guard = _Guard(ex, state, mine=mine)
         try:
             try:
                 yield from self._ascend(guard, mine, resuming=resuming)
