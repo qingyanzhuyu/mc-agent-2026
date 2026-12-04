@@ -52,9 +52,10 @@ from ..skills.pick_budget import iron_pick_count
 from ..skills.safety_escape import EmergencyEscape
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import Cell, block_cell, block_center
+from ..skills.spawn_shelter import BuildSpawnShelter
 from ..skills.string_gather import mine_web_survey_needed
 from ..skills.surface_return import (
-    confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
+    confirmed_surface, is_underground, observe_surface_return, reset_pending_return, surface_return_hold,
 )
 from ..skills.survival_food import GatherFood
 from ..skills.voxel_cache import get_block_snapshot
@@ -78,7 +79,9 @@ from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .mine_cooldown import MINE_RETRY_WAKE
 from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
-from .policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, _is_urgent_escape_hazard, _requires_physical_escape
+from .policy import (
+    MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner, _is_urgent_escape_hazard, _requires_physical_escape,
+)
 
 
 @dataclass
@@ -133,6 +136,8 @@ _RADAR_CELL_SIZE = 32
 _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
+_NIGHT_RECHECK_WAKE = "night_safety_recheck"
+_NIGHT_HOLD_RETRY_S = 10.0
 _TIER3_MAX_ABANDONED_GOALS = 6
 _TIER3_MAX_ABANDONED_PER_PREDICATE = 2
 _TIER3_ESCAPE_IDLE_S = 20.0
@@ -306,6 +311,7 @@ class MainLoop:
         self._tier3_abandoned_goals: set[str] = set()
         self._tier3_rejected_night_goals: set[str] = set()
         self._night_mine_refuge_attempts: set[tuple[_WorldScope, Cell]] = set()
+        self._night_scout_retry_scope: Optional[_WorldScope] = None
         # Keep site history across tier resets: completing a skill in place does not change the site.
         self._tier3_abandoned_by_site: dict[tuple[_WorldScope, Cell, str], set[str]] = {}
         self._tier3_env_idle_since: Optional[float] = None
@@ -806,7 +812,37 @@ class MainLoop:
                 raise
             return False
 
-    def _resolve_night_hold(self, decision: PlanDecision) -> PlanDecision:
+    def _retry_exposed_night_hold(self, rules: RulePlanner, st: dict, scope: _WorldScope,
+                                 reason: str) -> Optional[PlanDecision]:
+        state = self.state
+        if st.get("is_sleeping") or is_underground(state) or not safe_for_night_work(state, st, clear_dist=12.0):
+            return None
+
+        if (build := rules._try_make(BuildSpawnShelter.name, {"mode": "tier1_shelter"}, state)) is not None:
+            choice = rules._gate_surface_dispatch(
+                state, PlanDecision(build, "rule", f"夜间驻留超时，改派 Tier 1 避难所 ({reason})",
+                                    objective_deferred=True),
+            )
+            if choice.skill is build:
+                card_hit("C-1283", "持续露天驻留，复核安全后改派 Tier 1 避难所")
+                return choice
+
+        # Bypass only the short scout's failure cooldown once per night and world scope.
+        # The environmental suspension, brake and departure checks still apply.
+        if self._night_scout_retry_scope != scope and (scout := rules._try_make(
+            "scout_island", {"radius": 12}, state, ignore_cooldown=True,
+        )) is not None:
+            choice = rules._gate_surface_dispatch(
+                state, PlanDecision(scout, "rule", f"夜间驻留超时，短程外迁寻找避难站位 ({reason})",
+                                    objective_deferred=True, environment_recovery=True),
+            )
+            if choice.skill is scout:
+                self._night_scout_retry_scope = scope
+                card_hit("C-1283", "避难所不可派发，单次越过探路冷却尝试 12 格外迁")
+                return choice
+        return None
+
+    def _resolve_night_hold(self, decision: PlanDecision, *, retry_due: bool) -> PlanDecision:
         """Only label dawn as the wake condition when the current stance offers refuge."""
         state = self.state
         st = state.st
@@ -839,9 +875,13 @@ class MainLoop:
                             if recovery is not None and recovery.skill is not None:
                                 card_hit("C-615", "围盒和矿道不可派发，沿用夜间预算寻找近处干地")
                                 return replace(recovery, objective_deferred=True)
+                        if retry_due and (recovery := self._retry_exposed_night_hold(
+                            rules, st, site[0], decision.reason,
+                        )) is not None:
+                            return recovery
         card_hit("C-615", "夜间未确认安全避难点，不以天亮为唤醒条件")
         return replace(decision, reason=f"夜间未确认安全避难点，下一拍复核 ({decision.reason})",
-                       idle_wake_on="night_safety_recheck")
+                       idle_wake_on=_NIGHT_RECHECK_WAKE)
 
     def _escape_scope(self) -> Optional[_WorldScope]:
         st = self.state.st
@@ -1619,9 +1659,10 @@ class MainLoop:
             return "max_deaths_reached"
         return None
 
-    def _refresh_world_state(self, *, inventory_only: bool = False, force_status: bool = False) -> None:
+    def _refresh_world_state(self, *, inventory_only: bool = False, force_status: bool = False,
+                             force_network: bool = False) -> None:
         if not inventory_only:
-            self.state.refresh_status(self.client, max_age_s=0 if force_status else None)
+            self.state.refresh_status(self.client, max_age_s=0 if force_status else None, force_network=force_network)
             self.state.drain(self.client)
         if self.state.inventory_dirty or not self.state.inventory:
             self.state.refresh_inventory(self.client)
@@ -1684,7 +1725,8 @@ class MainLoop:
         return bool(limit > 0 and self._outage_since is not None
                     and self._clock() - self._outage_since >= limit)
 
-    def _refresh_with_backoff(self, *, inventory_only: bool = False, force_status: bool = False) -> bool:
+    def _refresh_with_backoff(self, *, inventory_only: bool = False, force_status: bool = False,
+                              force_network: bool = False) -> bool:
         """刷新状态；非致命、非会话类错误按指数退避重试。
 
         返回 True 表示刷新成功；False 表示重试用尽、本拍应跳过。
@@ -1692,7 +1734,8 @@ class MainLoop:
         """
         for attempt in range(max(0, self.config.transient_retries) + 1):
             try:
-                self._refresh_world_state(inventory_only=inventory_only, force_status=force_status)
+                self._refresh_world_state(inventory_only=inventory_only, force_status=force_status,
+                                          force_network=force_network)
             except ApiError as e:
                 self._end_dispatch_idle("observation_unavailable")
                 if e.code in SESSION_CODES or e.code == "not_ready":
@@ -2171,6 +2214,7 @@ class MainLoop:
         active_skill: Optional[Skill] = None
         last_env_scope: Optional[str] = None
         force_observation = False
+        night_recheck_at: Optional[float] = None
         filled_gap = False
         last_work_end = self._clock()
         sleep_wait = self.planner.rules._sleep_wait if isinstance(self.planner, CampaignPlanner) else None
@@ -2248,6 +2292,7 @@ class MainLoop:
                 if budget:
                     stop_reason = budget
                     break
+                prior_night_recheck_at, night_recheck_at = night_recheck_at, None
 
                 pending = self._pending_session_recovery
                 if pending is not None:
@@ -2262,17 +2307,21 @@ class MainLoop:
                         break
                     continue
 
+                night_retry_due = prior_night_recheck_at is not None and self._clock() >= prior_night_recheck_at
                 # Keep the last ready frame while status reports a loading placeholder or no position.
                 self._remember_session_origin()
                 pre_inv_fp = _inv_fingerprint(self.state.inventory) or {}
                 try:
-                    if not force_observation and self._use_async_observation(monitor):
+                    if not (force_observation or night_retry_due) and self._use_async_observation(monitor):
                         if self.state.inventory_dirty or not self.state.inventory:
                             refreshed = self._refresh_with_backoff(inventory_only=True)
                         else:
                             refreshed = True
                     else:
-                        refreshed = self._refresh_with_backoff(force_status=force_observation)
+                        if night_retry_due:
+                            card_hit("C-1283", "夜间安全复核已持续 10 秒，强刷状态后重新选择避险")
+                        refreshed = self._refresh_with_backoff(force_status=force_observation,
+                                                               force_network=night_retry_due)
                         if refreshed:
                             force_observation = False
                 except ApiError as e:
@@ -2324,8 +2373,10 @@ class MainLoop:
                 cur_pos = self._pos_tuple(self.state.st)
                 self._observe_tier_anchor(cur_pos, monitor)
                 observe_surface_return(self.executor, self.state)
-                if self._night_mine_refuge_attempts and not is_night_shelter_window(self.state.st):
+                if ((self._night_mine_refuge_attempts or self._night_scout_retry_scope is not None)
+                        and not is_night_shelter_window(self.state.st)):
                     self._night_mine_refuge_attempts.clear()
+                    self._night_scout_retry_scope = None
 
                 decision = None
                 if self._relog_escape_chunk is not None:
@@ -2476,9 +2527,8 @@ class MainLoop:
 
                     if decision.skill is None:
                         wake_on = getattr(decision, "idle_wake_on", None)
-                        if wake_on == "day" or (night_hold and wake_on is None):
-                            decision = self._resolve_night_hold(decision)
-                            force_observation |= decision.idle_wake_on == "night_safety_recheck"
+                        if wake_on in ("day", _NIGHT_RECHECK_WAKE) or (night_hold and wake_on is None):
+                            decision = self._resolve_night_hold(decision, retry_due=night_retry_due)
                     if (decision.skill is None and not filled_gap and isinstance(self.planner, CampaignPlanner)
                             and self._clock() - last_work_end >= FILLER_MIN_GAP_S):
                         if tier1_pending:
@@ -2490,8 +2540,16 @@ class MainLoop:
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
-                        if self.config.idle_sleep_s > 0:
-                            self._do_sleep(self.config.idle_sleep_s)
+                        idle_sleep_s = self.config.idle_sleep_s
+                        if decision.idle_wake_on == _NIGHT_RECHECK_WAKE:
+                            force_observation = True
+                            now = self._clock()
+                            night_recheck_at = prior_night_recheck_at
+                            if night_recheck_at is None or night_retry_due:
+                                night_recheck_at = now + _NIGHT_HOLD_RETRY_S
+                            idle_sleep_s = min(idle_sleep_s, max(0.0, night_recheck_at - now))
+                        if idle_sleep_s > 0:
+                            self._do_sleep(idle_sleep_s)
                         if self.observer is not None:
                             self.observer.on_progress_tick(self.state, client=self.client)
                         # 若在单次零等待测试中无技能可跑，防止紧凑忙等
