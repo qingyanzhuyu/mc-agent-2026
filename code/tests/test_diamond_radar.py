@@ -105,6 +105,22 @@ class DiamondRadarTests(unittest.TestCase):
         self.assertEqual(self.radar.cave_anchors(self.state, _status()),
                          ((5, 7, 4), (24, 7, 4), (40, 7, 4)))
 
+    def test_guidance_ranks_confirmed_dry_clusters_by_horizontal_distance_plus_drop(self):
+        same_level, cross_level = (38, 7, 0), (28, -16, 0)
+        wet, too_far = (-25, 7, 0), (0, 7, 65)
+        self.gateway.hits = [(c, "diamond_ore") for c in (wet, cross_level, same_level, too_far)]
+        self.gateway.hits.append(((-25, 7, 12), "lava"))
+        self.memo.record_seen("diamond_ore", "diamond_ore", (8, 7, 0))
+        status = _status()
+        self.scan(status)
+
+        def select(*excluded):
+            return self.radar.guided_target(self.ex, self.state, status, excluded=excluded, eligible=lambda _: True)
+
+        self.assertEqual(select(), same_level)  # 38 steps beats 28 horizontal + 23 down.
+        self.assertEqual(select(same_level), cross_level)
+        self.assertIsNone(select(same_level, cross_level))
+
     def test_relevant_hit_can_use_an_observed_neighbor_across_a_section_edge(self):
         ore, opening = (15, 7, 4), (16, 7, 4)
         self.gateway.hits = [(ore, "diamond_ore")]

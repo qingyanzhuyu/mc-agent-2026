@@ -1,7 +1,6 @@
 """Approach through an enclosed 1×2 gallery, not through the cave being surveyed."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 from itertools import chain
 import math
 from time import monotonic, sleep
@@ -10,14 +9,16 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
+from .diamond_radar import LAVA_TYPES, ORE_LAVA_RADIUS
 from .diamond_site import CARDINALS, DIAMOND_ORES, _safe_status, _settled_status
 from .items import AIR, bare
 from .mining import SOLID_SUPPORT, matches_fluid
 from .mining_terrain import mining_block, mining_blocks
+from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .ore_ledger import OVERWORLD_ALL_ORES
 from .recipes import craft_recipe
-from .sightline import can_reach_block, block_cell, feet_pos, foot_center
+from .sightline import block_cell, block_center, can_reach_block, feet_pos, foot_center
 
 _STOP = ("hurt", "death")
 _WALL = SOLID_SUPPORT | DIAMOND_ORES | set(OVERWORLD_ALL_ORES) | {"bedrock", "obsidian", "occluded"}
@@ -69,7 +70,7 @@ def _route(start, end, axes):
     return tuple(path)
 
 
-def wall_plan(status, ore):
+def wall_plan(status, ore, *, max_steps=None):
     """Same-height cardinal routes to a side face, ending one cell short of the ore."""
     origin = block_cell(status["pos"])
     if ore[1] not in (origin[1], origin[1] + 1):
@@ -79,13 +80,15 @@ def wall_plan(status, ore):
         stand = (ore[0] + dx, origin[1], ore[2] + dz)
         for axes in ((0, 2), (2, 0)):
             route = _route(origin, stand, axes)
-            if all(ore not in _body(tread) for tread in route):
+            if (max_steps is None or len(route) <= max_steps) and all(ore not in _body(tread) for tread in route):
                 routes[route] = None
     return tuple(sorted(routes, key=len))
 
 
 def _enclosed(ex, tread, known_air, *, cut=()):
     body = _body(tread)
+    if (headroom := offset(tread, dy=2)) in known_air:
+        body += (headroom,)
     floor = offset(tread, dy=-1)
     shell = set(chain.from_iterable(map(faces, body))).difference(body)
     cells = (*body, *shell)
@@ -108,14 +111,9 @@ def _enclosed(ex, tread, known_air, *, cut=()):
     return True
 
 
-def _gear(state, status):
-    armor = state.inventory.get("armor") or {}
+def _opening_supplies(state, status):
     hp = status.get("health")
-    return (type(hp) in (int, float) and hp >= 14 and state.count("shield") > 0
-            and state.count("cobblestone") >= 16 and any(
-                isinstance(item, Mapping) and bare(item.get("name")).startswith("iron_")
-                for item in armor.values()
-            ))
+    return type(hp) in (int, float) and hp >= 14 and state.count("cobblestone") >= 8
 
 
 def _offhand_shield(state):
@@ -139,7 +137,7 @@ def _hostiles(ex, st, ore):
 
 def _hazard(ex, st, ore):
     # The observation API is bot-centred (§3.3/3.5), not target-centred.
-    radius = math.ceil(math.dist(feet_pos(st), ore) + _WATCH)
+    radius = math.ceil(math.dist(feet_pos(st), block_center(ore)) + _WATCH)
     result = ex.client.find_blocks(types=list(_SCULK), radius=radius, limit=256)
     special = result.get("blocks")
     if not isinstance(special, list) or result.get("total", len(special)) > len(special):
@@ -150,22 +148,20 @@ def _hazard(ex, st, ore):
             return True
         if name in _SCULK and math.dist(ore, pos) <= _WATCH:
             return True
-    # Reject even a small lava shelf. A bot-centred radius of 12 covers the opening's probe.
-    result = ex.client.find_blocks(types=["lava"], radius=12, limit=256)
+    result = ex.client.find_blocks(types=list(LAVA_TYPES), radius=radius, limit=256)
     lava = result.get("blocks")
     if not isinstance(lava, list) or result.get("total", len(lava)) > len(lava):
         return True
-    return any(not (pos := hit.get("pos")) or (
-        0 <= ore[1] - pos[1] <= 8 and math.hypot(ore[0] - pos[0], ore[2] - pos[2]) <= 6
-    ) for hit in lava) or _hostiles(ex, st, ore)
+    return any(not (pos := hit.get("pos")) or math.dist(ore, pos) <= ORE_LAVA_RADIUS
+               for hit in lava) or _hostiles(ex, st, ore)
 
 
 def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
     """Return whether the ore was removed, always closing before walking away."""
     start = _safe_status(ex, state, "overworld", force=True)
     refresh_inventory(ex, state)
-    if not _gear(state, start):
-        card_hit("C-1259", "洞壁钻矿入账，血量、铁甲、盾或圆石不足不开口")
+    if not _opening_supplies(state, start):
+        card_hit("C-1259", "洞壁钻矿入账，血量或封口圆石不足不开口")
         return False
     origin = block_cell(start["pos"])
     air = known_air
@@ -210,7 +206,7 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
         if name in DIAMOND_ORES:
             return None  # The dig did not open the wall.
         if name != "cobblestone":
-            if not can_reach_block(ex, st, ore, reject_waterlogged=True):
+            if not can_reach_block(ex, st, ore, passable=AIR | _GALLERY_AIR, reject_waterlogged=True):
                 raise Replan("洞壁封口失去相邻视线")
             receipt = ex.place("cobblestone", list(ore), stop_on=("death",), retries=1)
             if bare(mining_block(ex, ore, force=True).get("name")) != "cobblestone":
@@ -260,14 +256,16 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
                 continue
             st = stance(tread)
             if _hazard(ex, st, ore):
-                card_hit("C-1259", "洞壁目标十六格内近敌、幽匿或近处岩浆，换目标")
+                card_hit("C-1259", "洞壁目标十六格内近敌、幽匿或岩浆，换目标")
                 yield from retreat()
                 return False
-            if not _offhand_shield(state):
+            if state.count("shield") and not _offhand_shield(state):
                 yield rec("equip", ex.equip("shield", slot="offhand"), item="shield")
-            lamp = next((p for p in faces(tread) if p[1] == tread[1] and p in air
+            lamp = next((p for dy in (0, 1) for dx, dz in CARDINALS
+                         if (p := offset(tread, dx, dy, dz)) in air
+                         and not overlaps_player_aabb(st["pos"], p)
                          and _obstacle(mining_block(ex, offset(p, dy=-1)))
-                         and can_reach_block(ex, st, p)), None)
+                         and can_reach_block(ex, st, p, passable=AIR | _GALLERY_AIR)), None)
             if lamp is None:
                 yield from retreat()
                 return False
@@ -286,9 +284,9 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
             samples = mining_blocks(ex, outside, force=True)
             dry = (all(samples.get(c, {}).get("name") and not matches_fluid(samples[c]) for c in outside)
                    and _obstacle(samples.get(offset(ore, dy=-1), {})))
-            if (guard() is False or not dry or not _gear(state, st) or not _offhand_shield(state)
-                    or _hazard(ex, st, ore)
-                    or not _enclosed(ex, tread, air) or not can_reach_block(ex, st, ore, reject_waterlogged=True)
+            if (guard() is False or not dry or not _opening_supplies(state, st)
+                    or _hazard(ex, st, ore) or not _enclosed(ex, tread, air)
+                    or not can_reach_block(ex, st, ore, passable=AIR | _GALLERY_AIR, reject_waterlogged=True)
                     or bare(mining_block(ex, ore, force=True).get("name")) not in DIAMOND_ORES):
                 yield from retreat()
                 return False
@@ -296,6 +294,11 @@ def mine_wall_ore(ex, state, ore, routes, *, known_air, protected, pick, guard):
             attempted_seal = False
             try:
                 card_hit("C-1259", "安全复核后从封闭短巷只挖最后一格钻矿")
+                if (not _offhand_shield(state) or state.count("cobblestone") < 16
+                        or not any(bare(item.get("name")).startswith("iron_")
+                                   for item in (state.inventory.get("armor") or {}).values()
+                                   if isinstance(item, dict))):
+                    card_hit("C-1297", "血量与封口圆石达标，从封闭短巷开采最后一格")
                 try:
                     receipt = ex.dig(list(ore), collect=False, tool=pick, stop_on=_STOP, retries=0)
                 except (ApiError, Replan) as exc:

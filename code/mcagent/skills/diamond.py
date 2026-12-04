@@ -20,7 +20,7 @@ from .diamond_branch import (
     DIAMOND_RIB_SPACING, SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine,
     spine_rejoin, walk_spine_rejoin,
 )
-from .diamond_radar import OreRadar
+from .diamond_radar import GUIDANCE_RADIUS, OreRadar
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
     _above, _approach,
@@ -132,6 +132,7 @@ _LEVEL_ORE_MAX_DY = 4
 _ORE_STEP_LIMIT = 6
 _ORE_REVISIT_LIMIT = 2
 _CAVE_APPROACH_DISTANCE = 9.0
+_RADAR_WALL_DISTANCE = 3
 _NIGHT_ORE_REACH = 8
 _NIGHT_DEFER_ORE_REACH = 6.0
 _KNOWN_DIAMOND = "diamond_ore_known"
@@ -1346,6 +1347,8 @@ class MineDiamond(Skill):
         wall_misses: set[tuple[Cell, Cell]] = set()
         wall_deferred: set[Cell] = set()
         surveyed_walls: set[Cell] = set()
+        radar_target = None
+        radar_misses: set[Cell] = set()
 
         def note_deep_ore(ore, y):
             nonlocal deadline
@@ -2077,6 +2080,7 @@ class MineDiamond(Skill):
 
         def ore_preserved(ore, origin):
             return ((ore[0], ore[2]) in shelter_columns
+                    or ore == radar_target
                     or ore in wall_deferred
                     or (night_work and column_touches_natural_cave(
                         ex, (ore,), prev_cell=origin, known_air=known_work_air(),
@@ -2179,7 +2183,7 @@ class MineDiamond(Skill):
 
             check_action = before_action
             if ore_hint is not None:
-                guard_ore_wear(ore_hint, origin=origin)
+                guard_ore_wear(ore_hint, origin=None if ore_hint == radar_target else origin)
 
                 def check_action(status, cell):
                     check_worksite(status)
@@ -2194,7 +2198,7 @@ class MineDiamond(Skill):
                 ex, state, origin, path, visited_columns, heading, prospect_lava,
                 exit_reserve=exit_reserve if night_work else None,
                 before_dig=guard_night_cut if night_work else None,
-                before_action=check_action, ore_preserved=ore_preserved if night_work else None,
+                before_action=check_action, ore_preserved=ore_preserved if night_work or radar_target else None,
                 known_air=known_work_air() if night_work else None,
                 allow_cave_fallback=night_shaft, recover_water=recover_water, ore_hint=ore_hint,
                 reasons=descent_reasons, patch_guard=guard_day_patch if patch_allowed else None,
@@ -2368,7 +2372,8 @@ class MineDiamond(Skill):
 
         def step_toward_ore(origin, ore):
             # One checked tread or corridor cut, then rescan and reconsider descent.
-            step_limit = _ORE_STEP_LIMIT if guided_ore is None else _ORE_GUIDANCE_REACH
+            step_limit = (2 * GUIDANCE_RADIUS if ore == radar_target else
+                          _ORE_STEP_LIMIT if guided_ore is None else _ORE_GUIDANCE_REACH)
             rock = _DETOUR_ROCK if guided_ore is None else _RECOVERY_ROCK
             steps = ore_steps.get(ore, 0)
             if steps >= step_limit:
@@ -2376,7 +2381,7 @@ class MineDiamond(Skill):
             enclosed = night_work
             if enclosed and (not enclosed_ore_stance(origin) or ore_preserved(ore, origin)):
                 return None
-            guard_ore_wear(ore, origin=origin)
+            guard_ore_wear(ore, origin=None if ore == radar_target else origin)
 
             def check_action(status, cell):
                 check_ore_action(status, origin)
@@ -2460,6 +2465,7 @@ class MineDiamond(Skill):
                             ex, state, target, allowed_picks=picks, solid=rock,
                             avoid_caves=avoid_caves, plug_caves=False, known_air=air,
                             before_dig=guard_enclosed_cut if enclosed else None, before_action=check_action,
+                            collect_ores=ore != radar_target,
                         )
                     except MineStepUnsafe as exc:
                         if exc.stage != "cut" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
@@ -2803,7 +2809,7 @@ class MineDiamond(Skill):
                 frontier.update(cell for cell in faces if cell not in tried_ores)
             return True
 
-        def wall_prospect(status, origin):
+        def wall_prospect(status, origin, *, target=None):
             if memo is None or origin[1] > _DIAMOND_MAX_GEN_Y:
                 return False
             # Survey loaded walls from the mine, not from the cave side of the wall.
@@ -2815,20 +2821,29 @@ class MineDiamond(Skill):
                     surveyed_walls.add(section)
                     radar.scan_wall(ex, state, status, anchor)
             air = known_work_air()
+            # A descending tread has three cut cells, not two. Treat its headroom
+            # as part of the shaft only when the wall shell verifies it is still enclosed.
+            air.update(_above(cell, 2) for prev, cell in zip(path, path[1:])
+                       if prev[1] > cell[1] and _stair_edge(prev, cell))
             air.update(mined_ores)
             protected = {_above(cell, dy) for cell in chain(path, primary_route, saved_face)
                          for dy in (-1, 0, 1, 2)}
             for entry in memo.query("diamond_ore", dimension="overworld", origin=status["pos"]):
                 ore = entry.pos
-                if math.dist(origin, ore) > 128:
-                    break
+                distance = math.dist(origin, ore)
+                if distance > GUIDANCE_RADIUS:
+                    continue
+                if target is not None and (ore != target or distance > _RADAR_WALL_DISTANCE):
+                    continue
+                if target is None and len(path) > 1 and distance > _RADAR_WALL_DISTANCE:
+                    continue
                 if (ore in tried_ores or ore in wall_deferred or ore in protected
                         or (origin, ore) in wall_misses or (ore[0], ore[2]) in shelter_columns
                         or entry.ore_confirmed_at is None):
                     continue
                 if ore[1] not in (origin[1], origin[1] + 1):
                     continue
-                if not ((entry.cave_adjacent is True or find_natural_cave_breach_cells(
+                if not ((target is not None or entry.cave_adjacent is True or find_natural_cave_breach_cells(
                             ex, (ore,), known_air=air, check_enclosed_air=False,
                         )) and cave_face(ex, ore, air) is True):
                     wall_misses.add((origin, ore))
@@ -2836,7 +2851,9 @@ class MineDiamond(Skill):
                 if local_only or shelter or night_work:
                     wall_deferred.add(ore)
                     continue
-                routes = wall_plan(status, ore)
+                if not radar.lava_clear(ex, status, ore):
+                    continue
+                routes = wall_plan(status, ore, max_steps=_RADAR_WALL_DISTANCE if target is not None else None)
                 if not routes:
                     continue
                 pick = _pick(state.inventory, _IRON_PICKS, 1 + 2 * len(routes[0]) + exit_reserve)
@@ -2855,6 +2872,8 @@ class MineDiamond(Skill):
                         raise Replan("洞壁作业期间角色状态变化或安全抢占")
                     return not night_work
 
+                if target is not None:
+                    card_hit("C-1297", "定向矿道抵达三格内，交封闭短巷开采并封回")
                 removed = yield from mine_wall_ore(
                     ex, state, ore, routes, known_air=air, protected=protected, pick=pick, guard=guard,
                 )
@@ -2900,10 +2919,22 @@ class MineDiamond(Skill):
                     ores = [guided_ore]
                 else:
                     radar.scan(ex, state, status)
-                    if (yield from wall_prospect(status, origin)):
+                    if radar_target is not None and (
+                        night_work or origin[1] < radar_target[1] - 1
+                        or not radar.lava_clear(ex, status, radar_target)
+                    ):
+                        radar_misses.add(radar_target)
+                        radar_target = None
+                    near_radar = radar_target is not None and math.dist(origin, radar_target) <= _RADAR_WALL_DISTANCE
+                    if (yield from wall_prospect(status, origin, target=radar_target)):
+                        if near_radar:
+                            radar_target = None
                         if state.count("diamond") >= goal_qty:
                             return
                         continue
+                    if near_radar and radar_target[1] in (origin[1], origin[1] + 1):
+                        wall_deferred.add(radar_target)
+                        radar_target = None
                     yield from try_deep_dark()
                     status = state.st
                     yield from fill_prospect_lava(status)
@@ -2944,7 +2975,7 @@ class MineDiamond(Skill):
                         origin=status,
                     )
                     if on_upper_descent and not local_only:
-                        card_hit("C-765", "中层下探只查询近场台账钻矿")
+                        card_hit("C-765", "中层下探限制普通台账直采，远处露钻单独用于定向开凿")
                     for _, cell in memo_diamonds:
                         if cell in tried_ores or cell in ores:
                             continue
@@ -2980,13 +3011,35 @@ class MineDiamond(Skill):
                             ores.remove(cell)
                         ores.insert(0, cell)
                         break
+                if (radar_target is None and retry_ore is None and origin == path[-1]
+                        and memo is not None and guided_ore is None
+                        and not (local_only or shelter or night_work or deep_spine)):
+                    radar_target = radar.guided_target(
+                        ex, state, status, excluded=tried_ores | wall_deferred | radar_misses,
+                        eligible=lambda entry: (
+                            entry.pos[1] >= _MIN_Y
+                            and not ore_preserved(entry.pos, origin)
+                            and (entry.pos not in ores or entry.cave_adjacent is True
+                                 or math.dist(origin, entry.pos) > _ORE_GUIDANCE_REACH)
+                            and (vc is None or not vc.is_unreachable(
+                                "mine_diamond", entry.pos, dimension="overworld", stance_cell=origin,
+                            ))
+                        ),
+                    )
+                    if radar_target is not None:
+                        descent_stopped = False
+                        card_hit("C-1297", f"选中 64 格内避开岩浆的暴露钻矿 {radar_target}")
+                        if math.dist(origin, radar_target) <= _RADAR_WALL_DISTANCE and (
+                            radar_target[1] in (origin[1], origin[1] + 1)
+                        ):
+                            continue  # The wall pass owns the last cut, never generic ore pickup.
                 # A directly harvestable face takes priority over a detour or a line-of-sight cut.
                 if len(ores) > 1:
                     ores.sort(key=lambda ore: not _in_reach(ex, status, ore, reach=DIG_EYE_REACH))
                 memo_detour = None
                 approached = set()
                 for ore in ores:
-                    if (memo_detour is not None or ore in tried_ores or ore in wall_deferred
+                    if (memo_detour is not None or ore == radar_target or ore in tried_ores or ore in wall_deferred
                             or (not deep_spine and len(tried_ores) >= _MAX_ORES)):
                         continue
                     if vc is not None and vc.is_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin):
@@ -2994,8 +3047,8 @@ class MineDiamond(Skill):
                     check_budget()
                     if ore in memo_ore_cells:
                         needs_move = not local_only and math.dist(origin, ore) > 5.0
-                        if needs_move and (resume_workings or night_work):
-                            continue  # Don't leave deep workings for a distant ledger candidate.
+                        if needs_move and (radar_target is not None or resume_workings or night_work):
+                            continue  # Don't abandon a verified shaft or guided cut for an unverified detour.
                         if needs_move and on_upper_descent:
                             if not _in_reach(ex, status, ore, reach=DIG_EYE_REACH):
                                 card_hit("C-765", "中层下探不为触手不及的台账钻矿离开阶梯")
@@ -3174,7 +3227,7 @@ class MineDiamond(Skill):
                 else:
                     if local_only:
                         raise MiningToolUnavailable("残镐仅可直采近场暴露钻矿，继续探钻前请补镐")
-                    if not deep_spine and shelter is None and not bypass_shaft and origin[1] <= _MIN_Y:
+                    if radar_target is None and not deep_spine and shelter is None and not bypass_shaft and origin[1] <= _MIN_Y:
                         # Flush the walked descent before attaching the fishbone to its true bottom.
                         remember_trail()
                         spine = primary_diamond_spine(existing_shaft)
@@ -3238,10 +3291,13 @@ class MineDiamond(Skill):
                     if retry_ore is not None:
                         ore_hint = retry_ore
                         distance = eye_to_block_dist(status, retry_ore)
+                    if radar_target is not None:
+                        ore_hint = radar_target
                     level_reach = _LEVEL_ORE_REACH if guided_ore is None else _ORE_GUIDANCE_REACH
                     if (ore_hint is not None and origin == path[-1]
-                            and abs(ore_hint[1] - origin[1]) <= _LEVEL_ORE_MAX_DY
-                            and distance <= (_NIGHT_ORE_REACH if night_work else level_reach)):
+                            and (ore_hint == radar_target and ore_hint[1] >= origin[1]
+                                 or radar_target is None and abs(ore_hint[1] - origin[1]) <= _LEVEL_ORE_MAX_DY
+                                 and distance <= (_NIGHT_ORE_REACH if night_work else level_reach))):
                         advance = yield from within_budget(step_toward_ore(origin, ore_hint), preserve_prospect=True)
                         if advance is not None:
                             landed = _safe_status(ex, state, "overworld", force=True)
@@ -3254,13 +3310,14 @@ class MineDiamond(Skill):
                                 card_hit("C-654", "沿已探明钻矿方向确认安全水平近接落脚")
                             if abs(ore_hint[1] - origin[1]) == _LEVEL_ORE_MAX_DY:
                                 card_hit("C-808", "四格高差内的露钻方向已确认近接落脚")
-                            if (guided_ore is None and eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
+                            if (guided_ore is None and radar_target is None
+                                    and eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
                                     and not _in_reach(ex, landed, ore_hint, reach=DIG_EYE_REACH)
                                     and (yield from clear_reachable_ore(landed, landing, ore_hint)) is not None):
                                 card_hit("C-808", "沿露钻方向落脚后原地清开眼距内的阻挡")
                             descent_stopped = False
                             continue
-                        if (not night_work and origin[1] <= 0 and ore_hint not in cave_approached
+                        if (radar_target is None and not night_work and origin[1] <= 0 and ore_hint not in cave_approached
                                 and (ore_hint[0], ore_hint[2]) != (origin[0], origin[2])
                                 and math.dist(feet_pos(status), ore_hint) <= _CAVE_APPROACH_DISTANCE
                                 and (ore_hint, origin) not in approached and not ore_preserved(ore_hint, origin)
@@ -3283,6 +3340,10 @@ class MineDiamond(Skill):
                                         record_advance(landed["pos"])
                                     descent_stopped = False
                                     continue
+                    if radar_target is not None and radar_target[1] >= origin[1]:
+                        radar_misses.add(radar_target)
+                        radar_target = None
+                        continue  # Try another observed cluster before giving up this layer.
                     if guided_ore is not None:
                         if vc is not None:
                             vc.mark_unreachable("mine_diamond", guided_ore, dimension="overworld", stance_cell=origin)
@@ -3343,7 +3404,7 @@ class MineDiamond(Skill):
                         _DEEP_BRANCH_Y < origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= DEEP_SHAFT_MIN_DROP
                     )
                     deferred_branch = branch_room and long_middle_descent and not partial_recovery
-                    stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
+                    stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or (at_branch_level and radar_target is None)
                     if (not stop_descent and origin[1] > _DIAMOND_MAX_GEN_Y
                             and not (shelter or (track_primary and deep_shaft))
                             and shallow_chunk_cooling(_cell(dry_waypoints[0]))):
@@ -3360,7 +3421,7 @@ class MineDiamond(Skill):
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
                     step = None
-                    if redirect and origin == path[-1]:
+                    if redirect and radar_target is None and origin == path[-1]:
                         directions = redirect_directions(redirect_route, origin, heading, redirect)
                         redirect = 0
                         if not stop_descent and not night_work:
@@ -3463,6 +3524,9 @@ class MineDiamond(Skill):
                                     continue
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
+                        if radar_target is not None:
+                            radar_misses.add(radar_target)
+                            radar_target = None
                         descent_stopped = True
                         shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None
                                            and origin[1] > _DIAMOND_MAX_GEN_Y)
@@ -3485,6 +3549,10 @@ class MineDiamond(Skill):
                     record_advance(step)
                     if path[-1][1] < origin[1]:
                         stairs += 1
+                        if (downhill_ore is not None and downhill_ore == radar_target
+                                and _oreward_distance(origin, radar_target, heading)
+                                < _oreward_distance(origin, radar_target, (0, 0))):
+                            card_hit("C-1297", "已确认朝台账露钻折向的下探落脚")
                         if shelter is not None and stairs == 1 and not shelter_trail:
                             card_hit("C-475", "保留避难坑封口，从内部确认下探落脚")
                         if stairs == 25:
