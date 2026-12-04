@@ -8,18 +8,16 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
-from ..skills.observations import CachedTerrain, observe_block
-from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reach_block, feet_pos
+from ..skills.sightline import Point3, block_center, feet_pos
 from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
     BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BED_RADIUS, _BEDS, _CAMP_BED_RADIUS, _can_sleep_now, _held_bed,
     _local_sleep_beds_only, _sleep_window, bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip,
-    dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
-    sleep_skip_deferred,
+    dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
+    shelter_sleep_ready, sleep_clearance, sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
-from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
 from .diamond_push import IMMEDIATE_OPPORTUNITY_GOALS
 from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied
@@ -199,23 +197,6 @@ def bed_window_pause(skill_name, error, status):
                           searched_volume="当前主世界 /status 昼夜快照", wake_on=wake_on)
 
 
-def _sheltered_bed_reachable(rules, state, st, pos):
-    terrain = CachedTerrain(voxel_cache_for(state), st["dimension"])
-
-    def read_block(cell):
-        block = observe_block(terrain, cell, require_snapshot=False)
-        if block or rules._read_block is None:
-            return block
-        try:
-            return rules._read_block(cell)
-        except ApiError as exc:
-            if exc.kind == FATAL:
-                raise
-            return {}
-
-    return can_reach_block(terrain, st, pos, reach=STATION_EYE_REACH, read_block=read_block)
-
-
 def choose_sleep_priority(
     rules, state, st, *, collect_food_first=False, first_iron=False, sealed_stance=False,
 ):
@@ -248,19 +229,16 @@ def choose_sleep_priority(
         if local_only and (bound_dist > _BED_RADIUS or memo.is_blocked(bound["pos"], category="station")):
             card_hit("C-974", "矿道或封口不为超距或被阻断的绑定床派睡眠")
             return None
-    if sheltered and bound is not None:
-        if not _sheltered_bed_reachable(rules, state, st, bound["pos"]):
+    if sheltered:
+        ready = shelter_sleep_ready(state, st, read_block=rules._read_block)
+        if not ready and bound is not None:
             card_hit("C-860", "封口内绑定床超出交互眼距或无法确认无遮挡，留在避难所")
-            return None
-        existing = True
     else:
         existing = held is not None or known_bed_for_sleep(state, memo=memo, local_only=local_only)
-    ready = (
-        first_iron_can_sleep(state) if first_iron and not sheltered else existing or (
+        ready = first_iron_can_sleep(state) if first_iron else existing or (
             check_item_expr(state, "@bed_wood>=3")
-            and (same_color_wool_count(state) >= 3 or (not first_iron and plan_wool_dyeing(state) is not None))
+            and (same_color_wool_count(state) >= 3 or plan_wool_dyeing(state) is not None)
         )
-    )
     if ready and safe_for_night_work(state, st, clear_dist=sleep_clearance(state)):
         try:
             _sleep_window(st, state, travelling=dusk is not None)

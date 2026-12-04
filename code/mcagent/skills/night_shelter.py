@@ -3583,6 +3583,7 @@ class NightShelter(Skill):
             shelter_mining_probe_due, shelter_mining_safety_pause, shelter_station_needs,
             shelter_surroundings_clear, shelter_work_candidates,
         )
+        from .survival_camp import shelter_sleep_ready
 
         if not shelter_static_allowed(state, st, info):
             self._mining_safe_sample = None
@@ -3594,7 +3595,11 @@ class NightShelter(Skill):
         if not mining_safe:
             self._mining_safe_sample = None
         kinds = shelter_station_needs(state, info, now=now)
-        if not (kinds or pause or check_face or next(shelter_work_candidates(state, info, now=now), None)
+        sleep_ready = self.work_ready is not None and shelter_sleep_ready(
+            state, st, read_block=ex.client.get_block,
+        )
+        if not (sleep_ready or kinds or pause or check_face
+                or next(shelter_work_candidates(state, info, now=now), None)
                 or (self.work_ready is not None and shelter_descent_ready(state, st, info))):
             return False
         if not shelter_surroundings_clear(ex, state, info):
@@ -3659,10 +3664,14 @@ class NightShelter(Skill):
     def _wait_inside(self, ex: "Executor", state: "State"):
         from .mine_shelter import mine_shelter_hazard
         from .shelter_work import next_shelter_lease_check, shelter_meal_ready
+        from .survival_camp import shelter_sleep_ready
 
         now = time.monotonic()
         deadline = now + self.args["max_wait_s"]
         next_work_check = now + _WORK_POLL_S
+        if self.work_ready is not None and shelter_sleep_ready(state, state.snapshot(), read_block=ex.client.get_block):
+            next_work_check = now
+            card_hit("C-679", "封口内床或同色床料就绪，首拍立即复核睡眠派发")
         last_work_check = -math.inf
         lease_due = next_shelter_lease_check(state, state.get_sealed_shelter(), after=last_work_check)
         interval = self.args["poll_interval_s"]
@@ -3854,9 +3863,9 @@ class NightShelter(Skill):
         # 只拆本技能确认放下的块；若原出口塌落、进水或变高，重新从预检的邻格选路。
         removable = {cell for cell, item in placed.items()
                      if _box_wall_matches(item, _block_name(snap.get(cell))) and not is_protected_cell(cell)}
-        exits = list(_box_exits(snap, base, removable, allow_ice=bool(plan.get("ice_box"))))
-        if pair := plan.get("bed_cells"):
-            exits = [route for route in exits if route[0][::2] != pair[0][::2]]
+        bed_columns = {cell[::2] for cell in (*plan.get("bed_cells", ()), *info.get("bed_recess_air", ()))}
+        exits = [route for route in _box_exits(snap, base, removable, allow_ice=bool(plan.get("ice_box")))
+                 if route[0][::2] not in bed_columns]
         if not exits:
             raise Replan("围盒没有仍可安全拆出的近场出口")
         exit_cell, cut = min(
