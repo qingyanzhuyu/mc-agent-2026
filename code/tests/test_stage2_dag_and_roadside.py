@@ -705,6 +705,33 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         loop._maybe_radar_scan(idle=True)
         self.assertEqual([entry.pos for entry in memo.query("lava_source")], [new])
 
+    def test_lava_radar_keeps_searching_past_unusable_remembered_sources(self):
+        for kind, pos in (
+            ("unverified", (25, 33, 10)),
+            ("source_cooling", (25, 63, 10)),
+            ("distant_bank", (200, 63, 10)),
+        ):
+            with self.subTest(kind=kind):
+                old, new = pos, (64, 63, 10)
+                lava = {"name": "lava", "properties": {"level": 0}}
+                clock = _FakeClock()
+                world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [{**lava, "pos": new}]})
+                loop, state, _ = self._make_loop(world, clock=clock)
+                state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+                memo = memo_for(state)
+                memo.observe_lava(old, lava, fresh=True)
+                if kind != "unverified":
+                    x, y, z = old
+                    memo.record_lava_stance(old, (x - 1, y + 1, z))
+                if kind == "source_cooling":
+                    memo.cool_lava_source(old, cooldown_s=300)
+
+                loop._maybe_radar_scan()
+                loop._radar_pending.result(timeout=2)
+                loop._maybe_radar_scan()
+
+                self.assertIn(new, {entry.pos for entry in memo.query("lava_source")})
+
     def test_empty_lava_scan_is_not_repeated_in_the_same_cell_when_bucket_changes(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock)

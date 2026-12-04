@@ -89,6 +89,29 @@ class LavaWorksiteTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["move_to", "interact"])
         self.assertEqual(state.count("lava_bucket"), 1)
 
+    def test_finishes_a_dry_landing_before_scooping(self):
+        start, source = (0, 64, 0), (2, 64, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.find_blocks = lambda **_: {"blocks": [{**world.get_block(source), "pos": source}]}
+        ex, state = world.session()
+        read_status = world.status
+        remaining_airborne = 2
+
+        def landing_status(*args, **kwargs):
+            nonlocal remaining_airborne
+            if remaining_airborne:
+                remaining_airborne -= 1
+                return {**read_status(*args, **kwargs), "pos": [0.5, 65.2, 0.5], "on_ground": False}
+            return read_status(*args, **kwargs)
+
+        world.status = landing_status
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(tuple(world.calls[-1][1]["pos"]), source)
+        self.assertEqual(state.count("lava_bucket"), 1)
+
     def test_fills_an_upstream_source_missing_from_both_scans(self):
         start, source, flow = (0, 64, 0), (0, 64, 2), (1, 64, 2)
         world = ExpeditionWorld(start, source, rock=False, bucket=1)

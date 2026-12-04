@@ -76,6 +76,8 @@ from .flee_retry import (
 )
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
+from .handoff import HandoffComplete, checkpoint_for_handoff, complete_handoff, handoff_between_skills, handoff_request
+from .heartbeat import LoopHeartbeat
 from .mine_cooldown import MINE_RETRY_WAKE
 from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
@@ -106,6 +108,7 @@ class LoopConfig:
     continuous_observe: bool = True
     async_observe_for_llm: bool = True
     checkpoint_path: Optional[str] = None
+    match_run_dir: Path | None = None
     failure_cooldown_cap_s: Optional[float] = None
     enable_roadside_scan: bool = True
     roadside_scan_interval_s: float = 5.0
@@ -557,6 +560,8 @@ class MainLoop:
         error_code = ""
         try:
             before = self._pos_tuple(self.state.st)
+            request = handoff_request(self)
+            can_handoff = bool(request) and checkpoint_for_handoff(self)
             self.client.disconnect()
             clear_shelter_mining_safety_pause(self.state)
             if not self._confirm_relog_disconnect():
@@ -570,6 +575,12 @@ class MainLoop:
             clear_flee_retry(self.state)
             # API v1.3.21 §§2,7: enforce 31s from the observed disconnect, not its ack.
             self.client._last_disconnect_mono = self._clock()
+            disconnected_at = time.time()
+            if not request and (request := handoff_request(self)):
+                # A release may have been published while /disconnect was settling.
+                can_handoff = checkpoint_for_handoff(self)
+            if can_handoff:
+                complete_handoff(self, request, "relog", disconnected_at)
             self.client.ensure_connected(min_interval_s=31.0)
             ready = self.client.wait_ready(timeout=60)
             ready_at = self._clock()
@@ -1109,10 +1120,10 @@ class MainLoop:
             self.log(f"[loop] 检查点载入失败 ({path}): {e}")
             card_hit("C-1253", "报告启动时恢复检查点的异常")
 
-    def _save_checkpoint_if_configured(self, *, only_if_leases_changed: bool = False) -> None:
+    def _save_checkpoint_if_configured(self, *, only_if_leases_changed: bool = False) -> bool:
         path = self.config.checkpoint_path
         if not path:
-            return
+            return False
         try:
             book = lease_book_for(self.state)
             signature = book.checkpoint_signature()
@@ -1120,7 +1131,7 @@ class MainLoop:
             memo = memo_for(self.state)
             revision = memo.checkpoint_revision
             if only_if_leases_changed and not changed and revision == self._checkpoint_revision:
-                return
+                return False
             if self._checkpoint_needs_backup:
                 target = Path(path)
                 try:
@@ -1139,8 +1150,10 @@ class MainLoop:
             self._checkpoint_lease_signature = signature
             if changed:
                 card_hit("C-260", "活跃熔炉租约变更已写入检查点")
+            return True
         except Exception as e:
             self.log(f"[loop] 保存检查点失败 ({path}): {e}")
+            return False
 
     def _maybe_save_checkpoint_on_progress(self, *, force: bool = False) -> None:
         if not self.config.checkpoint_path:
@@ -1230,6 +1243,8 @@ class MainLoop:
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
         cell = (dim, gx, gy, gz)
         panorama = self._radar_needs_panorama
+        radius = max(1, min(128, int(self.config.radar_scan_radius)))
+        lava_leads_without_access = False
         lanes: tuple[dict[str, tuple[str, ...]] | None, ...] = _roadside_structure_blocks(dim)
         if dim == "overworld" and ((empty_bucket := self.state.count("bucket") > 0)
                                    or self.state.count("water_bucket") > 0):
@@ -1237,9 +1252,12 @@ class MainLoop:
             lanes = (*lanes, _RADAR_WATER_TAGS if empty_bucket else None)
             if (cell not in self._radar_scanned[len(lanes)]
                     and not all(is_goal_achieved(GOAL_MAP[goal], self.state, self._server_advancements)
-                                for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))
-                    and not memo.query("lava_source", dimension=dim)):
-                lanes = (*lanes, _RADAR_LAVA_TAGS)
+                                for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))):
+                sources = memo.query("lava_source", dimension=dim)
+                if not any(entry.status == "reachable" and math.dist(pos, block_center(entry.pos)) <= radius
+                           and not memo.lava_cooling(entry.pos, dimension=dim) for entry in sources):
+                    lava_leads_without_access = bool(sources)
+                    lanes = (*lanes, _RADAR_LAVA_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             if (
                 prev is not None
@@ -1259,7 +1277,6 @@ class MainLoop:
         self._radar_needs_panorama = False
         self._radar_dist = 0.0
         self._radar_retry = (cell, now + max(1.0, self.config.roadside_scan_interval_s))
-        radius = max(1, min(128, int(self.config.radar_scan_radius)))
         if moved:
             self._record_current_biome()
         routes = []
@@ -1299,6 +1316,8 @@ class MainLoop:
                         if self.state.count("bucket") <= 0 and self.state.count("water_bucket") <= 0:
                             continue
                         card_hit("C-1296", "持桶且仍缺岩浆线进度与可用源格，后台远扫岩浆")
+                        if lava_leads_without_access:
+                            card_hit("C-1333", "已记岩浆没有近场可用岸位，继续远扫其他岩浆")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     else:
                         if i:
@@ -2235,9 +2254,12 @@ class MainLoop:
             if self.config.enable_monitor
             else None
         )
+        heartbeat = LoopHeartbeat(self.config.match_run_dir) if self.config.match_run_dir is not None else None
         try:
             # A readiness failure still runs the final save; load the previous state first.
             self._load_checkpoint_if_configured()
+            if heartbeat is not None:
+                heartbeat.tick(self._clock(), time.time(), None, ready=False)
             st = self._wait_ready_guarded()
             if st is None:
                 self.log(f"[loop] 启动后连续 {self.config.outage_limit_s:.0f}s 未就绪，停机")
@@ -2245,6 +2267,8 @@ class MainLoop:
                 return RunResult(0, 0, 0, 0, round(time.monotonic() - started_mono, 2),
                                  stop_reason, self.transient_faults)
             self.state.set_status(st)
+            if heartbeat is not None:
+                heartbeat.tick(self._clock(), time.time(), None, ready=True, force=True)
             self._observe_respawn_bed_arrival(st, segment_start=True)
             if self._last_roadside_scan_pos is None:
                 self._last_roadside_scan_pos = self._pos_tuple(st)
@@ -2292,6 +2316,8 @@ class MainLoop:
                 self._maybe_roadside_scan(force=True)
 
             while stop_reason != "goal_reached":
+                if heartbeat is not None:
+                    heartbeat.tick(self._clock(), time.time(), None, ready=self.state.ready)
                 budget = self._budget_exceeded(started_mono, steps, deaths_recovered)
                 if budget:
                     stop_reason = budget
@@ -2390,6 +2416,7 @@ class MainLoop:
                 elif self._maybe_relog_clear_hostiles():
                     force_observation = True
                     continue
+                handoff_between_skills(self, monitor)
                 # Startup, a new dimension and movement can all make a panorama due before planning.
                 self._maybe_radar_scan()
                 if decision is None:
@@ -2644,6 +2671,8 @@ class MainLoop:
                 skill_done = False
                 try:
                     while True:
+                        if heartbeat is not None:
+                            heartbeat.tick(self._clock(), time.time(), active_skill.name, ready=self.state.ready)
                         budget = self._budget_exceeded(started_mono, steps, deaths_recovered)
                         if budget:
                             if self.observer is not None and self.observer.tape is not None:
@@ -3136,6 +3165,8 @@ class MainLoop:
 
                 if goal_reached_now:
                     break
+                if active_skill is None:
+                    handoff_between_skills(self, monitor, timeout_only=True)
                 if retry_delay and not self._is_dead_now():
                     # No Executor lock is held: the monitor can still preempt during backoff.
                     if self.config.max_seconds > 0:
@@ -3143,24 +3174,27 @@ class MainLoop:
                     if retry_delay > 0:
                         self._sleep(retry_delay)
 
+        except HandoffComplete:
+            stop_reason = "handoff"
         finally:
             self._end_dispatch_idle("run_end")
-            if active_skill is not None:
+            if active_skill is not None and stop_reason != "handoff":
                 active_skill.abort()
             release_materials = getattr(self.planner, "release_skill_materials", None)
             if release_materials is not None:
                 release_materials()
-            self._save_checkpoint_if_configured()
+            if stop_reason != "handoff":
+                self._save_checkpoint_if_configured()
             if monitor is not None:
                 monitor.close()
             if self.observer is not None:
                 # 外迁最后一步可能耗尽预算。还未进入下一规划拍时，保留挂起证据。
                 blocked = self.planner.blocked_targets(self.state, self.observer.target_goals, refresh=False)
                 self.observer.on_run_end(
-                    self.state, client=self.client, stop_reason=stop_reason,
+                    self.state, client=None if stop_reason == "handoff" else self.client, stop_reason=stop_reason,
                     **({"environment_blocked": blocked} if blocked else {}),
                 )
-            if self.config.disconnect_on_exit:
+            if self.config.disconnect_on_exit and stop_reason != "handoff":
                 try:
                     self.client.disconnect()
                 except Exception:

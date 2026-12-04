@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -19,6 +20,7 @@ from tempfile import TemporaryDirectory
 from mcagent.cardhit import card_hit
 
 from .client import ApiError, Client, Config, RequestDeadlineExceeded, request_deadline
+from .match_handoff import READY, REASONS, REQUEST, checkpoint_loadable, read_record, wall_stamp, write_record
 from .preflight import (
     CAMPUS_DIRECT_HOSTS, OFFICIAL_HOSTS, OFFICIAL_LLM_BASE, PLACEHOLDER_PASSES, PLACEHOLDER_USERS,
     TEST_KEY_PREFIX, load_env,
@@ -29,6 +31,8 @@ DEFAULT_ENV = PACKAGE / '.env.match'
 DEFAULT_ROOT = PACKAGE / 'logs' / 'match'
 MATCH_SECONDS = 28_800
 HEARTBEAT_TIMEOUT = 180
+TRIAL_SECONDS = 180
+TRIAL_HEARTBEAT_TIMEOUT = 90
 STOP_GRACE = 10
 RECONNECT_DELAY = 31
 FAST_EXIT_WINDOW = 120
@@ -61,15 +65,39 @@ def load_match_env(path: Path) -> dict[str, str]:
     return env
 
 
-def _loadable(path: Path) -> bool:
-    from .skills.world_memo import WorldResourceMemo
-
+def _staged_version(root: Path, active: Path) -> Path | None:
+    """Claim a published release before asking the running bot to go offline."""
+    staged = root / 'staged'
+    if staged.is_symlink() or not (staged / 'tests_ok').is_file():
+        return None
+    if not all((staged / 'code' / entry).is_file()
+               for entry in ('mcagent/__init__.py', 'mcagent/loop/__main__.py')):
+        return None
     try:
-        return WorldResourceMemo().load_checkpoint(path, furnace_leases_out=[], log=lambda _: None)
-    except Exception:
-        # The child also treats a loader exception as a failed restore. Do not print
-        # exceptions or their data from files read during recovery.
-        return False
+        version = (staged / 'VERSION').read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', version):
+        return None
+    try:
+        if (active.parent / 'VERSION').read_text(encoding='utf-8').strip() == version:
+            return None
+    except (OSError, UnicodeError):
+        pass
+    archive = root / 'versions' / version
+    if archive.exists():
+        return None  # A release, including a rejected one, is only offered once.
+    # skills.combat resolves this runtime data relative to code's parent.
+    criteria = Path('docs/99-原始记录/criteria-1.21.11.json')
+    target = staged / criteria
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix('.tmp')
+        shutil.copyfile(active.parent / criteria, tmp)
+        tmp.replace(target)
+    archive.parent.mkdir(exist_ok=True)
+    staged.rename(archive)
+    return archive / 'code'
 
 
 class MatchMemo:
@@ -88,12 +116,12 @@ class MatchMemo:
             st = os.fstat(source.fileno())
             stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             if self._observed is not None and self._observed[0] == stamp:
-                return _loadable(self.path) if verify else self._observed[1]
+                return checkpoint_loadable(self.path) if verify else self._observed[1]
             with TemporaryDirectory(dir=self.path.parent) as tmp:
                 snapshot = Path(tmp) / self.path.name
                 with snapshot.open('wb') as out:
                     shutil.copyfileobj(source, out)
-                valid = _loadable(snapshot)
+                valid = checkpoint_loadable(snapshot)
                 if valid:
                     snapshot.replace(self.good)
                 self._observed = stamp, valid
@@ -110,7 +138,7 @@ class MatchMemo:
         else:
             card_hit('C-1318', '隔离整份不可读的比赛检查点')
             print(f'[match] 检查点不可读，原文件保留为 {bad.name}', flush=True)
-        if self.good.is_file() and _loadable(self.good):
+        if self.good.is_file() and checkpoint_loadable(self.good):
             # Keep the known good copy independent of any future damage to the primary.
             with TemporaryDirectory(dir=self.path.parent) as tmp:
                 snapshot = Path(tmp) / self.path.name
@@ -163,17 +191,67 @@ class MatchRunner:
         self.usage_file = root / 'llm-tokens'
         self.spawn, self.wall, self.clock, self.sleep = spawn, wall, clock, sleep
         self.stopping = False
+        self._pending: Path | None = None
+        self._requested_at = 0.0
+        self._handoff_log: dict | None = None
 
     def command(self, run_dir: Path, remaining: float) -> list[str]:
         return [sys.executable, '-m', 'mcagent.loop', '--mode', 'campaign', '--live', '--llm',
-                '--env-file', str(self.env_file), '--run-dir', str(run_dir),
+                '--env-file', str(self.env_file), '--run-dir', str(run_dir), '--match-supervised',
                 '--checkpoint', str(self.memo.path), '--max-seconds', str(remaining),
                 '--match-seconds', str(MATCH_SECONDS), '--match-elapsed', str(max(0.0, MATCH_SECONDS - remaining))]
 
     def _remaining(self) -> float:
         return 0.0 if self.stopping else self.ends_at - self.wall()
 
-    def _watch(self, child: subprocess.Popen, heartbeat: Path, started: float) -> tuple[str, int | None]:
+    def _offer_handoff(self, run_dir: Path, active: Path) -> bool:
+        try:
+            if self._pending is None:
+                self._pending = _staged_version(self.root, active)
+                self._requested_at = self.wall()
+            if self._pending is None:
+                return False
+            write_record(run_dir / REQUEST, {'version': self._pending.parent.name, 'requested_at': self._requested_at})
+        except OSError:
+            return False  # A staging/publish error must not interrupt a running match.
+        card_hit('C-1331', '已归档通过单测的待换版本，通知运行中的 bot')
+        return True
+
+    def _handoff_receipt(self, run_dir: Path) -> dict | None:
+        if self._pending is None:
+            return None
+        request, ready = read_record(run_dir / REQUEST), read_record(run_dir / READY)
+        disconnected_at, requested_at = ready.get('disconnected_at'), request.get('requested_at')
+        reason = ready.get('reason')
+        if (ready.get('version') == request.get('version') == self._pending.parent.name
+                and isinstance(reason, str) and reason in REASONS
+                and wall_stamp(requested_at) and wall_stamp(disconnected_at)
+                and max(requested_at, disconnected_at) <= self.wall()):
+            return ready
+        return None
+
+    def _record_handoff(self, heartbeat: Path | None = None, *, final: bool = False) -> None:
+        entry = self._handoff_log
+        if entry is None:
+            return
+        online_at = read_record(heartbeat).get('online_at') if heartbeat is not None else None
+        if wall_stamp(online_at) and entry['launched_at'] <= online_at <= self.wall():
+            entry['offline_seconds'] = round(online_at - entry['disconnected_at'], 3)
+        elif not final:
+            return
+        entry['time'] = self.wall()
+        try:
+            with (self.root / 'handoffs.jsonl').open('a', encoding='utf-8') as f:
+                f.write(json.dumps(entry) + '\n')
+        except OSError:
+            print('[match] 无法写入交接日志', flush=True)
+        finally:
+            self._handoff_log = None
+
+    def _watch(self, child: subprocess.Popen, run_dir: Path, started: float, active: Path,
+               *, trial: bool) -> tuple[str, int | None]:
+        heartbeat = run_dir / 'heartbeat.json'
+        offered = False
         last_beat = started
         last_stamp = None
         checkpoint_at = started + CHECKPOINT_INTERVAL
@@ -190,11 +268,18 @@ class MatchRunner:
                     # Measure from the write, not from this poll (which may have been delayed).
                     age = max(0.0, self.wall() - stamp / 1e9)
                     last_stamp, last_beat = stamp, max(started, now - age)
+                    self._record_handoff(heartbeat)
+            # Keep probation until a live beat at/after the three-minute mark.
+            trial = trial and last_beat - started < TRIAL_SECONDS
+            if trial and now - last_beat >= TRIAL_HEARTBEAT_TIMEOUT:
+                return 'trial_heartbeat_stale', None
             if now - last_beat >= HEARTBEAT_TIMEOUT:
                 return 'heartbeat_stale', None
             if now >= checkpoint_at:
                 self.memo.observe()
                 checkpoint_at = now + CHECKPOINT_INTERVAL
+            if not trial and not offered:
+                offered = self._offer_handoff(run_dir, active)
             self.sleep(min(1.0, remaining))
         return 'finished', None
 
@@ -214,12 +299,19 @@ class MatchRunner:
             f.write(json.dumps({'time': self.wall(), 'run': run_dir.name, 'reason': reason, 'returncode': code}) + '\n')
         print(f'[match] {run_dir.name} 事故: {reason} (退出码: {code})', flush=True)
 
+    def _wait_until(self, restart_at: float) -> None:
+        while (wait := min(1.0, self._remaining(), restart_at - self.clock())) > 0:
+            self.sleep(wait)
+
     def run(self, env: dict[str, str]) -> None:
         child_env = dict(env, LLM_TOKEN_USAGE_FILE=str(self.usage_file))
         child = None
         has_spawned = False
         fast_exits = 0
         number = _run_number(self.root)
+        active = PACKAGE.parent
+        fallback = None
+        known_offline = False
         try:
             while self._remaining() > 0:
                 self.memo.prepare()
@@ -232,19 +324,50 @@ class MatchRunner:
                 number += 1
                 started = self.clock()
                 print(f'[match] 启动 {run_dir.name}，距结束 {remaining:.0f}s', flush=True)
+                if self._handoff_log is not None:
+                    launched_at = self.wall()
+                    self._handoff_log.update(
+                        launched_at=launched_at,
+                        offline_until_launch_seconds=round(launched_at - self._handoff_log['disconnected_at'], 3),
+                    )
+                    card_hit('C-1331', '交接冷却已满 31 秒，从归档的待换目录启动')
                 try:
                     # Child output may contain arbitrary API error text. The operator
                     # gets structured incidents here and the loop's own run records.
-                    child = self.spawn(self.command(run_dir, remaining), cwd=PACKAGE.parent, env=child_env,
-                                       start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    child = self.spawn(self.command(run_dir, remaining), cwd=active,
+                                       env=dict(child_env, PYTHONPATH=str(active)), start_new_session=True,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except OSError:
                     reason, code = 'spawn_failed', None
                 else:
                     has_spawned = True
-                    reason, code = self._watch(child, run_dir / 'heartbeat.json', started)
+                    known_offline = False
+                    reason, code = self._watch(child, run_dir, started, active, trial=fallback is not None)
+                    self._record_handoff(run_dir / 'heartbeat.json', final=True)
                     if reason == 'finished':
                         card_hit('C-1318', '比赛截止或守护收到停止请求，结束子进程且不重启')
                         break
+                    if reason == 'exited' and code == 0 and (ready := self._handoff_receipt(run_dir)):
+                        self._stop(child)
+                        child = None
+                        known_offline = True
+                        fallback, active, self._pending = active, self._pending, None
+                        fast_exits = 0
+                        self._handoff_log = {
+                            'disconnected_at': ready['disconnected_at'], 'version': ready['version'],
+                            'reason': ready['reason'],
+                            'launched_at': None, 'offline_until_launch_seconds': None, 'offline_seconds': None,
+                        }
+                        # Only the remaining part of the cooldown is owed after reaping.
+                        wait = max(0.0, ready['disconnected_at'] + RECONNECT_DELAY - self.wall())
+                        self._wait_until(self.clock() + wait)
+                        continue
+                self._record_handoff(final=True)
+                if fallback is not None and (reason == 'trial_heartbeat_stale' or self.clock() - started < TRIAL_SECONDS):
+                    active = fallback
+                    card_hit('C-1331', '试运行退出或心跳停止，回退到前一版本')
+                    print(f'[match] 试运行失败，回退到上一版本（{reason}）', flush=True)
+                fallback = None
                 self._incident(run_dir, reason, code)
                 card_hit('C-1318', f'比赛守护处理事故：{reason}')
                 fast_exits = fast_exits + 1 if self.clock() - started < FAST_EXIT_WINDOW else 0
@@ -257,13 +380,12 @@ class MatchRunner:
                     card_hit('C-1318', '连续快速退出，重启间隔延长至两分钟')
                     print(f'!!! 比赛进程连续 {fast_exits} 次快速退出 — {delay}s 后继续重试 !!!', flush=True)
                 # Start the interval after the old process is reaped, including SIGKILL.
-                restart_at = self.clock() + delay
-                while (wait := min(1.0, self._remaining(), restart_at - self.clock())) > 0:
-                    self.sleep(wait)
+                self._wait_until(self.clock() + delay)
         finally:
             if child is not None:
                 self._stop(child)
-            if has_spawned:
+            self._record_handoff(final=True)
+            if has_spawned and not known_offline:
                 # Process status doesn't confirm server-side disconnect. Own it here
                 # so cleanup also works after a crash, SIGKILL or deadline in backoff.
                 _disconnect_with_cached_token(env)
