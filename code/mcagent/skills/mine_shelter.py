@@ -218,7 +218,7 @@ def _descent_target(state, info, y):
     return None
 
 
-def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
+def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False):
     stations = info.get('work_stations') or {}
     static_safe = mine_work_safe(state, st, info, in_place=True)
     bucket = False
@@ -227,20 +227,25 @@ def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
         from .pick_budget import bucket_kit_priority
         from .shelter_work import SmeltShelterIron, _gear_candidates
 
-        if state.count('raw_iron') or stations:
-            yield SmeltShelterIron.name, {}
+        need_bucket = bucket_kit_priority(state)
         bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
-                  and bucket_kit_priority(state) and _can_craft("bucket", state, info))
-        if bucket:
+                  and need_bucket and _can_craft("bucket", state, info))
+        if bucket_prep_only and bucket:
+            yield "craft_iron_gear", {"item": "bucket"}
+        if ((not bucket_prep_only or (need_bucket and state.count('iron_ingot') < 3))
+                and (state.count('raw_iron') or stations)):
+            yield SmeltShelterIron.name, {}
+        if not bucket_prep_only and bucket:
             yield "craft_iron_gear", {"item": "bucket"}
     if mine_work_ready(state, st, info):
         y = block_cell(st['pos'])[1]
         if state.count('diamond') < diamond_count and (
                 y <= _DIAMOND_DESCENT_START_Y or _descent_target(state, info, y) == _SEALED_DIAMOND_Y):
             yield 'mine_diamond', {'count': diamond_count}
-        if state.count('raw_iron') < iron_count:
+        if not bucket_prep_only and state.count('raw_iron') < iron_count:
             yield 'smelt_iron', {} if iron_count == 8 else {'count': iron_count}
-    if (static_safe and st['food'] < DEEP_MINE_WORK_MIN_FOOD and not info.get('craft_worksite_blocked')
+    if (not bucket_prep_only and static_safe and st['food'] < DEEP_MINE_WORK_MIN_FOOD
+            and not info.get('craft_worksite_blocked')
             and (table := stations.get('crafting_table')) is not None
             and eye_to_block_dist(st, table) <= STATION_EYE_REACH):
         for skill, args in _gear_candidates(state, has_table=True):

@@ -32,6 +32,7 @@ from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
 )
+from ..skills.enchant import enchant_book_material_needs
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
@@ -1280,6 +1281,15 @@ class MainLoop:
         if new_biome := self._record_current_biome():
             newly_recorded.append(new_biome)
 
+        need_cane = 0
+        if dim.removeprefix("minecraft:") == "overworld" and isinstance(self.planner, CampaignPlanner):
+            rules = self.planner.rules
+            enchant = rules.ledger_map.get("enchant_item")
+            if (enchant in rules.active_goals and rules._post_diamond_quota(self.state) is not None
+                    and not is_goal_achieved(enchant, self.state, rules.completed_advancements)
+                    and cur_pos is not None and not is_in_known_mine(self.state, cur_pos)):
+                _, need_cane = enchant_book_material_needs(self.state)
+
         find_blocks = getattr(self.client, "find_blocks", None)
         if callable(find_blocks):
             if ores := ores_for_dimension(dim):
@@ -1305,6 +1315,12 @@ class MainLoop:
                 payload = self._read_roadside_blocks(find_blocks, ["lava", "lava_cauldron"], min(radius, 16), 8)
                 if payload is not None:
                     memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
+            if need_cane:
+                payload = self._read_roadside_blocks(find_blocks, ["sugar_cane"], min(radius, 24), 8)
+                if payload is not None and memo.ingest_find_blocks(
+                    payload, dimension=dim, origin=cur_pos, radar_tags={"sugar_cane": ("sugar_cane",)},
+                ):
+                    card_hit("C-1021", "沿途记录观察到的甘蔗，供附魔用书")
             if self.state.count("glow_ink_sac") >= 1:
                 payload = self._read_roadside_blocks(find_blocks, list(SIGN_BLOCKS), radius, limit)
                 if payload is not None:

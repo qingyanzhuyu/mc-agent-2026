@@ -16,7 +16,7 @@ from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import covered_landmark_mine, is_night_pickaxe_window, safe_for_night_work
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_entries,
     iron_pick_replacement_due, iron_pick_reserve, iron_pick_status, total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
@@ -97,7 +97,6 @@ _UNDERGROUND_LANDMARKS = frozenset({
 _OCEAN_SURFACE_Y = 63
 SIDE_TRIP_MAX_S = 600.0
 SIDE_TRIP_COOLDOWN_S = 1800.0
-SIDE_TRIP_SURVEY_BUDGET_S = 120.0
 
 
 def diamond_milestone_reached(state, completed_advs):
@@ -499,11 +498,21 @@ def diamond_armor_is_optional(state, completed_advs) -> bool:
             and not state.count("netherite_upgrade_smithing_template"))
 
 
+def diamond_stock_quota(state, completed_advs) -> int | None:
+    """Held diamond budget for scoring and replacing a worn primary pick."""
+    if not diamond_armor_is_optional(state, completed_advs):
+        return None
+    primary = max(
+        (300 if left is None else left for name, _, left in iron_pick_entries(state) if name == "diamond_pickaxe"),
+        default=0,  # Owned but no usable pick entry (exhausted).
+    )
+    return (0 if "minecraft:story/enchant_item" in completed_advs else 2) + (3 if primary < 300 else 0)
+
+
 def diamond_push_ready(state, is_day):
     if not _diamond_push_context_ready(state, is_day):
         return False
-    if (diamond_armor_is_optional(state, state.completed_advancements)
-            and not state.is_in_sealed_shelter()):
+    if diamond_armor_is_optional(state, state.completed_advancements) and not state.is_in_sealed_shelter():
         # Open mine work and field crafting should go through the scoring queue.
         # Sealed shelters retain their separate safe in-place work and exit restrictions.
         if next_diamond_armor(state) is not None:
@@ -552,9 +561,10 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
     shiny_done = _SHINY_GEAR in completed_advs or any(_already_has_gear(item, state) for item in DIAMOND_ARMOR_ORDER)
     boots = "diamond_boots"
     if not diamond_armor_equipped(boots, state) and (
-        _already_has_gear(boots, state) or diamond_gear_inputs_ready(boots, state)
+        _already_has_gear(boots, state)
+        or (not diamond_armor_is_optional(state, completed_advs) and diamond_gear_inputs_ready(boots, state))
     ):
-        return "craft_diamond_gear", {"item": boots}, "优先制作并穿戴钻石靴", None if shiny_done else "shiny_gear"
+        return "craft_diamond_gear", {"item": boots}, "优先取得并穿戴钻石靴", None if shiny_done else "shiny_gear"
     armor_earned = iron_armor_earned(state, completed_advs)
     if upgrade := iron_armor_upgrade(state, earned=armor_earned):
         return upgrade

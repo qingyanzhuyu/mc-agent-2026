@@ -271,10 +271,6 @@ def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
     """Enough in-bag supplies for both the station and the enchantment."""
     if state.inventory_dirty or not state.count("lapis_lazuli") or (status.get("xp_level") or 0) < 1:
         return False
-    if not state.count("enchanting_table") and (
-        state.count("obsidian") < 4 or state.count("diamond") < 2 or not state.count("book")
-    ):
-        return False
     item = _enchant_input(state)
     # If a book is the target, it must be available after any table recipe consumes one.
     return item is not None and not _enchant_crafts(state, item).missing

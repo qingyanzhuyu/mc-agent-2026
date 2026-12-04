@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import mcagent.loop  # noqa: F401
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.night_mine_work import mine_supply_candidates
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked, MineStone, StoneSiteBlocked
 from mcagent.runtime import Replan, State
@@ -32,6 +34,7 @@ from mcagent.skills.sightline import block_cell
 from mcagent.skills.surface_return import ReturnToSurface, confirmed_surface
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from tests.test_night_mine_materials import MaterialsMine
 from test_underground_night import MineWorld, actions
 
 
@@ -533,7 +536,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         })
         self.assertEqual(RulePlanner().choose(state).skill.name, "mine_stone")
 
-    def test_known_night_mine_dispatch_follows_diamond_phase_inventory_target(self):
+    def test_known_night_mine_dispatch_stops_armor_mining_after_shiny_gear_and_pick(self):
         mined = "minecraft:story/mine_diamond"
         shiny = "minecraft:story/shiny_gear"
         boots = {"feet": "diamond_boots"}
@@ -542,9 +545,9 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         for pick, advancements, worn, held, target in (
             ("iron_pickaxe", (), {}, 0, 4),
             ("iron_pickaxe", (mined, shiny), boots, 2, 3),
-            ("diamond_pickaxe", (mined, shiny), boots, 7, 8),
-            ("diamond_pickaxe", (mined, shiny), chest, 6, 7),
-            ("diamond_pickaxe", (mined, shiny), legs, 4, 5),
+            ("diamond_pickaxe", (mined, shiny), boots, 7, None),
+            ("diamond_pickaxe", (mined, shiny), chest, 6, None),
+            ("diamond_pickaxe", (mined, shiny), legs, 4, None),
         ):
             with self.subTest(pick=pick, held=held, target=target):
                 state = _make_night_state(
@@ -557,7 +560,11 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 decision = planner.choose_survival_or_safe_mode(state)
                 self.assertIsNotNone(decision)
                 self.assertIsNotNone(decision.skill, decision.reason)
-                self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": target}))
+                if target is None:
+                    self.assertEqual((decision.skill.name, decision.skill.args["night_fallback"]),
+                                     ("mine_stone", True))
+                else:
+                    self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": target}))
 
     def test_night_diamond_dispatch_requires_known_site_and_active_phase(self):
         for pos, ledger, focus in (
@@ -629,6 +636,51 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         skill = armor.choose(state).skill
         self.assertEqual((skill.name, skill.args), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
         self.assertEqual(armor._shelter_work_ready(state, info, now=100), skill.name)
+
+    def test_optional_armor_sealed_mine_uses_scoring_budget_then_lapis_or_waits(self):
+        # Enchanting needs two diamonds; a worn pick adds three for its replacement.
+        # The old sealed count of four is wrong in both cases.
+        for diamonds, pick_uses in ((2, 1561), (5, 250)):
+            with self.subTest(diamonds=diamonds, pick_uses=pick_uses):
+                world = MaterialsMine(diamond=diamonds, obsidian=4, bucket=2, shield=1)
+                world.pick_uses["diamond_pickaxe"] = pick_uses
+                world.blocks[0, world.y + 1, -1] = "deepslate_lapis_ore"
+                ex, state = world.underground_session()
+                drive(seal_mine(ex, state, state.st), ex)
+                shelter = state.get_sealed_shelter()
+                self.assertTrue(state.is_in_sealed_shelter())
+                state.set_inventory({**state.inventory, "armor": {"feet": {"name": "diamond_boots"}}})
+                planner = RulePlanner(ledger=(GOAL_MAP["mine_diamond"], GOAL_MAP["enchant_item"]))
+                planner.completed_advancements.update({"minecraft:story/mine_diamond", "minecraft:story/shiny_gear"})
+
+                work = planner._choose_night_mining_skill(state, covered=True, shelter=shelter)
+                self.assertIsNotNone(work)
+                self.assertIsNotNone(work.skill, work.reason)
+                self.assertEqual((work.skill.name, work.skill.args), ("night_mine_branch", {"item": "lapis_lazuli"}))
+                with patch.dict(skill_base._COOLDOWN, {work.skill.cooldown_key(state): time.time() + 60}):
+                    wait = planner._choose_night_mining_skill(state, covered=True, shelter=shelter)
+                self.assertIsNone(getattr(wait, "skill", None))
+
+    def test_score_only_sealed_supply_reserves_last_empty_bucket_and_limits_iron(self):
+        lava = ("lava_bucket", "night_mine_materials", {"item": "lava_bucket"})
+        iron = ("lava_bucket", "night_mine_branch", {"item": "raw_iron"})
+        planner = RulePlanner(ledger=(GOAL_MAP["lava_bucket"], GOAL_MAP["enter_the_nether"]))
+        for stock, expected in (
+            ({"bucket": 1}, [iron, lava]),
+            ({"bucket": 1, "raw_iron": 2, "iron_ingot": 1}, [lava]),
+            ({"bucket": 1, "water_bucket": 1}, [lava]),
+            ({"bucket": 2}, [lava]),
+            ({"iron_ingot": 5}, [iron]),
+            ({"raw_iron_block": 1}, []),
+        ):
+            with self.subTest(stock=stock):
+                world = MaterialsMine(**stock)
+                ex, state = world.underground_session()
+                drive(seal_mine(ex, state, state.st), ex)
+                self.assertEqual(
+                    list(mine_supply_candidates(planner, state, state.get_sealed_shelter(), score_chain_only=True)),
+                    expected,
+                )
 
     def test_healthy_night_spawn_gets_one_wood_trip_then_crafts_and_mines(self) -> None:
         planner = RulePlanner(min_verified="offline")

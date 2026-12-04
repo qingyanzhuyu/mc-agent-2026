@@ -338,3 +338,134 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                 mine = self.select(bucket=1, evidence=evidence)
                 self.assertEqual(mine.name, "mine_obsidian")
                 self.assertFalse(mine.args["fill_bucket"])
+
+
+class PostDiamondPreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def setup_plan(self, *pending, **items):
+        from tests.test_diamond_push import IRON_TOOLS, SMELTED, state_with
+
+        state = state_with(("diamond_pickaxe", 299), crafting_table=1,
+                           armor={"feet": "diamond_boots", "chest": "diamond_chestplate"}, **items)
+        state.set_status({**state.st, "xp_level": 3})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("full_diamond_armor", *pending))
+        rules = RulePlanner(ledger=ledger, clock=self.clock)
+        rules.completed_advancements.update({
+            SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear",
+        })
+        from mcagent.runtime import EnvBlocked
+        for gid in pending:
+            rules._hub_suspensions[gid] = EnvBlocked(
+                "测试：根目标暂挂", missing_predicate=gid, searched_volume="local", wake_on="chunk_moved",
+            )
+        return state, rules
+
+    def test_suspended_scoring_goals_still_get_bucket_then_water(self):
+        for items, expected in (
+            ({"iron_ingot": 3}, ("craft_iron_gear", "item", "bucket")),
+            ({"bucket": 2}, ("mine_obsidian", "fill_bucket", True)),
+        ):
+            with self.subTest(items=items):
+                state, rules = self.setup_plan("lava_bucket", "form_obsidian", diamond=5, **items)
+                work = rules._choose_goal_or_fallback(state, None)
+                name, param, value = expected
+                self.assertEqual(work.skill.name, name, work.reason)
+                self.assertEqual(work.skill.args[param], value)
+
+    def test_lava_survey_cooldown_prevents_duplicate_survey_and_only_allows_surplus_armor(self):
+        state, rules = self.setup_plan("lava_bucket", "form_obsidian", diamond=12, bucket=1, water_bucket=1)
+        lava = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(lava.skill.name, "survey_island", lava.reason)
+        self.assertEqual((lava.skill.args["sectors"], lava.skill.args["radius"]), (4, 64))
+        armor = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(armor.goal_work_for, "full_diamond_armor")
+        self.assertEqual(armor.skill.args["item"], "diamond_leggings")
+
+        state.set_inventory({"items": [
+            {"name": "diamond_pickaxe", "count": 1, "durability": [299, 1561]},
+            {"name": "diamond", "count": 5}, {"name": "bucket", "count": 1},
+            {"name": "water_bucket", "count": 1}, {"name": "crafting_table", "count": 1},
+        ], "armor": state.inventory["armor"]})
+        waiting = rules._choose_goal_or_fallback(state, None)
+        self.assertIsNone(waiting.skill)
+        self.assertEqual(waiting.cooldown_remaining_s, 240)
+        self.clock.advance(240)
+        restarted = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(restarted.reason, lava.reason)
+
+
+    def test_general_survey_waits_until_no_scoring_prep_and_is_daylight_only(self):
+        state, rules = self.setup_plan("form_obsidian", diamond=5)
+        for unsafe in ({"health": 13}, {"is_day": False, "time_of_day": 16000},
+                       {"nearest_hostile": {"name": "zombie", "dist": 10}}):
+            with self.subTest(unsafe=unsafe):
+                safe = state.st.copy()
+                state.set_status({**safe, **unsafe})
+                work = rules._choose_goal_or_fallback(state, None)
+                self.assertNotIn(getattr(work.skill, "name", None), ("survey_island", "scout_island"))
+                state.set_status(safe)
+        general = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(general.skill.name, "survey_island", general.reason)
+        self.assertEqual((general.skill.args["sectors"], general.skill.args["radius"]), (4, 64))
+        self.assertIsNone(rules._choose_goal_or_fallback(state, None).skill)
+
+    def test_known_source_dispatches_obsidian_and_carried_farm_inputs_dispatch_enchant(self):
+        from tests.test_diamond_push import see_lava
+
+        state, rules = self.setup_plan("form_obsidian", "enchant_item", "enter_the_nether",
+                                       diamond=5, water_bucket=1, lava_bucket=1)
+        see_lava(state)
+        work = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual((work.skill.name, work.skill.args["fill_bucket"], work.skill.args["count"]),
+                         ("mine_obsidian", False, 4))
+
+        state, rules = self.setup_plan("enchant_item", "enter_the_nether", diamond=2, obsidian=4, leather=1,
+                                       sugar_cane=3, lapis_lazuli=1, water_bucket=1, lava_bucket=1)
+        see_lava(state)
+        work = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(work.skill.name, "enchant_item", work.reason)
+
+    def test_known_lava_bucket_and_ready_portal_are_dispatched_from_suspended_chains(self):
+        from tests.test_diamond_push import see_lava
+
+        state, rules = self.setup_plan("lava_bucket", diamond=5, bucket=1, water_bucket=1)
+        see_lava(state)
+        lava = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(lava.skill.name, "fill_lava_bucket", lava.reason)
+
+        state, rules = self.setup_plan("enter_the_nether", diamond=5, obsidian=10, flint_and_steel=1,
+                                       shield=1, cooked=8, cobblestone=32)
+        portal = rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(portal.skill.name, "build_and_enter_portal", portal.reason)
+        self.assertTrue(portal.skill.args["strict_preflight"])
+
+    def test_roadside_observation_makes_known_book_materials_actionable(self):
+        from mcagent.loop import LoopConfig, MainLoop
+        from mcagent.skills.testing import GridWorld
+
+        class BookShore(GridWorld):
+            def find_blocks(self, *, types, **kwargs):
+                return {"blocks": [{"name": "sugar_cane", "pos": [3, 64, 0]}]} if "sugar_cane" in types else {"blocks": []}
+
+            def get_entities(self, *, types, **kwargs):
+                cow = {"id": 3, "type": "animal", "name": "cow", "pos": [4, 64, 0]}
+                return {"entities": [cow] if "cow" in types else []}
+
+        world = BookShore(pos=(0.5, 64, 0.5), items={
+            "diamond_pickaxe": 1, "diamond": 2, "obsidian": 4, "lapis_lazuli": 1,
+        })
+        world.st.update(is_day=True, dimension="overworld", xp_level=1)
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(GOAL_MAP["enchant_item"],))
+        planner.rules.completed_advancements.add("minecraft:story/shiny_gear")
+        loop = MainLoop(world, state, ex, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        loop._maybe_roadside_scan(force=True)
+        from mcagent.skills.enchant import enchant_book_material_evidence
+
+        self.assertCountEqual(enchant_book_material_evidence(state), ("leather", "sugar_cane"))
+        state.set_status({**state.st, "health": 20, "on_ground": True})
+        decision = planner.rules._choose_goal_or_fallback(state, None)
+        self.assertEqual(decision.skill.name, "gather_enchant_book_material", decision.reason)
