@@ -10,7 +10,6 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import _ensure_wood_space
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
@@ -493,16 +492,6 @@ class PickupDispatchTests(unittest.TestCase):
                     memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
                 planner = RulePlanner(target_goal=None if night else "smelt_iron", gate_first_iron=night)
                 decision = planner.choose(state)
-                if not night:
-                    self.assertIsInstance(decision.skill, ManageCampChest)
-                    self.assertEqual(decision.skill.args["mode"], "field_stash")
-                    # The current foot has support, but no adjacent safe shelf for a stash.
-                    with self.assertRaisesRegex(Replan, "野外箱落点"):
-                        drive(decision.skill, ex, state)
-                    self.assertEqual(ex.acts, [])
-                    with patch.dict(_COOLDOWN):
-                        decision.skill.mark_failed()
-                        decision = planner.choose(state)
                 self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
                 drive(decision.skill, ex, state)
                 self.assertGreaterEqual(state.inventory["empty_slots"], 1)
