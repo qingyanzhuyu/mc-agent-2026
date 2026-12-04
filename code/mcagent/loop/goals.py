@@ -25,6 +25,7 @@ from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
+from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
@@ -46,10 +47,10 @@ from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
-    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS,
+    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
-    post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
@@ -157,6 +158,8 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.id == REINFORCE_IRON_ARMOR and (piece := next_iron_armor(state)) is not None:
+            return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
         if self.id == "enchant_item" and self.gather_fallbacks:
@@ -478,6 +481,19 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_without_items_s=35.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_iron.py"),
+    ),
+    GoalSpec(
+        id=REINFORCE_IRON_ARMOR,
+        title="补甲保命（铁胸甲、铁头盔、铁护腿）",
+        tier="T0_PREP",
+        score=0,
+        skill="craft_iron_gear",
+        skill_args=(("item", "iron_chestplate"), ("reinforce", True)),
+        prereq_goals=("obtain_armor",),
+        done_predicates=(REINFORCE_IRON_ARMOR,),
+        est_cost_s=15.0,
+        stage="graduated",
+        editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_armor_up.py"),
     ),
     GoalSpec(
         id="lava_bucket",
@@ -2574,6 +2590,8 @@ def goal_opportunity_available(
         if not state.count("bucket") and not iron_pick_count(state):
             card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
+    if goal.id == REINFORCE_IRON_ARMOR:
+        return iron_armor_earned(state, completed_advs) and next_iron_armor(state) is not None
     if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
         return False
     return not goal.requires_prereq_items_to_plan or (
@@ -2605,6 +2623,10 @@ def _eval_done_predicate(state: State, expr: str, memo: Any = None) -> bool:
 
     if lhs == FULL_DIAMOND_ARMOR:
         return not state.inventory_dirty and next_diamond_armor(state) is None
+    if lhs == REINFORCE_IRON_ARMOR:
+        return not state.inventory_dirty and all(
+            iron_armor_slot_protected(state, piece) for piece in IRON_ARMOR_REINFORCEMENT
+        )
 
     if lhs.startswith("enchantment_ready:"):
         parts = lhs.split(":", 2)
@@ -3230,6 +3252,7 @@ _NIGHT_UNDERGROUND_GOALS: frozenset[str] = frozenset({
     "prep_furnace",
     "iron_tools",
     "obtain_armor",
+    REINFORCE_IRON_ARMOR,
     "shiny_gear",
     "prep_diamond_pickaxe",
     FULL_DIAMOND_ARMOR,
@@ -3698,7 +3721,7 @@ def rank_actionable_goals(
             sleep_now = root_id == step_id == "sleep_in_bed" and immediate_opportunity_ready(
                 root_id, state, status, resolved_memo,
             )
-            diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
+            diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
             if (
                 root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
@@ -3721,7 +3744,7 @@ def rank_actionable_goals(
             first = raw_candidates[0][1]
             if first.root_goal.id == first.step_goal.id == "tactical_fishing":
                 card_hit("C-780", "近岸捞鱼已就绪，战术排序优先兑现后再推进铁后主线")
-            elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id):
+            elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id, state):
                 if any(step.root_goal.id == "obtain_armor" for _, step in raw_candidates):
                     card_hit("C-475", f"战术排序将 {first.root_goal.id} 排在铁甲前")
             elif core_active and post_iron_core_priority(first.root_goal.id):

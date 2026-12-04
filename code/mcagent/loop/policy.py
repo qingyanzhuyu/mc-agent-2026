@@ -124,8 +124,10 @@ from .bed_dispatch import (
 )
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
-    DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
-    diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
+    DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
+    deep_descent_restock_needed, diamond_departure_supply,
+    diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
+    next_core_gear_upgrade,
 )
 from .flee_retry import (
     consume_close_flee_stalls, flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_fast_flee_stall,
@@ -3093,7 +3095,7 @@ class RulePlanner:
 
     def _choose_ready_score_craft(
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
-        restore_pick: bool = False,
+        restore_pick: bool = False, armor_only: bool = False,
     ) -> Optional[PlanDecision]:
         """优先用铁兑现护具和空桶；没有可用采矿镐时才优先补镐。"""
         if restore_pick:
@@ -3103,27 +3105,45 @@ class RulePlanner:
                 self._last_selected_goal_id = tactical._last_selected_goal_id
                 card_hit("C-688", f"生存检查后优先派发补镐步骤 {skill.name}")
                 return self._goal_decision(skill, reason, for_goal_id=tactical._last_expand_supply_goal_id)
-        upgrade = next_core_gear_upgrade(state, self.completed_advancements) if local_table or night_mining else None
+        upgrade = next_core_gear_upgrade(state, self.completed_advancements)
+        armor_upgrade = is_protection_upgrade(upgrade)
+        has_worktable = local_table or night_mining
+        if (armor_only and not armor_upgrade) or (not has_worktable and not armor_upgrade):
+            upgrade = None
         pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
             not iron_pick_count(state) or iron_pick_restock(state, self.completed_advancements)
         )
-        if pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
+        if not armor_only and pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
             return pick
         if upgrade is not None and self.first_iron_rush(state):
             card_hit("C-372", "首镐前推迟非铁镐装备升级")
-            return None if pick_first else self._choose_funded_iron_pick(state, local_table, night_mining)
-        if (diamond is not None and upgrade is not None
+            return None if pick_first or armor_only else self._choose_funded_iron_pick(state, local_table, night_mining)
+        if (not armor_upgrade and diamond is not None and upgrade is not None
                 and (upgrade[0], upgrade[1]) != (diamond.name, diamond.args)
                 and upgrade[1].get("item") not in EARLY_IRON_GEAR):
             card_hit("C-475", f"钻石阶段可推进，暂不合成 {upgrade[1]['item']}")
             upgrade = None
         if upgrade is not None:
-            name, args, reason, gid = upgrade
-            if (skill := self._try_make(name, args, state)) is not None:
-                card_hit("C-397", f"材料已齐，派发核心装备 {args['item']}")
-                self._last_selected_goal_id = gid if gid in self.ledger_map else None
-                return self._goal_decision(skill, reason)
-        return None if pick_first else self._choose_funded_iron_pick(state, local_table, night_mining)
+            candidates = (upgrade,)
+            if armor_upgrade and upgrade[0] == "craft_diamond_gear":
+                if fallback := iron_armor_upgrade(state, earned=iron_armor_earned(state, self.completed_advancements)):
+                    candidates += (fallback,)
+            for name, args, reason, gid in candidates:
+                if not has_worktable and not (
+                    state.count(args["item"]) or can_afford_gear(state, "crafting_table")
+                ):
+                    continue
+                if (skill := self._try_make(name, args, state)) is not None:
+                    card_hit("C-397", f"材料已齐，派发核心装备 {args['item']}")
+                    if armor_upgrade and name == "craft_diamond_gear" and (
+                        gid is None or (diamond is not None and diamond.name == "mine_diamond")
+                    ):
+                        card_hit("C-971", "优先派发钻石靴，先于下矿或回补已拿过的进度")
+                    self._last_selected_goal_id = gid if gid in self.ledger_map else None
+                    if armor_upgrade and is_night_shelter_window(state.st) and _armor_points_of(state) < 6:
+                        card_hit("C-971", f"夜间低于六点护甲，先穿 {args['item']} 再出发")
+                    return self._goal_decision(skill, reason)
+        return None if pick_first or armor_only else self._choose_funded_iron_pick(state, local_table, night_mining)
 
     def _choose_funded_iron_pick(self, state: State, local_table: bool, night_mining: bool) -> Optional[PlanDecision]:
         restock = iron_pick_restock(state, self.completed_advancements) or deep_descent_restock_needed(
@@ -3279,6 +3299,10 @@ class RulePlanner:
             return meal
         # 聚焦时只推进当前链；有床且在激活目标内时，仍优先执行即时睡眠。
         if self.target_goal:
+            if night_safe and _armor_points_of(state) < 6 and (armor := self._choose_ready_score_craft(
+                state, local_table=False, night_mining=True, armor_only=True,
+            )) is not None:
+                return armor
             if (diamond := self._priority_diamond_work(state)) is not None:
                 if is_night_pickaxe_window(st):
                     return (choose_bed_priority(self, state, st, collect_food_first=lease_hp_ok)
@@ -3334,8 +3358,9 @@ class RulePlanner:
                 not local_table and is_night_pickaxe_window(st) and iron_pick_status(state) == "ok"
                 and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
             )
-            if not defer_spare and (choice := self._choose_ready_score_craft(
-                state, local_table=local_table, diamond=diamond[0] if diamond else None, restore_pick=restore_pick,
+            if (choice := self._choose_ready_score_craft(
+                state, local_table=local_table, diamond=diamond[0] if diamond else None,
+                restore_pick=restore_pick and not defer_spare, armor_only=defer_spare,
             )) is not None:
                 return choice
 
@@ -3910,6 +3935,8 @@ class RulePlanner:
                     return skill, None
             return None
 
+        upgrade = next_core_gear_upgrade(state, self.completed_advancements)
+        protection = (upgrade[:2],) if is_protection_upgrade(upgrade) else ()
         diamond = None
 
         def diamond_candidates():
@@ -3925,6 +3952,7 @@ class RulePlanner:
         iron_rush = self.first_iron_rush(state)
         candidates = shelter_work_candidates(
             state, info, now=now, extra_work=diamond_candidates(), first_iron=iron_rush,
+            protection_work=protection, armor_earned=iron_armor_earned(state, self.completed_advancements),
             defer_food=iron_rush and not first_iron_needs_food(float(st.get("food", 20)), state.hp),
         )
         for name, args in candidates:
@@ -3933,7 +3961,7 @@ class RulePlanner:
             if (skill := self._try_make(name, args, state)) is not None:
                 if name == "eat_food":
                     skill.shelter_only = True
-                return skill, None
+                return skill, upgrade[3] if (name, args) in protection else None
         if shelter_descent_ready(state, st, info):
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info, diamond=diamond)
             if choice is not None and choice.skill is not None:
@@ -3984,6 +4012,9 @@ class RulePlanner:
                             and (skill.name == "smelt_shelter_iron" or state.hp < 14.0
                                  or st.get("food", 20) < MINE_WORK_MIN_FOOD or not hostile_clear(st, 12.0))):
                         card_hit("C-967", f"深层封口矿道优先派发 {skill.name} 而不等天亮")
+                if goal_id == REINFORCE_IRON_ARMOR:
+                    self._last_selected_goal_id = goal_id
+                    return self._goal_decision(skill, "封口内先就地补甲，再继续夜间作业")
                 if skill.name in ("mine_diamond", "craft_diamond_gear") and not getattr(skill, "covered_mining", False):
                     return self._dispatch_diamond_work(work, sealed=True)
                 if skill.name == "craft_gear" and skill.args.get("item") == "iron_pickaxe":
@@ -4195,6 +4226,10 @@ class RulePlanner:
         covered: bool = False, shelter: Optional[dict] = None,
     ) -> Optional[PlanDecision]:
         """已通过夜间安全检查，优先推进已知矿道的当前钻石阶段。"""
+        if (not covered and _armor_points_of(state) < 6 and (
+            choice := self._choose_ready_score_craft(state, local_table=False, night_mining=True, armor_only=True)
+        ) is not None):
+            return choice
         if not covered and diamond is not None:
             if diamond[0].name == "mine_diamond" and self._hold_night_diamond_for_iron(state):
                 return PlanDecision(

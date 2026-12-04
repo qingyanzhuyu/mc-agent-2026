@@ -131,11 +131,13 @@ class PickBudgetTests(unittest.TestCase):
         for materials in ({"iron_ingot": 3, "stick": 2}, {"iron_ingot": 3, "oak_planks": 2},
                           {"iron_ingot": 2, "stick": 2}, {"iron_ingot": 3}):
             with self.subTest(materials=materials):
-                world = self.world(iron_pickaxe=1, crafting_table=1, shield=1, bucket=1, iron_helmet=1,
-                                   iron_boots=1, **materials)
+                world = self.world(iron_pickaxe=1, crafting_table=1, shield=1, bucket=1, **materials)
                 world.st["pos"] = [0.5, 43.0, 0.5]
                 _, state = world.session()
-                next(row for row in state.inventory["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
+                inv = world.inventory()
+                next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
+                inv["armor"] = {"head": {"name": "iron_helmet"}, "feet": {"name": "iron_boots"}}
+                state.set_inventory(inv)
                 prep = materials["iron_ingot"] >= 3 and bool(materials.keys() & {"stick", "oak_planks"})
                 self.assertIs(diamond_push_ready(state, True), not prep)
                 if prep:

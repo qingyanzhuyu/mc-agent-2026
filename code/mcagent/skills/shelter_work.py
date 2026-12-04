@@ -189,13 +189,15 @@ def shelter_furnace_craft_ready(state, st, info, *, looking_for_table=False):
             and can_afford_gear(state, "furnace", assume_no_table=True))
 
 
-def _gear_candidates(state, *, has_table, first_iron=False):
+def _gear_candidates(state, *, has_table, first_iron=False, armor_earned=False):
     from ..loop.starter_skills import can_afford_gear
-    from .iron_gear import _can_craft
+    from .iron_gear import IRON_ARMOR_REINFORCEMENT, _can_craft
 
     pick = best_pickaxe(state)
     if state.count("iron_ingot"):
         for item in _IRON_GEAR:
+            if armor_earned and item in IRON_ARMOR_REINFORCEMENT:
+                continue  # These pieces use the ordered reinforcement step and its spare-pick budget.
             if item == "iron_pickaxe":
                 count = iron_pick_count(state)
                 if count == 1 and can_afford_gear(state, item, assume_no_table=not has_table):
@@ -258,7 +260,10 @@ def shelter_station_needs(state, info, *, now):
     return kinds
 
 
-def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=False, defer_food=False):
+def shelter_work_candidates(
+    state, info, *, now=None, extra_work=(), protection_work=(), first_iron=False, defer_food=False,
+    armor_earned=False,
+):
     """Inventory prerequisites and priority shared by the waiting skill and planner."""
     from ..loop.starter_skills import total_cobble
 
@@ -280,12 +285,16 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=
     can_place = _can_place_station(info, can_excavate=can_mine)
     has_table = "crafting_table" in info.get("work_stations", {})
     table_work_possible = (has_table or can_place) and not info.get("craft_worksite_blocked")
+    if not first_iron:
+        for name, args in protection_work:
+            if table_work_possible or state.count(args["item"]):
+                yield name, args
     if can_mine and not local_leases and not shelter_mining_safety_pause(state, info):
         for name, args in extra_work:
             if name != "mine_diamond" or not (shelter_mining_spent(info) or shelter_descent_ready(state, st, info)):
                 yield name, args
     if table_work_possible:
-        yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron)
+        yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron, armor_earned=armor_earned)
     food, iron = _smelt_inputs(state)
     if food and not food_due and defer_food:
         card_hit("C-372", "封口内血食达标，不主动投炉烹食")

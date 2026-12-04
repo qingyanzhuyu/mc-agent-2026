@@ -506,7 +506,7 @@ def collect_objective_candidates(
         prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in chain[-1].prereq_items)
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
         progression_priority = (PICK_RESTORE_PRIORITY if restoring else
-                                diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0)
+                                diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
         if g.id in QUICK_OPPORTUNITY_GOALS and prereqs_met and immediate_opportunity_ready(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
         ):

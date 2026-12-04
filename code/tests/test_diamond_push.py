@@ -47,38 +47,44 @@ class DiamondPushTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def test_iron_surplus_prioritizes_shield_bucket_helmet_then_full_set(self):
-        items = {"iron_ingot": 14, "oak_planks": 6}
-        for piece, cost in (("shield", 1), ("bucket", 3), ("iron_helmet", 5), ("iron_boots", 4),
-                            ("iron_chestplate", 8), ("iron_leggings", 7)):
+    def test_first_iron_gear_then_funded_reinforcement(self):
+        items, worn = {"iron_ingot": 14, "oak_planks": 6}, {}
+        for piece, cost, slot in (("shield", 1, None), ("bucket", 3, None), ("iron_helmet", 5, "head"),
+                                  ("iron_chestplate", 8, "chest"), ("iron_leggings", 7, "legs")):
             with self.subTest(piece=piece):
-                items["iron_ingot"] = max(items["iron_ingot"], cost)
-                state = state_with(("iron_pickaxe", 200), **items)
+                reinforce = bool(worn)
+                items["iron_ingot"] = max(items["iron_ingot"], cost + (3 if reinforce else 0))
+                state = state_with(("iron_pickaxe", 200), armor=worn, **items)
                 upgrade = next_core_gear_upgrade(state, set())
+                args = {"item": piece, "reinforce": True} if reinforce else {"item": piece}
                 self.assertIsNotNone(upgrade)
-                self.assertEqual(upgrade[:2], ("craft_iron_gear", {"item": piece}))
-                items[piece] = 1
+                self.assertEqual(upgrade[:2], ("craft_iron_gear", args))
+                if slot:
+                    worn[slot] = piece
+                else:
+                    items[piece] = 1
                 items["iron_ingot"] -= cost
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
         state = state_with(iron_ingot=5, oak_planks=6, shield=1)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
-        state = state_with(("iron_pickaxe", 200), iron_ingot=8, shield=1, bucket=1, iron_boots=1, iron_helmet=1)
-        state.set_inventory({**state.inventory, "armor": {"chest": {"name": "diamond_chestplate"}}})
+        state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=1,
+                           armor={"chest": "diamond_chestplate", "head": "iron_helmet", "feet": "iron_boots"})
         upgrade = next_core_gear_upgrade(state, set())
         self.assertIsNotNone(upgrade)
-        self.assertEqual(upgrade[1], {"item": "iron_leggings"})
+        self.assertEqual(upgrade[1], {"item": "iron_leggings", "reinforce": True})
 
     def test_day_and_night_dispatch_funded_upgrades_before_spare_pick_or_mining(self):
         for day in (True, False):
             for items, want in (
                 ({"iron_ingot": 1, "oak_planks": 6}, "shield"),
-                ({"iron_ingot": 9, "diamond": 3, "stick": 2, "diamond_boots": 1}, "diamond_pickaxe"),
-                ({"diamond": 3, "oak_planks": 2, "diamond_boots": 1}, "diamond_pickaxe"),
+                ({"iron_ingot": 9, "diamond": 3, "stick": 2}, "diamond_pickaxe"),
+                ({"diamond": 3, "oak_planks": 2}, "diamond_pickaxe"),
                 ({"diamond": 4, "diamond_pickaxe": 1}, "diamond_boots"),
             ):
                 with self.subTest(day=day, want=want):
-                    state = state_with(("iron_pickaxe", 200), day=day, crafting_table=1, **items)
+                    state = state_with(("iron_pickaxe", 200), day=day, crafting_table=1,
+                                       armor={"feet": "diamond_boots"} if want == "diamond_pickaxe" else None, **items)
                     if not day:
                         state.set_status({**state.st, "time_of_day": 16000})
                     planner = CampaignPlanner(strategy="rule")
@@ -111,7 +117,9 @@ class DiamondPushTests(unittest.TestCase):
         for day in (True, False):
             with self.subTest(day=day):
                 state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0, crafting_table=1,
-                                   iron_ingot=8, shield=1, bucket=1, iron_boots=1, iron_helmet=1)
+                                   iron_ingot=11, shield=1, bucket=1, armor={
+                                       "feet": "iron_boots", "head": "iron_helmet",
+                                   })
                 if not day:
                     state.set_status({**state.st, "time_of_day": 16000})
                 planner = CampaignPlanner(strategy="rule")
@@ -251,7 +259,8 @@ class DiamondPushTests(unittest.TestCase):
                 planner = CampaignPlanner(strategy=strategy, ledger=ledger)
                 planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
                 decision = planner.select(state, [])
-                self.assertEqual((decision.skill.name, decision.skill.args), ("craft_iron_gear", {"item": "bucket"}))
+                self.assertEqual((decision.skill.name, decision.skill.args),
+                                 ("craft_iron_gear", {"item": "bucket", "reinforce": False}))
 
     def test_ready_shore_fishing_passes_strategy_and_dispatch_during_diamond_push(self):
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "lava_bucket", "tactical_fishing"))

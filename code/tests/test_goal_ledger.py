@@ -479,10 +479,10 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                               "cooked_beef": 4}
                 planner = CampaignPlanner(strategy=strategy, min_verified="live")
 
-                def choose(p, **items):
+                def choose(p, *, armor=None, **items):
                     state.set_inventory({"items": [
                         {"name": name, "count": count} for name, count in {**base_items, **items}.items()
-                    ]})
+                    ], "armor": {slot: {"name": name, "count": 1} for slot, name in (armor or {}).items()}})
                     skill = p.select(state, []).skill
                     self.assertIsNotNone(skill)
                     return skill
@@ -505,13 +505,15 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     ({"iron_ingot": 6, "iron_pickaxe": 1, "shield": 1}, ("craft_iron_gear", "bucket")),
                     ({"iron_ingot": 5, "iron_pickaxe": 1, "shield": 1, "bucket": 1},
                      ("craft_iron_gear", "iron_helmet")),
-                    ({"iron_ingot": 4, "iron_pickaxe": 1, "shield": 1, "bucket": 1, "iron_helmet": 1},
-                     ("craft_iron_gear", "iron_boots")),
-                    ({"iron_ingot": 8, "iron_pickaxe": 1, "shield": 1, "bucket": 1, "iron_helmet": 1, "iron_boots": 1},
+                    ({"iron_ingot": 11, "iron_pickaxe": 1, "shield": 1, "bucket": 1,
+                      "armor": {"head": "iron_helmet"}},
                      ("craft_iron_gear", "iron_chestplate")),
+                    ({"iron_ingot": 10, "iron_pickaxe": 1, "shield": 1, "bucket": 1,
+                      "armor": {"head": "iron_helmet", "chest": "iron_chestplate"}},
+                     ("craft_iron_gear", "iron_leggings")),
                     ({"diamond": 4, "iron_pickaxe": 1, "iron_boots": 1, "shield": 1},
                      ("craft_diamond_gear", "diamond_boots")),
-                    ({"diamond": 3, "iron_pickaxe": 1, "diamond_boots": 1, "shield": 1},
+                    ({"diamond": 3, "iron_pickaxe": 1, "armor": {"feet": "diamond_boots"}, "shield": 1},
                      ("craft_diamond_gear", "diamond_pickaxe")),
                 ):
                     skill = choose(planner, **stock)

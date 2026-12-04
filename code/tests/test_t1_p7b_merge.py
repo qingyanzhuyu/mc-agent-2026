@@ -65,7 +65,8 @@ class P7bIntegrationTests(unittest.TestCase):
                 self.assertIn("物资被预留", errors[0])
                 book.release("existing_plan")
                 self.assertEqual(validate(), (True, []))
-                self.assertEqual(planner.select(state, []).skill.args, {"item": "flint_and_steel"})
+                self.assertEqual(planner.select(state, []).skill.args,
+                                 {"item": "flint_and_steel", "reinforce": False})
 
     def test_each_strategy_dispatches_through_timeout_recovery_without_resending(self):
         for strategy in STRATEGIES:

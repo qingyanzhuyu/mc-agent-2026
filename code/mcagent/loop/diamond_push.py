@@ -10,7 +10,7 @@ from ..skills.axolotl_hunt import axolotl_hunt_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
-from ..skills.iron_gear import EARLY_IRON_GEAR, _affordable, next_early_iron_gear
+from ..skills.iron_gear import EARLY_IRON_GEAR, _affordable, next_early_iron_gear, next_iron_armor
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import is_night_pickaxe_window
@@ -37,13 +37,14 @@ DIAMOND_DEFERRED_GOALS = frozenset({
 })
 SMALL_GOALS = DIAMOND_DEFERRED_GOALS | {"lava_bucket", "sleep_in_bed", "tactical_fishing"}
 FULL_DIAMOND_ARMOR = "full_diamond_armor"
+REINFORCE_IRON_ARMOR = "reinforce_iron_armor"
 DIAMOND_GEAR_PHASES = ("shiny_gear", "prep_diamond_pickaxe", FULL_DIAMOND_ARMOR)
 DIAMOND_READINESS_GOALS = frozenset(("mine_diamond", *DIAMOND_GEAR_PHASES))
 _MIN_PICK_USES = 80
 
 
 POST_IRON_CORE_ORDER = (
-    "iron_tools", "mine_diamond", "shiny_gear", "obtain_armor",  # card_hit: 无（仅调整静态核心目标顺序）
+    "iron_tools", REINFORCE_IRON_ARMOR, "mine_diamond", "shiny_gear", "obtain_armor",
     "prep_diamond_pickaxe",
     "summon_iron_golem",
     "form_obsidian", "enter_the_nether",
@@ -55,11 +56,12 @@ _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
 )}
 _DIAMOND_PRIORITY = {
     goal: priority for priority, goal in enumerate(
-        ("prep_diamond_pickaxe", "mine_diamond", "shiny_gear"),
+        ("prep_diamond_pickaxe", "mine_diamond", "shiny_gear", REINFORCE_IRON_ARMOR),
         start=len(_CORE_PRIORITY) + 1,
     )
 }
-QUICK_OPPORTUNITY_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
+_FUNDED_BOOTS_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
+QUICK_OPPORTUNITY_PRIORITY = _FUNDED_BOOTS_PRIORITY + 1
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
 READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
@@ -119,10 +121,12 @@ def post_iron_core_priority(goal_id):
     return priority
 
 
-def diamond_goal_priority(root_id, step_id):
+def diamond_goal_priority(root_id, step_id, state):
     """Raise executable diamond phases, not their unmet wood/stone/iron dependencies."""
     if step_id not in (root_id, "mine_diamond"):
         return 0
+    if root_id == step_id == "shiny_gear" and diamond_gear_inputs_ready("diamond_boots", state):
+        return _FUNDED_BOOTS_PRIORITY
     if root_id == FULL_DIAMOND_ARMOR:
         card_hit("C-562", "全套钻甲不再抢跑，黑曜石与下界门可优先排序")
     return _DIAMOND_PRIORITY.get(root_id, 0)
@@ -376,14 +380,37 @@ _IRON_UPGRADES = tuple((item, dict(RECIPES[item].ingredients)["iron_ingot"]) for
                        if item not in _EARLY_IRON_COST)
 
 
+def iron_armor_earned(state, completed_advs) -> bool:
+    return _OBTAIN_ARMOR in completed_advs or any(state.count(piece) for piece in IRON_ARMOR_ORDER)
+
+
+def is_protection_upgrade(upgrade) -> bool:
+    return upgrade is not None and (
+        upgrade[3] == REINFORCE_IRON_ARMOR
+        or (upgrade[0] == "craft_diamond_gear" and upgrade[1]["item"] == "diamond_boots")
+    )
+
+
+def iron_armor_upgrade(state, *, earned: bool):
+    if earned and (item := next_iron_armor(state)) is not None:
+        return ("craft_iron_gear", {"item": item, "reinforce": True},
+                f"预留备用铁镐，补齐并穿戴 {item}", REINFORCE_IRON_ARMOR)
+    return None
+
+
 def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str | None] | None:
     """Choose an in-bag upgrade; callers still enforce safety, worksite and cooldown."""
     if state.inventory_dirty:
         return None
     shiny_done = _SHINY_GEAR in completed_advs or any(_already_has_gear(item, state) for item in DIAMOND_ARMOR_ORDER)
-    if not shiny_done and diamond_gear_inputs_ready("diamond_boots", state):
-        card_hit("C-475", "钻石足够做靴，先于钻石镐兑现钻石护体")
-        return "craft_diamond_gear", {"item": "diamond_boots"}, "先兑现钻石护体，再升级钻石镐", "shiny_gear"
+    boots = "diamond_boots"
+    if not diamond_armor_equipped(boots, state) and (
+        _already_has_gear(boots, state) or diamond_gear_inputs_ready(boots, state)
+    ):
+        return "craft_diamond_gear", {"item": boots}, "优先制作并穿戴钻石靴", None if shiny_done else "shiny_gear"
+    armor_earned = iron_armor_earned(state, completed_advs)
+    if upgrade := iron_armor_upgrade(state, earned=armor_earned):
+        return upgrade
     if not _already_has_gear("diamond_pickaxe", state):
         # If we lost the mining pick, three diamonds can restore the ability to mine the fourth.
         if (shiny_done or not tool_ready(state, "pickaxe", "iron")) and diamond_gear_inputs_ready("diamond_pickaxe", state):
@@ -391,22 +418,22 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
                     "钻石与木料已齐，升级钻石镐", "prep_diamond_pickaxe")
     elif (piece := next_diamond_armor(state)) is not None:
         if _already_has_gear(piece, state) or diamond_gear_inputs_ready(piece, state):
-            gid = "shiny_gear" if piece == "diamond_boots" and not shiny_done else FULL_DIAMOND_ARMOR
-            return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", gid
+            return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", FULL_DIAMOND_ARMOR
 
     surplus = state.count("iron_ingot") - iron_pick_reserve(state, "iron_ingot")
     if surplus <= 0:
         return None
-    armor_goal = "obtain_armor" if _OBTAIN_ARMOR not in completed_advs and not any(
-        state.count(piece) for piece in IRON_ARMOR_ORDER
-    ) else None
-    if item := next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs):
+    armor_goal = None if armor_earned else "obtain_armor"
+    item = next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs)
+    if item and not (armor_earned and item == "iron_helmet"):
         if surplus < _EARLY_IRON_COST[item] or not _affordable(item, state):
             return None
         card_hit("C-611", f"首镐后的铁料优先制作 {item}")
         return "craft_iron_gear", {"item": item}, f"用现有铁锭优先补齐 {item}", (
             armor_goal if item == "iron_helmet" else None
         )
+    if armor_earned:
+        return None  # Post-advancement iron armor goes through the spare-pick budget above.
     for item, cost in _IRON_UPGRADES:
         if surplus >= cost and not state.count(item) and not _already_has_gear(
             "diamond_" + item.removeprefix("iron_"), state,

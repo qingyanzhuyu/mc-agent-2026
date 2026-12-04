@@ -23,12 +23,12 @@ class IronOrderAndReserveTests(unittest.TestCase):
                 self.assertEqual(plan[:2], ("craft_iron_gear", {"item": "shield"}))
                 self.assertTrue(RulePlanner()._materials_ready(make(*plan[:2]), state))
 
-    def test_bucket_and_helmet_precede_other_iron_armor(self):
+    def test_initial_shield_and_bucket_do_not_spend_reinforcement_budget(self):
         for ingots, gear, expected in (
             (3, {}, "bucket"),
             (4, {"bucket": 1}, None),
             (5, {"bucket": 1}, "iron_helmet"),
-            (4, {"lava_bucket": 1, "iron_helmet": 1}, "iron_boots"),
+            (4, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, None),
         ):
             with self.subTest(ingots=ingots, gear=gear):
                 state = state_with(("iron_pickaxe", 200), iron_ingot=ingots, shield=1, **gear)
