@@ -40,7 +40,7 @@ from ..skills.diamond import (
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
-    passive_douse_deferred, shore_flee_deferred,
+    passive_douse_deferred,
 )
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
@@ -2217,7 +2217,7 @@ class RulePlanner:
         open_water_backoff = not physical_hazard and open_water_surface_cooling(
             state, state.st, read_block=read_block,
         )
-        stall_backoff = not physical_hazard and (shore_flee_deferred(state) or flee_stall_active(state))
+        stall_backoff = not physical_hazard and flee_stall_active(state)
         defend = not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
         if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None

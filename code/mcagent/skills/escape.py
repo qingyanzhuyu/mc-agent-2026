@@ -3053,83 +3053,6 @@ def _flee_water_platform(
     return False
 
 
-_SHORE_FLEE_BACKOFF_S = 5.0
-_SHORE_FLEE_MIN_DIST = 6.0
-
-
-def _shore_drowned_id(st: Mapping[str, Any]) -> int | None:
-    mob = st.get("nearest_hostile")
-    if (isinstance(mob, Mapping) and bare(mob.get("name")) == "drowned"
-            and type(entity_id := mob.get("id")) is int
-            and type(dist := mob.get("dist")) in (int, float)
-            and _SHORE_FLEE_MIN_DIST <= dist < math.inf):
-        return entity_id
-    return None
-
-
-@dataclass(frozen=True, slots=True)
-class _ShoreFleeBackoff:
-    scope: tuple[tuple[str, int, int], int]
-    cell: Cell
-    hostile_id: int
-    hp: float
-    until: float
-
-    def matches(self, state: "State", st: dict) -> bool:
-        return (time.monotonic() < self.until and (state.world_scope(), state.connection_epoch) == self.scope
-                and state.hp >= self.hp and _shore_drowned_id(st) == self.hostile_id
-                and (pos := _valid_vec3(st.get("pos"))) is not None and block_cell(pos) == self.cell
-                and not _unsafe_to_hold_position(state, st) and state.get_recent_hurt(max_age_s=6.0) is None)
-
-
-_shore_flee_backoffs: WeakKeyDictionary[State, _ShoreFleeBackoff] = WeakKeyDictionary()
-
-
-def shore_flee_deferred(state: "State") -> bool:
-    hold = _shore_flee_backoffs.get(state)
-    if hold is None:
-        return False
-    if hold.matches(state, state.snapshot()):
-        return True
-    _shore_flee_backoffs.pop(state, None)
-    return False
-
-
-def _defer_shore_flee(ex: "Executor", state: "State", st: dict, cache: Any, dim: str) -> bool:
-    """Short retry delay, not proof of safety: §3.5 does not expose tridents."""
-    entity_id = _shore_drowned_id(st)
-    pos = _valid_vec3(st.get("pos"))
-    if (entity_id is None or pos is None or _unsafe_to_hold_position(state, st)
-            or state.get_recent_hurt(max_age_s=6.0) is not None):
-        return False
-    from .combat_eval import observe_nearby_hostiles
-
-    scope = state.world_scope(), state.connection_epoch
-    hp = state.hp
-    try:
-        threats = observe_nearby_hostiles(ex, state, radius=14, require_entities=True)
-    except ApiError as err:
-        if err.kind == FATAL:
-            raise
-        return False
-    if (len(threats) != 1 or threats[0].get("id") != entity_id or bare(threats[0].get("name")) != "drowned"
-            or (mob_pos := _valid_vec3(threats[0].get("pos"))) is None
-            or pos[1] - mob_pos[1] < 2.0 or math.dist(pos, mob_pos) < _SHORE_FLEE_MIN_DIST
-            or not has_landing_support(ex.client, st, cache=cache)):
-        return False
-    x, y, z = block_cell(mob_pos)
-    cells = ((x, y, z), (x, y + 1, z))
-    blocks = terrain_blocks(ex.client, cells, cache=cache, dimension=dim, force=True, opaque=False,
-                            reason="核验岸外溺尸浸在两格水中", need_props=False)
-    if any(not nav_control.is_water_block(bare(blocks.get(cell, {}).get("name"))) for cell in cells):
-        return False
-    hold = _ShoreFleeBackoff(scope, block_cell(pos), entity_id, hp, time.monotonic() + _SHORE_FLEE_BACKOFF_S)
-    if not hold.matches(state, state.snapshot()):
-        return False
-    _shore_flee_backoffs[state] = hold
-    return True
-
-
 def _guard_without_retreat(
     ex: "Executor", state: "State", shield_yaw: float,
 ) -> Generator[dict, None, None]:
@@ -3382,7 +3305,7 @@ class _RangedHold:
 _ranged_holds: WeakKeyDictionary[State, _RangedHold] = WeakKeyDictionary()
 
 
-def _unsafe_to_hold_position(state: "State", st: dict) -> bool:
+def _ranged_hold_hazard(state: "State", st: dict) -> bool:
     intent = state.safety_intent
     return (
         not is_dry_landing(st) or state.get_in_wall() is not None
@@ -3396,7 +3319,7 @@ def _unsafe_to_hold_position(state: "State", st: dict) -> bool:
 
 def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold) -> Cell | None:
     """Only defer a soft flee with one confirmed shooter and a full block in its current ray."""
-    if not hold.matches(state, st) or _unsafe_to_hold_position(state, st):
+    if not hold.matches(state, st) or _ranged_hold_hazard(state, st):
         return None
     hostile = st["nearest_hostile"]
     name = bare(hostile.get("name")).strip().lower()
@@ -3427,7 +3350,7 @@ def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold
             raise
         return None
     latest = state.st
-    return wall if latest.get("pos") == pos and hold.matches(state, latest) and not _unsafe_to_hold_position(state, latest) else None
+    return wall if latest.get("pos") == pos and hold.matches(state, latest) and not _ranged_hold_hazard(state, latest) else None
 
 
 def ranged_hold_isolated(state: "State", st: dict, client: Any) -> bool:
@@ -5931,9 +5854,6 @@ def _flee_hostile(
                         if island_escape is not None:
                             return island_escape
                     if has_shield:
-                        if shore_flee_deferred(state) or _defer_shore_flee(ex, state, st_cur, cache, dim):
-                            card_hit("C-1133", "干地无安全退路且仅有中距深水溺尸，跳过零位移举盾，交回安全调度")
-                            raise Replan("岸边无安全干地退路：深水溺尸退避复查")
                         yield from _guard_without_retreat(ex, state, shield_yaw)
                     return False
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，

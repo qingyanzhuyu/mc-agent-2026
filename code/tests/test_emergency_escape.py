@@ -1,5 +1,4 @@
 """Open-ocean emergency escape: actual rescues and dispatch across bobbing."""
-import math
 import unittest
 from unittest.mock import patch
 
@@ -43,26 +42,6 @@ class OpenOceanWorld(EscapeWorld):
         return {"entity": self.boat}
 
 
-class ShoreThreatWorld(EscapeWorld):
-    def __init__(self):
-        blocks = {(x, y, z): "water" for x in range(-18, 19) for z in range(-18, 19) for y in range(58, 63)}
-        blocks[0, 62, 0] = "dirt"
-        super().__init__(pos=(0.5, 63, 0.5), blocks=blocks)
-        self.set_hostile("drowned", [0.5, 59, 7.5])
-        self.st.update(is_day=True, offhand={"name": "shield", "count": 1})
-        self.other = {"id": 8, "type": "hostile", "name": "enderman", "pos": [0.5, 59, -14.5]}
-
-    def set_hostile(self, name, pos, *, entity_id=7):
-        self.st["nearest_hostile"] = {
-            "id": entity_id, "name": name, "dist": round(math.dist(self.st["pos"], pos), 1),
-        }
-        self.hostile = {**self.st["nearest_hostile"], "type": "hostile", "pos": pos}
-
-    def get_entities(self, radius=32, types=None):
-        return {"entities": [mob for mob in (self.hostile, self.other) if mob
-                             and math.dist(self.st["pos"], mob["pos"]) <= radius]}
-
-
 class OpenWaterEmergencyEscapeTests(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
@@ -81,64 +60,6 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, "emergency_escape")
         self.assertEqual(decision.skill.args, {"intent": "surface"})
         return decision.skill
-
-    def test_deep_drowned_on_one_block_shore_yields_dispatch_instead_of_repeated_guard(self):
-        world = ShoreThreatWorld()
-        ex, state, planner = self.session(world)
-        self.assertEqual(planner.select(state, []).skill.args, {"intent": "flee"})
-
-        attempts = []
-        for second in range(30):
-            decision = planner.select(state, [])
-            if decision.skill is not None and decision.skill.name == "emergency_escape":
-                self.assertEqual(decision.skill.args, {"intent": "flee"})
-                with self.assertRaisesRegex(Replan, "岸边.*退避"):
-                    drive(decision.skill, ex, state)
-                attempts.append(second)
-            else:
-                self.assertTrue(decision.safety_escape)
-                self.assertIn(decision.skill.name if decision.skill else None, (None, "scout_island"))
-            self.now += 1
-
-        self.assertEqual(attempts, [0, 5, 10, 15, 20, 25])
-        self.assertEqual(world.control_requests, [])
-        self.assertEqual(world.move_requests, [])
-
-    def test_shore_backoff_releases_for_changed_threat_hurt_or_water(self):
-        for change in ("closer", "different", "hurt", "submerged"):
-            with self.subTest(change=change):
-                world = ShoreThreatWorld()
-                ex, state, planner = self.session(world)
-                with self.assertRaisesRegex(Replan, "岸边.*退避"):
-                    drive(planner.select(state, []).skill, ex, state)
-                self.now += 0.25
-                if change == "closer":
-                    world.set_hostile("drowned", [0.5, 59, 4.5])
-                elif change == "different":
-                    world.set_hostile("zombie", [0.5, 63, 6.0], entity_id=9)
-                elif change == "hurt":
-                    world.st["health"] = 18
-                else:
-                    world.st.update(in_water=True, submerged=True, on_ground=False, oxygen=5)
-                state.set_status(world.status())
-                decision = planner.select(state, [])
-                self.assertEqual(decision.skill.name, "emergency_escape")
-                self.assertEqual(decision.skill.args, {"intent": "surface" if change == "submerged" else "flee"})
-
-    def test_shore_guard_is_preserved_without_deep_water_proof_or_with_another_threat(self):
-        for case in ("shallow", "shooter"):
-            with self.subTest(case=case):
-                world = ShoreThreatWorld()
-                if case == "shallow":
-                    world.set_hostile("drowned", [0.5, 62, 8.5])
-                else:
-                    world.other = {"id": 8, "type": "hostile", "name": "skeleton", "pos": [0.5, 63, -8.5]}
-                ex, state, planner = self.session(world)
-                with self.assertRaisesRegex(Replan, "水平位移不足 0.35m"):
-                    drive(planner.select(state, []).skill, ex, state)
-                guard, = world.control_requests
-                self.assertTrue(guard["sneak"])
-                self.assertFalse(world.st["blocking"])
 
     def test_night_resurface_without_known_shore_defers_the_next_shore_attempt(self):
         world = OpenOceanWorld()
