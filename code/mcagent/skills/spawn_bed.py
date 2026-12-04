@@ -10,12 +10,12 @@ from ..runtime import EnvBlocked, Replan
 from .base import Skill, rec
 from .bed_site import plan_open_bed_site, prepare_open_bed_site, require_open_bed_site
 from .camp_plan import empty_slot_count
-from .field import move_local
+from .field import LocalMoveMiss, move_local
 from .home_room import active_home, check_home_work
 from .home_room_bed import home_bed_ready, use_home_bed
 from .items import bare
 from .mine_return import ensure_crafting_table_ready
-from .nav import move_segmented
+from .nav import NavRouteBlocked, move_segmented
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import crafting_table_unavailable
@@ -28,7 +28,7 @@ from .survival_camp import (
     _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
     _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available, sleep_skip_deferred,
 )
-from .voxel_cache import track_local_mutation
+from .voxel_cache import track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 
@@ -36,6 +36,7 @@ _WORK_RADIUS = 16
 _SITE_RADIUS = 6
 _RELOCATE_DISTANCE = 48
 _MOVE_LIMIT = 64
+_ROUTE_RETRY_S = 300.0
 _STOP = ("hurt", "death")
 _RELOCATING = WeakKeyDictionary()
 
@@ -53,8 +54,15 @@ def _work_points(memo):
     return (entry, camp.get("mine_entry"), camp.get("pos"))
 
 
-def _work_point(memo, origin):
-    points = [block_cell(pos) for pos in _work_points(memo) if pos is not None]
+def _route_cooling(state, pos):
+    return voxel_cache_for(state).is_unreachable(BindSpawnBed.name, pos)
+
+
+def _work_point(state, memo, origin):
+    pending = _resume_move(state)
+    if pending is not None and not _route_cooling(state, pending):
+        return pending
+    points = [block_cell(pos) for pos in _work_points(memo) if pos is not None and not _route_cooling(state, pos)]
     nearest = min(points, key=lambda cell: math.dist(origin, foot_center(cell)), default=None)
     return nearest if nearest is not None and math.dist(origin, foot_center(nearest)) <= _WORK_RADIUS else None
 
@@ -149,12 +157,14 @@ class BindSpawnBed(Skill):
             return "缺少站位"
         memo = memo_for(state)
         underground = is_underground(state)
-        work = block_cell(origin) if underground else _resume_move(state) or _work_point(memo, origin)
+        work = block_cell(origin) if underground else _work_point(state, memo, origin)
         if (old := memo.get_respawn_bed()) is not None:
             if underground:
                 return "不从已绑定床搬入矿道"
             if work is None or math.dist(work, old["pos"]) <= _RELOCATE_DISTANCE:
                 return "工作点仍在已绑定床附近"
+            if _route_cooling(state, old["foot"]):
+                return "旧重生床路线暂不可达，保留原绑定"
             if empty_slot_count(state) == 0:
                 return "没有空间拾取旧床"
             return ""
@@ -182,15 +192,27 @@ class BindSpawnBed(Skill):
             check(st)
             return st
 
-        def walk(st, stand, *, rng=0):
+        def clear(stand):
+            return not _route_cooling(state, stand)
+
+        def walk(st, stand, *, anchor=None, rng=0, max_distance=_MOVE_LIMIT):
             check(st)
-            if math.dist(st["pos"], stand) <= _MOVE_LIMIT:
-                after = yield from move_local(ex, state, stand, rng=rng, max_distance=_MOVE_LIMIT, retries=0,
-                                              check_start=check, stop_on=_STOP)
-            else:
-                after = yield from move_segmented(
-                    ex, state, stand, rng=0, max_hops=16, deadline=monotonic() + 18, shore_on_wet=False,
-                )
+            try:
+                if math.dist(st["pos"], stand) <= _MOVE_LIMIT:
+                    after = yield from move_local(ex, state, stand, rng=rng, max_distance=max_distance,
+                                                  retries=0, check_start=check, stop_on=_STOP)
+                else:
+                    after = yield from move_segmented(
+                        ex, state, stand, rng=0, max_hops=16, deadline=monotonic() + 18, shore_on_wet=False,
+                    )
+            except (LocalMoveMiss, NavRouteBlocked):
+                if state.world_scope() == scope:
+                    cache = voxel_cache_for(state)
+                    cache.mark_unreachable(self.name, stand, ttl_s=_ROUTE_RETRY_S)
+                    if anchor is not None and block_cell(stand) != anchor:
+                        cache.mark_unreachable(self.name, anchor, ttl_s=_ROUTE_RETRY_S)
+                    card_hit("C-1286", "重生床作业移动失败，短暂冷却落脚格及关联目标")
+                raise
             check(after)
             return after
 
@@ -207,14 +229,15 @@ class BindSpawnBed(Skill):
         work = block_cell(st["pos"])
         underground = is_underground(state)
         if not underground:
-            work = _resume_move(state) or _work_point(memo, feet_pos(st)) or work
+            work = _work_point(state, memo, feet_pos(st)) or work
         old = memo.get_respawn_bed()
         moved = bool(_resume_move(state) is not None and _RELOCATING[state][2])
         if math.dist(feet_pos(st), foot_center(work)) > 3.5:
-            stand = _stand_for(ex, st, target=foot_center(work), max_distance=math.dist(st["pos"], work) + 3)
+            stand = _stand_for(ex, st, target=foot_center(work), clear=clear,
+                               max_distance=math.dist(st["pos"], work) + 3)
             if stand is None:
                 raise Replan("工作点旁未确认安全落脚点")
-            st = yield from walk(st, stand, rng=0.5)
+            st = yield from walk(st, stand, anchor=work, rng=0.5)
 
         def placement(st):
             return plan_open_bed_site(ex, state, st, headroom=2,
@@ -227,10 +250,10 @@ class BindSpawnBed(Skill):
             st = status()
             landing = tuple(st["pos"])
             bed, foot, head = old["bed"], old["foot"], old["pos"]
-            stand = _stand_for(ex, st, block_pos=foot, max_distance=math.dist(st["pos"], foot) + 3)
+            stand = _stand_for(ex, st, block_pos=foot, clear=clear, max_distance=math.dist(st["pos"], foot) + 3)
             if stand is None:
                 raise Replan("旧重生床旁未确认安全落脚点")
-            st = yield from walk(st, stand, rng=0.5)
+            st = yield from walk(st, stand, anchor=foot, rng=0.5)
             names = _bed_names(ex, foot, head)
             if names == (bed, bed):
                 if not _owned_pair(ex, foot, head, bed):
@@ -260,7 +283,7 @@ class BindSpawnBed(Skill):
                 forget_old(foot, head)
             else:
                 raise Replan("旧重生床两格未加载，保留原记录")
-            st = yield from walk(st, landing)
+            st = yield from walk(st, landing, anchor=work)
             if not moved:
                 pair = _read_pair(ex, state, memo, work)
 
@@ -313,18 +336,16 @@ class BindSpawnBed(Skill):
         st = status()
         max_distance = 24 if eye_to_block_dist(st, foot) > 4 else 16
         click, other = foot, head
-        stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
+        stand = _stand_for(ex, st, reach=STATION_EYE_REACH, clear=clear, block_pos=click, max_distance=max_distance)
         if stand is None:
             click, other = head, foot
-            stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
+            stand = _stand_for(ex, st, reach=STATION_EYE_REACH, clear=clear, block_pos=click, max_distance=max_distance)
         if stand is None:
             raise Replan("重生床旁未确认安全交互站位")
         if stand != tuple(st["pos"]):
             if math.dist(st["pos"], stand) > 16:
                 card_hit("C-944", "走向 16 至 24 格内已核验的重生床交互站位")
-            yield from move_local(
-                ex, state, stand, rng=0, max_distance=max_distance, retries=0, check_start=check, stop_on=_STOP,
-            )
+            yield from walk(st, stand, max_distance=max_distance)
             st = status()
         block = observe_block(ex, click, force=True)
         if (_village_bed_pair(ex, click, bed, block) != other

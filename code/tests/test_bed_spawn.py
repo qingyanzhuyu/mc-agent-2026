@@ -13,6 +13,8 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor
 from mcagent.skills import make
+from mcagent.skills.base import failure
+from mcagent.skills.field import LocalMoveMiss
 from mcagent.skills.spawn_bed import BindSpawnBed
 from mcagent.skills.survival_camp import _bed_head, known_bed_for_sleep
 from mcagent.skills.testing import drive
@@ -671,6 +673,93 @@ class SpawnBedTests(unittest.TestCase):
                          if op == "get_block" and args["name"] == BED}
         self.assertTrue({head, foot} <= checked_cells)
         self.assertEqual(state.count(BED), 0)
+
+    def test_unreachable_old_bed_defers_relocation_before_any_repeat_travel(self):
+        old_foot, old_head = (94, 64, 0), (95, 64, 0)
+        floor = {(x, 63, z): "stone" for x in range(90, 99) for z in range(-3, 4)}
+        for code in ("timeout", "segmentedroutelimit"):
+            with self.subTest(code=code):
+                world = SpawnBedWorld(blocks=floor, items={BED: 1})
+                world.install_bed(old_foot, old_head)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft(WORKPOINT)
+                memo.set_respawn_bed(old_head, old_foot, BED)
+                bound = memo.get_respawn_bed()
+
+                with (patch.object(world, "move_to", side_effect=ApiError("timeout")) as move,
+                      patch("mcagent.skills.spawn_bed.monotonic", return_value=100),
+                      patch("mcagent.skills.nav.monotonic", return_value=100 if code == "timeout" else 117)):
+                    with self.assertRaises(Replan) as failed:
+                        drive(BindSpawnBed(), ex, state)
+                    self.assertEqual(failure(failed.exception)[0], code)
+                    self.assertEqual(move.call_count, int(code == "timeout"))
+                    self.assertTrue(BindSpawnBed.blocked(state))
+                    with self.assertRaises(Replan):
+                        drive(BindSpawnBed(), ex, state)
+                    self.assertEqual(move.call_count, int(code == "timeout"))
+
+                self.assertEqual(memo.get_respawn_bed(), bound)
+                self.assertEqual([world.blocks[old_foot], world.blocks[old_head]], [BED, BED])
+                self.assertEqual(state.count(BED), 1)
+                self.assertFalse(set(ex.acts) & {"dig", "place"})
+
+    def test_local_work_stance_miss_binds_near_start_on_redispatch(self):
+        origin = (0.5, 64, 0.5)
+        work = (11, 64, 0)
+        world = SpawnBedWorld(pos=origin, items={BED: 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(work)
+
+        def misses_stance(*args, pos, **kwargs):
+            world.st["pos"] = [pos[0], pos[1] + 1.2, pos[2]]
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "move_to", side_effect=misses_stance) as move:
+            with self.assertRaises(LocalMoveMiss):
+                drive(BindSpawnBed(), ex, state)
+            move.assert_called_once()
+            self.assertGreater(move.call_args.kwargs["pos"][0], 8)
+
+        world.st["pos"] = list(origin)
+        state.refresh_status(world, max_age_s=0)
+        started = int(time.time())
+        drive(BindSpawnBed(), ex, state)
+
+        head, foot = self.assert_bound(world, state, since=started)
+        self.assertLessEqual(max(math.dist(origin, cell) for cell in (head, foot)), 6)
+        self.assertEqual(tuple(memo.get_mine_shaft()["entry"]), work)
+
+    def test_failed_return_after_recovering_old_bed_binds_near_current_position(self):
+        old_foot, old_head = (59, 64, 0), (60, 64, 0)
+        floor = {(x, 63, z): "stone" for x in range(53, 66) for z in range(-5, 6)}
+        world = SpawnBedWorld(blocks=floor)
+        world.install_bed(old_foot, old_head)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(WORKPOINT)
+        memo.set_respawn_bed(old_head, old_foot, BED)
+        move_to = world.move_to
+
+        def fail_return(*args, **kwargs):
+            if old_foot not in world.blocks:
+                raise ApiError("timeout")
+            return move_to(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=fail_return):
+            with self.assertRaises(LocalMoveMiss):
+                drive(BindSpawnBed(), ex, state)
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertEqual(state.count(BED), 1)
+        origin = tuple(world.st["pos"])
+        started = int(time.time())
+
+        drive(BindSpawnBed(), ex, state)
+
+        head, foot = self.assert_bound(world, state, since=started)
+        self.assertLessEqual(max(math.dist(origin, cell) for cell in (head, foot)), 6)
+        self.assertEqual(tuple(memo.get_mine_shaft()["entry"]), WORKPOINT)
 
     def test_stale_ownership_does_not_dig_halves_of_different_beds(self):
         old_foot, old_head = (59, 64, 0), (60, 64, 0)
