@@ -1230,12 +1230,14 @@ class MainLoop:
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
         cell = (dim, gx, gy, gz)
         panorama = self._radar_needs_panorama
-        lanes: tuple[dict[str, tuple[str, ...]], ...] = _roadside_structure_blocks(dim)
-        if dim == "overworld" and self.state.count("bucket") > 0:
-            # Dense water must not share either structure lane's hit limit.
-            lanes = (*lanes, _RADAR_WATER_TAGS)
-            if ("lava_bucket" in normalize_goal_ids(self.config.target_goal)
-                    and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
+        lanes: tuple[dict[str, tuple[str, ...]] | None, ...] = _roadside_structure_blocks(dim)
+        if dim == "overworld" and ((empty_bucket := self.state.count("bucket") > 0)
+                                   or self.state.count("water_bucket") > 0):
+            # Keep the water slot reserved so a water bucket alone can still use the same lava slot.
+            lanes = (*lanes, _RADAR_WATER_TAGS if empty_bucket else None)
+            if (cell not in self._radar_scanned[len(lanes)]
+                    and not all(is_goal_achieved(GOAL_MAP[goal], self.state, self._server_advancements)
+                                for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))
                     and not memo.query("lava_source", dimension=dim)):
                 lanes = (*lanes, _RADAR_LAVA_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
@@ -1294,7 +1296,9 @@ class MainLoop:
                         card_hit("C-1193", "携带空桶时独立扫描附近的天然水源")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), min(radius, 48), 48)
                     elif tags is _RADAR_LAVA_TAGS:
-                        card_hit("C-1260", "定向取岩浆未见源格，后台扩大岩浆源扫描")
+                        if self.state.count("bucket") <= 0 and self.state.count("water_bucket") <= 0:
+                            continue
+                        card_hit("C-1296", "持桶且仍缺岩浆线进度与可用源格，后台远扫岩浆")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     else:
                         if i:
