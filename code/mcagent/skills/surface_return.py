@@ -5,7 +5,7 @@ import math
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, pairwise
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -17,6 +17,7 @@ from .action_cell_backoff import attempt_cell_action, cell_action_blocked, next_
 from .base import Skill, failure, rec
 from .brake_remedies import secure_footing
 from .items import AIR, bare, total_placeable
+from .mine_shaft import saved_shaft_route
 from .ocean_surface import SEA_SURFACE_Y
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
@@ -527,7 +528,13 @@ def _remember_route(state, mine):
     if shaft := memo.get_mine_shaft():
         x, y, z = shaft["entry"]
         dx, dz = shaft["heading"]
-        mine.known.update((x + i * dx, y - i, z + i * dz) for i in range(y - shaft["lowest_y"] + 1))
+        if not shaft.get("route"):
+            mine.known.update((x + i * dx, y - i, z + i * dz) for i in range(y - shaft["lowest_y"] + 1))
+        # Load the inner routes first so a shared junction points toward the shaft mouth.
+        for cells in (list(map(tuple, shaft.get("diamond_face", ()))),
+                      list(map(tuple, shaft.get("diamond_spine", ()))), saved_shaft_route(shaft)):
+            mine.known.update(cells)
+            mine.approaches.update((cell, back) for back, cell in pairwise(cells))
         mine.known.add(tuple(shaft["lowest_pos"]))
         mine.entries.add((x, z))
         mine.entries.update((a, c) for a, _, c in shaft.get("seal_cells", ()))
@@ -872,7 +879,45 @@ class _KnownRoute:
             raise Replan(str(err)) from ApiError("path_not_found", str(err))
 
 
+def _follow_checkpoint(guard, mine, cell):
+    """Follow a saved flat approach only when it leads to a recorded ascent."""
+    path = []
+    seen = {cell}
+    back = cell
+    while ((dest := mine.approaches.get(back)) is not None and dest in mine.known
+           and dest not in seen and mine_return._stair_edge(dest, back)):
+        path.append(dest)
+        seen.add(dest)
+        back = dest
+    if back[1] <= cell[1]:
+        return None
+
+    ex, state = guard.ex, guard.state
+    st, current = guard.landing()
+    for index, dest in enumerate(path):
+        if current != cell or st.get("in_vehicle") or cell_action_blocked(state, "move_to", dest):
+            break
+        checks = steps._transition(cell, dest)
+        if not steps._open_transition(cell, dest, steps.read(ex, checks)):
+            break
+        point = steps.center(dest)
+        moved = yield from guard.flow(steps.action("move_to", lambda: ex.move_to(
+            pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.exit_stop_on(state)),
+            point, state=state, reason="return_checkpoint_shaft"))
+        st, current = guard.landing()
+        if not moved or current != dest:
+            break
+        if index == 0:
+            card_hit("C-1006", "内存矿道为空，沿检查点保存的矿道确认一步返表落点")
+        mine.walked.add(current)
+        cell = current
+    return st, current
+
+
 def _follow_known(guard, mine, cell, *, resuming):
+    if mine.approaches and next(mine_return.recorded_mine_waypoints(guard.state), None) is None:
+        if (landing := (yield from _follow_checkpoint(guard, mine, cell))) is not None:
+            return landing
     adapter = _KnownRoute(guard, resuming=resuming)
     try:
         with closing(guard.flow(mine_return.return_to_surface_from_mine(

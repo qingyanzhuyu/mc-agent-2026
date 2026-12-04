@@ -1,5 +1,7 @@
-"""Regression for the handoff from a confirmed mine exit to surface skills."""
+"""Regressions for returning to the surface and handing off to surface skills."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -9,7 +11,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 
 
 EXIT = (-0.5, 63, 0.5)
@@ -109,6 +111,53 @@ class NightRefugeExitTest(unittest.TestCase):
                     surface_return.observe_surface_return(ex, state)
 
                 self.assertTrue(surface_return.is_underground(state))
+
+
+class CheckpointSurfaceReturnTest(unittest.TestCase):
+    route = tuple((x, 66 - x, 0) for x in range(5)) + tuple((4, 62 - z, z) for z in range(1, 7))
+    spine = (route[-1], (3, 56, 6), (2, 56, 6), (1, 56, 6))
+    face = (spine[-1], (1, 56, 7), (0, 56, 7))
+    corridor = (*route, *spine[1:], *face[1:])
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkpoint = Path(tmp.name) / "memo.json"
+        memo = WorldResourceMemo()
+        memo.set_mine_shaft(self.route[0], lowest_pos=self.route[-1], heading=(1, 0), route=self.route)
+        self.assertTrue(memo.remember_diamond_spine(self.route[0], self.spine, face=self.face))
+        memo.save_checkpoint(self.checkpoint)
+
+    def restart(self, start):
+        blocks = {(x, y - 1, z): "stone" for x, y, z in self.corridor}
+        blocks.update({(x, y + 3, z): "stone" for x, y, z in self.corridor[1:]})
+        world = ScriptedWorld(pos=(start[0] + 0.5, start[1], start[2] + 0.5), blocks=blocks)
+        ex, state = world.session()
+        self.assertTrue(memo_for(state).load_checkpoint(self.checkpoint))
+        self.assertNotIn(state, mine_return.MINE_TRAILS)
+        return world, ex, state
+
+    def test_walks_back_from_checkpoint_without_excavating(self):
+        for start in (self.route[-1], self.spine[-1], self.face[-1]):
+            with self.subTest(start=start):
+                world, ex, state = self.restart(start)
+                self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+                records = drive(surface_return.ReturnToSurface(), ex, state)
+                moves = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+                self.assertEqual(moves, list(reversed(self.corridor[:self.corridor.index(start)])))
+                self.assertFalse({"dig", "place"}.intersection(ex.acts))
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertEqual(block_cell(state.pos), self.route[0])
+
+    def test_checkpoint_tread_with_lost_support_is_not_walked(self):
+        start = self.face[-1]
+        world, ex, state = self.restart(start)
+        x, y, z = self.face[-2]
+        del world.blocks[(x, y - 1, z)]
+        with self.assertRaises(EnvBlocked):
+            drive(surface_return.ReturnToSurface(), ex, state)
+        self.assertEqual(block_cell(state.pos), start)
+        self.assertNotIn("move_to", ex.acts)
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):
