@@ -87,7 +87,7 @@ _SITE_SEARCH_FAILED = "多个避难所地基不可达或无法试放"
 _PROBE_PASSABLE = AIR | PASSABLE_COVER
 _NO_COLLECT_COVER = frozenset({
     "leaf_litter", "short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass",
-    "fern", "large_fern",
+    "fern", "large_fern", "snow",
 })
 
 
@@ -544,7 +544,7 @@ def _clear_if_needed(
         return False
     if not in_place and not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH, moves=moves, check=check)):
         return False
-    # 削平得到的泥土等仍供垫基；仅施工净空里的落叶、草和树叶不主动拾取。
+    # 削平得到的泥土等仍供垫基；施工净空中的覆盖物不主动拾取。
     collect = bname not in _NO_COLLECT_COVER and not bname.endswith("_leaves")
     if check or not collect:
         if check:
@@ -559,18 +559,27 @@ def _clear_if_needed(
         if check and (is_protected_cell(cell) or not dry_block(current)
                       or not _shelter_reachable(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
             return False
-    if not collect:
+    tool = None
+    if bname == "snow":
+        card_hit("C-1058", "施工清除薄雪不拾取，回执标明无需掉落")
+        if not any(bare(stack.get("name")).endswith("_shovel") for stack in state.inventory.get("items") or ()):
+            # §4.2: hand 保留当前主手，无铲时不自动切换到斧或镐。
+            tool = "hand"
+            card_hit("C-1058", "无铲清雪，保留主手而不自动换工具")
+    elif not collect:
         card_hit("C-276", "施工清除落叶、树叶或草，不主动拾取")
     target = list(cell)
     try:
-        receipt = ex.dig(target, collect=collect, stop_on=("hurt", "death"))
+        receipt = ex.dig(target, collect=collect, tool=tool, stop_on=("hurt", "death"))
     except Replan as exc:
         code = _cell_failure_code(exc)
-        if not local_failure(exc, _LOCAL_CELL_FAILURES):
+        if not local_failure(exc, _LOCAL_CELL_FAILURES | {"dig_unconfirmed"}):
             raise
+        if code == "dig_unconfirmed":
+            card_hit("C-1058", "施工挖掘未确认，仅跳过该格并保留地基验收")
         yield rec("dig", pos=target, error_code=code)
         return False
-    yield rec("dig", receipt, pos=target)
+    yield rec("dig", receipt, pos=target, collect=collect)
     check_receipt(receipt)
     if check:
         check(state.snapshot())

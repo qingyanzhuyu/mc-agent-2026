@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import unittest
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import shelter_repair, spawn_shelter
@@ -82,6 +84,52 @@ class Tier1StructuralRetryTests(unittest.TestCase):
         self.assertEqual(len(work.confirmed), 54)
         self.assertIsNone(memo.get_camp(dimension="overworld"))
         self.assertFalse(BuildSpawnShelter().can_start(state))
+
+    def test_snow_clear_skips_pickup_and_does_not_raise_a_tool_incident(self):
+        cell = (1, 64, 0)
+        with TemporaryDirectory() as run_dir:
+            observer = SoakObserver(run_dir)
+            for items, expected_tool in (({"stone_axe": 1}, "hand"), ({"iron_shovel": 1}, None)):
+                with self.subTest(items=items):
+                    world = GridWorld(blocks={cell: "snow"}, items=items)
+                    ex, state = world.session()
+                    dig = world.dig
+
+                    def dig_snow(pos, collect=True, *, stop_on=None, tool=None):
+                        receipt = dig(pos, collect, stop_on=stop_on)
+                        if tool == "hand":
+                            receipt["warning"] = "no proper tool: block drops nothing"
+                        return receipt
+
+                    with patch.object(world, "dig", side_effect=dig_snow) as action:
+                        (step,) = drive(spawn_shelter._clear_if_needed(ex, state, cell, in_place=True), ex)
+
+                    self.assertIs(action.call_args.kwargs["collect"], False)
+                    self.assertEqual(action.call_args.kwargs.get("tool"), expected_tool)
+                    self.assertNotIn(cell, world.blocks)
+                    observer.on_step(BuildSpawnShelter(), step, state)
+            self.assertEqual(list(observer.incidents_dir.glob("*.json")), [])
+
+    def test_unconfirmed_snow_clear_skips_only_the_failed_cell(self):
+        missed, adjacent = (1, 64, 0), (0, 64, 1)
+        world = GridWorld(blocks={missed: "snow", adjacent: "short_grass"})
+        ex, state = world.session()
+        dig = world.dig
+
+        def dig_with_miss(pos, collect=True, *, stop_on=None, tool=None):
+            if tuple(pos) == missed:
+                raise ApiError("dig_unconfirmed")
+            return dig(pos, collect, stop_on=stop_on)
+
+        def clear_cells():
+            self.assertIs((yield from spawn_shelter._clear_if_needed(ex, state, missed, in_place=True)), False)
+            self.assertTrue((yield from spawn_shelter._clear_if_needed(ex, state, adjacent, in_place=True)))
+
+        with patch.object(world, "dig", side_effect=dig_with_miss):
+            failed, cleared = drive(clear_cells(), ex)
+        self.assertEqual(failed["error_code"], "dig_unconfirmed")
+        self.assertEqual(cleared["result"]["dug"], "short_grass")
+        self.assertEqual(world.blocks, {missed: "snow"})
 
     def test_new_build_keeps_partial_wall_and_trims_actual_terrain(self):
         wall = {(0, 64, 2): "cobblestone", (1, 64, 2): "cobbled_deepslate"}
