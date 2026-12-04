@@ -5321,6 +5321,7 @@ def _flee_hostile(
     cache = voxel_cache_for(state)
 
     close_failed = False
+    refuge_checked = False
     while True:
         hostile = safety_proximity_hostile(state, st, filter_neutral=False)
         h_name = bare(hostile.get("name")).strip().lower()
@@ -5334,8 +5335,25 @@ def _flee_hostile(
         is_ranged = h_name in _RANGED_HOSTILES or hurt_source in ("arrow", "trident") or hurt_name in _RANGED_HOSTILES
         if close_failed:
             break
-        h_dist_raw = dist_now
-        start_clearance = flee_progress_start_dist(state, h_name)
+        if not refuge_checked:
+            refuge_checked = True
+            h_dist_raw = dist_now
+            start_clearance = flee_progress_start_dist(state, h_name)
+            if h_name and not landing_recovery:
+                from .escape_refuge import try_escape_refuge
+
+                refuge = yield from try_escape_refuge(ex, state, st, hostile, ranged=is_ranged)
+                if refuge is True:
+                    return True
+                if refuge is False:
+                    # A partially completed move or pillar can change the escape geometry.
+                    st = _refresh_status(ex, state)
+                    pos = _valid_vec3(st.get("pos"))
+                    if (pos is None or st.get("alive") is False or st.get("ready") is False or st.get("in_lava")
+                            or str(st.get("dimension") or "overworld") != dim):
+                        return False
+                    px, py, pz = pos
+                    continue
         hp = st.get("health")
         hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
         if not (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
@@ -7020,13 +7038,25 @@ def escape_hazard_step(
         ))
     if intent in ("douse", "escape_lava"):
         return (yield from _douse_or_escape_lava(ex, state))
-    if intent == "flee":
+    if intent in ("flee", "fight"):
         st = _refresh_status(ex, state)
         if tunnel_hostile_isolated(state, st, ex.client):
             card_hit("C-633", "已复核双格封道仍隔开同一敌怪，跳过战斗与掘壁撤离")
             yield rec("hold_tunnel_seal")
             return True
-        if safety_proximity_hostile(state, st, filter_neutral=False):
+        if intent == "fight":
+            from .combat_eval import counterattack_equipped
+
+            scope = state.world_scope(), state.connection_epoch
+            if (yield from counterattack_equipped(ex, state)):
+                yield rec("counterattack_cleared")
+                return True
+            st = state.snapshot()
+            if (scope != (state.world_scope(), state.connection_epoch)
+                    or st.get("alive") is False or state.get_in_wall() is not None
+                    or state.has_contact_fire(st) or st.get("in_lava") or st.get("submerged")):
+                return False  # Hand newly emerged physical hazards back to the safety dispatcher.
+        elif safety_proximity_hostile(state, st, filter_neutral=False):
             from .combat_eval import counterattack_hostile, decide_combat_or_flee
 
             decision = decide_combat_or_flee(ex, state)

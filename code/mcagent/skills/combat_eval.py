@@ -9,8 +9,11 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
-from ..client import ApiError, Client
-from ..runtime import Replan, _EDIBLE_FOODS, _same_hostile, lower_melee_out_of_reach, needs_lower_melee_observation
+from ..client import FATAL, ApiError, Client
+from ..runtime import (
+    Replan, _EDIBLE_FOODS, _same_hostile, has_equipped_armor, lower_melee_out_of_reach,
+    needs_lower_melee_observation, safety_proximity_hostile,
+)
 from .base import rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
@@ -66,6 +69,10 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
 })
 _COUNTERATTACK_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _COUNTERATTACK_REACH = 3.2
+_EQUIPPED_COUNTER_MOBS = frozenset({"zombie", "spider", "skeleton", "husk", "drowned"})
+_EQUIPPED_COUNTER_SWORDS = PRIMARY_WEAPONS[:3]
+_EQUIPPED_COUNTER_SCAN = 16.0
+_EQUIPPED_OUTER_THREATS = RANGED_MOBS | {"creeper"}
 
 RELOG_HOSTILE_RADIUS = 14
 RELOG_ESCAPE_RADIUS = 10.0
@@ -287,6 +294,11 @@ def evaluate_evasion_feasibility(ex: "Executor", state: "State", hostiles: Seque
 def observe_nearby_hostiles(
     ex: "Executor", state: "State", *, radius: float = 10.0, require_entities: bool = False,
 ) -> list[dict[str, Any]]:
+    return _observe_nearby_hostiles(getattr(ex, "client", None), state, radius=radius,
+                                   require_entities=require_entities)
+
+
+def _observe_nearby_hostiles(client, state: "State", *, radius: float, require_entities: bool):
     """只读采集半径内敌对生物，缺失实体接口时退化使用 `/status.nearest_hostile`。"""
     st = _state_snapshot(state)
     pos = st.get("pos")
@@ -294,7 +306,6 @@ def observe_nearby_hostiles(
     out: list[dict[str, Any]] = []
     nearest = st.get("nearest_hostile")
     filtered_nearest = False
-    client = getattr(ex, "client", None)
     if client is not None and hasattr(client, "get_entities"):
         cache_scan = require_entities and needs_lower_melee_observation(st)
         if cache_scan:
@@ -437,6 +448,8 @@ def should_relog_clear_hostiles(
 
     trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed,
                                     stalled_flee=stalled_flee)
+    if trigger is not None and not escape_failed and equipped_counterattack(ex.client, state) is not None:
+        return None  # The safety dispatcher can handle these hostiles without reconnecting.
     if trigger is not None and not any(
         mob["name"] == "creeper" and mob["dist"] <= _RELOG_CREEPER_RANGE for mob in hostiles
     ) and not _has_relog_stock(ex, state):
@@ -685,7 +698,8 @@ def _dry_close_gap(columns: Sequence[Cell], start_y: int, target_y: int, top_y: 
 
 
 def _counterattack_terrain_blocked(
-    ex: "Executor", state: "State", st: dict, target: Mapping[str, Any], *, fresh: bool = False,
+    client, state: "State", st: dict, target: Mapping[str, Any], *, fresh: bool = False,
+    equipped: bool = False,
 ) -> str:
     """Return the reason to refuse a melee counterattack, or empty if terrain permits it."""
     try:
@@ -696,16 +710,23 @@ def _counterattack_terrain_blocked(
     tx, ty, tz = block_cell(end)
     start_cell, target_cell = (sx, sy, sz), (tx, ty, tz)
     endpoints = tuple(standing_cells((start_cell, target_cell)))
-    approach = _num(target.get("dist"), 3.0) > _COUNTERATTACK_REACH
+    approach = _num(target.get("dist"), 3.0) > _COUNTERATTACK_REACH and (
+        not equipped or bare(target.get("name")) == "skeleton"
+    )
     deep_drop = start[1] - end[1] > 2.0
     columns = voxel_line_cells(start, (end[0], start[1], end[2]))[1:] if approach and not deep_drop else ()
     top_y = max(sy, ty) + 1
     corridor = ((x, y, z) for x, _, z in columns for y in range(sy - 3, top_y + 2))
-    client = getattr(ex, "client", None)
+    rim = ((sx + dx, y, sz + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+           for y in range(sy - 3, sy + 1)) if equipped else ()
+    rays = (
+        [voxel_line_cells(eye_pos(st), (end[0], end[1] + dy, end[2]))[1:-1] for dy in (0.5, 0.8)]
+        if equipped and not approach else ()
+    )
     if not callable(getattr(client, "get_block", None)):
         return "反击缺少可靠的地形观测"
     blocks = terrain_blocks(
-        client, chain(endpoints, corridor), cache=voxel_cache_for(state),
+        client, chain(endpoints, corridor, rim, chain.from_iterable(rays)), cache=voxel_cache_for(state),
         dimension=str(st.get("dimension") or "overworld"),
         reason="反击前核验双方站位与近战接近路线", need_props=WATERLOGGABLE_OR_SNOW_PROPS,
         force=fresh, max_age_s=0 if fresh else READ_ONLY_TERRAIN_MAX_AGE_S, opaque=False,
@@ -713,7 +734,18 @@ def _counterattack_terrain_blocked(
     if any(matches_fluid(blocks.get(cell), _COUNTERATTACK_WATER) for cell in endpoints):
         return "反击站位有水，留在干地规避"
     target_floor = blocks.get((tx, ty - 1, tz), {})
-    if (bare(target.get("name")) == "drowned"
+    if equipped:
+        if not _dry_fight_floor(blocks.get((sx, sy - 1, sz), {})) or any(
+            not any(_dry_fight_floor(blocks.get((sx + dx, sy - drop, sz + dz), {}))
+                    for drop in (0, 1, 2, 3))
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ):
+            return "反击站位临崖或未确认承重"
+        if not _dry_fight_floor(target_floor) or deep_drop:
+            return "敌怪未在可反击的干燥实底上"
+        if rays and not any(all(is_clear_space(blocks.get(cell, {})) for cell in ray) for ray in rays):
+            return "敌怪与反击站位之间没有通视"
+    if (not equipped and bare(target.get("name")) == "drowned"
             and (end[1] < 63.0 or not _dry_fight_floor(target_floor))):
         return "溺尸低于海平面或未站在干燥实底上"
     if any(bare(blocks.get(cell, {}).get("name")) in ("", OCCLUDED, "unknown") for cell in endpoints):
@@ -722,6 +754,71 @@ def _counterattack_terrain_blocked(
                      or not _dry_close_gap(columns, sy, ty, top_y, blocks)):
         return "近战接近路线未证实干燥可站，或存在超过两格的落差"
     return ""
+
+
+def equipped_counter_sword(state: "State", st: Mapping[str, Any]) -> str | None:
+    if _num(st.get("armor_points"), -1.0) == 0 or not has_equipped_armor(state):
+        return None
+    return _best_owned(state, st, _EQUIPPED_COUNTER_SWORDS)[0]
+
+
+def _equipped_counter_ready(state: "State", st: Mapping[str, Any], *, hp_floor: float) -> bool:
+    intent = state.safety_intent
+    kind = intent.get("kind") if isinstance(intent, Mapping) else intent
+    return (
+        st.get("ready") is not False and st.get("alive") is not False and st.get("on_ground") is True
+        and _num(st.get("health"), 0.0) >= hp_floor and not state.in_safe_mode
+        and not any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle", "is_sleeping"))
+        and not state.has_contact_fire(st) and state.get_in_wall() is None
+        and kind != "void_risk" and not state.support.get("risk")
+    )
+
+
+def _engaging_hostiles(all_hostiles: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [h for h in all_hostiles if _num(h.get("dist"), math.inf) <= 10.0
+            or bare(h.get("name")) in _EQUIPPED_OUTER_THREATS]
+
+
+def _equipped_counter_group(hostiles: Sequence[Mapping[str, Any]]) -> bool:
+    return 1 <= len(hostiles) <= 2 and all(
+        type(h.get("id")) is int and bare(h.get("name")) in _EQUIPPED_COUNTER_MOBS for h in hostiles
+    )
+
+
+def _scan_counter_hostiles(client, state: "State") -> list[dict[str, Any]] | None:
+    if not callable(getattr(client, "get_entities", None)):
+        return None
+    try:
+        return _observe_nearby_hostiles(client, state, radius=_EQUIPPED_COUNTER_SCAN, require_entities=True)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return None
+
+
+def equipped_counterattack(client, state: "State", *, fresh: bool = False,
+                           continuing: bool = False) -> TacticalDecision | None:
+    """Dispatch only on an observed small group and a dry, supported fighting position."""
+    st = state.snapshot()
+    if not _equipped_counter_ready(state, st, hp_floor=8 if continuing else 10) or not (
+        sword := equipped_counter_sword(state, st)
+    ):
+        return None
+    seen = _scan_counter_hostiles(client, state)
+    if seen is None:
+        return None
+    hostiles = _engaging_hostiles(seen)
+    threat = safety_proximity_hostile(state, st)
+    if not _equipped_counter_group(hostiles) or (threat and not any(_same_hostile(h, threat) for h in hostiles)):
+        return None
+    target = next((mob for mob in hostiles if mob["dist"] <= _COUNTERATTACK_REACH), hostiles[0])
+    if target["dist"] > 7.0 or _counterattack_terrain_blocked(client, state, st, target, fresh=fresh, equipped=True):
+        return None
+    return TacticalDecision(
+        "fight", sword, target, evaluate_combat_power(state, hostiles),
+        EvasionAssessment(False, 0.0, 0, False, "装备齐备的近敌自卫"),
+        "铁剑或更好、已穿甲，反击一至两只常见敌怪",
+    )
 
 
 def decide_combat_or_flee(
@@ -769,6 +866,9 @@ def decide_combat_or_flee(
         return TacticalDecision("flee", None, target, power, evasion, "处于安全模式冷却期，禁止恋战")
     if hp < 10.0:
         return TacticalDecision("flee", None, target, power, evasion, f"血量偏低 (hp={hp:.1f}<10)，优先撤离")
+    # The legacy tactic must not override the equipped path's terrain and scan vetoes.
+    if len(hostiles) >= 3 or equipped_counter_sword(state, st):
+        return TacticalDecision("flee", None, target, power, evasion, "多怪或未通过持剑穿甲反击核验")
     if power.force_flee:
         return TacticalDecision("flee", None, target, power, evasion, power.reason)
     if outer_ranged and not power.has_shield:
@@ -786,7 +886,7 @@ def decide_combat_or_flee(
     defense_weapon = power.best_weapon or power.fallback_weapon
     defensive = not evasion.can_evade and defense_weapon is not None and power.win_ratio >= 0.75
     if proactive or defensive:
-        if blocked := _counterattack_terrain_blocked(ex, state, st, target):
+        if blocked := _counterattack_terrain_blocked(getattr(ex, "client", None), state, st, target):
             card_hit("C-1039", f"战术评估拒绝反杀：{blocked}")
             return TacticalDecision("flee", None, target, power, evasion, blocked)
         if proactive:
@@ -799,7 +899,7 @@ def decide_combat_or_flee(
 
 
 def counterattack_hostile(
-    ex: "Executor", state: "State", decision: TacticalDecision, *, max_rounds: int = 5,
+    ex: "Executor", state: "State", decision: TacticalDecision, *, max_rounds: int = 5, equipped: bool = False,
 ) -> Generator[dict, None, bool]:
     """有界反击：持盾则在冷却期格挡；按实测失血与战果止损。"""
     if decision.action != "fight" or not decision.weapon or not decision.target or not hasattr(ex, "attack"):
@@ -808,8 +908,11 @@ def counterattack_hostile(
     if target_id is None:
         return False
 
-    st = _refresh_st(ex, state)
+    st = state.snapshot() if equipped else _refresh_st(ex, state)
+    scope = state.world_scope(), state.connection_epoch
     start_hp = _num(st.get("health"), math.nan)
+    if equipped and not _equipped_counter_ready(state, st, hp_floor=8):
+        return False
     held_name = bare((st.get("held") or {}).get("name")) if isinstance(st.get("held"), Mapping) else ""
     if held_name != decision.weapon and hasattr(ex, "equip"):
         try:
@@ -823,9 +926,9 @@ def counterattack_hostile(
         decision.power.has_shield or _has_shield(state, st)
     ):
         try:
-            equipped = ex.equip("shield", "off-hand")
+            receipt = ex.equip("shield", "off-hand")
             has_shield = True
-            yield rec("equip", equipped, item="shield", slot="off-hand", tactical="counterattack")
+            yield rec("equip", receipt, item="shield", slot="off-hand", tactical="counterattack")
         except (ApiError, Replan):
             pass
 
@@ -850,33 +953,48 @@ def counterattack_hostile(
                 if "offhand" in st:
                     has_shield = _offhand_name(state, st) == "shield"
                 hp_now = _num(st.get("health"), math.nan)
-                hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
+                hard_hp_floor = 8.0 if equipped else (6.0 if round_idx >= 1 and target_is_fast_melee else 10.0)
+                if equipped and (scope != (state.world_scope(), state.connection_epoch)
+                                 or not _equipped_counter_ready(state, st, hp_floor=hard_hp_floor)
+                                 or not equipped_counter_sword(state, st)):
+                    return False
                 if st.get("alive") is False or hp_now < hard_hp_floor or any(
                     st.get(flag) for flag in ("in_lava", "submerged", "in_water")
                 ):
                     return False
                 round_loss = last_hp - hp_now
                 # 十进制 HP 阈值可能因浮点减法略低于门槛。
-                damage_limit = round_loss >= 4.5 - 1e-9 or start_hp - hp_now >= 6.0 - 1e-9
-                heavy_loss = not has_shield and round_loss >= 3.0 - 1e-9
-                two_round_loss = not has_shield and older_hp - hp_now >= 4.0 - 1e-9
+                damage_limit = not equipped and (
+                    round_loss >= 4.5 - 1e-9 or start_hp - hp_now >= 6.0 - 1e-9
+                )
+                heavy_loss = not equipped and not has_shield and round_loss >= 3.0 - 1e-9
+                two_round_loss = not equipped and not has_shield and older_hp - hp_now >= 4.0 - 1e-9
                 if not (ready_to_swing or damage_limit or heavy_loss or two_round_loss):
                     continue
 
-                all_hostiles = observe_nearby_hostiles(ex, state, radius=16.0)
+                all_hostiles = (_scan_counter_hostiles(ex.client, state) if equipped
+                                else observe_nearby_hostiles(ex, state, radius=16.0))
+                if all_hostiles is None:
+                    return False
                 hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=10.0)
+                if equipped:
+                    hostiles = _engaging_hostiles(all_hostiles)
+                    if not _equipped_counter_group(hostiles):
+                        return False
                 if not hostiles:
                     return True
                 if (len(hostiles) >= 3 or (outer_ranged and not has_shield)
                         or any(bare(h.get("name")).strip().lower() == "creeper" and _num(h.get("dist"), 99.0) <= 6.5 for h in hostiles)):
                     return False
                 # 落单高速蜘蛛且无远程支援时，保留 6..10 HP 的补刀窗口。
-                if hp_now < 10.0 and not (round_idx >= 1 and target_is_fast_melee and len(hostiles) == 1 and not outer_ranged):
+                if not equipped and hp_now < 10.0 and not (
+                    round_idx >= 1 and target_is_fast_melee and len(hostiles) == 1 and not outer_ranged
+                ):
                     return False
 
                 cur_target = next((h for h in hostiles if h.get("id") == target_id), None)
                 if cur_target is None:
-                    return _num(hostiles[0].get("dist"), 99.0) >= 6.0
+                    return not equipped and _num(hostiles[0].get("dist"), 99.0) >= 6.0
                 target_hp = _num(cur_target.get("health"), math.nan)
                 if not has_shield or damage_limit:
                     damage = last_target_hp - target_hp
@@ -893,10 +1011,10 @@ def counterattack_hostile(
             dist = _num(cur_target.get("dist"), 3.0)
             if dist > 7.0:
                 return False
-            if blocked := _counterattack_terrain_blocked(ex, state, st, cur_target, fresh=True):
+            if blocked := _counterattack_terrain_blocked(ex.client, state, st, cur_target, fresh=True, equipped=equipped):
                 card_hit("C-1039", f"执行反击前复核拒绝追击：{blocked}")
                 return False
-            if dist > _COUNTERATTACK_REACH:
+            if dist > _COUNTERATTACK_REACH and (not equipped or target_is_ranged):
                 if not hasattr(ex, "move_to"):
                     return False
                 if has_shield and target_is_ranged and not shield_raised:
@@ -911,9 +1029,13 @@ def counterattack_hostile(
                         mv = ex.move_to(pos=tpos, rng=2, timeout=4.0, retries=0, stop_on=("death",))
                     except TypeError:
                         mv = ex.move_to(pos=tpos, rng=2)
+                    if equipped:
+                        card_hit("C-1305", "沿已核验干路贴近骷髅，再走原地挥击")
                     yield rec("move_to", mv, tactical="close_gap")
                 except (ApiError, Replan):
                     return False
+                if equipped:
+                    continue  # Refresh the full group and the arrived stance before swinging.
                 st = _refresh_st(ex, state)
                 if st.get("alive") is False or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava")):
                     return False
@@ -926,17 +1048,25 @@ def counterattack_hostile(
                     and _num(st.get("armor_points"), 0.0) <= 0):
                 single_swing = True
                 card_hit("C-757", "无甲持盾以剑反击近战怪，单击后即可重新举盾")
-            hit_limit = 1 if can_finish or single_swing else 2
+            hit_limit = 1 if equipped or can_finish or single_swing else 2
             try:
                 # §4.6 默认追怪并追捡掉落，会绕过上面的接近路线核验。
                 res = ex.attack(entity_id=target_id, timeout_ms=1500, max_hits=hit_limit,
-                                chase=False, stop_on=("death",))
+                                chase=False, stop_on=("death",), weapon=weapon if equipped else None)
             except (ApiError, Replan) as exc:
+                if equipped and (isinstance(exc, ApiError) and exc.kind == FATAL or "抢占" in str(exc)):
+                    raise
+                if equipped:
+                    return False
                 msg = str(exc).lower()
                 return "not_found" in msg or "gone" in msg or "invalid" in msg
             last_hit_at = time.monotonic()
+            if equipped:
+                card_hit("C-1305", f"持 {weapon} 穿甲反击 {target_name}，不再直线撤逃")
             yield rec("attack", res, entity_id=target_id, weapon=decision.weapon, reason=decision.reason)
             if isinstance(res, Mapping) and res.get("killed"):
+                if equipped:
+                    return True  # Caller rechecks and, when needed, engages the second mob.
                 nh = _refresh_st(ex, state).get("nearest_hostile")
                 return not isinstance(nh, Mapping) or _num(nh.get("dist"), 99.0) >= 6.0
             older_hp, last_hp, last_target_hp = last_hp, hp_now, target_hp
@@ -949,4 +1079,23 @@ def counterattack_hostile(
     finally:
         if shield_raised:
             _set_shield_posture(ex, state, False)
+    return False
+
+
+def counterattack_equipped(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    """Revalidate dispatch and clear at most two targets without chasing melee mobs."""
+    scope = state.world_scope(), state.connection_epoch
+    for index in range(2):
+        decision = equipped_counterattack(ex.client, state, fresh=True, continuing=index > 0)
+        if decision is None or not (yield from counterattack_hostile(ex, state, decision, max_rounds=6, equipped=True)):
+            return False
+        st = _refresh_st(ex, state)
+        if scope != (state.world_scope(), state.connection_epoch):
+            return False
+        threat = safety_proximity_hostile(state, st, filter_neutral=False)
+        if (not threat or (_num(threat.get("dist"), 0.0) > 10.0
+                           and bare(threat.get("name")) not in _EQUIPPED_OUTER_THREATS)):
+            seen = _scan_counter_hostiles(ex.client, state)
+            if seen is not None and not _engaging_hostiles(seen):
+                return True
     return False

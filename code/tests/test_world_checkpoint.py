@@ -498,9 +498,10 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         self.assertEqual(contract_errors(EmergencyEscape), [])
         self.assertEqual(EmergencyEscape.goal, "safety:{intent}")
         self.assertEqual(EmergencyEscape.verified, "live")
-        self.assertEqual(EmergencyEscape.params["intent"].choices, ("surface", "flee", "douse", "in_wall"))
+        intents = ("surface", "flee", "fight", "douse", "in_wall")
+        self.assertEqual(EmergencyEscape.params["intent"].choices, intents)
 
-        for intent in ("surface", "flee", "douse", "in_wall"):
+        for intent in intents:
             with self.subTest(intent=intent):
                 sk = make("emergency_escape", {"intent": intent})
                 self.assertEqual(sk.goal, f"safety:{intent}")

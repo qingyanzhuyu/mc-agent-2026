@@ -2411,6 +2411,13 @@ class RulePlanner:
             if state.st.get("submerged"):
                 card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
+        if intent == "flee" and not (physical_hazard or hostile_isolated or relog_reason):
+            from ..skills.combat_eval import equipped_counterattack
+
+            if (self.registry.get("emergency_escape") is EmergencyEscape
+                    and (counter := equipped_counterattack(self.station_client, state)) is not None
+                    and (esc := self._build_emergency_escape("fight", state)) is not None):
+                return PlanDecision(esc, "rule", counter.reason, safety_escape=True)
         if (intent == "flee" and relog_reason is None and not physical_hazard and not hostile_isolated
                 and self.registry.get(GatherString.name) is GatherString
                 and skill_choice.meets_verification(GatherString, self.min_verified)
@@ -3357,9 +3364,18 @@ class RulePlanner:
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
         hostile_isolated = flee_hostile_isolated(state, st, self.station_client) if shelter is None else False
+        respawn = state.respawn_corpse
+        respawn_recovery = None
         if shelter is None:
             urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
-            if (not urgent and not hostile_isolated and (not self.target_goal or self._autonomous_target)
+            if (respawn is not None and respawn[:2] == (state.death_epoch, state.world_scope()[0])
+                    and not urgent and not state.in_safe_mode
+                    and not return_pending(state) and not mine_exit_recovery_active(state)
+                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
+                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+                respawn_recovery = corpse
+            if (respawn_recovery is None and not urgent and not hostile_isolated
+                    and (not self.target_goal or self._autonomous_target)
                     and (hunt := choose_open_hunt_priority(self, state, st, night_only=True)) is not None):
                 return hunt
             urgent_escape = self._choose_safety_escape(
@@ -3396,7 +3412,7 @@ class RulePlanner:
         mine_meal_safe = not deep_mine or hostile_clear(st, DEEP_MINE_WORK_CLEARANCE)
 
         # 没有可派发的逃生技能时，也不能在残血近敌期退回进食。
-        if (mine_meal_safe and (mine or not low_night_hp or _night_recovery_allowed(state, st))
+        if (respawn_recovery is None and mine_meal_safe and (mine or not low_night_hp or _night_recovery_allowed(state, st))
                 and not eat_threat_reason(st) and (
                     food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
                     or mine_needs_food)):
@@ -3448,18 +3464,16 @@ class RulePlanner:
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
                 return recovery
-        if (respawn := state.respawn_corpse) is not None:
+        if respawn is not None:
             state.respawn_corpse = None  # Ordinary ledger dispatch owns later retries.
-            if (respawn[:2] == (state.death_epoch, state.world_scope()[0])
-                    and not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
-                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
-                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+            if respawn_recovery is not None:
                 if (escape := self._choose_safety_escape(
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 )) is not None:
                     return escape
-                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{corpse.corpse_plan.dist:.0f}格")
-                return self._corpse_recovery_decision(state, corpse)
+                card_hit("C-1305", "安全重生后先派五分钟内的失装回收，再做普通作业")
+                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{respawn_recovery.corpse_plan.dist:.0f}格")
+                return self._corpse_recovery_decision(state, respawn_recovery)
         if respawn_refuge:
             defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
             return self._choose_respawn_refuge(state)
@@ -6389,7 +6403,8 @@ class CampaignPlanner:
         self.rules.refresh_environment_blocks(state)
         st = state.snapshot()
         refuge = shelter_at_stance(state, st)
-        if night_respawn_eligible(state) or (refuge is not None and refuge.get("kind") == BURY_MODE):
+        if (state.respawn_corpse is not None or night_respawn_eligible(state)
+                or (refuge is not None and refuge.get("kind") == BURY_MODE)):
             if (survival := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
                 self._last_selected_goal_id = self.rules._last_selected_goal_id = None
                 return survival

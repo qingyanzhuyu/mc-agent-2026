@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import math
 import time
 import unittest
 
+from mcagent.loop.policy import RulePlanner
 from mcagent.skills.combat_eval import (
     counterattack_hostile,
     decide_combat_or_flee,
@@ -58,6 +60,7 @@ class _CombatTacticsWorld(GridWorld):
         super().__init__(pos=pos, blocks=ground, items=items or {})
         self.st["health"] = health
         self.st["food"] = food
+        self.st["is_day"] = False
         self.st["on_ground"] = True
         if held:
             self.st["held"] = {"name": held}
@@ -81,12 +84,13 @@ class _CombatTacticsWorld(GridWorld):
             self.st["held"] = {"name": item}
         return res
 
-    def attack(self, entity_id, timeout_ms=5000, *, max_hits=1, interval_ms=600, stop_on=None, chase=True):
+    def attack(self, entity_id, timeout_ms=5000, *, max_hits=1, interval_ms=600, stop_on=None, chase=True,
+               weapon=None):
         self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits}))
         self.attack_calls.append({"entity_id": entity_id, "max_hits": max_hits, "chase": chase})
         if self.mid_fight_hook is not None:
             self.mid_fight_hook(self, len(self.attack_calls))
-        if len(self.attack_calls) >= self.kill_on_hit:
+        if sum(a["entity_id"] == entity_id for a in self.attack_calls) >= self.kill_on_hit:
             self.entities = [e for e in self.entities if e["id"] != entity_id]
             if self.entities:
                 m0 = self.entities[0]
@@ -105,8 +109,10 @@ class _CombatTacticsWorld(GridWorld):
 
     def move_to(self, *args, **kwargs):
         res = super().move_to(*args, **kwargs)
-        if self.st.get("nearest_hostile"):
-            self.st["nearest_hostile"] = None
+        self.st["nearest_hostile"] = next(
+            (dict(mob, dist=math.dist(self.st["pos"], mob["pos"])) for mob in self.entities),
+            None,
+        )
         return res
 
 
@@ -228,6 +234,74 @@ class CombatEvalTacticsTests(unittest.TestCase):
                 else:
                     self.assertEqual(ex.acts, [])
                     self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+
+    def test_safety_dispatch_counterattacks_equipped_one_or_two_mobs_in_place(self) -> None:
+        def hurt_on_first_of_pair(world, hit_no):
+            if hit_no == 1 and len(world.entities) == 2:
+                world.st["health"] = 8
+
+        for names, hp in ((("zombie",), 14), (("spider", "husk"), 10), (("drowned",), 10)):
+            with self.subTest(names=names, hp=hp):
+                world = _CombatTacticsWorld(
+                    items={"iron_sword": 1}, armor={"feet": {"name": "iron_boots"}}, health=hp,
+                    entities=[_mob(name, eid=i) for i, name in enumerate(names, 1)], kill_on_hit=1,
+                    mid_fight_hook=hurt_on_first_of_pair,
+                )
+                ex, state = world.session()
+                plan = RulePlanner(station_client=world)._choose_safety_escape(state)
+                self.assertTrue(plan.safety_escape)
+                self.assertEqual(plan.skill.args["intent"], "fight")
+                drive(plan.skill, ex, state)
+                self.assertEqual(plan.skill.verify_done(state), "")
+                self.assertEqual({a["entity_id"] for a in world.attack_calls}, set(range(1, len(names) + 1)))
+                self.assertTrue(all(not a["chase"] for a in world.attack_calls))
+                self.assertNotIn("move_to", ex.acts)
+                self.assertNotIn("control", ex.acts)
+
+    def test_safety_dispatch_closes_dry_gap_to_single_skeleton(self) -> None:
+        world = _CombatTacticsWorld(
+            held="iron_sword", armor={"feet": {"name": "leather_boots"}}, health=14,
+            entities=[_mob("skeleton", pos=(5.5, 64, 0.5), dist=5.0)], kill_on_hit=1,
+        )
+        ex, state = world.session()
+        plan = RulePlanner(station_client=world)._choose_safety_escape(state)
+        self.assertEqual(plan.skill.args["intent"], "fight")
+        drive(plan.skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to", "attack"])
+
+    def test_safety_dispatch_preserves_retreat_for_hard_vetoes(self) -> None:
+        cases = (
+            ("creeper", ["zombie", "creeper"], 14, {}, {}),
+            ("outnumbered", ["zombie"] * 3, 14, {}, {}),
+            ("low health", ["zombie"], 7, {}, {}),
+            ("wet", ["zombie"], 14, {"in_water": True}, {}),
+            ("cliff", ["zombie"], 14, {}, {(0, y, -1): "air" for y in (61, 62, 63)}),
+        )
+        for label, names, hp, status, blocks in cases:
+            with self.subTest(label=label):
+                world = _CombatTacticsWorld(
+                    held="iron_sword", armor={"feet": {"name": "iron_boots"}}, health=hp,
+                    entities=[_mob(name, eid=i) for i, name in enumerate(names, 1)], blocks=blocks,
+                )
+                world.st.update(status)
+                _, state = world.session()
+                plan = RulePlanner(station_client=world)._choose_safety_escape(state)
+                self.assertEqual(plan.skill.args["intent"], "flee")
+
+    def test_counterattack_breaks_off_when_group_grows_after_first_swing(self) -> None:
+        def reinforce(world, hit_no):
+            if hit_no == 1:
+                world.entities.extend((_mob("zombie", eid=2), _mob("husk", eid=3)))
+
+        world = _CombatTacticsWorld(
+            held="iron_sword", armor={"feet": {"name": "iron_boots"}}, health=14,
+            entities=[_mob("zombie", eid=1)], kill_on_hit=10, mid_fight_hook=reinforce,
+        )
+        ex, state = world.session()
+        plan = RulePlanner(station_client=world)._choose_safety_escape(state)
+        steps = drive(plan.skill, ex, state)
+        self.assertEqual(world.attack_calls, [{"entity_id": 1, "max_hits": 1, "chase": False}])
+        self.assertTrue(any(step["op"] in ("move_to", "control") for step in steps[1:]))
 
     def test_escape_hazard_step_fights_and_kills_lone_zombie_when_armed(self) -> None:
         w = _CombatTacticsWorld(

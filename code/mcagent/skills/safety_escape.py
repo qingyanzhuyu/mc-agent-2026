@@ -249,16 +249,16 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
 @register
 class EmergencyEscape(Skill):
     name = "emergency_escape"
-    description = "响应安全意图：上浮、灭火、脱离敌怪或方块窒息"
+    description = "响应安全意图：上浮、灭火、避敌或反击、解除方块窒息"
     params = {
-        "intent": Param(str, "紧急安全意图", default="surface", choices=("surface", "flee", "douse", "in_wall")),
+        "intent": Param(str, "紧急安全意图", default="surface", choices=("surface", "flee", "fight", "douse", "in_wall")),
     }
     goal = "safety:{intent}"
     cooldown_s = 1.0
     verified = "live"
     stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
     _stalled_defense: StalledDefense | None = None
-    _stalled_fight_done = False
+    _hostiles_cleared = False
 
     _start_pos: Optional[tuple[float, float, float]] = None
     _start_hostile_dist: Optional[float] = None
@@ -279,8 +279,8 @@ class EmergencyEscape(Skill):
     _night_open_water: bool = False
 
     @property
-    def stalled_flee_defending(self) -> bool:
-        return self.stalled_flee or self._stalled_defense is not None
+    def defending_against_hostile(self) -> bool:
+        return self.args["intent"] == "fight" or self.stalled_flee or self._stalled_defense is not None
 
     def _defend_stall(self, ex, state):
         from .stalled_defense import StalledDefense
@@ -291,7 +291,7 @@ class EmergencyEscape(Skill):
             return False
         self._cover_taken = defense == "pillar"
         self._sealed_corridor = defense == "sealed"
-        self._stalled_fight_done = defense == "fought"
+        self._hostiles_cleared = defense == "fought"
         card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
         return True
 
@@ -352,6 +352,11 @@ class EmergencyEscape(Skill):
             if self._has_active_hazard(state, st):
                 card_hit("C-887", "干地上的其他险情不再放行上浮意图")
             return False
+        if intent == "fight":
+            from .combat_eval import equipped_counter_sword
+
+            return (_is_number(hp := st.get("health")) and hp >= 10 and bool(equipped_counter_sword(state, st))
+                    and self._has_active_hazard(state, st) and bool(safety_proximity_hostile(state, st)))
         if intent == "flee":
             active = self._has_active_hazard(state, st)
             if _airborne(st) or _active_safety_kind(state) == "void_risk":
@@ -399,14 +404,14 @@ class EmergencyEscape(Skill):
                         and open_water_surface_cooling(state, st, read_block=self._read_surface_block)):
                     self._surface_from_below = False  # A wave is not a rescue; this attempt needs a dry landing.
                 self._night_open_water = False
-            hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent == "flee" else None
+            hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent in ("flee", "fight") else None
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
-            if intent == "flee":
+            if intent in ("flee", "fight"):
                 from .escape import flee_progress_start_dist
 
                 # Capture why we started before /status refresh can replace the airborne sample.
-                self._landing_recovery = not hostile and (
+                self._landing_recovery = intent == "flee" and not hostile and (
                     _airborne(st) or _active_safety_kind(state) == "void_risk"
                 )
 
@@ -414,6 +419,7 @@ class EmergencyEscape(Skill):
                 self._start_flee_clearance = flee_progress_start_dist(state, name)
             self._sealed_corridor = False
             self._cover_taken = False
+            self._hostiles_cleared = False
             self._pit_exit_threat = None
             self._contact_fire = (
                 intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
@@ -454,10 +460,11 @@ class EmergencyEscape(Skill):
                                 sealed_places += 1
                             if step.get("op") == "hold_tunnel_seal":
                                 held_seal = True
-                            if step.get("op") == "hold_ranged_cover" or (
-                                step.get("skeleton_cover") and not step.get("ranged_hold")
-                            ):
+                            if (step.get("op") in ("hold_ranged_cover", "hold_escape_refuge")
+                                    or (step.get("skeleton_cover") and not step.get("ranged_hold"))):
                                 cover_ok = True
+                            if step.get("op") == "counterattack_cleared":
+                                self._hostiles_cleared = True
                             if step.get("op") == "ranged_pit_exit":
                                 pit_exit = step.get("threat_id")
                             if intent == "surface" and step.get("op") == "interact":
@@ -516,7 +523,7 @@ class EmergencyEscape(Skill):
                 if reason:
                     card_hit("C-727", "灭火未通过后验，受控重规划而非技能违约")
                     raise Replan(reason)
-            if intent == "flee":
+            if intent in ("flee", "fight"):
                 self._flee_step_ok = bool(ok)
                 self._read_landing_support = None
                 if self._landing_recovery and not ok:
@@ -601,9 +608,9 @@ class EmergencyEscape(Skill):
                 return ""
             return "灭火/脱岩浆未完成：仍处于着火或岩浆中"
 
-        if intent == "flee":
+        if intent in ("flee", "fight"):
             step_error = "脱离未完成：未找到可确认的安全退路" if self._flee_step_ok is False else ""
-            if self._sealed_corridor or self._cover_taken or self._stalled_fight_done:
+            if self._sealed_corridor or self._cover_taken or self._hostiles_cleared:
                 return ""
             hostile = safety_proximity_hostile(state, st, filter_neutral=False)
             if not hostile:

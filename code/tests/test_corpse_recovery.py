@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.corpse_recovery import plan_corpse_recovery
@@ -58,6 +58,13 @@ def record_loss(state, pos, *, age=0, cause="", dimension="overworld"):
     )
 
 
+def record_respawn(state, pos, *, age=0):
+    state._record_death()
+    death = record_loss(state, pos, age=age)
+    state.respawn_corpse = (state.death_epoch, state.world_scope()[0], death["id"])
+    return death
+
+
 def recovery_chosen(state, *, target=None):
     return RulePlanner(min_verified="offline", target_goal=target).choose(state)
 
@@ -83,6 +90,94 @@ class CorpseRecoveryTests(unittest.TestCase):
         record_loss(state, (60, 64, 0))
         self.assert_recovers(recovery_chosen(state))
         self.assert_recovers(recovery_chosen(state, target="shiny_gear"))
+
+    def test_fresh_respawn_recovers_before_food_and_focused_work(self):
+        world = CorpseWorld(items={"apple": 1})
+        world.st["food"] = 14
+        _, state = world.session()
+        self.assertEqual(recovery_chosen(state, target="shiny_gear").skill.name, "eat_food")
+        death = record_respawn(state, (10, 64, 0))
+
+        with (patch("mcagent.skills.corpse_recovery.monotonic", return_value=death["recorded_at"] + 300),
+              patch("mcagent.loop.policy.card_hit") as hits):
+            decision = recovery_chosen(state, target="shiny_gear")
+
+        self.assert_recovers(decision)
+        self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+        self.assertFalse(decision.skill.corpse_plan.delayed)
+        self.assertIsNone(state.respawn_corpse)
+        self.assertTrue(any(call.args[0] == "C-1305" for call in hits.call_args_list))
+
+    def test_daytime_focus_mode_recovers_before_focused_skill(self):
+        world = CorpseWorld(items={"apple": 1})
+        world.st["food"] = 14
+        _, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="eat_food")
+        self.assertEqual(planner.select(state, []).skill.name, "eat_food")
+        death = record_respawn(state, (10, 64, 0))
+        decision = planner.select(state, [])
+        self.assert_recovers(decision)
+        self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+
+    def test_stale_respawn_does_not_expedite_but_unloaded_death_can_retry(self):
+        world = CorpseWorld()
+        _, state = world.session()
+        death = record_respawn(state, (140, 64, 0), age=301)
+        memo = memo_for(state)
+
+        with patch("mcagent.skills.corpse_recovery.card_hit") as hits:
+            self.assert_skips(recovery_chosen(state, target="shiny_gear"))
+
+        self.assertTrue(any(call.args[0] == "C-1305" for call in hits.call_args_list))
+        self.assertIsNone(state.respawn_corpse)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+        self.assertEqual(memo.get_last_death()["loaded_s"], 0)
+
+        world.items["apple"] = 1
+        state.set_inventory(world.inventory())
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+        self.assertTrue(decision.skill.corpse_plan.delayed)
+
+    def test_respawn_does_not_override_safe_mode_or_current_lava(self):
+        for in_lava in (False, True):
+            with self.subTest(in_lava=in_lava):
+                world = CorpseWorld()
+                _, state = world.session()
+                record_respawn(state, (10, 64, 0))
+                if in_lava:
+                    world.st["in_lava"] = True
+                    state.set_status(world.status())
+                else:
+                    state.safe_mode_until = time.monotonic() + 60
+
+                decision = recovery_chosen(state)
+
+                self.assert_skips(decision)
+                if in_lava:
+                    self.assertTrue(decision.safety_escape, decision.reason)
+                else:
+                    self.assertIn("safe_mode", decision.reason)
+
+    def test_daytime_respawn_rejects_lava_or_deep_water_even_with_nearby_dry_bank(self):
+        death = (5, 64, 0)
+        for blocks in ({death: "lava"}, {death: "water", (5, 63, 0): "flowing_water"}):
+            with self.subTest(blocks=blocks):
+                world = CorpseWorld(floor=[(4, 64, 0)])
+                world.blocks.update(blocks)
+                ex, state = world.session()
+                record_respawn(state, death)
+                for cell in (*blocks, (4, 63, 0), (4, 64, 0), (4, 65, 0)):
+                    voxel_cache_for(state).get_block(world, cell)
+
+                with patch("mcagent.skills.corpse_recovery.card_hit") as hits:
+                    self.assert_skips(recovery_chosen(state))
+
+                self.assertTrue(any(call.args[0] == "C-1305" for call in hits.call_args_list))
+                with self.assertRaises(Replan):
+                    drive(ManageCampChest(mode="recover_corpse"), ex, state)
+                self.assertFalse(any(op == "move_to" for op, _ in world.calls))
 
     def test_immediate_dispatch_range_and_unrecoverable_causes(self):
         for x, cause, dim, allowed in (
@@ -506,6 +601,22 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertEqual(steps[-1]["op"], "corpse_recovery")
         self.assertCountEqual(steps[-1]["result"]["recovered"], ["iron_chestplate", "iron_pickaxe", "diamond_sword", "dirt"])
         self.assertEqual(world.armor["torso"]["name"], "iron_chestplate")
+
+    def test_recovery_collects_restart_supplies_before_other_valuables(self):
+        items = ["dirt", "diamond_sword", "diamond_pickaxe", "bucket", "water_bucket", "iron_ingot"]
+        drops = [(i, item, (i + 7.5, 64, 0.5)) for i, item in enumerate(items)]
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(13)], drops=drops)
+        ex, state = world.session()
+        memo_for(state).record_death((5, 64, 0), lost_items={item: 1 for item in items})
+
+        with patch("mcagent.skills.corpse_recovery.card_hit") as hits:
+            steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        moves = [tuple(args["pos"]) for name, args in world.calls if name == "move_to"]
+        self.assertCountEqual(moves[1:5], [drop[2] for drop in drops[2:]])
+        self.assertEqual(moves[5:], [drops[1][2], drops[0][2]])
+        self.assertCountEqual(steps[-1]["result"]["recovered"], items)
+        self.assertTrue(any(call.args[0] == "C-1305" for call in hits.call_args_list))
 
     def test_threat_on_arrival_prevents_pickup(self):
         world = CorpseWorld(floor=[(x, 64, 0) for x in range(9)], items={"apple": 1},

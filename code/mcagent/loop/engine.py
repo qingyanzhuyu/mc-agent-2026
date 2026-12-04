@@ -409,7 +409,7 @@ class MainLoop:
         now = self._clock()
         if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
-        if isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee_defending:
+        if isinstance(active_skill, EmergencyEscape) and active_skill.defending_against_hostile:
             return False  # Do not relog between equipping, striking and taking cover.
         if active_skill is None and stalled_flee_ready(self.state):
             escape_cls = self.planner.registry.get("emergency_escape")
