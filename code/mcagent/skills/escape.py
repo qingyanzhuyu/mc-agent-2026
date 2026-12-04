@@ -2466,11 +2466,14 @@ def escape_water_to_shore(
         nh_dist_raw = nh_cur.get("dist") if nh_cur else None
         nh_dist = float(nh_dist_raw) if isinstance(nh_dist_raw, (int, float)) and not isinstance(nh_dist_raw, bool) else 99.0
         recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
-        if ((night_surface or (stop_at_open_water and st.get("submerged") is False))
+        if ((night_surface or stop_at_open_water)
                 and isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown"):
-            if night_surface:
-                card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
-            recent_hurt = None  # Old drowning damage is not an attacker to flee.
+            if st.get("submerged") is False:
+                if night_surface:
+                    card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
+                recent_hurt = None  # Old drowning damage is not an attacker to flee.
+            elif night_surface:
+                card_hit("C-929", "夜间未确认头部出水，保留近期溺水伤情")
         under_hostile_fire = (nh_cur is not None and nh_dist <= 16.0) or isinstance(recent_hurt, dict)
         flee_thresh = effective_hostile_flee_dist(state, nh_name) if nh_cur else 9.0
         # 仅当敌怪真正进入逃跑预警圈（nh_dist < flee_thresh）或 6s 内刚受击时，浮水态才转交 _flee_hostile；
