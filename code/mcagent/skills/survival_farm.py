@@ -803,27 +803,23 @@ def _replant_harvested_wheat(ex, state, soils, check_stance, *, deadline=math.in
     return planted
 
 
-def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool]:
-    """Harvest up to three local wheat crops; return whether a seed was planted.
-
-    Wheat yield is measured in inventory, not from the dig receipt. Bread
-    crafting and source cooldowns are the caller's responsibility.
-    """
+def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tuple[bool, bool]]:
+    """Harvest local wheat; return (planted_seed, observed_field)."""
     if monotonic() >= deadline:
-        return False
+        return False, False
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
     check_stance = _wheat_work_guard(ex, state, status)
     state.refresh_inventory(ex.client)
     before = state.count("wheat")
     if monotonic() >= deadline:
-        return False
+        return False, False
     # Keep immature rows as evidence to revisit this field after its cooldown.
     scan = scan_blocks(ex, state, ("wheat",), radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT, verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描成熟小麦")
     if not scan["blocks"] and not state.count(_WHEAT):
-        return False
+        return False, False
     status = check_stance(state.snapshot())
     candidates = dict.fromkeys(tuple(row["pos"]) for row in scan["blocks"] if row["name"] == "wheat")
     harvested, attempts = yield from _harvest_wheat_crops(
@@ -837,7 +833,7 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool
 
     planted = yield from _replant_harvested_wheat(ex, state, harvested, check_stance, deadline=deadline)
     if planted or not state.count(_WHEAT) or monotonic() >= deadline:
-        return planted
+        return planted, bool(candidates)
     for _ in range(_FOOD_WHEAT_BATCH - len(candidates) + len(harvested)):
         if not state.count(_WHEAT) or monotonic() >= deadline:
             break
@@ -850,7 +846,7 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool
             check_stance(state.snapshot())
             break  # Includes an occupied/immature field with no suitable free soil.
         planted = True
-    return planted
+    return planted, bool(candidates)
 
 
 @register
