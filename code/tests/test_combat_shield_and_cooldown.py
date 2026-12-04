@@ -111,7 +111,7 @@ class _ShieldCombatWorld(GridWorld):
         self.calls.append(("look", {"yaw": yaw, "pitch": pitch, "pos": pos, "entity_id": entity_id}))
         return {"yaw": 0.0, "pitch": 0.0}
 
-    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None):
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None, chase=True):
         req = {
             "entity_id": entity_id,
             "max_hits": max_hits,

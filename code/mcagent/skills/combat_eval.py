@@ -12,11 +12,13 @@ from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import Replan, _EDIBLE_FOODS, _same_hostile, lower_melee_out_of_reach, needs_lower_melee_observation
 from .base import rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
-from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, standing_cells
-from .sightline import eye_pos, feet_pos, point3, voxel_line_cells
-from .terrain_scan import OCCLUDED
+from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, is_clear_space, is_safe_solid_floor, standing_cells
+from .mining import WATER_BLOCKS, matches_fluid
+from .sightline import Cell, block_cell, eye_pos, feet_pos, point3, voxel_line_cells
+from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, terrain_blocks
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -62,6 +64,8 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
     "lava", "flowing_lava", "fire", "soul_fire", "magma_block",
     "water", "flowing_water", "sweet_berry_bush", "cactus",
 })
+_COUNTERATTACK_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"}
+_COUNTERATTACK_REACH = 3.2
 
 RELOG_HOSTILE_RADIUS = 14
 RELOG_ESCAPE_RADIUS = 10.0
@@ -644,6 +648,82 @@ def _refresh_st(ex: "Executor", state: "State") -> dict[str, Any]:
     return state.refresh_status(ex.client, max_age_s=0) if hasattr(state, "refresh_status") else _state_snapshot(state)
 
 
+def _dry_fight_floor(block: dict) -> bool:
+    info = BLOCK_TABLE.get(bare(block.get("name")))
+    return (info is not None and info.collision == "block" and not info.fluid and not info.danger
+            and is_safe_solid_floor(block) and not matches_fluid(block, _COUNTERATTACK_WATER))
+
+
+def _dry_close_gap(columns: Sequence[Cell], start_y: int, target_y: int, top_y: int,
+                   blocks: dict[Cell, dict]) -> bool:
+    """Check a direct corridor, not an assumed detour by the gateway pathfinder."""
+    def clear(cell: Cell) -> bool:
+        block = blocks.get(cell, {})
+        return is_clear_space(block) and not matches_fluid(block, _COUNTERATTACK_WATER)
+
+    y = start_y
+    for x, _, z in columns:
+        if not clear((x, y + 1, z)):
+            return False
+        if not clear((x, y, z)):
+            if (y >= top_y or not _dry_fight_floor(blocks.get((x, y, z), {}))
+                    or not clear((x, y + 2, z))):
+                return False
+            y += 1
+            continue
+        # Scan down through clear space only; a pool or a >2-block drop is not a tread.
+        for next_y in range(y, max(y - 2, start_y - 2) - 1, -1):
+            floor = (x, next_y - 1, z)
+            if _dry_fight_floor(blocks.get(floor, {})):
+                y = next_y
+                break
+            if not clear(floor):
+                return False
+        else:
+            return False
+    return y == target_y
+
+
+def _counterattack_terrain_blocked(
+    ex: "Executor", state: "State", st: dict, target: Mapping[str, Any], *, fresh: bool = False,
+) -> str:
+    """Return the reason to refuse a melee counterattack, or empty if terrain permits it."""
+    try:
+        start, end = feet_pos(st), point3(target.get("pos"), label="敌怪脚底坐标")
+    except Replan:
+        return "反击缺少可靠的双方站位"
+    sx, sy, sz = block_cell(start)
+    tx, ty, tz = block_cell(end)
+    start_cell, target_cell = (sx, sy, sz), (tx, ty, tz)
+    endpoints = tuple(standing_cells((start_cell, target_cell)))
+    approach = _num(target.get("dist"), 3.0) > _COUNTERATTACK_REACH
+    deep_drop = start[1] - end[1] > 2.0
+    columns = voxel_line_cells(start, (end[0], start[1], end[2]))[1:] if approach and not deep_drop else ()
+    top_y = max(sy, ty) + 1
+    corridor = ((x, y, z) for x, _, z in columns for y in range(sy - 3, top_y + 2))
+    client = getattr(ex, "client", None)
+    if not callable(getattr(client, "get_block", None)):
+        return "反击缺少可靠的地形观测"
+    blocks = terrain_blocks(
+        client, chain(endpoints, corridor), cache=voxel_cache_for(state),
+        dimension=str(st.get("dimension") or "overworld"),
+        reason="反击前核验双方站位与近战接近路线", need_props=WATERLOGGABLE_OR_SNOW_PROPS,
+        force=fresh, max_age_s=0 if fresh else READ_ONLY_TERRAIN_MAX_AGE_S, opaque=False,
+    )
+    if any(matches_fluid(blocks.get(cell), _COUNTERATTACK_WATER) for cell in endpoints):
+        return "反击站位有水，留在干地规避"
+    target_floor = blocks.get((tx, ty - 1, tz), {})
+    if (bare(target.get("name")) == "drowned"
+            and (end[1] < 63.0 or not _dry_fight_floor(target_floor))):
+        return "溺尸低于海平面或未站在干燥实底上"
+    if any(bare(blocks.get(cell, {}).get("name")) in ("", OCCLUDED, "unknown") for cell in endpoints):
+        return "反击缺少可靠的地形观测"
+    if approach and (deep_drop or not _dry_fight_floor(blocks.get((sx, sy - 1, sz), {}))
+                     or not _dry_close_gap(columns, sy, ty, top_y, blocks)):
+        return "近战接近路线未证实干燥可站，或存在超过两格的落差"
+    return ""
+
+
 def decide_combat_or_flee(
     ex: "Executor", state: "State", *, radius: float = 10.0, stalled: bool = False,
     locked_target_id: int | None = None,
@@ -698,13 +778,17 @@ def decide_combat_or_flee(
                                 f"16 格内存在苦力怕({_num(c0.get('dist'), 16.0):.1f}m) 且无盾，禁止近战恋战防偷袭引爆")
 
     proactive_hp_floor = 12.0 if (power.has_shield or _armor_multiplier(st) > 1.0) else 14.0
-    if (power.best_weapon is not None and hp >= proactive_hp_floor and power.win_ratio >= 1.25
-            and (power.enemy_count == 1 or (power.enemy_count == 2 and power.has_shield))):
-        return TacticalDecision("fight", power.best_weapon, target, power, evasion,
-                                f"战力占优主动反杀：{power.best_weapon} ({power.reason})")
-
+    proactive = (power.best_weapon is not None and hp >= proactive_hp_floor and power.win_ratio >= 1.25
+                 and (power.enemy_count == 1 or (power.enemy_count == 2 and power.has_shield)))
     defense_weapon = power.best_weapon or power.fallback_weapon
-    if not evasion.can_evade and defense_weapon is not None and power.win_ratio >= 0.75:
+    defensive = not evasion.can_evade and defense_weapon is not None and power.win_ratio >= 0.75
+    if proactive or defensive:
+        if blocked := _counterattack_terrain_blocked(ex, state, st, target):
+            card_hit("C-1039", f"战术评估拒绝反杀：{blocked}")
+            return TacticalDecision("flee", None, target, power, evasion, blocked)
+        if proactive:
+            return TacticalDecision("fight", power.best_weapon, target, power, evasion,
+                                    f"战力占优主动反杀：{power.best_weapon} ({power.reason})")
         return TacticalDecision("fight", defense_weapon, target, power, evasion,
                                 f"退路受阻被迫反击（{evasion.reason}；{power.reason}）")
 
@@ -764,7 +848,9 @@ def counterattack_hostile(
                     has_shield = _offhand_name(state, st) == "shield"
                 hp_now = _num(st.get("health"), math.nan)
                 hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
-                if st.get("alive") is False or hp_now < hard_hp_floor or st.get("in_lava") or st.get("submerged"):
+                if st.get("alive") is False or hp_now < hard_hp_floor or any(
+                    st.get(flag) for flag in ("in_lava", "submerged", "in_water")
+                ):
                     return False
                 round_loss = last_hp - hp_now
                 # 十进制 HP 阈值可能因浮点减法略低于门槛。
@@ -802,8 +888,13 @@ def counterattack_hostile(
                         return False
 
             dist = _num(cur_target.get("dist"), 3.0)
-            if dist > 3.2:
-                if dist > 7.0 or not isinstance(cur_target.get("pos"), (list, tuple)) or not hasattr(ex, "move_to"):
+            if dist > 7.0:
+                return False
+            if blocked := _counterattack_terrain_blocked(ex, state, st, cur_target, fresh=True):
+                card_hit("C-1039", f"执行反击前复核拒绝追击：{blocked}")
+                return False
+            if dist > _COUNTERATTACK_REACH:
+                if not hasattr(ex, "move_to"):
                     return False
                 if has_shield and target_is_ranged and not shield_raised:
                     _look_for_shield(ex, st.get("pos"), all_hostiles, cur_target,
@@ -811,7 +902,7 @@ def counterattack_hostile(
                     shield_raised = _set_shield_posture(ex, state, True)
                 elif shield_raised and not target_is_ranged:
                     shield_raised = _set_shield_posture(ex, state, False)
-                tpos = [float(cur_target["pos"][0]), float(cur_target["pos"][1]), float(cur_target["pos"][2])]
+                tpos = list(cur_target["pos"])  # 已由地形复核确认坐标有效
                 try:
                     try:
                         mv = ex.move_to(pos=tpos, rng=2, timeout=4.0, retries=0, stop_on=("death",))
@@ -819,6 +910,9 @@ def counterattack_hostile(
                         mv = ex.move_to(pos=tpos, rng=2)
                     yield rec("move_to", mv, tactical="close_gap")
                 except (ApiError, Replan):
+                    return False
+                st = _refresh_st(ex, state)
+                if st.get("alive") is False or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava")):
                     return False
 
             if shield_raised:
@@ -831,10 +925,9 @@ def counterattack_hostile(
                 card_hit("C-757", "无甲持盾以剑反击近战怪，单击后即可重新举盾")
             hit_limit = 1 if can_finish or single_swing else 2
             try:
-                try:
-                    res = ex.attack(entity_id=target_id, max_hits=hit_limit, stop_on=("death",))
-                except TypeError:
-                    res = ex.attack(entity_id=target_id, max_hits=hit_limit)
+                # §4.6 默认追怪并追捡掉落，会绕过上面的接近路线核验。
+                res = ex.attack(entity_id=target_id, timeout_ms=1500, max_hits=hit_limit,
+                                chase=False, stop_on=("death",))
             except (ApiError, Replan) as exc:
                 msg = str(exc).lower()
                 return "not_found" in msg or "gone" in msg or "invalid" in msg
