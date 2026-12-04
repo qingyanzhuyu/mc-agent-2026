@@ -1345,6 +1345,9 @@ class PortalTests(unittest.TestCase):
     def test_casts_with_one_bucket_and_nearby_lava_pool(self):
         self._cast_and_enter(pool=True)
 
+    def test_blocked_food_supply_stages_cast_portal_then_crosses_after_resupply(self):
+        self._cast_and_enter(pool=True, staged=True)
+
     def test_cast_cools_without_gateway_auto_walk_when_entering_from_positive_side(self):
         self._cast_and_enter(positive_entry=True)
 
@@ -1427,7 +1430,7 @@ class PortalTests(unittest.TestCase):
                         self.assertAlmostEqual(elapsed, 0 if outcome == "wrong_target" else 1.5)
                 world.assert_exhausted()
 
-    def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False):
+    def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
         missing = set(_FRAME.ring) - set(existing)
         # Separate sources exercise the original single-bucket molds, not the new direct sill.
@@ -1437,6 +1440,9 @@ class PortalTests(unittest.TestCase):
         world = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=0 if pool else 1,
                                                        bucket=int(pool), lava_bucket=0 if pool else len(missing), dirt=32),
                             observed=(*existing, *sources, water) if pool else existing)
+        if staged:
+            world.items.update(water_bucket=1, cooked_beef=0, stone_sword=1)
+            world.st.update(is_day=True, time_of_day=1000)
         world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
         floor = world.blocks.copy()
         if positive_entry:
@@ -1445,7 +1451,7 @@ class PortalTests(unittest.TestCase):
         for pos in sources:
             world.blocks[pos] = "lava"
             world.properties[pos] = {"level": 0}
-        if pool:
+        if pool and not staged:
             world.blocks[water] = "water"
             world.properties[water] = {"level": 0}
         fetched = set()
@@ -1525,7 +1531,10 @@ class PortalTests(unittest.TestCase):
             )
             return GridWorld.move_to(world, pos=pos, **kwargs)
 
-        bucket_count = 61 if pool else 3 * len(missing)
+        if staged:
+            bucket_count = 4 * len(missing)  # Two full-time buckets; no temporary water reservoir.
+        else:
+            bucket_count = 61 if pool else 3 * len(missing)
         world.queue("interact", *([bucket_action] * bucket_count), _activate(_FRAME))
         # Navigate the fixture normally until stepping into an actual active portal.
         world.move_to = lambda x=None, z=None, **kw: cross(world, x=x, z=z, **kw)
@@ -1543,7 +1552,40 @@ class PortalTests(unittest.TestCase):
             self.assertFalse(recovered)
             self.assertEqual(state.count("water_bucket"), 1)
             return
-        steps = drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
+        if staged:
+            planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether")
+            gather, reason = planner.expand_objective_skill(state)
+            self.assertIsNotNone(gather, reason)
+            self.assertEqual(gather.name, "gather_food")
+            planner.record_environment_block(gather, EnvBlocked(
+                "近场无食物", missing_predicate="food_source", searched_volume="近场", wake_on="food_source_moved",
+            ), state)
+
+            build, reason = planner.expand_objective_skill(state)
+            self.assertIsInstance(build, BuildAndEnterPortal, reason)
+            self.assertTrue(build.args["build_only"])
+            staged_steps = drive(build, ex, state, max_steps=1200)
+            self.assertEqual(world.st["dimension"], "overworld")
+            self.assertNotIn("portal_landing", {step["op"] for step in staged_steps})
+            memo = memo_for(state)
+            self.assertEqual(memo.active_portals(dimension="overworld"), (_FRAME.inside[0],))
+            self.assertFalse(memo.has_active_portal(dimension="the_nether"))
+            world.items[_PICK] = 1
+            state.set_inventory(world.inventory())
+            self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+            world.observed += _FRAME.inside
+            world.items["cooked_beef"] = 8
+            state.set_inventory(world.inventory())
+            enter, reason = planner.expand_objective_skill(state)
+            self.assertIsInstance(enter, BuildAndEnterPortal, reason)
+            self.assertFalse(enter.args["build_only"])
+            self.assertTrue(enter.args["strict_preflight"])
+            with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
+                steps = drive(enter, ex, state)
+            self.assertEqual([step["op"] for step in steps], ["move_to", "stop", "portal_landing"])
+        else:
+            steps = drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
         self.assertEqual(fetched, sources)
         self.assertEqual(poured, missing)
         self.assertEqual(recovered | remaining_water, {(x, y + 2, z) for x, y, z in missing})
@@ -1673,19 +1715,35 @@ class PortalTests(unittest.TestCase):
         world.assert_exhausted()
 
     def test_preflight_requests_food_by_portion_and_keeps_strict_gate_if_supply_unavailable(self):
-        world = NetherWorld(items=_departure_supplies(cooked_beef=7, stone_sword=1, sweet_berries=24))
+        world = NetherWorld(items=_departure_supplies(cooked_beef=3, stone_sword=1, sweet_berries=24))
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
         self.assertFalse(nether_preflight_ready(state))
         planner = RulePlanner()
         skill, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertEqual(skill.name, "gather_food", reason)
-        self.assertEqual(skill.args["target_cooked"], 8)
+        self.assertEqual(skill.args["target_cooked"], 4)
         world.st.update(is_day=False, time_of_day=17000)
         state.set_status(world.status())
         skill, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertIsNone(skill, reason)
         self.assertFalse(BuildAndEnterPortal(**args).can_start(state))
+
+    def test_four_cooked_or_raw_portions_pass_without_gold(self):
+        for food in ({"bread": 4}, {"beef": 4}, {"cooked_beef": 2, "mutton": 2}):
+            with self.subTest(food=food):
+                _, state = NetherWorld(items=_departure_supplies(**{"cooked_beef": 0, **food})).session()
+                self.assertTrue(BuildAndEnterPortal(strict_preflight=True).can_start(state))
+
+    def test_build_only_accepts_frame_materials_without_expedition_supplies(self):
+        world = NetherWorld(items={"obsidian": 10, "flint_and_steel": 1, "dirt": 1})
+        world.st.update(is_day=True, time_of_day=1000)
+        _, state = world.session()
+        planner = RulePlanner()
+        build, reason, _ = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+        self.assertTrue(build.args["build_only"])
+        self.assertFalse(BuildAndEnterPortal(strict_preflight=True).can_start(state))
 
     def test_preflight_nearby_backup_is_attempted_only_once_even_if_chest_open_fails(self):
         chest = (1, 64, 0)
