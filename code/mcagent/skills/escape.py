@@ -1092,12 +1092,6 @@ def _open_water_heading(
     return yaw, search, "blind", None
 
 
-def _water_place_reachable(ex: Executor, st: dict, pos: Sequence[float], cell: Cell) -> bool:
-    return (not nav.overlaps_player_aabb(pos, cell) and not is_protected_cell(cell)
-            and can_reach_block(ex, st, cell, reach=PLACE_EYE_REACH,
-                                passable=_COVERED_CLEAR, reject_waterlogged=True))
-
-
 def _find_step_cell(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, tried_places: set[Cell],
     *, bank: Optional[Cell] = None, at_waterline: bool = False,
@@ -1138,7 +1132,11 @@ def _find_step_cell(
                 continue
             if any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR for y in (sy + 1, sy + 2)):
                 continue
-            if (bank is not None or at_waterline) and not _water_place_reachable(ex, st, pos, cand):
+            if (bank is not None or at_waterline) and (
+                nav.overlaps_player_aabb(pos, cand) or is_protected_cell(cand)
+                or not can_reach_block(ex, st, cand, reach=PLACE_EYE_REACH,
+                                       passable=_COVERED_CLEAR, reject_waterlogged=True)
+            ):
                 continue
             for ox, oy, oz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
                 if not _covered_floor(_covered_support(read, (x + ox, sy + oy, z + oz), exact)):
@@ -1991,183 +1989,6 @@ def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, 
             and isinstance(vehicle, Mapping) and vehicle.get("id") == entity_id)
 
 
-@dataclass(frozen=True, slots=True)
-class _WaterPillar:
-    base: Cell
-    support: Cell
-    landing: Cell
-    staging: tuple[float, float, float] | None
-    dive: bool
-
-
-def _water_pillar_support(block: Optional[dict]) -> bool:
-    name = _covered_block_name(block)
-    return name != OCCLUDED and nav_control._full(name) and _covered_floor(block)
-
-
-def _find_water_pillar(ex: Executor, state: State, st: dict, cache: Any, dim: str,
-                       pos: tuple[float, float, float], tried: set[Cell], budget: int) -> _WaterPillar | None:
-    fx, fy, fz = block_cell(pos)
-    columns = [(fx + dx, fz + dz) for _, dx, dz in _shore_columns(2) if dx * dx + dz * dz <= 4]
-    columns.append((fx, fz))
-    read = _terrain_reader(
-        ex.client, cache, dim,
-        ((x, y, z) for x, z in columns for y in range(fy - 6, fy + 5)),
-        reason="水柱实底、岩壁、水面与落脚净空", fresh=True, opaque=False,
-    )
-
-    def name(cell: Cell) -> str:
-        return _covered_block_name(read(cell))
-
-    water_y = next((y for y in (SEA_SURFACE_Y - 1, fy + 1, fy, fy - 1)
-                    if abs(y - fy) <= 1 and name((fx, y, fz)) in _WATER_BLOCKS
-                    and name((fx, y + 1, fz)) in _COVERED_AIR), None)
-    if water_y is None:
-        return None
-    backoff = _water_step_backoff(state)
-    blocked = backoff.blocked if backoff else ()
-    count = total_placeable(state)
-    best = None
-    best_cost = budget + 1
-    for x, z in columns:
-        cap = (x, water_y, z)
-        landing = (x, water_y + 1, z)  # Dry feet at Y=63 on the overworld ocean.
-        if not all(name((x, y, z)) in _COVERED_AIR for y in range(water_y + 1, water_y + 4)):
-            continue
-        staging = None
-        if math.hypot(x + 0.5 - pos[0], z + 0.5 - pos[2]) > 1.5 or nav.overlaps_player_aabb(pos, cap):
-            for dx, dz in sorted(_CARDINALS, key=lambda d: math.hypot(x + d[0] + 0.5 - pos[0],
-                                                                       z + d[1] + 0.5 - pos[2])):
-                dest = (x + dx + 0.5, pos[1], z + dz + 0.5)
-                ux, uz, length = nav_control._unit(pos, dest)
-                if 0.25 <= length <= 1.5 and nav_control._swim_lane(ex, pos, ux, uz, length):
-                    staging = dest
-                    break
-            else:
-                continue
-        for y in range(water_y, water_y - min(5, count), -1):
-            base = (x, y, z)
-            if (base in tried or base in blocked or is_protected_cell(base)
-                    or name(base) not in _WATER_BLOCKS):
-                break
-            depth = water_y - y + 1
-            if depth == 1:  # Ordinary one-block treads were already considered.
-                continue
-            below = (x, y - 1, z)
-            support = below if _water_pillar_support(read(below)) else next(
-                (side for dx, dz in _CARDINALS if name(side := (x + dx, y, z)) in _COVERED_ROCK), None,
-            )
-            if support is None:
-                continue
-            dive = eye_to_block_dist(staging or pos, base, sneaking=bool(st.get("sneaking"))) > PLACE_EYE_REACH
-            cost = depth + 2 + (staging is not None) + dive  # Float, jump, optional approach and dip.
-            if cost < best_cost and (not dive or (type(st.get("oxygen")) in (int, float) and st["oxygen"] >= 12)):
-                best = _WaterPillar(base, support, landing, staging, dive)
-                best_cost = cost
-            break
-        if best_cost == 4:
-            break
-    return best
-
-
-def _climb_water_pillar(ex: Executor, state: State, st: dict, dim: str,
-                        landing: Cell) -> Generator[dict, None, bool]:
-    pos = _valid_vec3(st.get("pos"))
-    if pos is None or not _water_escape_active(st, dim) or not st.get("in_water"):
-        return False
-    scope = state.world_scope()
-    stop_on = ("hurt", "death")
-    if pos[1] < landing[1] - 0.35:
-        if not nav_control._can_surface_jump(ex, pos, _COVERED_CLEAR, allow_bank=True, dimension=dim):
-            return False
-        ok = yield from nav_control._pulse(ex, "water_pillar_float", jump=True, ms=500, stop_on=stop_on)
-        st = _refresh_status(ex, state)
-        if not ok or (pos := _valid_vec3(st.get("pos"))) is None:
-            return False
-    dx, dz, length = nav_control._unit(pos, (landing[0] + 0.5, landing[1], landing[2] + 0.5))
-    if (state.world_scope() != scope or not _water_escape_active(st, dim) or st.get("dimension_changing")
-            or not st.get("in_water") or st.get("submerged") or landing[1] - math.floor(pos[1]) not in (0, 1)
-            or not 0.3 <= length <= 1.65
-            or not nav_control._guard(ex, pos, dx, dz, length, landing=landing,
-                                      swim=True, jump=True, protected_fn=is_protected_cell)):
-        return False
-    # The checked sweep ends on the column; don't use a bank's longer runout.
-    card_hit("C-856", "向已搭成的一格干地柱短跳，复核干地落脚")
-    ok = yield from nav_control._pulse(ex, "water_pillar_climb", forward=True, jump=True,
-                                       yaw=math.atan2(-dx, -dz), ms=500, stop_on=stop_on)
-    st, landed = _water_landing(ex, state, _refresh_status(ex, state), dim)
-    return bool(ok and landed and state.world_scope() == scope and block_cell(st["pos"]) == landing)
-
-
-def _build_water_pillar(ex: Executor, state: State, st: dict, cache: Any, dim: str, plan: _WaterPillar,
-                        tried: set[Cell]) -> Generator[dict, None, bool]:
-    scope = state.world_scope()
-    stop_on = ("hurt", "death")
-    x, bottom, z = plan.base
-    pos = _valid_vec3(st.get("pos"))
-    if pos is None:
-        return False
-    if plan.staging is not None:
-        dx, dz, length = nav_control._unit(pos, plan.staging)
-        if not 0.25 <= length <= 1.5 or not nav_control._swim_lane(ex, pos, dx, dz, length):
-            return False
-        ok = yield from nav_control._pulse(ex, "water_pillar_approach", forward=True, yaw=math.atan2(-dx, -dz),
-                                           ms=min(400, max(150, int(280 * length))), stop_on=stop_on)
-        st = _refresh_status(ex, state)
-        if not ok or state.world_scope() != scope or not _water_escape_active(st, dim) or not st.get("in_water"):
-            return False
-    if plan.dive:
-        pos = _valid_vec3(st.get("pos"))
-        if (pos is None or not _breathing_at_surface(ex, st) or type(st.get("oxygen")) not in (int, float)
-                or st["oxygen"] < 12):
-            return False
-        fy = math.floor(pos[1])
-        if not all(_covered_block_name(_read_block(cache, ex.client, (a, y, b), dim, fresh=True)) in _WATER_BLOCKS
-                   for a, b in nav_control._sweep(pos) for y in range(fy - 2, fy)):
-            return False
-        ok = yield from nav_control._pulse(ex, "water_pillar_dip", sneak=True, ms=450, stop_on=stop_on)
-        st = _refresh_status(ex, state)
-        if not ok:
-            return False
-
-    def place(item: str, cell: Cell) -> dict:
-        result = ex.place(item, pos=list(cell), stop_on=stop_on, retries=0)
-        if result.get("interrupted_by") or result.get("dimension_changed"):
-            raise Replan("水柱放置被中断") from ApiError("interrupted")
-        return result
-
-    support = plan.support
-    for y in range(bottom, plan.landing[1]):
-        cell = (x, y, z)
-        pos = _valid_vec3(st.get("pos"))
-        if (state.world_scope() != scope or not _water_escape_active(st, dim) or st.get("dimension_changing")
-                or not st.get("in_water") or st.get("in_vehicle") or pos is None
-                or (st.get("submerged") and (not plan.dive or type(st.get("oxygen")) not in (int, float)
-                                            or st["oxygen"] < 10))
-                or math.hypot(x + 0.5 - pos[0], z + 0.5 - pos[2]) > 1.65
-                or _covered_block_name(_read_block(cache, ex.client, cell, dim, fresh=True)) not in _WATER_BLOCKS
-                or not _water_pillar_support(_read_block(cache, ex.client, support, dim, fresh=True))
-                or not _water_place_reachable(ex, st, pos, cell)):
-            return False
-        state.refresh_inventory(ex.client)
-        if not total_placeable(state):
-            return False
-        item = pick_placeable(state)
-        if y == bottom:
-            card_hit("C-856", "无可达干岸与可用船，沿观测实底或岩壁开始搭水柱")
-        tried.add(cell)
-        placed = yield from _exec_step(
-            "place", lambda: place(item, cell),
-            on_ok=lambda: _remember_water_step(state, cache, dim, cell),
-            item=item, pos=list(cell), reason="water_pillar",
-        )
-        if not placed or _covered_block_name(_read_block(cache, ex.client, cell, dim, fresh=True)) != item:
-            return False
-        st = _refresh_status(ex, state)
-        support = cell
-    return (yield from _climb_water_pillar(ex, state, st, dim, plan.landing))
-
-
 def escape_water_to_shore(
     ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
     night_surface: bool = False,
@@ -2190,8 +2011,6 @@ def escape_water_to_shore(
     roof_attempted = bank_dug = False
     surface_pulsed = False
     boat_attempted = False
-    pillar_attempted = False
-    pillar_misses = 0
     night_open_water = False
     extra_swim_pulses = _NIGHT_SWIM_EXTRA_PULSES
 
@@ -2267,47 +2086,6 @@ def escape_water_to_shore(
             "place", lambda: ex.place(block, pos=step_pos), on_ok=remember_step, item=block, pos=step_pos,
         ))
 
-    def can_try_pillar(under_fire: bool) -> bool:
-        return (not (shore_only or pillar_attempted or control_unsupported)
-                and (night_surface or st.get("is_day") is False or under_fire)
-                and steps_left >= 3 and st.get("in_water") is True and st.get("submerged") is False
-                and active() and not st.get("in_vehicle") and nav_control.available(ex))
-
-    def try_pillar(under_fire: bool) -> Generator[dict, None, bool | None]:
-        from .recipes import BOAT_PLANKS
-
-        nonlocal st, pillar_attempted, boat_attempted
-        if not can_try_pillar(under_fire) or (pos := _valid_vec3(st.get("pos"))) is None:
-            return None
-        state.refresh_inventory(ex.client)
-        if total_placeable(state) < 4 or not _breathing_at_surface(ex, st):
-            return None
-        pillar_attempted = True
-        budget = steps_left + 1
-        plan = _find_water_pillar(ex, state, st, cache, dim, pos, tried_places, budget)
-        if plan is None:
-            return None
-        if not boat_attempted and any(state.count(boat) for boat in BOAT_PLANKS):
-            scope = state.world_scope()
-            boat_attempted = True
-            if (yield from _board_emergency_boat(ex, state, st, cache, dim)):
-                return True
-            st = _refresh_status(ex, state)
-            if state.world_scope() != scope or not active() or st.get("in_vehicle"):
-                return False
-            after = _valid_vec3(st.get("pos"))
-            if after is None or math.dist(after, pos) > 0.35 or not _breathing_at_surface(ex, st):
-                return check_landing() is True  # The boat attempt invalidated the build plan.
-        landed = yield from _build_water_pillar(ex, state, st, cache, dim, plan, tried_places)
-        if landed:
-            _OPEN_WATER_SEARCHES.pop(state, None)
-            clear_pending_water_steps(state)
-        elif plan.base in tried_places:
-            backoff = _water_step_backoff(state, create=True)
-            assert backoff is not None
-            backoff.blocked[plan.base] = time.monotonic() + _WATER_STEP_BACKOFF_S
-        return landed
-
     while True:
         landing = check_landing()
         if landing is not None:
@@ -2348,8 +2126,6 @@ def escape_water_to_shore(
             return check_landing() is True
 
         if placed_shore is None and shore_fails >= 2 and failed_shore is not None and not under_solid_roof():
-            if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
-                return landing
             approach = _valid_vec3(st.get("pos")) or failed_shore
             used, relocated = yield from nav_control.control_swim_along_shore(
                 ex, state, failed_shore, max_steps=steps_left + 1,
@@ -2360,7 +2136,6 @@ def escape_water_to_shore(
                 return (yield from finish_shore(approach)) is True
             tried_shores.clear()
             failed_shore, shore_fails = None, 0
-            pillar_misses = 0
             continue
 
         shore, placed_shore = placed_shore, None
@@ -2516,7 +2291,6 @@ def escape_water_to_shore(
                 if landing is not None:
                     return landing
                 shore_fails = shore_fails + 1 if shore == failed_shore else 1
-                pillar_misses += 1
                 failed_shore = shore
                 if st.get("submerged") and (covered or under_solid_roof()):
                     st, steps_left, roof_attempted = yield from _escape_covered_water(
@@ -2544,7 +2318,6 @@ def escape_water_to_shore(
                         steps_left -= 1
                         if slid:
                             shore_fails = 0  # Rescan from here, retaining rejected shore cells.
-                            pillar_misses = 0
                         landing = yield from finish_shore(approach)
                         if landing is not None:
                             return landing
@@ -2580,17 +2353,9 @@ def escape_water_to_shore(
                     if (not st.get("in_vehicle") and _breathing_at_surface(ex, st)
                             and (pos := _valid_vec3(st.get("pos"))) is not None
                             and math.dist(pos, p_cur) < 2):
-                        if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
-                            return landing
                         _note_shoreless_surface(search, pos)
                         return False
                     continue  # A boat action changed the observed stance; rescan before doing anything else.
-                pillar_misses += 1
-                progressing_to_low_bank = (swim_shore is not None and cur_fy is not None
-                                           and swim_shore[1] <= cur_fy + 1 and not search.detour_idx)
-                if pillar_misses >= 2 and mode != "retreat" and not progressing_to_low_bank:
-                    if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
-                        return landing
                 swim_ms = 600
                 if (swim_shore is not None and p_cur is not None and cur_fy is not None
                         and swim_shore[1] > cur_fy + 2 and not st.get("submerged")):
@@ -2608,12 +2373,9 @@ def escape_water_to_shore(
                         if slid is not None:
                             search.detour_idx = 0
                             if slid:
-                                pillar_misses = 0
                                 continue
-                        if slid is False or not can_approach:
-                            if pillar_misses == 1 and can_try_pillar(under_hostile_fire) and total_placeable(state) >= 4:
-                                steps_left -= int(slid is False)
-                                continue  # Give the observation pass one more look before building.
+                            return (yield from finish_shore(p_cur)) is True
+                        if not can_approach:
                             return (yield from finish_shore(p_cur)) is True
                         if not active() or not st.get("in_water") or st.get("submerged") or _valid_vec3(st.get("pos")) != p_cur:
                             continue
