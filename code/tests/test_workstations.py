@@ -75,6 +75,26 @@ class ReclaimCraftingTableTests(TestCase):
         self.assertEqual([step["op"] for step in steps], ["dig", "move_to"])
         self.assertEqual(tuple(int(v) for v in world.st["pos"]), (0, 13, 0))
 
+    def test_portable_table_disables_gateway_walk_after_dig(self):
+        world = _Recess(drops=[_Recess.drop])
+        dig = world.dig
+
+        def gateway_dig(pos, collect=True, *, stop_on=None):
+            receipt = dig(pos, collect=collect, stop_on=stop_on)
+            if collect:  # The gateway may pick up the table but drop the bot off the stair.
+                world.st["pos"] = [1.5, 10.0, 1.5]
+                world.items["crafting_table"] += 1
+            return receipt
+
+        with patch.object(world, "dig", side_effect=gateway_dig) as action:
+            reclaimed, gained, steps = self._reclaim(world)
+
+        self.assertIs(action.call_args.kwargs["collect"], False)
+        self.assertTrue(reclaimed)
+        self.assertEqual(gained, 1)
+        self.assertEqual([step["op"] for step in steps], ["dig", "move_to"])
+        self.assertEqual(tuple(int(v) for v in world.st["pos"]), (0, 13, 0))
+
     def test_missing_drop_does_not_report_success_or_chase_other_drops(self):
         for drops, hostile in (
             ([{**_Recess.drop, "item": "oak_planksx1"}, {**_Recess.drop, "pos": [3.5, 13, 0.5]}], False),

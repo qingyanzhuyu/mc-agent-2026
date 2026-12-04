@@ -426,6 +426,7 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                         ({"gained": 1}, {item: 1, **{name: -qty for name, qty in materials.items()}}),
                     ],
                 )
+                world.passive_dig_drops = frozenset({"crafting_table"})
                 world.st["pos"] = [40.5, 64, 0.5]
                 world.blocks[(40, 63, 0)] = "grass_block"
                 world.blocks[(41, 63, 0)] = "grass_block"

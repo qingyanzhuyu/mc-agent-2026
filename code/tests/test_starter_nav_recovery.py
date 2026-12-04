@@ -1355,6 +1355,8 @@ _STARTER_STONE_FACE = {(62, y, z): "stone" for y in range(64, 67) for z in range
 class _StarterFieldWorld(NavRecoverySkillWorld):
     """记录实际手持、合成站位，并在批尾收取石块掉落。"""
 
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, *, items, blocks=None, empty_pick_receipt=False):
         floor = {(x, 63, z): "grass_block" for x in range(62, 66) for z in range(9, 13)}
         super().__init__(pos=(64.5, 64, 10.5), blocks={**floor, **(blocks or {})}, items=items)

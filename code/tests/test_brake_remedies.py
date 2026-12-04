@@ -39,6 +39,8 @@ def _drive_result(flow, ex):
 class _StationWorld(RichGridWorld):
     """Use existing recipes/drops; add the §4.9 furnace view and §3.3 lit property."""
 
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.st["dimension"] = "overworld"

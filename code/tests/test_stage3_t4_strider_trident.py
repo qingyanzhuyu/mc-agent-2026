@@ -18,6 +18,8 @@ _MATERIALS = {"leather": 3, "iron_ingot": 1, "fishing_rod": 1, "crafting_table":
 
 
 class StriderSupplyWorld(WaveDWorld):
+    passive_dig_drops = frozenset({"crafting_table"})
+
     recipes = {
         "warped_planks": ({"warped_stem": 1}, 4, False),
         "stick": ({"warped_planks": 2}, 4, False),

@@ -376,7 +376,7 @@ def reclaim_field_station(
     严格遵守 1 阻塞动作 = 1 `yield`；任何可恢复失败均安全降级返回 `False`（保留台账，不阻断已完成的主技能）。
     依赖新鲜窗口证据的回收者可在装备工具之后、发出挖掘之前通过 before_dig 重新核验。
     exact_remove 仅凭同一世界内的目标方块挖掘回执销账；skip_equip 使用 /dig 的自动选镐。
-    新放工作台拆除后以实收数量判定成功；块已消失但未入包时返回 False 并记录掉落提示。
+    新放工作台禁用网关寻路拾取，以原脚格内实收数量判定；未入包时返回 False 并记录掉落提示。
     """
     allowed, _why, req_tool = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
@@ -442,10 +442,13 @@ def reclaim_field_station(
     if check_pickup:
         state.refresh_inventory(ex.client)
         before = state.count(k)
+    collect = not check_pickup
     try:
         if allow_registered_field and k in _SMELTING_STATIONS:
             card_hit("C-296", "铁批收空且无活跃租约，单次挖回野炉")
-        res_dig = ex.dig(list(cell), collect=True, **dig_options)
+        if check_pickup:
+            card_hit("C-919", "拆新放工作台关闭网关自动寻路拾取")
+        res_dig = ex.dig(list(cell), collect=collect, **dig_options)
     except (Replan, ApiError) as exc:
         code = failure(exc)[0]
         if code == "protected_region":
@@ -456,10 +459,10 @@ def reclaim_field_station(
         return False
 
     if res_dig.get("interrupted_by") or res_dig.get("dimension_changed"):
-        yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
+        yield rec("dig", res_dig, pos=list(cell), collect=collect, item=k, reason="reclaim_station")
         raise Replan("工作站回收中断或切换维度")
     if (exact_remove or check_pickup) and (bare(res_dig.get("dug")) != k or state.world_scope() != scope):
-        yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
+        yield rec("dig", res_dig, pos=list(cell), collect=collect, item=k, reason="reclaim_station")
         return False
 
     voxel_cache_for(state).invalidate(cell, dimension=dim)
@@ -472,7 +475,7 @@ def reclaim_field_station(
         except ApiError as exc:
             if not exact_remove or _reclaim_interrupted(ex, epoch, exc):
                 raise
-    yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
+    yield rec("dig", res_dig, pos=list(cell), collect=collect, item=k, reason="reclaim_station")
     if before is not None and state.count(k) <= before:
         if not (yield from _recover_crafting_table(ex, state, before, block_cell(st["pos"]), scope, epoch)):
             yield rec("station_drop_pending", pos=list(cell), item=k, dimension=dim)

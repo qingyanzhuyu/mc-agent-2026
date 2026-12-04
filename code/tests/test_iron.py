@@ -294,6 +294,8 @@ class BlockedIronBranchWorld(IronBranchWorld):
 
 
 class ProspectPickWorld(ProspectingWorld):
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, supplies, *, y=40, table=False, break_fault=None):
         side = (0, y, 1)
         blocks = {(1, by, 0): "stone" for by in range(y - 2, y + 2)}
@@ -556,6 +558,52 @@ class MineStairRetreatTests(unittest.TestCase):
         self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
         self.assertEqual(retreat_ranges, [0.4])
         self.assertEqual(block_cell(state.pos), (0, 41, 0))
+
+    def test_long_prospect_rejoins_stair_after_restock_before_mining(self):
+        previous, origin, next_step = (0, 42, 0), (1, 41, 0), (2, 40, 0)
+        for hazard in (None, "missing_support", "wet_cut"):
+            with self.subTest(hazard=hazard):
+                world = LandingSweepWorld(
+                    {}, y=previous[1], blocks={(2, 39, 0): "stone", next_step: "iron_ore"},
+                    picks={"stone_pickaxe": (MIN_EXIT_USES + 2,), "iron_pickaxe": (200,)},
+                )
+                world.exposed_after[next_step] = next_step  # Hidden until the next stair is cut.
+                ex, state = world.session()
+                skill = SmeltIron(count=12)
+                skill._begin_trip(ex, state, state.st, target=1)
+
+                def restock(_ex, _state, *, reserved_columns):
+                    yield from ()
+                    if block_cell(world.st["pos"]) != origin:
+                        return False
+                    world.st["pos"] = [0.5, float(previous[1]), 0.5]
+                    world.pick_uses["stone_pickaxe"] = (120,)
+                    if hazard == "missing_support":
+                        del world.blocks[(1, 40, 0)]
+                    elif hazard == "wet_cut":
+                        world.blocks[(2, 40, 1)] = "water"
+                    return True
+
+                with patch("mcagent.skills.iron.restock_conservation_pick", new=restock):
+                    flow = skill._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    if hazard is None:
+                        drive(flow, ex)
+                    else:
+                        with self.assertRaisesRegex(Replan, "探铁补镐后不能从原阶续挖"):
+                            drive(flow, ex)
+
+                actions = [(op, block_cell(args["pos"])) for op, args in world.calls
+                           if op in ("move_to", "dig")]
+                moves = [cell for op, cell in actions if op == "move_to"]
+                expected_moves = [origin] if hazard == "missing_support" else [origin, origin]
+                self.assertEqual(moves, expected_moves)
+                cuts = [args for op, args in world.calls if op == "dig" and tuple(args["pos"]) == next_step]
+                if hazard is None:
+                    self.assertEqual([block_cell(args["stance"]) for args in cuts], [origin])
+                    self.assertEqual(actions[-2:], [("move_to", origin), ("dig", next_step)])
+                    self.assertEqual(state.count("raw_iron"), 1)
+                else:
+                    self.assertFalse(cuts)
 
     def test_prospect_backs_past_sealed_cave_and_branches_at_y16(self):
         side = [(7, 22 - z, z) for z in range(1, 7)]

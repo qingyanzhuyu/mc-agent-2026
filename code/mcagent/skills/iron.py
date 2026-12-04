@@ -81,6 +81,7 @@ from .night_furnace import local_iron_furnaces
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements
 from .ore_ledger import (
+    _walk_edge,
     OrePickupFull, ensure_ore_pickup_space, mine_reachable_ores_and_record, ore_category,
     query_harvestable_memo_ores, record_ore_observations, walk_dry_ore_route,
 )
@@ -585,6 +586,44 @@ def _batch_footing(status: dict) -> bool:
     return status.get("on_ground") is True and not any(
         status.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")
     )
+
+
+def _rejoin_prospect_after_restock(ex, state, origin, landing, waypoints, *, scope, epoch, surface):
+    status = state.refresh_status(ex.client, max_age_s=0, force_network=True)
+    _check_ore_context(ex, state, epoch, scope)
+    actual = block_cell(status["pos"]) if status.get("pos") is not None else None
+    if actual == origin:
+        return
+    error = f"探铁补镐后不能从原阶续挖: actual={actual} expected={origin}"
+    start = next((i for i in range(len(waypoints) - 2, -1, -1) if block_cell(waypoints[i]) == actual), None)
+    if start is None or block_cell(waypoints[-1]) != origin:
+        raise Replan(f"{error}；站位不在通往原阶的已走路线上")
+
+    src = tuple(status["pos"])
+    for i in range(start + 1, len(waypoints)):
+        dest = tuple(waypoints[i])
+        target = block_cell(dest)
+        if not _stair_edge(block_cell(src), target):
+            raise Replan(f"{error}；矿阶不相邻: {block_cell(src)} -> {target}")
+        try:
+            walked = yield from _walk_edge(
+                ex, state, src, dest, dim=scope[0], scope=scope, epoch=epoch,
+                reason="iron_restock_rejoin", single_step=True,
+            )
+        except (ApiError, Replan) as exc:
+            raise Replan(f"{error}；返回 {target} 时中断: {exc}") from exc
+        if not walked:
+            raise Replan(f"{error}；未确认安全到达 {target}")
+        src = dest
+
+    status = state.refresh_status(ex.client, max_age_s=0)
+    _check_ore_context(ex, state, epoch, scope)
+    if (not status.get("pos") or block_cell(status["pos"]) != origin or not _batch_footing(status)
+            or not dry_footing(ex, origin, SOLID_SUPPORT, force=True, surface=surface)):
+        raise Replan(f"{error}；未确认原阶干燥承重")
+    if not safe_mine_column(ex, landing, force=True, surface=surface):
+        raise Replan(f"{error}；原开凿列 {tuple(landing)} 不再安全")
+    card_hit("C-919", "探铁补镐移位后沿干阶返回原阶并复核下一阶")
 
 
 def _ore_batch_reach(ex: "Executor", status: dict, cell: Cell, *, cache=None) -> bool:
@@ -4250,6 +4289,10 @@ class SmeltIron(Skill):
                         names = mining_names(ex, ((pos[0], pos[1] + dy, pos[2]) for dy in (0, 1, 2)), dimension=dim)
                         if any(name in CONSERVATION_BLOCKS for name in names.values()):
                             yield from restock_conservation_pick(ex, state, reserved_columns=visited)
+                            yield from _rejoin_prospect_after_restock(
+                                ex, state, origin, pos, waypoints, scope=trail_scope, epoch=prospect_epoch,
+                                surface=surface,
+                            )
                             yield from self._trip_guard(ex, state, cuts=3, descending=True, protected=keep_open,
                                                         prepare=False)
 

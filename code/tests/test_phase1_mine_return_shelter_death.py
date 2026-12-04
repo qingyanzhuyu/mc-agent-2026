@@ -270,6 +270,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
             blocks=blocks,
             items={"iron_ingot": 3, "stick": 2, "oak_log": 2},
         )
+        world.passive_dig_drops = frozenset({"crafting_table"})
         ex, state = world.session()
         memo_for(state).set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
         self.assertTrue(is_underground_in_mine(ex, state))

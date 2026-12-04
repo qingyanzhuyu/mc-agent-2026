@@ -24,6 +24,8 @@ FURNACE = (0, 64, 2)
 
 
 class CopperFurnaceWorld(GridWorld):
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, items, *, blocks=None, pos=(0.5, 64, 0.5)):
         if blocks is None:
             blocks = {(0, 63, 0): "stone", (0, 63, 1): "stone", FURNACE: "furnace"}
