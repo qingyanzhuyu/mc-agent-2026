@@ -142,7 +142,7 @@ _FOOD_LANDMARK_KEY = "gather_food:landmark"
 _FOOD_LANDMARK_RETRY_S = 300.0
 _FOOD_EMPTY_ANIMAL_RETRY_S = 600.0
 _FOOD_LANDMARK_CONFIRM_DIST = 24.0
-_FOOD_LANDMARK_PRUNE_RADIUS = 16.0
+_FOOD_LANDMARK_PRUNE_RADIUS = FOOD_SOURCE_SCAN_RADIUS - 8
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
 _FOOD_SOURCE_WAKE_DELAY_S = 5.0
 _FOOD_SOURCE_WAKE_DISTANCE = 16.0
@@ -2123,11 +2123,17 @@ class GatherFood(Skill):
             if kind == "village":
                 card_hit("C-914", "接近村庄后未获食，保留建筑地标并冷却 300 秒")
             elif (kind in _FOOD_ANIMAL_LANDMARKS and confirmed_empty_origin is not None
-                  and math.dist(confirmed_empty_origin, anchor_stance)
-                  <= FOOD_SOURCE_SCAN_RADIUS - _FOOD_LANDMARK_PRUNE_RADIUS):
-                memo_for(state).remove_landmarks(
-                    _FOOD_ANIMAL_LANDMARKS, anchor, dimension=dim, radius=_FOOD_LANDMARK_PRUNE_RADIUS,
-                )
+                  and math.dist(confirmed_empty_origin, anchor_stance) <= _FOOD_LANDMARK_PRUNE_RADIUS):
+                memo = memo_for(state)
+                stale_cells = {
+                    (bx, by, bz)
+                    for animal_kind in _FOOD_ANIMAL_LANDMARKS
+                    for bx, by, bz in memo.landmarks(animal_kind, dimension=dim)
+                    if math.dist(confirmed_empty_origin, (bx + 0.5, by, bz + 0.5)) <= _FOOD_LANDMARK_PRUNE_RADIUS
+                }
+                if stale_cells:
+                    memo.forget_landmarks(_FOOD_ANIMAL_LANDMARKS, stale_cells, dimension=dim)
+                    card_hit("C-1018", f"按空扫站位清除 40 格内 {len(stale_cells)} 个动物地标格")
                 retry_s = _FOOD_EMPTY_ANIMAL_RETRY_S
                 card_hit("C-914", f"复扫确认 {anchor} 附近无动物，清理台账并冷却 600 秒")
         voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=retry_s)
