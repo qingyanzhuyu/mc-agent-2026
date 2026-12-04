@@ -3,26 +3,29 @@ from __future__ import annotations
 
 import math
 from itertools import islice
+from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import Skill, failure, rec
 from .field import LocalMoveMiss, move_local, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, landmark_travel_ready,
     walk_to_landmark_anchor,
 )
 from .mine_return import recorded_mine_waypoints
-from .mining import SOLID_SUPPORT
-from .mining_terrain import mining_name, section_mining_blocks
+from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
+from .mining_terrain import mining_block, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .registry import register
-from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos
 from .surface_return import ReturnToSurface, is_underground
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .world_memo import is_lava_bucket_source, memo_for
 
 
@@ -31,11 +34,17 @@ _MEMO_RANGE = 160
 _MEMO_MAX_VERTICAL_GAP = 12
 _LIMIT = 32
 _MAX_ROUTE = 8
+_ROUTE_COOLDOWN_S = 300.0
+_PLAYER_HALF_WIDTH = 0.3
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SOURCE_OFFSETS = tuple(
     (dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if 1 <= dx * dx + dz * dz <= 9
 )
-_SUPPORT = SOLID_SUPPORT | set(PLACEABLE_BLOCKS) | {"bedrock", "obsidian", "blackstone"}
+_LOW_SUPPORT = frozenset({"mud", "soul_sand", "farmland", "dirt_path"})
+_SUPPORT = SOLID_SUPPORT | set(PLACEABLE_BLOCKS) | _LOW_SUPPORT | {"bedrock", "obsidian", "blackstone"}
+_FEET_CLEAR = AIR | PASSABLE_COVER
+# Only the latest local miss matters; crossing into a new region permits a fresh scan.
+_LOCAL_MISS: WeakKeyDictionary[State, tuple[tuple, float]] = WeakKeyDictionary()
 
 
 def _observe(ex, pos, *, force=False):
@@ -81,22 +90,67 @@ def _stance_cells(cell):
     return (x, y - 1, z), cell, (x, y + 1, z)
 
 
+def _dry_support(block):
+    return bare(block.get("name")) in _SUPPORT and not matches_fluid(block)
+
+
+def _clear_feet(ex, cell, *, force=False, snapshot):
+    _, feet, head = _stance_cells(cell)
+    block = mining_block(ex, feet, force=force, snapshot=snapshot)
+    name = bare(block.get("name"))
+    if ((name in _FEET_CLEAR or (name == "snow" and _thin_snow(block)))
+            and not matches_fluid(block)
+            and mining_name(ex, head, force=force, snapshot=snapshot) in AIR):
+        return name
+    return ""
+
+
 def _dry_stance(ex, cell, *, force=False, snapshot=None):
-    floor, feet, head = _stance_cells(cell)
+    floor, _, _ = _stance_cells(cell)
     if snapshot is None:
-        snapshot = section_mining_blocks(ex, (floor, feet, head), force=force, need_props=False, opaque={feet, head})
-    return (mining_name(ex, floor, force=force, snapshot=snapshot) in _SUPPORT
-            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in (feet, head)))
+        snapshot = _stance_snapshot(ex, (cell,), force=force)
+    if not _dry_support(mining_block(ex, floor, force=force, snapshot=snapshot)):
+        return False
+    if not (feet := _clear_feet(ex, cell, force=force, snapshot=snapshot)):
+        return False
+    if feet not in AIR:
+        card_hit("C-933", "确认干燥地被脚格、承重和头部净空")
+    return True
 
 
 def _grounded_cell(ex, status):
     if (status.get("on_ground") is not True or status.get("alive") is False
             or any(status.get(flag) for flag in ("in_lava", "in_water", "submerged", "on_fire", "in_vehicle"))):
         raise Replan("先脱离液体或危险状态，再装岩浆")
-    cell = tuple(map(math.floor, status["pos"]))
-    if not _dry_stance(ex, cell):
-        raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
-    return cell
+    pos = feet_pos(status)
+    x, y, z = cell = block_cell(pos)
+    if 0.70 <= pos[1] - y < 1.0:
+        raised = (x, y + 1, z)
+        snapshot = _stance_snapshot(ex, (cell, raised))
+        if (mining_name(ex, cell, snapshot=snapshot) in _LOW_SUPPORT
+                and _dry_stance(ex, raised, snapshot=snapshot)):
+            card_hit("C-933", "脚底落在矮块顶面，向上规整岩浆站位")
+            return raised
+    else:
+        snapshot = _stance_snapshot(ex, (cell,))
+    if _dry_stance(ex, cell, snapshot=snapshot):
+        return cell
+
+    # The centre still needs clearance when the supporting column is over the edge.
+    floor = mining_block(ex, (x, y - 1, z), snapshot=snapshot)
+    if (floor.get("name") and bare(floor["name"]) not in _SUPPORT and not matches_fluid(floor)
+            and _clear_feet(ex, cell, snapshot=snapshot)):
+        width = _PLAYER_HALF_WIDTH
+        neighbors = [(nx, y, nz)
+                     for nx in range(math.floor(pos[0] - width), math.ceil(pos[0] + width))
+                     for nz in range(math.floor(pos[2] - width), math.ceil(pos[2] + width))
+                     if (nx, nz) != (x, z)]
+        snapshot = _stance_snapshot(ex, neighbors)
+        supports = [p for p in neighbors if _dry_support(mining_block(ex, _stance_cells(p)[0], snapshot=snapshot))]
+        if len(supports) == 1 and _clear_feet(ex, supports[0], snapshot=snapshot):
+            card_hit("C-933", "格边落地且净空，采用脚框覆盖的唯一干实心承重点")
+            return supports[0]
+    raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
 
 
 def _approach_safe(ex, source, stance, direction, *, force=False):
@@ -106,14 +160,18 @@ def _approach_safe(ex, source, stance, direction, *, force=False):
     retreat = (x + dx, y, z + dz)
     gap = ((x - dx, y, z - dz), (x - dx, y + 1, z - dz))
     upper = (source[0], source[1] + 1, source[2])
-    probe = (*_stance_cells(stance), *_stance_cells(retreat), *gap, *((upper,) if y > source[1] else ()))
-    floors = {_stance_cells(stance)[0], _stance_cells(retreat)[0]}
-    snapshot = section_mining_blocks(ex, probe, force=force, need_props=False, opaque=set(probe) - floors)
+    probes = (*gap, upper) if y > source[1] else gap
+    snapshot = _stance_snapshot(ex, (stance, retreat), force=force, extra=probes)
     if y > source[1] and mining_name(ex, upper, force=force, snapshot=snapshot) not in AIR:
         return False
     return (_dry_stance(ex, stance, force=force, snapshot=snapshot)
             and _dry_stance(ex, retreat, force=force, snapshot=snapshot)
             and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in gap))
+
+
+def _stance_needs_props(name):
+    # A fluid name already rules out the stance; only potentially dry blocks need state.
+    return name not in MINE_FLUIDS and WATERLOGGABLE_OR_SNOW_PROPS(name)
 
 
 def _stance_snapshot(ex, stances, *, force=False, extra=()):
@@ -122,7 +180,7 @@ def _stance_snapshot(ex, stances, *, force=False, extra=()):
         floor, feet, head = _stance_cells(cell)
         floors.add(floor)
         cells.update((floor, feet, head))
-    return section_mining_blocks(ex, cells, force=force, need_props=False, opaque=cells - floors)
+    return section_mining_blocks(ex, cells, force=force, opaque=cells - floors, need_props=_stance_needs_props)
 
 
 def _step_clear(ex, start, end, snapshot, *, force=False):
@@ -248,7 +306,7 @@ def _move_down_bank(ex, state, start, route):
             raise _blocked("safe_lava_access")
         arrived = yield from move_local(ex, state, _foot_center(step), rng=0, max_distance=_MAX_ROUTE,
                                         require_move=True, stop_on=("hurt", "death"))
-        if block_cell(arrived["pos"]) != step:
+        if _grounded_cell(ex, arrived) != step:
             raise _blocked("safe_lava_access")
         here = step
 
@@ -294,8 +352,20 @@ def _mine_exits(state, memo, dimension):
         yield trail[0]
 
 
+def _scan_region(state, status):
+    x, y, z = block_cell(status["pos"])
+    return (state.world_scope(), x // 16, y // 16, z // 16)
+
+
+def _cool_lava_anchor(memo, anchor, dimension):
+    memo.mark_unreachable(anchor, dimension=dimension, category="landmark",
+                          error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+    card_hit("C-933", "岩浆锚点路线确认受阻，冷却 300 秒")
+
+
 def _rescan_landmark(ex, state, status, start, observed):
     """Return the visited anchor, or indicate that a surface target needs a recorded exit."""
+    _LOCAL_MISS[state] = (_scan_region(state, status), monotonic())
     memo = memo_for(state)
     dimension = status["dimension"]
     anchors, surface_anchors = _lava_anchors(memo, dimension)
@@ -343,19 +413,23 @@ def _rescan_landmark(ex, state, status, start, observed):
                     card_hit("C-798", "洞穴岩浆走同层接近路线，不搜索地表落点")
                     yield from walk_to_landmark_anchor(ex, state, status, anchor, label="lava_source", rng=4)
         except LandmarkRouteBlocked as err:
+            # The direct walker reports fresh terrain failures; cooling=True is only
+            # raised by the higher-level goto_known_landmark_or_biome entry point.
+            _cool_lava_anchor(memo, anchor, dimension)
             last_blocked = err
-            status = state.st
-            if block_cell(status["pos"]) != start:
-                start = _grounded_cell(ex, status)
+            current = state.st
+            if current["pos"] != status["pos"]:
+                start = _grounded_cell(ex, current)
                 underground = is_underground(state)
                 observed = ()
+            status = current
             continue
         except Replan as err:
             code, extra = failure(err)
-            if not extra.get("target_unloaded") and (
+            if not extra.get("target_unloaded") and code != "unreachable_recent" and (
                 isinstance(err, (NavRouteBlocked, LocalMoveMiss)) or code in NAV_FAIL_CODES
             ):
-                memo.mark_unreachable(anchor, dimension=dimension, category="landmark", error_code="route_blocked")
+                _cool_lava_anchor(memo, anchor, dimension)
             raise
         return anchor, False
     if last_blocked is not None:
@@ -461,15 +535,28 @@ class FillLavaBucket(Skill):
         if not state.count("bucket"):
             return "先制作一个空桶"
         status = state.st
-        if is_night_shelter_window(status) and status.get("pos"):
-            dimension = status.get("dimension") or "overworld"
-            memo = memo_for(state)
-            anchors, surface_anchors = _lava_anchors(memo, dimension)
+        if not status.get("pos"):
+            return ""
+        night = is_night_shelter_window(status)
+        if not night:
+            miss = _LOCAL_MISS.get(state)
+            if (status.get("ready") is not True or miss is None or miss[0] != _scan_region(state, status)
+                    or monotonic() - miss[1] >= _ROUTE_COOLDOWN_S):
+                return ""
+        dimension = status.get("dimension") or "overworld"
+        memo = memo_for(state)
+        anchors, surface_anchors = _lava_anchors(memo, dimension)
+        if night:
             nearby = (cell for cell in anchors if _in_local_range(status, cell)
                       and (anchors[cell] == "lava_source" or _is_surface_anchor(cell, surface_anchors)))
             if next(available_landmark_anchors(memo, nearby, dimension=dimension), None) is None:
                 card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
                 return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
+        elif (anchors and all(memo.is_blocked(cell, dimension=dimension, category="landmark") for cell in anchors)
+              and not any(entry.updated_at > miss[1] and math.dist(status["pos"], block_center(entry.pos)) <= _RADIUS
+                          for entry in memo.query("lava_source", dimension=dimension))):
+            card_hit("C-933", "近场复核未见可用岩浆且地标全冷却，派发前挂起")
+            return "已知岩浆地标路线冷却中，等待发现新岩浆或换区块"
         return ""
 
     @classmethod
@@ -520,6 +607,7 @@ class FillLavaBucket(Skill):
                     choice = _choose_approach(ex, status, start, sources)
             if choice is None:
                 if anchor is not None:
+                    _LOCAL_MISS[state] = (_scan_region(state, status), monotonic())
                     memo_for(state).mark_unreachable(anchor, dimension=dimension, category="landmark",
                                                      error_code="no_safe_lava_access")
                 raise _blocked("safe_lava_access" if sources else "lava_source")

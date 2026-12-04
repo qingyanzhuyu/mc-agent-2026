@@ -20,6 +20,8 @@ from mcagent.skills.iron import (
     reset_iron_memo,
     stations_for_item,
 )
+from mcagent.skills.iron_lava import FillLavaBucket, _grounded_cell
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.lodestone import AttuneLodestone, cut_chiseled_bricks_at_stonecutter
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -199,6 +201,84 @@ class IronAltRoutesTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual(state.count("bucket"), 1)
         self.assertEqual(book.active_leases(dimension="overworld"), [])
+
+
+class FillLavaBucketAltRoutesTests(unittest.TestCase):
+    def test_daytime_waits_after_surface_route_is_blocked(self):
+        anchor = (20, 64, 0)
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone"}, items={"bucket": 1})
+        world.st.update(dimension="overworld", is_day=True)
+        world.queue("find_blocks", {"blocks": []})
+        ex, state = world.session()
+        memo = memo_for(state)
+        now = 1000.0
+        source = {"blocks": [{"name": "lava", "pos": anchor, "properties": {"level": 0}}]}
+
+        with (patch.object(memo, "_clock", lambda: now),
+              patch("mcagent.skills.iron_lava.monotonic", lambda: now)):
+            memo.record_landmark("surface_lava", anchor)
+            memo.ingest_find_blocks(source)  # An old positive entry contradicted by the new scan.
+            self.assertEqual(FillLavaBucket.blocked(state), "")
+            now += 1
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(FillLavaBucket(), ex, state)
+
+            now += 299
+            self.assertTrue(memo.is_blocked(anchor, category="landmark", error_code="route_blocked"))
+            self.assertIn("等待发现新岩浆", FillLavaBucket.blocked(state))
+            with self.assertRaisesRegex(Replan, "等待发现新岩浆"):
+                drive(FillLavaBucket(), ex, state)
+
+            state.set_status({**world.st, "pos": [16.5, 64.0, 0.5]})
+            self.assertEqual(FillLavaBucket.blocked(state), "")
+            state.set_status(world.st)
+            memo.ingest_find_blocks(source)
+            self.assertEqual(FillLavaBucket.blocked(state), "")  # Fresh source can be tried locally.
+            now += 1
+            self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+
+        self.assertFalse(ex.acts)
+        world.assert_exhausted()
+
+    def test_grounded_cell_accepts_cover_low_top_and_unique_dry_edge(self):
+        for pos, blocks, stance in (
+            ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 64, 0): "short_grass"}, (0, 64, 0)),
+            ((0.5, 63.875, 0.5), {(0, 63, 0): "mud"}, (0, 64, 0)),
+            ((0.1, 64, 0.5), {(-1, 63, 0): "stone"}, (-1, 64, 0)),
+        ):
+            with self.subTest(pos=pos, blocks=blocks):
+                ex, state = GridWorld(pos=pos, blocks=blocks).session()
+                self.assertEqual(_grounded_cell(ex, state.st), stance)
+
+    def test_grounded_cell_rejects_blocked_head_and_ambiguous_or_hazardous_edge(self):
+        for pos, blocks in (
+            ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 65, 0): "tall_grass"}),
+            ((0.1, 64, 0.1), {(-1, 63, 0): "stone", (0, 63, -1): "stone"}),
+            ((0.1, 64, 0.5), {(-1, 63, 0): "stone", (0, 64, 0): "lava"}),
+        ):
+            with self.subTest(pos=pos, blocks=blocks):
+                ex, state = GridWorld(pos=pos, blocks=blocks).session()
+                with self.assertRaisesRegex(Replan, "脚下承重和净空未确认"):
+                    _grounded_cell(ex, state.st)
+
+    def test_only_observed_thin_dry_snow_counts_as_clear_feet(self):
+        for properties in ({"layers": 1}, {"layers": 4}, {}, {"layers": 1, "waterlogged": True}):
+            with self.subTest(properties=properties):
+                world = GridWorld(blocks={(0, 63, 0): "stone"})
+                read_block = world.get_block
+
+                def with_snow(pos):
+                    if tuple(pos) == (0, 64, 0):
+                        return {"name": "snow", "properties": properties}
+                    return read_block(pos)
+
+                with patch.object(world, "get_block", with_snow):
+                    ex, state = world.session()
+                    if properties == {"layers": 1}:
+                        self.assertEqual(_grounded_cell(ex, state.st), (0, 64, 0))
+                    else:
+                        with self.assertRaisesRegex(Replan, "脚下承重和净空未确认"):
+                            _grounded_cell(ex, state.st)
 
 
 class _BonusDiamondWorld(ScriptedWorld):
