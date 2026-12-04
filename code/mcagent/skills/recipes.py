@@ -206,8 +206,7 @@ _CRAFT_EXTRA_DROP_RESERVES = {
 }
 _CRAFT_DROP_RESERVES = {
     "leaf_litter": 0, "oak_leaves": 0, "wheat_seeds": 0,
-    "diorite": 0, "granite": 0, "andesite": 0,
-    "dirt": None, "cobblestone": None,  # Use declutter's building surplus, not an independent floor.
+    "diorite": 0, "granite": 0, "andesite": 0, "dirt": 64, "cobblestone": 4 * 64,
     **_CRAFT_EXTRA_DROP_RESERVES,
 }
 # §3.2 不返回堆叠上限；这里只确认已登记的 1.21.11 产物，余者按需空槽处理。
@@ -276,9 +275,7 @@ def _craft_needs_empty_slot(item: str, inv: dict) -> bool:
     return not affordable
 
 
-def _craft_drop_stack(
-    rows: list[dict], recent_pickups: set[str], building_surplus: dict[str, int],
-) -> tuple[str, int] | None:
+def _craft_drop_stack(rows: list[dict], recent_pickups: set[str]) -> tuple[str, int] | None:
     fallback = None
     for name, reserve in _CRAFT_DROP_RESERVES.items():
         stacks = [row for row in rows if bare(row.get("name")) == name]
@@ -292,8 +289,7 @@ def _craft_drop_stack(
         count = sizes[-1]
         # /drop 按名称而非槽位选物品（§4.13）。最大栈数量足够清一格，
         # 但若它也能清掉两组最小的栈，则不能保证只腾一格。
-        surplus = building_surplus.get(name, 0) if reserve is None else sum(sizes) - reserve
-        if count <= surplus and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
+        if sum(sizes) - count >= reserve and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
             if name not in recent_pickups:
                 return name, count
             if fallback is None:
@@ -339,12 +335,9 @@ def ensure_craft_slot(
     if slots >= target_slots:
         return inv
 
-    from .declutter import _BULK_BUILDING, bulk_slot_drop, select_junk
-
     item = bare(item)
     recipe = RECIPES.get(item)
     keep = {item, *protected}
-    no_drop = keep.copy()
     if recipe is not None:
         keep.update(name for variant in _recipe_variants(item, recipe)
                     for ingredient, _ in variant.ingredients for name in _ingredient_items(ingredient))
@@ -371,18 +364,8 @@ def ensure_craft_slot(
                 food = None
 
         aggressive = False
-        bulk = None
         if food is None:
-            building_surplus = {}
-            for name, count in select_junk(state):
-                if name in _BULK_BUILDING and name not in no_drop:
-                    if name in keep:
-                        # Requests craft one batch. Leave a full stack of a bulk ingredient
-                        # rather than relying on the gateway choosing another recipe variant.
-                        count = min(count, state.count(name) - 64)
-                    building_surplus[name] = count
-            bulk = bulk_slot_drop((name, count) for name, count in building_surplus.items() if name not in recent)
-            stack = bulk or _craft_drop_stack(rows, recent, building_surplus)
+            stack = _craft_drop_stack(rows, recent)
             if stack is None and (recipe is not None or protected):
                 stack = _craft_declutter_stack(state, rows, recent, keep)
                 aggressive = stack is not None
@@ -408,9 +391,7 @@ def ensure_craft_slot(
                     continue  # Re-select against the bag after the turn, and recheck safety before dropping.
             name, count = stack
             result = ex.drop(name, count)
-            if bulk is not None:
-                card_hit("C-1059", f"合成 {item} 前一次清除大宗建材 {name} ×{count}")
-            elif aggressive:
+            if aggressive:
                 card_hit("C-961", f"合成 {item} 紧急腾格，丢弃富余 {name} {count} 个")
             else:
                 card_hit("C-309", "满包合成时丢弃一格低价值物品")

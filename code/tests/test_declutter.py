@@ -18,7 +18,6 @@ from mcagent.skills.furnace import _free_slot_for_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.ore_ledger import ensure_ore_pickup_space
-from mcagent.skills.recipes import clear_craft_slot_before_request
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
@@ -63,9 +62,7 @@ class DeclutterTests(unittest.TestCase):
             *(("raw_copper", 64),) * 5, *(("cobblestone", 64),) * 4,
             ("dirt", 64), ("gravel", 64), ("flint", 64), *(("stone", 64),) * 24,
         ]).session()
-        self.assertEqual(dict(select_junk(state)), {
-            "raw_copper": 256, "cobblestone": 128, "dirt": 32, "gravel": 32, "flint": 48,
-        })
+        self.assertEqual(dict(select_junk(state)), {"raw_copper": 256, "gravel": 32, "flint": 48})
 
     def test_shared_retention_and_reservations_add_up_and_mixed_names_are_protected(self):
         _, state = BagWorld([
@@ -84,8 +81,8 @@ class DeclutterTests(unittest.TestCase):
         self.assertTrue(book.reserve(state, "build", "tuff", 8))
         bind_reservation_book(state, book)
         junk = dict(select_junk(state, book))
-        self.assertEqual(sum(junk.pop(name, 0) for name in ("cobblestone", "cobbled_deepslate")), 184)
-        self.assertEqual(junk, {"dirt": 39, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
+        self.assertEqual(sum(junk.pop(name, 0) for name in ("cobblestone", "cobbled_deepslate")), 56)
+        self.assertEqual(junk, {"dirt": 7, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
                                 "dandelion": 2, "poppy": 3})
         self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
             "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
@@ -96,7 +93,7 @@ class DeclutterTests(unittest.TestCase):
     def test_full_bag_drops_post_iron_copper_to_sixteen(self):
         world = BagWorld([
             ("iron_pickaxe", 1), *(("raw_copper", 64),) * 5,
-            *(("cobblestone", 64),) * 2, ("dirt", 32), *(("stone", 64),) * 27,
+            *(("cobblestone", 64),) * 4, ("dirt", 64), *(("stone", 64),) * 25,
         ], pos=(0.5, -1, 0.5))
         ex, state = world.session()
         self.assertEqual(state.inventory["empty_slots"], 0)
@@ -105,8 +102,8 @@ class DeclutterTests(unittest.TestCase):
 
         self.assertEqual(state.count("raw_copper"), 16)
         self.assertEqual(state.inventory["empty_slots"], 4)
-        self.assertEqual(state.count("cobblestone"), 128)
-        self.assertEqual(state.count("dirt"), 32)
+        self.assertEqual(state.count("cobblestone"), 256)
+        self.assertEqual(state.count("dirt"), 64)
 
     def test_raw_copper_carry_quotas_keep_reservations_in_addition(self):
         for gear, carry in (("stone_pickaxe", 64), ("iron_boots", 16)):
@@ -130,55 +127,6 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["drop"] * 4)
         self.assertEqual(state.inventory["empty_slots"], 4)
         self.assertEqual(state.count("stone"), 31 * 64)
-
-    def test_full_bag_clears_bulk_before_discarding_four_easily_reabsorbed_items(self):
-        ex, state = BagWorld([
-            *(("cobblestone", 64),) * 9, ("cobblestone", 24), *(("dirt", 64),) * 2,
-            ("diorite", 1), ("granite", 1), ("tuff", 1), ("andesite", 1),
-            *(("stone", 64),) * 20,
-        ]).session()
-
-        steps = drive(DropJunk(), ex, state)
-
-        self.assertEqual([(step["item"], step["count"]) for step in steps], [("cobblestone", 472)])
-        self.assertGreaterEqual(state.inventory["empty_slots"], 4)
-
-    def test_pending_craft_releases_background_shelter_stock_but_keeps_other_reserves(self):
-        ex, state = BagWorld([
-            *(("cobblestone", 64),) * 9, ("cobblestone", 24), *(("dirt", 64),) * 2,
-            ("stick", 2), *(("stone", 64),) * 23,
-        ]).session()
-        planner = CampaignPlanner(strategy="legacy", target_goal="upgrade_tools")
-        book = planner.reservations
-        self.assertTrue(book.reserve(state, "skill:camp:shelter:tier1_shelter", "cobblestone", 536))
-        self.assertTrue(book.reserve(state, "other_recipe", "cobblestone", 16))
-        self.assertNotIn("cobblestone", dict(select_junk(state, book, aggressive=True)))
-
-        planner.select(state, [])
-
-        plan = dict(select_junk(state, aggressive=True))
-        self.assertEqual(plan["cobblestone"], 600 - 64 - 16 - 64)
-        drive(clear_craft_slot_before_request(ex, state, "stone_pickaxe", state.inventory, can_clear=True), ex)
-        self.assertGreaterEqual(state.inventory["empty_slots"], 4)
-        self.assertGreaterEqual(state.count("cobblestone"), 64 + 16 + 3)
-        self.assertEqual(state.count("stick"), 2)
-
-    def test_shelter_stock_is_unchanged_during_build_focus_or_without_slot_pressure(self):
-        for slots, focus, args in (
-            (2, "build_spawn_shelter", {"mode": "tier1_shelter"}),
-            (3, "craft_gear", {"item": "stone_pickaxe"}),
-        ):
-            with self.subTest(slots=slots, focus=focus):
-                _, state = BagWorld([
-                    *(("cobblestone", 64),) * 9, ("stick", 2), *(("stone", 64),) * (26 - slots),
-                ]).session()
-                planner = CampaignPlanner(mode="focus", focus_skill=focus, focus_args=args)
-                book = planner.reservations
-                self.assertTrue(book.reserve(state, "build_spawn_shelter", "cobblestone", 512))
-
-                planner.select(state, [])
-
-                self.assertNotIn("cobblestone", dict(select_junk(state, aggressive=True)))
 
     def test_turns_away_from_wall_before_first_drop(self):
         world = BagWorld(
@@ -349,8 +297,8 @@ class DeclutterTests(unittest.TestCase):
 class AggressiveDeclutterTests(unittest.TestCase):
     def test_drop_junk_is_dispatchable_with_only_emergency_surplus(self):
         ex, state = BagWorld([
-            *(("cobblestone", 64),) * 2, ("dirt", 32), ("dandelion", 1), ("wildflowers", 4),
-            *(("stone", 64),) * 31,
+            *(("cobblestone", 64),) * 4, ("dirt", 64), ("dandelion", 1), ("wildflowers", 4),
+            *(("stone", 64),) * 29,
         ]).session()
         self.assertEqual(state.inventory["empty_slots"], 0)
         self.assertEqual(select_junk(state), [])
@@ -360,7 +308,7 @@ class AggressiveDeclutterTests(unittest.TestCase):
 
         self.assertGreaterEqual(state.inventory["empty_slots"], 2)
         self.assertEqual(state.count("cobblestone"), 64)
-        self.assertEqual(state.count("stone"), 31 * 64)
+        self.assertEqual(state.count("stone"), 29 * 64)
 
     def test_full_bag_hunt_requires_space_for_the_prey_meat(self):
         for meat, junk, expected in (
