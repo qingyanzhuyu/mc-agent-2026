@@ -87,7 +87,7 @@ from .observations import completed_advancements
 from .ore_ledger import (
     _walk_edge,
     OrePickupFull, ensure_ore_pickup_space, mine_reachable_ores_and_record, ore_category,
-    query_harvestable_memo_ores, record_ore_observations, walk_dry_ore_route,
+    ore_drift_cooling, query_harvestable_memo_ores, record_ore_observations, retreat_ore_drift, walk_dry_ore_route,
 )
 from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_replacement_urgent
@@ -231,8 +231,14 @@ def _candidate_iron_window_stance(st: dict, pos: Sequence[float], *, reach: floa
             and eye_to_block_dist(st, pos) <= reach)
 
 
+def _block_furnace_cell(state: "State", op: str, pos: Sequence[float], ttl_s: float) -> None:
+    voxel_cache_for(state).mark_unreachable(f"iron_furnace:{op}", pos, dimension=state.world_scope()[0], ttl_s=ttl_s)
+
+
 def _furnace_cell_blocked(state: "State", op: str, pos: Sequence[float]) -> bool:
-    if not cell_action_blocked(state, op, pos):
+    if not (cell_action_blocked(state, op, pos) or voxel_cache_for(state).is_unreachable(
+        f"iron_furnace:{op}", pos, dimension=state.world_scope()[0],
+    )):
         return False
     card_hit("C-783", f"熔炉作业跳过退避中的 {op} 格 {block_cell(pos)}")
     return True
@@ -2422,7 +2428,7 @@ class SmeltIron(Skill):
         epoch: int, scope: tuple[str, int, int],
     ) -> Generator[dict, None, dict | None]:
         dim = scope[0]
-        if dim != "overworld" or state.is_in_sealed_shelter():
+        if dim != "overworld" or state.is_in_sealed_shelter() or ore_drift_cooling(state, target, dim):
             return None
         if start[1] >= _SURFACE_Y and not any(
             block_cell(trail[-1]) == block_cell(start) and trail[0][1] > trail[-1][1]
@@ -2572,23 +2578,40 @@ class SmeltIron(Skill):
                             ex, state, landing, before_dig=keep_pick, before_action=before_action,
                             protected=protected, avoid_caves=False, plug_caves=False, known_air=known_air,
                         )
+                    stepped = False
+                    step_error = None
                     try:
                         with closing(advance):
                             for record in advance:
+                                if record["op"] == "move_to" and record.get("pos") is not None:
+                                    stepped |= block_cell(record["pos"]) == landing
                                 yield record
                                 _check_ore_context(ex, state, epoch, scope)
                                 _check_ore_receipt(record.get("result") or {})
                     except Replan as err:
-                        if (not isinstance(err, (MineStepUnsafe, MineStepRouteCooling))
-                                and failure(err)[0] != "protected_region"):
-                            raise
-                        status = state.refresh_status(ex.client, max_age_s=0)
-                        if not safe_stance(status, origin):
-                            raise _UnsafeOreBatch("近铁横切中断后未确认原站位")
-                        continue
+                        code, _ = failure(err)
+                        landing_miss = (code == "replan"
+                                        or isinstance(err, MineStepUnsafe) and err.stage in ("move", "landed"))
+                        if not stepped or not landing_miss or _is_ore_preemption(err, code):
+                            if (not isinstance(err, (MineStepUnsafe, MineStepRouteCooling))
+                                    and code != "protected_region"):
+                                raise
+                            status = state.refresh_status(ex.client, max_age_s=0)
+                            if not safe_stance(status, origin):
+                                raise _UnsafeOreBatch("近铁横切中断后未确认原站位")
+                            continue
+                        step_error = err
                     status = state.refresh_status(ex.client, max_age_s=0)
                     if not safe_stance(status, landing):
-                        raise _UnsafeOreBatch("近铁横切未确认干燥实底落脚")
+                        if (state.hp < hp or state.last_hurt_at > hurt_at or state.in_safe_mode
+                                or not (yield from retreat_ore_drift(
+                                    ex, state, status, waypoints[-1], target, dim=dim, scope=scope, epoch=epoch,
+                                ))):
+                            raise _UnsafeOreBatch("近铁横切未确认干燥实底落脚")
+                        card_hit("C-1206", "近铁横切未确认落脚，退回上一矿道格并冷却露铁")
+                        return None
+                    if step_error is not None:
+                        raise step_error
                     if index:
                         card_hit("C-809", "近铁横切主轴受阻，确认次轴干燥落脚")
                     if self._long_trip:
@@ -2611,6 +2634,7 @@ class SmeltIron(Skill):
         dim = scope[0]
         target = resume_target
         if (target is None or (target in excluded.points and target not in excluded.walk_failed)
+                or ore_drift_cooling(state, target, dim)
                 or not _near_drift_target(cur, target) or not _confirmed_drift_ore(ex, state, target, dim)):
             candidates = self._ore_candidates(
                 ex, state, status=status, excluded=excluded, radius=_IRON_DRIFT_RANGE, max_dy=_IRON_DRIFT_DY,
@@ -2631,6 +2655,8 @@ class SmeltIron(Skill):
             if block_cell(state.pos) != block_cell(cur):
                 raise _TripRetreat("短步寻矿后未回到原干燥站位")
             if not (yield from self._cut_to_near_iron(ex, state, target, start=cur, epoch=epoch, scope=scope)):
+                if ore_drift_cooling(state, target, dim):
+                    return None
                 distance = eye_to_block_dist(state.st, target)
                 previous = eye_to_block_dist(status, target)
                 if distance < previous and distance <= MINING_REACH + 1.5:
@@ -2734,6 +2760,8 @@ class SmeltIron(Skill):
                 ex, state, block_cell(pos), start=approach_start, epoch=epoch, scope=scope,
             )) if allow_drift else None
             if improved is None:
+                if allow_drift and ore_drift_cooling(state, block_cell(pos), dim_name):
+                    return
                 if walk_miss is not None:
                     raise walk_miss
                 raise _OreRouteUnconfirmed(f"移动后未确认到达矿点 {pos} 的挖掘范围")
@@ -2827,6 +2855,7 @@ class SmeltIron(Skill):
                         continue
                     seen.add(cell)
                     if (under_feet(cur, cell) or (excluded is not None and cell in excluded.points)
+                            or ore_drift_cooling(state, cell, dim)
                             or vc.is_unreachable(self.name, cell, dimension=dim, stance_cell=stance_cell)
                             or not _ore_batch_reach(ex, status, cell, cache=los_cache)
                             or mining_name(ex, cell, dimension=dim, strict=not surplus, snapshot=snapshot,
@@ -3093,7 +3122,8 @@ class SmeltIron(Skill):
             if near_shallow and math.dist(cur, block_center(pos)) > _HIGH_ORE_RADIUS:
                 return False
             cell = tuple(pos)
-            if (cell in excluded.points and not (shortcut and cell in excluded.walk_failed)) or under_feet(cur, pos):
+            if (ore_drift_cooling(state, cell, dim) or under_feet(cur, pos)
+                    or (cell in excluded.points and not (shortcut and cell in excluded.walk_failed))):
                 return False
             if (not in_reach_only or shortcut) and cur[1] >= _SURFACE_Y:
                 # An exposed face in a remote cave is not evidence of a path from the surface.
@@ -4961,9 +4991,10 @@ class SmeltIron(Skill):
             if kind in kinds and _verified_iron_window_stance(ex, state, st, cell):
                 _check_ore_context(ex, state, epoch, scope)
                 card_hit("C-285", "夜间复核并原地使用近场熔炉")
-                return (yield from work(
+                if (yield from work(
                     list(cell), kind, worksite_check=self._furnace_worksite(ex, state, cell, check_stance),
-                ))
+                )):
+                    return True
         item = next((kind for kind in kinds if state.count(kind)), None)
         if item is not None:
             def available(cell):
@@ -5604,7 +5635,7 @@ class SmeltIron(Skill):
                 if not plan:
                     raise _fuel_shortfall(count, missing)
             target = {"pos": pos}
-            scope = state.world_scope()
+            scope, epoch = state.world_scope(), ex._preempt_epoch
             dim = scope[0]
             existing = book.get_lease(pos, dimension=dim)
             if existing is not None and (stationary or temporary or existing.expected_output == "iron_ingot"):
@@ -5616,7 +5647,8 @@ class SmeltIron(Skill):
             if view is not None:
                 if temporary and not furnace_slots_empty(view):
                     raise Replan(f"临时熔炉 {pos} 未确认空闲，停止装料")
-                took_copper_furnace = _is_copper_furnace(view, existing)
+                took_copper_furnace = ((existing is not None or not window_section(view, "input"))
+                                       and _is_copper_furnace(view, existing))
                 if took_copper_furnace:
                     if worksite_check is not None:
                         worksite_check()
@@ -5637,6 +5669,55 @@ class SmeltIron(Skill):
                     raise Replan(f"原地熔炉 {pos} 开窗暂缓，停止冶炼")
                 card_hit("C-648", "装料前开窗恢复失败，跳过炉位重新选炉")
                 failed_furnaces.add(block_cell(pos))
+                return False
+            if input_slots := window_section(view, "input"):
+                def check_old_batch():
+                    _check_ore_context(ex, state, epoch, scope)
+                    if worksite_check is not None:
+                        worksite_check()
+                    if book.get_lease(pos, dimension=dim) is not None:
+                        raise Replan(f"熔炉 {pos} 租约已变化，停止接续旧料")
+
+                check_old_batch()
+                raw_count = window_amount(view, "input", "raw_iron")
+                output = window_section(view, "output")
+                if (len(input_slots) == 1 and raw_count
+                        and all(bare(slot.get("name")) == "iron_ingot" for slot in output)):
+                    fuel_slots = window_section(view, "fuel")
+                    burning = (view.get("info") or {}).get("burning") is True
+                    fuel = bare(fuel_slots[0].get("name")) if fuel_slots else ""
+                    if not burning and not fuel_slots:
+                        # Refuel only the witnessed batch; do not add new raw iron.
+                        for fuel_item, units in _fuels_for(state):
+                            fuel_count = math.ceil(raw_count * 2 / units)
+                            if state.count(fuel_item) < fuel_count:
+                                continue
+                            with checked_smelting_station(ex, state, pos, dimension=dim, expected_kind=station_kind):
+                                yield from load_furnace(
+                                    ex, state, target, fuel_item=fuel_item, fuel_count=fuel_count,
+                                    view=view, check_safety=check_old_batch,
+                                )
+                            check_old_batch()
+                            fuel = fuel_item
+                            break
+                    if burning or fuel in EXTENDED_FUEL_BURNS:
+                        lease = book.register_lease(
+                            pos, dimension=dim, station_kind=station_kind, input_item="raw_iron",
+                            count=raw_count + window_amount(view, "output", "iron_ingot"),
+                            ready_at=time.monotonic() + raw_count * smelt_seconds_per_item(station_kind),
+                            consumer=self.name, returns_empty_bucket=fuel in ("bucket", "lava_bucket"),
+                            burn_fuel=fuel or None,
+                        )
+                        self._phase_lease = lease
+                        card_hit("C-1206", "接续未登记的旧炉铁批，不重复投放粗铁")
+                        yield rec("smelt_lease_started", {
+                            "pos": list(lease.pos), "station_kind": station_kind, "count": lease.count,
+                            "ready_at": lease.ready_at, "returns_empty_bucket": lease.returns_empty_bucket,
+                        })
+                        return True
+                failed_furnaces.add(block_cell(pos))
+                _block_furnace_cell(state, "window_view", pos, 60.0)
+                card_hit("C-1206", "旧炉原料槽被占，暂避 60 秒并继续选炉")
                 return False
             if restoring_pick and not window_section(view, "input") and window_amount(view, "output", "iron_ingot"):
                 before = state.count("iron_ingot")
@@ -5746,7 +5827,7 @@ class SmeltIron(Skill):
             yield from self._night_station(ex, state, cover, work=work)
             return
         while not (yield from self._furnace(ex, state, work=work, excluded=failed_furnaces)):
-            pass  # Existing station window deferred; try other stations before placing.
+            pass  # Existing station unavailable; try other stations before placing.
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         if getattr(self, "_sealed_mine_work", False):

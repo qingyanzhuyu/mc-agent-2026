@@ -30,6 +30,7 @@ from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_mining_safety_pause
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_declutter import BagWorld
@@ -2824,6 +2825,43 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(state.count(loot), stock.get(loot, 0) + 1)
                 if expected_cell == iron:
                     self.assertEqual(world.blocks[gem], "diamond_ore")
+
+    def test_side_sweep_steps_back_from_overhang_and_retries_ore_after_cooldown(self):
+        origin = tuple(map(floor, START))
+        ore = (0, -52, 1)
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 40}, blocks={ore: "iron_ore"})
+        ex, state = world.session()
+        dig = world.dig
+        now = 100.0
+
+        def slip_on_first_attempt(pos, **kwargs):
+            if now == 100.0:
+                world.st["pos"] = [1.1, START[1], START[2]]
+                raise ApiError("dig_unconfirmed", "position shifted before the dig was confirmed")
+            return {**dig(pos, **kwargs), "gained": {"raw_iron": 1}}
+
+        def sweep():
+            return sweep_descent_side_ores(
+                ex, state, origin=origin, protected=(), target_ores=(),
+                eligible_ores=("iron_ore",), allowed_picks=(IRON,), min_high_uses=15,
+                blocks=[{"name": "iron_ore", "pos": ore}],
+            )
+
+        with patch.object(world, "dig", side_effect=slip_on_first_attempt) as attempts, \
+                patch.object(voxel_cache_for(state), "_clock", side_effect=lambda: now):
+            steps = drive(sweep(), ex)
+            self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "move_to"], [START])
+            self.assertEqual(tuple(state.pos), START)
+            self.assertEqual(world.blocks[ore], "iron_ore")
+            now = 159.9
+            drive(sweep(), ex)
+            attempts.assert_called_once()
+            now = 160.0
+            world.queue("dig", _dig("raw_iron"))
+            drive(sweep(), ex)
+            self.assertEqual(attempts.call_count, 2)
+            self.assertEqual(state.count("raw_iron"), 1)
+            self.assertNotIn(ore, world.blocks)
 
     def test_descent_continues_after_side_dig_slips_to_previous_tread(self):
         first, tip, lower = STAIR, (2, -55, 0), (3, -56, 0)
