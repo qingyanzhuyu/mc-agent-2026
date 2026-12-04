@@ -1,4 +1,4 @@
-"""Collect recipe string from observed webs or a single daytime spider."""
+"""Collect recipe string from observed webs or a safe single-spider encounter."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -27,8 +27,12 @@ from .field import (
 )
 from .items import AIR, PASSABLE_COVER, bare
 from .mine_return import _local_crafting_table, is_in_known_mine
-from .night_shelter import hostile_clear
+from .mine_spider import (
+    ACTIVE_STOCK, PASSIVE_STOCK, _enemies, close_spider_candidate, fight_mine_spider, lone_mine_spider,
+    mine_mouth, mine_weapon, underground_spider_context,
+)
 from .nav import _hop_center
+from .night_shelter import hostile_clear
 from .observations import observe_block, refresh_inventory
 from .ore_ledger import _dry_edge, _walk_edge
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
@@ -130,32 +134,40 @@ def _can_prepare_web_sword(state, st, memo):
     ))
 
 
+def mine_web_survey_needed(state, memo):
+    return (state.count("string") < ACTIVE_STOCK and bool(carried_sword(state))
+            and underground_spider_context(state, state.st)
+            and next(_mineshaft_leads(state, state.st, memo), None) is None)
+
+
 def string_source_observed(state, memo, *, is_day):
     """Planner hint from existing observations; execution verifies each source."""
     st = state.snapshot()
     sword = carried_sword(state)
-    # Java 1.21.11: shears recover the web itself; a pickaxe does not harvest it.
-    if sword is None:
-        if next(_mineshaft_leads(state, st, memo), None) is not None and _can_prepare_web_sword(state, st, memo):
-            card_hit("C-977", "已登记矿井且安全近场可制剑，开放缺剑采线")
+    if sword:
+        other_level = False
+        for lead in _mineshaft_leads(state, st, memo):
+            if abs(lead[1] - block_cell(st["pos"])[1]) <= 2:
+                return True
+            other_level = True
+        if other_level:
+            card_hit("C-977", "采线门禁接受已登记的上下邻层矿井")
             return True
-        return False
-    other_level = False
-    for lead in _mineshaft_leads(state, st, memo):
-        if abs(lead[1] - block_cell(st["pos"])[1]) <= 2:
-            return True
-        other_level = True
-    if other_level:
-        card_hit("C-977", "采线门禁接受已登记的上下邻层矿井")
+    elif next(_mineshaft_leads(state, st, memo), None) is not None and _can_prepare_web_sword(state, st, memo):
+        card_hit("C-977", "已登记矿井且安全近场可制剑，开放缺剑采线")
         return True
-    if (is_day is not True or bare(st.get("dimension")) != "overworld"
-            or sword not in _STRONG_SWORDS or gate_reason(state, st, min_health=12)):
+    if state.count("string") >= ACTIVE_STOCK or gate_reason(state, st, min_health=12):
         return False
     try:
         origin = feet_pos(st)
     except Replan:
         return False
     scope = state.world_scope()
+    if underground_spider_context(state, st) and mine_weapon(state):
+        rows = memo.recent_objective_entities(scope, max_age_s=12)
+        return lone_mine_spider(state, st, rows, origin=origin) is not None
+    if is_day is not True or bare(st.get("dimension")) != "overworld" or sword not in _STRONG_SWORDS:
+        return False
     rows = memo.recent_objective_entities(scope, max_age_s=60)
     for row in rows:
         if (spider_candidate(row, origin) and not spider_cooling(state, row["id"])
@@ -170,7 +182,7 @@ def _string_source_blocker(state, st):
     if string_source_observed(state, memo_for(state), is_day=overworld_day(st)):
         return ""
     card_hit("C-872", "缺线且未见线源，拦截采线派发")
-    return "未观测到可用线源（蜘蛛网、邻近矿井或白天落单蜘蛛）"
+    return "未观测到可用线源（蜘蛛网、邻近矿井或可猎取的落单蜘蛛）"
 
 
 def _require_footing(ex, state, st, *, hp=12):
@@ -347,8 +359,10 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
         if web.get("diggable") is False:
             inaccessible = True
             continue
+        # Java shears drop the cobweb itself, not recipe string.
         before = state.count("string")
         card_hit("C-612", "复核近场蜘蛛网，保留主手剑砍网收线")
+        card_hit("C-999", "剑采蜘蛛网收线")
         result = ex.dig(list(cell), collect=True, tool="hand", stop_on=_STOP_ON, retries=0)
         yield rec("dig", result, pos=cell)
         _check_attempt(ex, state, scope, epoch)
@@ -511,6 +525,25 @@ def _hunt_spider(ex, state, sword, target_count, scope, epoch):
                        retry_after_s=spider_retry_remaining(state) or _NO_SOURCE_RETRY_S)
 
 
+def _hunt_mine_spider(ex, state, st, target_count, scope, epoch):
+    try:
+        if gate_reason(state, st, min_health=12) or not (weapon := mine_weapon(state)):
+            raise Replan("地下猎蛛需要干地、12 点生命和剑、斧或镐")
+        spider = lone_mine_spider(state, st, _enemies(ex.client))
+        _check_attempt(ex, state, scope, epoch)
+        if spider is None or (mouth := mine_mouth(ex, state, st, spider)) is None:
+            raise Replan("未确认落单蜘蛛及安全的 1×2 矿道口")
+        card_hit("C-999", "地下任何时间放行猎蛛")
+        yield from fight_mine_spider(ex, state, st, spider, weapon, mouth=mouth)
+    except Replan as exc:
+        if type(exc) is not Replan:
+            raise
+        _check_attempt(ex, state, scope, epoch)
+        raise _unavailable(str(exc)) from exc
+    if state.count("string") < target_count:
+        raise _unavailable("矿道蜘蛛已击杀，但背包丝线未攒足目标数量")
+
+
 def _prepare_web_sword(ex, state, scope, epoch):
     def check_worksite():
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -589,11 +622,16 @@ def collect_day_spider_drops(ex, state, target_id, target_count):
 class GatherString(Skill):
     name = "gather_string"
     goal = "acq:string"
-    description = "用剑采蜘蛛网，或白天安全猎取落单蜘蛛的丝线"
-    params = {"count": Param(int, "背包丝线最终持有量", default=2, min=1, max=6)}
+    description = "用剑采蜘蛛网，或在矿道口及白天地表猎取落单蜘蛛的丝线"
+    params = {
+        "count": Param(int, "背包丝线最终持有量", default=2, min=1, max=6),
+        "defend": Param(bool, "矿道近身防守", default=False, internal=True),
+    }
 
     @classmethod
     def blocked(cls, state):
+        if state.count("string") >= PASSIVE_STOCK:
+            return "丝线库存已足，不再主动找线"
         st = state.snapshot()
         if reason := gate_reason(state, st, min_health=12):
             return reason
@@ -611,12 +649,34 @@ class GatherString(Skill):
     def run(self, ex, state):
         refresh_inventory(ex, state)
         target_count = self.args["count"]
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if self.args["defend"]:
+            if spider := close_spider_candidate(ex.client, state, st):
+                if (yield from fight_mine_spider(ex, state, st, spider, mine_weapon(state, close=True))):
+                    return
+            raise Replan("未确认可原地防守的落单蜘蛛，交还安全调度")
         if state.count("string") >= target_count:
             return
         scope, epoch = state.world_scope(), ex._preempt_epoch
         if (sword := carried_sword(state)) is None:
-            sword = yield from _prepare_web_sword(ex, state, scope, epoch)
-        card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
-        yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
+            memo = memo_for(state)
+            can_craft = (next(_mineshaft_leads(state, st, memo), None) is not None
+                         and _can_prepare_web_sword(state, st, memo))
+            if can_craft or not (state.count("string") < ACTIVE_STOCK and mine_weapon(state)
+                                 and underground_spider_context(state, st, ex.client)):
+                sword = yield from _prepare_web_sword(ex, state, scope, epoch)
+        if sword:
+            card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
+            yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
+            if state.count("string") >= target_count:
+                return
+            st = state.refresh_status(ex.client, max_age_s=0)
+        if state.count("string") >= ACTIVE_STOCK:
+            raise _unavailable("已有三根丝线，不再主动猎蛛")
+        hunt_count = min(target_count, ACTIVE_STOCK)
+        if sword is None or underground_spider_context(state, st, ex.client):
+            yield from _hunt_mine_spider(ex, state, st, hunt_count, scope, epoch)
+        else:
+            yield from _hunt_spider(ex, state, sword, hunt_count, scope, epoch)
         if state.count("string") < target_count:
-            yield from _hunt_spider(ex, state, sword, target_count, scope, epoch)
+            raise _unavailable("已有三根丝线，不再主动猎蛛")

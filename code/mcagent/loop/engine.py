@@ -46,6 +46,7 @@ from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.pick_budget import iron_pick_count
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import Cell, block_cell, block_center
+from ..skills.string_gather import mine_web_survey_needed
 from ..skills.surface_return import (
     confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
 )
@@ -1239,6 +1240,12 @@ class MainLoop:
                         rows = [{"name": name, "pos": info.get("nearest", info.get("pos")), "dist": info.get("dist")}
                                 for name, info in rows.items() if isinstance(info, dict)]
                     record_ore_observations(self.state, rows, dimension=dim, origin=cur_pos)
+            if dim == "overworld" and mine_web_survey_needed(self.state, memo):
+                payload = self._read_roadside_blocks(find_blocks, ["cobweb"], min(radius, 24), 8)
+                if payload is not None and memo.ingest_find_blocks(
+                    payload, dimension=dim, origin=cur_pos, radar_tags={"cobweb": ("mineshaft",)},
+                ):
+                    card_hit("C-999", "井下沿途扫到蜘蛛网，登记为采线线索")
             if (
                 dim == "overworld" and (self.state.count("bucket") or iron_pick_count(self.state))
                 and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)

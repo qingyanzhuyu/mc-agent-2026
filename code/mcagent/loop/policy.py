@@ -55,6 +55,7 @@ from ..skills.mine_return import (
 from ..skills.mine_shelter import (
     KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, can_seal_mine, mine_night_site, mine_shelter_retreat, mine_work_candidates,
 )
+from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
@@ -94,6 +95,7 @@ from ..skills.surface_return import (
     defer_pending_return, landing_retry_remaining, return_deferred,
 )
 from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
+from ..skills.string_gather import GatherString
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
 from ..skills.survival_farm import _feeding_route, wheat_seed_search_ready
@@ -2199,6 +2201,11 @@ class RulePlanner:
             if state.st.get("submerged"):
                 card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
+        if (intent == "flee" and relog_reason is None and not physical_hazard and not hostile_isolated
+                and self.registry.get(GatherString.name) is GatherString
+                and skill_choice.meets_verification(GatherString, self.min_verified)
+                and close_spider_candidate(self.station_client, state, state.snapshot()) is not None):
+            return PlanDecision(GatherString(defend=True), "rule", "井下单只蜘蛛已贴近，原地防守")
         stalled_flee = intent == "flee" and stall_backoff
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
         if covered_recovery and intent == "surface" and fight is None and relog_reason is None and (

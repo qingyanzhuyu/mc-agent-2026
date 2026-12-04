@@ -784,6 +784,10 @@ def horizontal_step(
         raise Replan("水平掘进开工前角色未存活")
     if y != cy or abs(x - cx) + abs(z - cz) != 1:
         raise MineStepUnsafe("stance", "水平掘进落点须与当前站位同高且曼哈顿距离为 1")
+    if start.get("nearest_hostile"):
+        from .mine_spider import defend_during_mining
+
+        start = yield from defend_during_mining(ex, state, start)
     known_air_set: set[Cell] = {(int(c[0]), int(c[1]), int(c[2])) for c in known_air} | {(cx, cy, cz), (cx, cy + 1, cz)}
     if not safe_horizontal_cell(
         ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),

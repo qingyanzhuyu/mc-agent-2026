@@ -1061,6 +1061,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         raise ValueError("explicit mining pick requires a guarded cut")
     x, y, z = pos
     start = state.refresh_status(ex.client, max_age_s=0)
+    if not surface and start.get("nearest_hostile"):
+        from .mine_spider import defend_during_mining
+
+        start = yield from defend_during_mining(ex, state, start)
     origin = (cx, cy, cz) = block_cell(start.get("pos") or state.pos)
     landing = (x, y, z)
     dest = [x + 0.5, float(y), z + 0.5]

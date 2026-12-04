@@ -2,9 +2,10 @@ import unittest
 from math import dist
 from unittest.mock import patch
 
-from mcagent.loop import GOAL_MAP, RulePlanner
+from mcagent.loop import CampaignPlanner, GOAL_MAP, LoopConfig, MainLoop, RulePlanner
 from mcagent.planner.skill_choice import from_choice, validate_choice
 from mcagent.runtime import EnvBlocked
+from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.string_gather import GatherString, _lone_spider, string_source_observed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
@@ -72,10 +73,187 @@ class StringWorld(GridWorld):
         return {"hits": 1, "killed": True}
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, **_):
-        if entity_id == 22:
-            self.items["string"] += 2
-            pos = self.mobs.pop()["pos"]
+        if entity_id in (22, 23):
+            item, amount = ("string", 2) if entity_id == 22 else ("spider_eye", 1)
+            self.items[item] = self.items.get(item, 0) + amount
+            index = next(i for i, row in enumerate(self.mobs) if row["id"] == entity_id)
+            pos = self.mobs.pop(index)["pos"]
         return super().move_to(x, z, y, rng=rng, pos=pos, timeout=timeout)
+
+
+class MineStringWorld(StringWorld):
+    def __init__(self, *, spider_x=10.5, extra=None, stock=0, webs=(), sword="iron_sword"):
+        spider = mob(pos=(spider_x, -20, 0.5), category="hostile")
+        super().__init__(webs=webs, mobs=[spider] + ([extra] if extra else []),
+                         sword=sword, stock=stock)
+        self.st.update(pos=[0.5, -20, 0.5], is_day=False, health=14)
+        self.items.update(cobblestone=4)
+        self.blocks.update({(x, -21, z): "stone" for x in range(-4, 14) for z in range(-2, 3)})
+        for x in (-2, -1, 0):
+            self.blocks[x, -18, 0] = "stone"
+            for h in (-20, -19):
+                for z in (-1, 1):
+                    self.blocks[x, h, z] = "stone"
+
+    def status(self, timeout=10):
+        st = super().status(timeout)
+        if hostiles := [e for e in self.mobs if e["type"] == "hostile"]:
+            enemy = min(hostiles, key=lambda e: dist(st["pos"], e["pos"]))
+            st["nearest_hostile"] = {**enemy, "dist": dist(st["pos"], enemy["pos"])}
+        return st
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"pos": tuple(pos)}))
+        return {}
+
+    def move_to(self, *args, **kwargs):
+        pos = kwargs.get("pos")
+        if pos and tuple(pos) == (-0.5, -20, 0.5) and not self.hits and self.mobs:
+            # Script the observations after the spider approaches the mouth, not its physics.
+            self.mobs[0]["pos"] = [1.7, -20, 0.5]
+        return super().move_to(*args, **kwargs)
+
+    def attack(self, *args, **kwargs):
+        result = super().attack(*args, **kwargs)
+        if result["killed"]:
+            self.mobs.append({"id": 23, "name": "item", "type": "item", "item": "spider_eyex1",
+                              "pos": self.mobs[0]["pos"]})
+        return result
+
+
+
+class UndergroundStringTests(unittest.TestCase):
+    def test_night_mouth_retreated_and_faced_before_stationary_attack(self):
+        world = MineStringWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_objective_entities(state.world_scope(), world.mobs)
+        self.assertTrue(string_source_observed(state, memo, is_day=False))
+        planner = RulePlanner(ledger=(GOAL_MAP["fishy_business"],))
+        planner.target_goal = "fishy_business"
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, GatherString, reason)
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"):
+            drive(skill, ex, state)
+        self.assertEqual(state.count("string"), 2)
+        self.assertEqual(world.calls[0][0], "move_to")
+        self.assertEqual(tuple(world.calls[0][1]["pos"]), (-0.5, -20, 0.5))
+        look = next(args for action, args in world.calls if action == "look")
+        self.assertGreater(look["pos"][0], 0.5)
+        self.assertTrue(all(not args["chase"] for action, args in world.calls if action == "attack"))
+
+    def test_creeper_keeps_normal_safety_dispatch(self):
+        for name in ("creeper", "skeleton"):
+            with self.subTest(name=name):
+                world = MineStringWorld(spider_x=2.5, extra=mob(name, ident=8, pos=(4.5, -20, 0.5),
+                                                              category="hostile"))
+                ex, state = world.session()
+                planner = RulePlanner(station_client=world)
+                self.assertEqual(planner._choose_safety_escape(state).skill.name, "emergency_escape")
+                with self.assertRaises(EnvBlocked):
+                    drive(GatherString(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_lone_spider_is_defended_instead_of_fleeing(self):
+        world = MineStringWorld(spider_x=2.5, stock=3)
+        ex, state = world.session()
+        planner = RulePlanner(station_client=world)
+        decision = planner._choose_safety_escape(state)
+        self.assertEqual(decision.skill.name, "gather_string")
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"):
+            records = drive(decision.skill, ex, state)
+        self.assertIn("spider_kill", [step["op"] for step in records])
+        self.assertEqual(state.count("string"), 5)
+        self.assertEqual(ex.acts[0], "attack")
+
+    def test_delayed_kill_receipt_still_collects_nearby_drops(self):
+        class DelayedKillWorld(MineStringWorld):
+            def attack(self, *args, **kwargs):
+                result = super().attack(*args, **kwargs)
+                return {**result, "killed": False}
+
+        world = DelayedKillWorld(spider_x=2.5)
+        ex, state = world.session()
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"):
+            records = drive(GatherString(defend=True), ex, state)
+        self.assertEqual((state.count("string"), state.count("spider_eye")), (2, 1))
+        kill = next(step for step in records if step["op"] == "spider_kill")
+        self.assertEqual(kill["result"]["evidence"], "target_gone_near_drops")
+
+    def test_mouth_wait_does_not_follow_a_spider_that_stays_out_of_reach(self):
+        class StationarySpiderWorld(MineStringWorld):
+            move_to = StringWorld.move_to
+
+        world = StationarySpiderWorld(spider_x=16.5)
+        ex, state = world.session()
+        now = 100.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with (patch("mcagent.skills.mine_spider.monotonic", side_effect=lambda: now),
+              patch("mcagent.skills.mine_spider.sleep", side_effect=advance),
+              self.assertRaisesRegex(EnvBlocked, "30 秒")):
+            drive(GatherString(count=1), ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(now, 130)
+
+    def test_horizontal_mining_kills_and_picks_up_before_resuming(self):
+        world = MineStringWorld(spider_x=2.5, sword="stone_sword")
+        world.items["stone_pickaxe"] = 1
+        world.held = "stone_pickaxe"
+        ex, state = world.session()
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"):
+            records = drive(horizontal_step(ex, state, (-1, -20, 0), avoid_caves=False, plug_caves=False), ex)
+        self.assertEqual((state.count("string"), state.count("spider_eye")), (2, 1))
+        self.assertEqual(ex.acts[:2], ["attack", "attack"])
+        self.assertIn("spider_kill", [step["op"] for step in records])
+        self.assertEqual((world.held, tuple(state.pos)), ("stone_pickaxe", (-0.5, -20, 0.5)))
+
+    def test_roadside_web_observation_opens_night_gather_goal(self):
+        world = MineStringWorld(webs=((2, -19, 0),))
+        world.mobs.clear()
+        ex, state = world.session()
+        memo = memo_for(state)
+        self.assertFalse(string_source_observed(state, memo, is_day=False))
+        loop = MainLoop(world, state, ex, CampaignPlanner(),
+                        config=LoopConfig(enable_monitor=False, enable_roadside_scan=True), log=lambda _: None)
+        loop._maybe_roadside_scan(force=True)
+        self.assertTrue(string_source_observed(state, memo, is_day=False))
+
+    def test_three_string_disables_active_hunt_even_when_asked_for_more(self):
+        world = MineStringWorld(stock=3)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(GatherString(count=4), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_low_health_retires_behind_firing_position_and_seals(self):
+        world = MineStringWorld()
+        world.health_after_hit = 9
+        ex, state = world.session()
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"), self.assertRaises(EnvBlocked):
+            drive(GatherString(count=1), ex, state)
+        self.assertEqual(world.hits, 1)
+        self.assertEqual(tuple(state.pos), (-1.5, -20, 0.5))
+        self.assertEqual([world.blocks[-1, y, 0] for y in (-20, -19)], ["cobblestone"] * 2)
+
+    def test_night_web_yields_string_with_iron_sword(self):
+        world = MineStringWorld(webs=((2, -19, 0),))
+        world.mobs.clear()
+        ex, state = world.session()
+        drive(GatherString(count=1), ex, state)
+        self.assertEqual(state.count("string"), 1)
+        self.assertEqual(ex.acts, ["equip", "dig"])
+
+    def test_stock_seven_does_not_scan_or_hunt(self):
+        world = MineStringWorld(spider_x=2.5, stock=7)
+        ex, state = world.session()
+        drive(GatherString(count=6), ex, state)
+        self.assertEqual((world.web_scan_count, world.hits, ex.acts), (0, 0, []))
+        self.assertEqual(RulePlanner(station_client=world)._choose_safety_escape(state).skill.name,
+                         "emergency_escape")
 
 
 class GatherStringTests(unittest.TestCase):
