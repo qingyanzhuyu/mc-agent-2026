@@ -156,6 +156,90 @@ class NightRespawnBuryTests(unittest.TestCase):
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertFalse(world.st.get("jumping"))
 
+    def test_dawn_exit_uses_surface_cover_not_distance_from_pit(self):
+        world = RespawnWorld(blocks={**shaft(support=True), (0, 64, 2): "grass_block"})
+        ex, state = world.session()
+        self.death(world, state)
+        drive(shelter.NightShelter(emergency_bury=True, max_wait_s=0), ex, state)
+        world.set_dawn(24000, ("zombie", 6))
+        mob = world.hostiles[0]
+        mob["pos"] = (0.5, 60, 6.5)
+        mob["dist"] = math.dist(state.pos, mob["pos"])
+        world.st["nearest_hostile"]["dist"] = mob["dist"]
+        state.set_status(world.status())
+
+        leave = RulePlanner().choose(state).skill
+        before = len(edits(world))
+        drive(leave, ex, state, max_steps=6)
+
+        self.assertEqual(edits(world)[before:], [("dig", CAP), ("place", D2), ("place", D1)])
+        self.assertEqual(tuple(state.pos), (0.5, 64.0, 0.5))
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_dawn_keeps_cap_for_visible_mob_then_exits_on_clear(self):
+        for scenario, cover in (("same_level", {}), ("one_ray", {(0, 61, 4): "stone"}),
+                                ("second_mob", {(0, 64, 2): "grass_block"})):
+            with self.subTest(scenario=scenario):
+                world = RespawnWorld(blocks={**shaft(support=True), **cover})
+                ex, state = world.session()
+                self.death(world, state)
+                drive(shelter.NightShelter(emergency_bury=True, max_wait_s=0), ex, state)
+                mobs = [("zombie", 6)]
+                if scenario == "second_mob":
+                    mobs.append(("skeleton", -9))
+                world.set_dawn(24000, *mobs)
+                if scenario != "same_level":
+                    mob = world.hostiles[0]
+                    mob["pos"] = (0.5, 60, 6.5)
+                    mob["dist"] = math.dist(state.pos, mob["pos"])
+                    world.st["nearest_hostile"]["dist"] = mob["dist"]
+                state.set_status(world.status())
+
+                start = now = shelter.time.monotonic()
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                before = len(edits(world))
+                wait = shelter.NightShelter(max_wait_s=30, poll_interval_s=10)
+                with patch.object(shelter.time, "monotonic", side_effect=lambda: now), \
+                        patch.object(shelter.time, "sleep", side_effect=sleep):
+                    steps = drive(wait, ex, state, max_steps=5)
+                self.assertGreaterEqual(now, start + 30)
+                self.assertEqual([step["op"] for step in steps], ["shelter_wait"] * 3)
+                self.assertEqual(edits(world)[before:], [])
+                self.assertEqual(world.blocks[CAP], "dirt")
+                self.assertTrue(state.is_in_sealed_shelter())
+
+                world.set_dawn(24000)
+                state.set_status(world.status())
+                drive(RulePlanner().choose(state).skill, ex, state)
+                self.assertEqual(edits(world)[before:], [("dig", CAP), ("place", D2), ("place", D1)])
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_mob_arriving_after_wait_vetoes_cap_removal(self):
+        world = RespawnWorld(blocks=shaft(support=True))
+        ex, state = world.session()
+        self.death(world, state)
+        drive(shelter.NightShelter(emergency_bury=True, max_wait_s=0), ex, state)
+        world.set_dawn(24000)
+        state.set_status(world.status())
+        read_terrain = world.get_blocks_batch
+
+        def approach_during_preflight(cells, **kwargs):
+            world.set_dawn(24000, ("zombie", 4))
+            return read_terrain(cells, **kwargs)
+
+        before = len(edits(world))
+        leave = RulePlanner().choose(state).skill
+        with patch.object(world, "get_blocks_batch", side_effect=approach_during_preflight):
+            drive(leave, ex, state)
+
+        self.assertEqual(edits(world)[before:], [])
+        self.assertEqual(leave.verify_done(state), "")
+        self.assertTrue(state.is_in_sealed_shelter())
+
     def test_anchor_drop_missing_uses_one_pillar_and_steps_to_dry_surface(self):
         world = RespawnWorld(blocks={**shaft(("grass_block", "dirt")), (1, 66, 0): "stone"})
         world.missing_drop = ANCHOR

@@ -506,6 +506,11 @@ def _dawn_hostiles(ex: "Executor", radius: int, types: Sequence[str]) -> Sequenc
         return ()
 
 
+def _dawn_undead_window(st: Mapping[str, Any]) -> bool:
+    tod = st.get("time_of_day")
+    return _is_finite_num(tod) and 23500.0 <= tod % 24000.0 < 23900.0
+
+
 def _dawn_should_wait(ex: "Executor", st: Mapping[str, Any]) -> bool:
     hostile = st.get("nearest_hostile")
     dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
@@ -513,9 +518,8 @@ def _dawn_should_wait(ex: "Executor", st: Mapping[str, Any]) -> bool:
         return False
     if dist < _DAWN_SAFE_HOSTILE_DIST:
         return True
-    tod = st.get("time_of_day")
     return (
-        dist < _DAWN_UNDEAD_TRACK_DIST and _is_finite_num(tod) and 23500.0 <= tod % 24000.0 < 23900.0
+        dist < _DAWN_UNDEAD_TRACK_DIST and _dawn_undead_window(st)
         and (bare(hostile.get("name")) in _DAWN_UNDEAD or any(
             (mob_dist := _hostile_dist(mob, st.get("pos"))) is not None and mob_dist < _DAWN_UNDEAD_TRACK_DIST
             for mob in _dawn_hostiles(ex, _DAWN_UNDEAD_TRACK_DIST, _DAWN_UNDEAD)
@@ -1475,6 +1479,56 @@ def _bury_stepouts(ex, cap: Cell, dim: str) -> tuple[Cell, ...]:
         if _bury_full(snap.get(floor)) and _has_dry_clearance(snap.get(feet), snap.get(head))
         and _block_name(snap.get((cell[0], y + 2, cell[2]))) in AIR
         and not (is_protected_cell(feet) or is_protected_cell(head))
+    )
+
+
+def _bury_exit_hostiles_isolated(ex, state, st, info) -> bool:
+    """The seal itself is not cover: assess the mouth after dismantling."""
+    nearest = st.get("nearest_hostile")
+    if not isinstance(nearest, Mapping) or state.get_recent_hurt(max_age_s=4.0):
+        return False
+    scope = state.world_scope()
+    x, y, z = info["entrance"]
+    feet = feet_pos(st)
+    mouth = (feet[0], y, feet[2])
+    eye = eye_pos({"pos": mouth})
+    anchor = info["exit_plan"]["anchor_cell"]
+    early = _dawn_undead_window(st)
+    rays = []
+    matched = False
+    try:
+        # The 18-block scan covers both the pit and its mouth, two blocks higher.
+        rows = ex.client.get_entities(radius=_DAWN_UNDEAD_TRACK_DIST, types=["hostile"])
+        mobs = rows.get("entities")
+        if rows.get("ready") is False or not isinstance(mobs, list) or len(mobs) >= 40:
+            return False
+        for mob in mobs:
+            if not isinstance(mob, Mapping) or not (name := bare(mob.get("name"))):
+                return False
+            mx, my, mz = target = point3(mob.get("pos"))
+            matched |= _same_hostile(nearest, mob)
+            if min(math.dist(feet, target), math.dist(mouth, target)) >= _DAWN_SAFE_HOSTILE_DIST:
+                if not (early and name in _DAWN_UNDEAD):
+                    continue
+            if y - my < WORKSITE_HOSTILE_Y_GAP or name in _RELOG_THROUGH_COVER_MOBS:
+                return False
+            for offset in (0.5, 1.5):
+                rays.append(tuple(c for c in voxel_line_cells(eye, (mx, my + offset, mz))[1:-1]
+                                  if c[::2] != (x, z) and c != anchor))
+        if not matched:
+            return False
+        cover = _terrain(ex.client, chain.from_iterable(rays), dimension=scope[0], force=True,
+                         reason="复核速埋出口拆顶后的近敌遮挡")
+    except (ApiError, Replan):
+        return False
+    latest = state.snapshot()
+    current = latest.get("nearest_hostile")
+    return (
+        all(any(_known_box_solid(cover.get(c)) for c in ray) for ray in rays)
+        and state.world_scope() == scope and latest.get("pos") == st.get("pos")
+        and latest.get("ready") and latest.get("alive")
+        and (not current or (isinstance(current, Mapping) and _same_hostile(nearest, current)))
+        and not state.get_recent_hurt(max_age_s=4.0)
     )
 
 
@@ -3959,15 +4013,18 @@ class NightShelter(Skill):
             ):
                 self._mining_safe_sample = None
             wake_deadline = deadline
+            bury = info.get("kind") == BURY_MODE
             if dawn:
-                if mine or not _dawn_should_wait(ex, st):
+                if (mine or not _dawn_should_wait(ex, st)
+                        or (bury and _bury_exit_hostiles_isolated(ex, state, st, info))):
                     return "exit"
-                now = time.monotonic()
-                if dawn_deadline is None:
-                    dawn_deadline = now + _DAWN_WAIT_LIMIT_S
-                wake_deadline = min(deadline, dawn_deadline)
-                if now >= wake_deadline:
-                    return "exit"
+                if not bury:
+                    now = time.monotonic()
+                    if dawn_deadline is None:
+                        dawn_deadline = now + _DAWN_WAIT_LIMIT_S
+                    wake_deadline = min(deadline, dawn_deadline)
+                    if now >= wake_deadline:
+                        return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
             hungry = shelter_hunger_critical(st)
             if (not (hungry or recovering) and self.work_ready is not None and shelter_static_allowed(state, st, info)
@@ -4021,6 +4078,9 @@ class NightShelter(Skill):
                 hungry_until = None
             remaining = wake_deadline - now
             if remaining <= 0:
+                if dawn and bury:
+                    card_hit("C-1396", "速埋近敌仍未证实隔开，等待到期保留顶盖")
+                    return "stay"
                 return "exit" if dawn else "stay"
             if not (dawn or recovering):
                 until_work = min(next_work_check, lease_due) - now
@@ -4167,8 +4227,7 @@ class NightShelter(Skill):
             return
         mode = plan["mode"]
         if mode == BURY_MODE:
-            yield from self._exit_bury(ex, state, info, prepare=prepare)
-            return
+            return (yield from self._exit_bury(ex, state, info, prepare=prepare))
         if mode == "surface_box":
             yield from self._exit_box(ex, state, info, prepare=prepare)
             return
@@ -5508,9 +5567,16 @@ class NightShelter(Skill):
             card_hit("C-1115", "速埋拆顶前缺料且无安全侧阶，挂起同坑出路")
             raise _BuryExitBlocked(available, height)
         if prepare and not info.get("opening"):
+            st = state.refresh_status(ex.client, force_network=True)
+            if state.world_scope() != scope or self._ground_cell(ex, st) != here:
+                raise Replan("拆顶前速埋站位已变化")
             if _dawn_should_wait(ex, st):
-                raise Replan("破晓仍有近敌，保留速埋顶盖")
-            yield from self._guard_surface_exit(ex, state, False)
+                if not _bury_exit_hostiles_isolated(ex, state, st, info):
+                    card_hit("C-1396", "速埋拆顶前复核发现近敌仍可威胁出口，保留顶盖")
+                    return False
+                card_hit("C-1396", "确认速埋出口的下层近敌双线隔墙，沿原竖列出坑")
+            else:
+                yield from self._guard_surface_exit(ex, state, False)
         state.set_sealed_shelter({**info, "opening": True, "dawn_exit": prepare})
 
         def remove(cell, item):
@@ -6222,7 +6288,9 @@ class NightShelter(Skill):
                             and not info["exit_plan"].get("ice_box")
                             and info["entrance"][1] > DEEP_MINE_WORK_MAX_Y)
             try:
-                yield from self._exit_shelter(ex, state, info, prepare=prepare)
+                if (yield from self._exit_shelter(ex, state, info, prepare=prepare)) is False:
+                    self._completed_safely = True  # A last-moment veto left the bury cap intact.
+                    return
             except ShelterExitBlocked:
                 # No exit confirmed; keep the shelter record for the next verified attempt.
                 raise
