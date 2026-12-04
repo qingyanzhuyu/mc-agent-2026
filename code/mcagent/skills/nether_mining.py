@@ -895,11 +895,16 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
 def _cast_expedition(ex, state, goal_qty, sweep, tried):
     if not state.count("water_bucket") or not _durable_pick(state):
         return False
+    # Pouring the carried water frees the bucket used to recover it.
+    if not (state.count("bucket") or state.count("lava_bucket")):
+        return False
     # Get portal stock while already at the lake. Do not invalidate an advancement
     # run that safely brought back the smaller quantity its caller asked for.
     target = max(10, goal_qty)
 
     def cast(source):
+        if not state.count("bucket"):
+            card_hit("C-1273", "双桶均装满仍按浇铸套件抵达作业点，倒水后回收")
         before = state.count(OBSIDIAN)
         yield from _cast_underground_obsidian(ex, state, target, sweep, source=source, tried=tried)
         if (gain := state.count(OBSIDIAN) - before) > 0:

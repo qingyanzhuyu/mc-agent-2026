@@ -699,6 +699,9 @@ def _surface_lava_wait(state, status):
 
 
 def _fill_expedition(ex, state):
+    if not state.count("bucket"):
+        return False
+
     def fill(source):
         if (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,))):
             card_hit("C-1140", f"地下远征在 {source} 装到岩浆桶")
