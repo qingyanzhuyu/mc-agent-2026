@@ -10,6 +10,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
+from test_food_fallback_sources import ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld
 
 
@@ -108,14 +109,15 @@ class SeedHarvestTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
 
     def test_wheat_replan_cools_the_source_but_allows_kelp(self):
-        world = FoodWorld(
-            blocks={(1, 63, 0): "water", (2, 63, 0): "kelp", (-2, 64, 0): "furnace"},
+        world = ShoreKelpWorld(
+            blocks={(1, 63, 0): "kelp", (-2, 64, 0): "furnace"},
             items={"coal": 1, "wheat_seeds": 1},
         )
         ex, state = world.session()
         with (patch("mcagent.skills.survival_food.farm_food_wheat",
                     side_effect=Replan("到点后未确认脚下支撑和交互距离")),
-              patch("mcagent.skills.survival_food.time.sleep")):
+              patch("mcagent.skills.survival_food.time.sleep"),
+              patch("mcagent.skills.food_forage.sleep", side_effect=world.settle_pickup)):
             drive(GatherFood(), ex, state)
 
         self.assertTrue(food_source_cooling(state, "wheat", inputs=True))

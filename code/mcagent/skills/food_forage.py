@@ -13,6 +13,7 @@ from .base import failure, rec
 from .combat_control import check_preempted, dry_combat_stance, hostile_near
 from .field import _drop_name, _stance_cells, _standable_cell, _support_snapshot, scan_blocks, scan_entities
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
+from .night_shelter import _dry_shore_route
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, feet_pos
 from .observations import observe_block
 from .survival import _stand_for
@@ -132,7 +133,7 @@ def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
     return True
 
 
-def _nearby_pickup_stance(ex, st, drop, cell, deadline):
+def _nearby_pickup_stance(ex, st, drop, cell, deadline, *, shore_route=None):
     """Search near the drop, including dry land one step below it."""
     if st.get("on_ground") is not True or not dry_combat_stance(st):
         return None
@@ -141,10 +142,10 @@ def _nearby_pickup_stance(ex, st, drop, cell, deadline):
         return None
     x, y, z = cell
     candidates = []
-    for dy in (0, -1):
+    for dy in ((0, -1, 1) if shore_route is not None else (0, -1)):
         for dx in (-1, 0, 1):
             for dz in (-1, 0, 1):
-                if dx == dy == dz == 0:
+                if dx == dy == dz == 0 and shore_route is None:
                     continue
                 pos = (x + dx + 0.5, y + dy, z + dz + 0.5)
                 # A neighboring center must be close to the drop on both horizontal axes.
@@ -156,7 +157,9 @@ def _nearby_pickup_stance(ex, st, drop, cell, deadline):
         return None
     names = _support_snapshot(ex, (c for pos in candidates for c in _stance_cells(block_cell(pos))),
                               dimension=st.get("dimension"))
-    return next((pos for pos in candidates if monotonic() < deadline and _standable_cell(ex, pos, names=names)), None)
+    return next((pos for pos in candidates if monotonic() < deadline
+                 and _standable_cell(ex, pos, names=names)
+                 and (shore_route is None or shore_route(pos))), None)
 
 
 def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None,
@@ -225,25 +228,85 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
             return True
 
 
+def _kelp_pickup_range(feet, drop):
+    return (abs(feet[0] - drop[0]) <= 1.0 and abs(feet[2] - drop[2]) <= 1.0
+            and -0.5 <= drop[1] - feet[1] <= 1.5)
+
+
 def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, None]:
-    """从岸上挖可见的浅水海带，使用挖掘接口自带的近场拾取。"""
+    """从干岸挖浅水海带，只从有干地路线的站位接漂浮掉落。"""
     if monotonic() >= deadline:
         return
     scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=SHORE_KELP_RADIUS, limit=6, skill_name="gather_food", verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描海带")
     blocks = scan["blocks"]
+    if not blocks:
+        return
     terrain = None
-    epoch = ex._preempt_epoch
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    bank = None
+    dug = False
+    attempted_dig = False
+
+    def shore_status():
+        nonlocal bank
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check_preempted(ex, state, epoch)
+        if state.world_scope() != scope or st.get("ready") is False or st.get("alive") is False:
+            raise Replan("采海带期间世界或角色状态已变化")
+        if not st.get("pos") or hostile_near(st):
+            raise Replan("站位或近敌状态变化，停止采海带")
+        if st.get("in_water") or st.get("submerged"):
+            if (bank is not None and not (st.get("in_lava") or st.get("on_fire") or st.get("in_vehicle"))
+                    and math.dist(feet_pos(st), bank) <= 6
+                    and _dry_shore_route(ex, state, block_cell(bank), block_cell(bank), scope[0])):
+                check_preempted(ex, state, epoch)
+                card_hit("C-1025", "采海带时涉水，尝试退到复核过的原干岸脚格")
+                yield from forage_move(ex, bank, rng=0, timeout=3, reason="kelp_return_to_shore",
+                                       stop_on=("hurt", "death"))
+                after = state.refresh_status(ex.client, max_age_s=0)
+                check_preempted(ex, state, epoch)
+                if (state.world_scope() == scope and after.get("alive") is not False
+                        and after.get("ready") is not False and after.get("on_ground") is True
+                        and dry_combat_stance(after) and after.get("pos")
+                        and block_cell(after["pos"]) == block_cell(bank)):
+                    raise Replan("采海带时涉水，已退回干岸")
+            raise Replan("采海带时涉水，未确认回到干岸")
+        if st.get("on_ground") is not True or not dry_combat_stance(st):
+            raise Replan("站位或近敌状态变化，停止采海带")
+        x, y, z = block_cell(st["pos"])
+        bank = (x + 0.5, y, z + 0.5)
+        return st
+
+    def approach_drop(drop):
+        st = yield from shore_status()
+        here = feet_pos(st)
+        if _kelp_pickup_range(here, drop):
+            return True  # Let the pickup delay elapse without moving.
+
+        def dry_route(dest):
+            return (_kelp_pickup_range(dest, drop)
+                    and _dry_shore_route(ex, state, block_cell(here), block_cell(dest), scope[0]))
+
+        stand = _nearby_pickup_stance(ex, st, drop, block_cell(drop), deadline, shore_route=dry_route)
+        timeout = min(3, deadline - monotonic())
+        if stand is None or timeout <= 0:
+            return False
+        check_preempted(ex, state, epoch)
+        card_hit("C-1025", "只沿复核过的干地靠近漂浮海带")
+        yield from forage_move(ex, stand, rng=0, timeout=timeout, reason="shore_kelp_pickup",
+                               stop_on=("hurt", "death"))
+        after = yield from shore_status()
+        return _kelp_pickup_range(feet_pos(after), drop)
+
+    st = yield from shore_status()
     approached = False
     for index, block in enumerate(blocks):
         if monotonic() >= deadline:
             break
-        st = state.refresh_status(ex.client, max_age_s=0)
-        check_preempted(ex, state, epoch)
-        if (st.get("on_ground") is not True or not st.get("pos")
-                or not dry_combat_stance(st) or hostile_near(st)):
-            raise Replan("站位或近敌状态变化，停止采海带")
+        if index:
+            st = yield from shore_status()
         pos = block["pos"]
         if pos[1] < math.floor(st["pos"][1]) - 2:
             continue
@@ -256,16 +319,16 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
                 clear=lambda feet: can_reach_block(ex, {"pos": feet, "sneaking": st.get("sneaking")},
                                                     pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE),
             )
-            if stand is None:
+            if (stand is None
+                    or not _dry_shore_route(ex, state, block_cell(st["pos"]), block_cell(stand), scope[0])):
                 continue
             approached = True
-            if not (yield from forage_move(ex, stand, rng=0.5, timeout=min(3, deadline - monotonic()),
-                                           reason="shore_kelp", stop_on=("hurt", "death"))):
-                continue
-            st = state.refresh_status(ex.client, max_age_s=0)
             check_preempted(ex, state, epoch)
-            if not st.get("on_ground") or not dry_combat_stance(st) or hostile_near(st):
-                raise Replan("未确认安全落在干岸，停止采海带")
+            moved = yield from forage_move(ex, stand, rng=0.5, timeout=min(3, deadline - monotonic()),
+                                          reason="shore_kelp", stop_on=("hurt", "death"))
+            st = yield from shore_status()
+            if not moved:
+                continue
             if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE):
                 continue
         if terrain is None:
@@ -277,8 +340,17 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
         if monotonic() >= deadline:
             break
         terrain = None  # Dig can also remove the rest of a kelp column.
+        check_preempted(ex, state, epoch)
+        attempted_dig = True
         card_hit("C-701", "优先从干岸采海带补粮")
-        yield from _dig_forage(ex, pos)
+        card_hit("C-1025", "从干岸挖海带，关闭网关自动追拾")
+        dug = (yield from _dig_forage(ex, pos, collect=False)) or dug
+    if attempted_dig:
+        yield from shore_status()
+    if dug:
+        yield from collect_visible_drops(ex, state, {"kelp"}, deadline=deadline, radius=4, max_targets=6,
+                                         approach=approach_drop)
+        yield from shore_status()
     state.refresh_inventory(ex.client)
 
 

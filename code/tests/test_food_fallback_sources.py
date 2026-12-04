@@ -8,10 +8,11 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import best_food
 from mcagent.runtime import Replan, Safety
 from mcagent.skills import REGISTRY, make
-from mcagent.skills.food_forage import harvest_oak_apples
+from mcagent.skills.food_forage import harvest_oak_apples, harvest_shore_kelp
 from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import reset_all_world_memos
+from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from test_low_hp_eating import _FoodWorld as EatingWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 from test_survival import FISH, PLANT, progress
@@ -72,6 +73,30 @@ class ProvisionWorld(FoodWorld):
         self.calls.append(("use_item", {"item": item, **kwargs}))
         self.items["cod"] = self.items.get("cod", 0) + 1
         return {"caught": {"name": "cod"}}
+
+
+class ShoreKelpWorld(FoodWorld):
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] == "kelp":
+            x, y, z = pos
+            self.blocks[tuple(pos)] = "water"
+            if collect:
+                # Gateway auto-pickup takes the player off the bank.
+                self.st.update(pos=[x + 0.45, y, z + 0.5], on_ground=False, in_water=True)
+            else:
+                self.entities.append({"id": self._next_drop_id, "type": "item", "name": "item",
+                                      "item": "kelpx1", "pos": [x + 0.45, y + 0.9, z + 0.5]})
+                self._next_drop_id += 1
+        return result
+
+    def move_to(self, *args, **kwargs):
+        result = super().move_to(*args, **kwargs)
+        self.st.update(in_water=False, on_ground=True)
+        return result
+
+    def settle_pickup(self, _seconds):
+        self._pickup_nearby_drops(pickup_radius=1)
 
 
 class FoodFallbackTests(unittest.TestCase):
@@ -149,15 +174,79 @@ class FoodFallbackTests(unittest.TestCase):
         self.assertEqual({world.block_props[crop]["age"] for crop in crops}, {0})
 
     def test_near_shore_kelp_is_dried_before_chasing_distant_prey(self):
-        world = FoodWorld(
-            blocks={(1, 63, 0): "water", (2, 63, 0): "kelp", (-2, 64, 0): "furnace"},
+        world = ShoreKelpWorld(
+            blocks={(1, 63, 0): "kelp", (-2, 64, 0): "furnace"},
             items={"coal": 1, "stone_sword": 1}, entities=[_animal("cow", 1, (35.5, 64, 0.5))],
         )
         ex, state = world.session()
-        with patch("mcagent.skills.survival_food.time.sleep", return_value=None):
+        with (patch("mcagent.skills.survival_food.time.sleep", return_value=None),
+              patch("mcagent.skills.food_forage.sleep", side_effect=world.settle_pickup)):
             drive(make("gather_food", {}), ex, state)
         self.assertEqual(state.count("dried_kelp"), 1)
         self.assertNotIn("attack", ex.acts)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertFalse(state.snapshot().get("in_water"))
+
+    def test_shore_kelp_picks_up_from_dry_step_not_across_water(self):
+        world = ShoreKelpWorld(blocks={
+            (2, 63, 0): "kelp", (-3, 63, 0): "kelp",
+            (-1, 63, 0): "water", (-2, 63, 0): "water",
+        })
+        ex, state = world.session()
+        with (patch.object(ex, "dig", wraps=ex.dig) as dig,
+              patch("mcagent.skills.food_forage.sleep", return_value=None)):
+            drive(harvest_shore_kelp(ex, state, deadline=monotonic() + 10), ex)
+        self.assertCountEqual([tuple(call.args[0]) for call in dig.call_args_list], [(2, 63, 0), (-3, 63, 0)])
+        self.assertEqual([call.kwargs["collect"] for call in dig.call_args_list], [False, False])
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"], [(1.5, 64, 0.5)])
+        self.assertEqual(state.count("kelp"), 1)
+        self.assertFalse(state.snapshot().get("in_water"))
+
+    def test_shore_kelp_retreats_after_slipping_on_the_last_dig(self):
+        world = ShoreKelpWorld(blocks={(1, 63, 0): "kelp"})
+        ex, state = world.session()
+        dig = world.dig
+
+        def slip_after_dig(*args, **kwargs):
+            result = dig(*args, **kwargs)
+            world.st.update(pos=[1.45, 63, 0.5], in_water=True, on_ground=False)
+            return result
+
+        with (patch.object(world, "dig", side_effect=slip_after_dig),
+              self.assertRaisesRegex(Replan, "已退回干岸")):
+            drive(harvest_shore_kelp(ex, state, deadline=monotonic() + 10), ex)
+
+        self.assertEqual(ex.acts, ["dig", "move_to"])
+        self.assertEqual(tuple(state.pos), (0.5, 64, 0.5))
+        self.assertFalse(state.snapshot()["in_water"])
+
+    def test_cook_only_waits_for_dry_stance_without_a_usable_station(self):
+        for night in (False, True):
+            with self.subTest(night=night):
+                world = FoodWorld(items={"kelp": 1, "coal": 1, "furnace": 1},
+                                  in_water=True, is_day=not night, time_of_day=15000 if night else 1000)
+                _, state = world.session()
+                memo_for(state).record_station("furnace", (18, 64, 0), dimension="overworld")
+                cook = make("gather_food", {"cook": True, "hunt": False})
+                self.assertIn("干燥", GatherFood.blocked(state))
+                self.assertFalse(cook.can_start(state))
+                state.set_status({**world.status(), "in_water": False})
+                self.assertEqual(GatherFood.blocked(state), "")
+                self.assertTrue(cook.can_start(state))
+
+    def test_cook_only_can_use_known_furnace_without_moving_from_shallow_water(self):
+        furnace = (1, 65, 0)
+        world = FoodWorld(blocks={furnace: "furnace"}, items={"kelp": 1, "coal": 1}, in_water=True)
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace, dimension="overworld")
+        voxel_cache_for(state).get_block(world, (0, 65, 0), dimension="overworld")
+        voxel_cache_for(state).get_block(world, furnace, dimension="overworld")
+        cook = make("gather_food", {"cook": True, "hunt": False})
+        self.assertEqual(GatherFood.blocked(state), "")
+        self.assertTrue(cook.can_start(state))
+        with patch("mcagent.skills.survival_food.time.sleep", return_value=None):
+            drive(cook, ex, state)
+        self.assertEqual(state.count("dried_kelp"), 1)
         self.assertNotIn("move_to", ex.acts)
 
     def test_crafts_rod_and_fishes_even_if_advancement_already_done(self):

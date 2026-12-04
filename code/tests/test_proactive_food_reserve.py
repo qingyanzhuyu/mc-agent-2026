@@ -305,7 +305,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
 
         # 2) Single raw beef (count=1) + coal + furnace at night -> triggers cooking
         st_raw1 = State(RuntimeConfig())
-        st_raw1.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": False, "nearest_hostile": None})
+        st_raw1.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "on_ground": True, "health": 20.0, "food": 20.0, "is_day": False, "nearest_hostile": None})
         st_raw1.set_inventory({"items": [{"name": "beef", "count": 1, "slot": 0}, {"name": "coal", "count": 2, "slot": 1}], "empty_slots": 34})
         memo_for(st_raw1).record_station("furnace", [1, 64, 0], dimension="overworld")
         dec_cook = rp.choose_proactive_survival(st_raw1)
@@ -345,7 +345,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         # 1) Policy dispatches hunt=False when cooking camp raw meat
         rp = RulePlanner(min_verified="offline")
         st_raw = State(RuntimeConfig())
-        st_raw.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
+        st_raw.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "on_ground": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
         st_raw.set_inventory({"items": [{"name": "beef", "count": 2, "slot": 0}, {"name": "coal", "count": 2, "slot": 1}, {"name": "stone_sword", "count": 1, "slot": 2}], "empty_slots": 33})
         memo_for(st_raw).record_station("furnace", [2, 64, 0], dimension="overworld")
         dec_cook = rp.choose_proactive_survival(st_raw)

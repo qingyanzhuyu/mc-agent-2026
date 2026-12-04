@@ -16,6 +16,7 @@ from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from test_day1_wool_bed import WoolWorld
 from test_sprint1_survival_food import FoodWorld
@@ -668,11 +669,21 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, mining), mining)
                 self.assertFalse(hunt.can_start(state))
 
-    def test_model_can_select_cooking_but_not_hunting_while_wet(self):
-        _, state, _ = self.food_gate(
+    def test_model_can_select_only_known_reachable_cooking_while_wet(self):
+        world, state, _ = self.food_gate(
             food=13, items={"beef": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1}, food_blocked=False,
         )
         state.set_status({**state.snapshot(), "in_water": True, "on_ground": False})
+        self.assertIsNone(self.planner.rules.choose_proactive_survival(state))
+        ok, errors = validate_choice({"skill": "gather_food", "args": {"hunt": False}}, state)
+        self.assertFalse(ok, errors)
+
+        furnace = (1, 65, 0)
+        world.blocks[furnace] = "furnace"
+        memo_for(state).record_station("furnace", furnace, dimension="overworld")
+        cache = voxel_cache_for(state)
+        cache.get_block(world, furnace, dimension="overworld")
+        cache.get_block(world, (0, 65, 0), dimension="overworld")
         selected = self.planner.rules.choose_proactive_survival(state).skill
         self.assertEqual(selected.name, "gather_food")
         self.assertIs(selected.args["hunt"], False)

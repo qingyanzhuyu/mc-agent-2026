@@ -38,7 +38,7 @@ from .recipes import CraftWindowFault, EmptyCraftReceipt, craft_item_verified
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    Point3, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
+    Point3, block_cell, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
 )
 from .survival import _cell, _neighbors, _on_ground, _stand_for
 from .survival_farm import SeedWorkInterrupted, farm_food_wheat
@@ -487,6 +487,30 @@ def food_hunt_stance_ready(st) -> bool:
     return st.get("on_ground") is True and dry_combat_stance(st)
 
 
+def _cook_stance_blocker(state, st) -> str:
+    if food_hunt_stance_ready(st):
+        return ""
+    if (st.get("pos") and not any(st.get(key) for key in (
+        "submerged", "in_lava", "in_vehicle", "on_fire", "is_sleeping", "held_controls",
+    ))):
+        dim, cache, memo = _state_dim(st), voxel_cache_for(state), memo_for(state)
+        stance = block_cell(st["pos"])
+
+        def cached_block(cell):
+            return cache.peek_block(cell, dimension=dim)
+
+        for cell in memo.stations("furnace", dimension=dim):
+            if (eye_to_block_dist(st, cell) <= STATION_EYE_REACH
+                    and not memo.is_blocked(cell, dimension=dim, category="station")
+                    and not cache.is_unreachable("gather_food", cell, dimension=dim, stance_cell=stance)
+                    and not cache.is_unreachable(_FOOD_WINDOW_KEY, cell, dimension=dim)
+                    and bare(cached_block(cell).get("name")) in _FOOD_STATIONS
+                    and can_see_block(None, st, cell, reject_waterlogged=True, read_block=cached_block)):
+                return ""
+    card_hit("C-1025", "未干燥落地且没有可原地交互的已知干炉，拒绝仅烹煮")
+    return "等待干燥落地或确认可用的熟食炉再烹煮"
+
+
 def _cooking_input(state) -> str:
     raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
     return raw_item if state.count(raw_item) else "kelp"
@@ -585,7 +609,8 @@ def _find_or_place_stations(
                     continue
                 found[cell] = kind
     place_failure = ""
-    if not found and st.get("pos") and (item := next((n for n in allowed if state.count(n) > 0), None)):
+    if (not found and st.get("pos") and (not stationary or food_hunt_stance_ready(st))
+            and (item := next((n for n in allowed if state.count(n) > 0), None))):
         check_status = None
         if stationary:
             def check_status(now):
@@ -750,7 +775,7 @@ class GatherFood(Skill):
             if _cook_site_cooling(state, st) and not has_ready_food_lease(state):
                 card_hit("C-899", "当前站位熟食炉短期冷却，拒绝立刻派发仅烹煮")
                 return False
-            return True
+            return not _cook_stance_blocker(state, st)
         if not food_hunt_stance_ready(st):
             card_hit("C-357", "拒绝 gather_food(hunt=True)：未确认干燥落地")
             return False
@@ -786,10 +811,14 @@ class GatherFood(Skill):
         if bare(st.get("dimension") or "overworld") != "overworld":
             return "仅在主世界执行地表补粮"
         has_cookable = has_cookable_food(state)
-        if not has_cookable and (shelter := shelter_at_stance(state, st)) is not None:
+        if ((not has_cookable or not food_hunt_stance_ready(st))
+                and (shelter := shelter_at_stance(state, st)) is not None):
             from .shelter_work import shelter_food_ready
 
-            has_cookable = shelter_static_allowed(state, st, shelter) and shelter_food_ready(state, st, shelter)
+            if shelter_static_allowed(state, st, shelter) and shelter_food_ready(state, st, shelter):
+                return ""
+        if has_cookable and (reason := _cook_stance_blocker(state, st)):
+            return reason
         if is_night_shelter_window(st):
             # This class-level check is shared by cook-only; can_start gates the bound hunt flag.
             return "" if has_cookable else "夜晚停止地表狩猎补粮"
@@ -876,11 +905,12 @@ class GatherFood(Skill):
 
     def _collect_food_leases(self, ex, state, deadline: float):
         book = lease_book_for(state)
+        stationary = self.stationary_cook or (not self.args["hunt"] and not food_hunt_stance_ready(state.snapshot()))
         for lease in _food_leases(state, ready_only=True):
             if monotonic() >= deadline:
                 return
             pos, dim = list(lease.pos), lease.dimension
-            if self.stationary_cook and not (yield from _reach_block(
+            if stationary and not (yield from _reach_block(
                 ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=True,
             )):
                 continue
@@ -890,7 +920,7 @@ class GatherFood(Skill):
                 book.complete_lease(pos, dimension=dim)
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
                 continue
-            reached = self.stationary_cook or (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline))
+            reached = stationary or (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline))
             st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
             if _state_dim(st) != dim:
                 raise Replan("回炉期间维度已变化")
@@ -919,7 +949,7 @@ class GatherFood(Skill):
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已空"
                     elif (yield from collect_leased(ex, state, lease, view=view)) > 0:
                         _refresh_inv(ex, state)
-                        if not self.stationary_cook:
+                        if not stationary:
                             yield from _reclaim_food_furnace(
                                 ex, state, lease.station_kind, pos, scope=scope, epoch=epoch, deadline=deadline,
                             )
@@ -960,6 +990,7 @@ class GatherFood(Skill):
             return
         cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
         st = state.snapshot()
+        stationary = self.stationary_cook or (not self.args["hunt"] and not food_hunt_stance_ready(st))
         if _cook_site_cooling(state, st):
             return True
         scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -983,7 +1014,7 @@ class GatherFood(Skill):
                     ex, state, "furnace", _FOOD_STATIONS, self.name,
                     newly_placed=newly_placed_furnaces, deadline=deadline, unleased=book, available=available,
                     on_placement_failure=self._record_cook_placement_failure,
-                    stationary=self.stationary_cook,
+                    stationary=stationary,
                 )
                 if not stations:
                     break
@@ -993,7 +1024,7 @@ class GatherFood(Skill):
             if book.get_lease(pos, dimension=dim) is not None:
                 continue
             if not (yield from _reach_block(
-                ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=self.stationary_cook,
+                ex, state, pos, STATION_EYE_REACH, deadline=deadline, stationary=stationary,
             )):
                 continue
             if monotonic() >= deadline:
@@ -1097,7 +1128,7 @@ class GatherFood(Skill):
                     if lease is not None and book.get_lease(pos, dimension=dim) is lease:
                         book.complete_lease(pos, dimension=dim)
                     break
-            if not self.stationary_cook:
+            if not stationary:
                 yield from _reclaim_food_furnace(
                     ex, state, win, pos, scope=scope, epoch=epoch, deadline=deadline, view=view,
                     newly_placed=pos in newly_placed_furnaces,

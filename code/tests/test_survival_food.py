@@ -24,7 +24,7 @@ from mcagent.skills.survival_food import (
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
-from test_food_fallback_sources import ProvisionWorld
+from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -897,12 +897,13 @@ class TestEmergencyForage(unittest.TestCase):
         self.assertEqual(state.count("apple"), 2)
 
     def test_harvests_and_dries_shore_kelp(self):
-        world = FoodWorld(
-            blocks={(1, 63, 0): "water", (2, 63, 0): "kelp", (-2, 64, 0): "furnace"},
+        world = ShoreKelpWorld(
+            blocks={(1, 63, 0): "kelp", (-2, 64, 0): "furnace"},
             items={"coal": 1},
         )
         ex, state = world.session()
-        with patch("mcagent.skills.survival_food.time.sleep", return_value=None):
+        with (patch("mcagent.skills.survival_food.time.sleep", return_value=None),
+              patch("mcagent.skills.food_forage.sleep", side_effect=world.settle_pickup)):
             drive(make("gather_food", {"target_restore": 4}), ex, state)
         self.assertEqual(state.count("dried_kelp"), 1)
         self.assertEqual(state.count("kelp"), 0)
