@@ -32,7 +32,7 @@ from .diamond_trip import (
     DIAMOND_SHAFT_RESUME_Y, DIAMOND_SHAFT_RETURN_RADIUS, DiamondTrip, consume_diamond_resume,
     diamond_resume, diamond_trip_cell,
 )
-from .diamond_wall import cave_face, mine_wall_ore, wall_plan, wall_within_steps
+from .diamond_wall import WallResult, cave_face, mine_wall_ore, wall_plan, wall_within_steps
 from .field import (
     DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, scan_blocks,
 )
@@ -1987,6 +1987,7 @@ class MineDiamond(Skill):
         mined_redstone = 0
         redstone_scan_cells: set[Cell] = set()
         descent_stopped = False
+        blocked_descent_origins: set[Cell] = set()
         shallow_stopped = False
         descent_reasons = {}
         hollow_detours = 0
@@ -2334,6 +2335,9 @@ class MineDiamond(Skill):
             origin, heading, *, recover_water=True, mark_water_recovery=False, ore_hint=None, directions=None,
         ):
             nonlocal mark_shaft_air
+            if origin in blocked_descent_origins:
+                card_hit("C-1373", "保留同层续挖，跳过当前站位已否决的四向下阶")
+                return None
             guarded_night = night_work
 
             def guard_fluid_patch(status, target):
@@ -2367,6 +2371,9 @@ class MineDiamond(Skill):
                 patch_air=patch_air, fluid_guard=guard_fluid_patch,
                 directions=directions, mark_water_recovery=mark_water_recovery,
             )
+            if (step is None and len(descent_reasons) == len(CARDINALS)
+                    and _cell(_safe_status(ex, state, "overworld")["pos"]) == origin):
+                blocked_descent_origins.add(origin)
             if step and _cell(step)[1] < origin[1] and mark_shaft_air:
                 card_hit("C-585", "夜间复用已知矿道净空后确认下阶落脚")
                 mark_shaft_air = False
@@ -2971,6 +2978,11 @@ class MineDiamond(Skill):
                 frontier.update(cell for cell in faces if cell not in tried_ores)
             return True
 
+        def mark_wall_route_blocked(origin, ore):
+            wall_misses.add((origin, ore))
+            if vc is not None:
+                vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
+
         def wall_prospect(status, origin, *, target=None):
             if memo is None or origin[1] > _DIAMOND_MAX_GEN_Y:
                 return False
@@ -3001,6 +3013,9 @@ class MineDiamond(Skill):
                     continue
                 if (ore in tried_ores or ore in wall_deferred or ore in protected
                         or (origin, ore) in wall_misses or (ore[0], ore[2]) in shelter_columns
+                        or (vc is not None and vc.is_unreachable(
+                            "mine_diamond", ore, dimension="overworld", stance_cell=origin,
+                        ))
                         or entry.ore_confirmed_at is None):
                     continue
                 if ore[1] not in (origin[1], origin[1] + 1):
@@ -3011,12 +3026,13 @@ class MineDiamond(Skill):
                     wall_misses.add((origin, ore))
                     continue
                 if local_only or shelter or night_work:
-                    wall_deferred.add(ore)
+                    mark_wall_route_blocked(origin, ore)
                     continue
                 if not radar.lava_clear(ex, status, ore):
                     continue
                 routes = wall_plan(status, ore, max_steps=_RADAR_WALL_STEPS if target is not None else None)
                 if not routes:
+                    mark_wall_route_blocked(origin, ore)
                     continue
                 pick = _pick(state.inventory, _IRON_PICKS, 1 + 2 * len(routes[0]) + exit_reserve)
                 if pick is None:
@@ -3038,19 +3054,23 @@ class MineDiamond(Skill):
                     card_hit("C-1297", "定向矿道抵达三格内，交封闭短巷开采并封回")
                     if distance > _LOCAL_WALL_RADIUS:
                         card_hit("C-1357", "定向钻矿超出旧距离门槛，改按三步短巷核验侧面")
-                removed = yield from mine_wall_ore(
+                result = yield from mine_wall_ore(
                     ex, state, ore, routes, known_air=air, protected=protected, pick=pick, guard=guard,
                 )
                 verified_air.update(air)
-                if removed:
+                if result is WallResult.MINED:
                     mark_diamond_depleted(ore)
                     tried_ores.add(ore)
                     mined_ores.add(ore)
                     _fresh_inventory(ex, state)
                     return True
-                wall_deferred.add(ore)
-                memo.mark_unreachable(ore, dimension="overworld", category="diamond_ore",
-                                      error_code="diamond_wall_deferred")
+                if result is WallResult.ROUTE_BLOCKED:
+                    mark_wall_route_blocked(origin, ore)
+                    card_hit("C-1373", "洞壁短巷未封闭或不可达，仅从当前站位跳过该钻矿")
+                elif result is WallResult.DEFERRED:
+                    wall_deferred.add(ore)
+                    memo.mark_unreachable(ore, dimension="overworld", category="diamond_ore",
+                                          error_code="diamond_wall_deferred")
             return False
 
         try:
@@ -3089,6 +3109,10 @@ class MineDiamond(Skill):
                     ):
                         radar_misses.add(radar_target)
                         radar_target = None
+                    if (radar_target is not None and origin in blocked_descent_origins
+                            and radar_target[1] < origin[1]):
+                        card_hit("C-1373", "四向下阶受阻，放弃当前站位的低层定向目标")
+                        radar_target = None
                     near_radar = radar_target is not None and wall_within_steps(
                         origin, radar_target, _RADAR_WALL_STEPS,
                     )
@@ -3099,7 +3123,7 @@ class MineDiamond(Skill):
                             return
                         continue
                     if near_radar:
-                        wall_deferred.add(radar_target)
+                        wall_misses.add((origin, radar_target))
                         radar_target = None
                     yield from try_deep_dark()
                     status = state.st
@@ -3180,20 +3204,30 @@ class MineDiamond(Skill):
                 if (radar_target is None and retry_ore is None and origin == path[-1]
                         and memo is not None and guided_ore is None
                         and not (local_only or shelter or night_work or deep_spine)):
+                    def radar_eligible(entry):
+                        ore = entry.pos
+                        if origin in blocked_descent_origins and ore[1] < origin[1]:
+                            card_hit("C-1373", "四向下阶受阻，不再从当前站位选择低层定向目标")
+                            return False
+                        return (
+                            ore[1] >= _MIN_Y and not ore_preserved(ore, origin)
+                            and ((origin, ore) not in wall_misses or not wall_within_steps(
+                                origin, ore, _RADAR_WALL_STEPS,
+                            ))
+                            and (ore not in ores or entry.cave_adjacent is True
+                                 or math.dist(origin, ore) > _ORE_GUIDANCE_REACH)
+                            and (vc is None or not vc.is_unreachable(
+                                "mine_diamond", ore, dimension="overworld", stance_cell=origin,
+                            ))
+                        )
+
                     radar_target = radar.guided_target(
                         ex, state, status, excluded=tried_ores | wall_deferred | radar_misses,
-                        eligible=lambda entry: (
-                            entry.pos[1] >= _MIN_Y
-                            and not ore_preserved(entry.pos, origin)
-                            and (entry.pos not in ores or entry.cave_adjacent is True
-                                 or math.dist(origin, entry.pos) > _ORE_GUIDANCE_REACH)
-                            and (vc is None or not vc.is_unreachable(
-                                "mine_diamond", entry.pos, dimension="overworld", stance_cell=origin,
-                            ))
-                        ),
+                        eligible=radar_eligible,
                     )
                     if radar_target is not None:
-                        descent_stopped = False
+                        if origin not in blocked_descent_origins:
+                            descent_stopped = False
                         card_hit("C-1297", f"选中 64 格内避开岩浆的暴露钻矿 {radar_target}")
                         if wall_within_steps(origin, radar_target, _RADAR_WALL_STEPS):
                             continue  # The wall pass owns the last cut, never generic ore pickup.
@@ -3706,7 +3740,8 @@ class MineDiamond(Skill):
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         if radar_target is not None:
-                            radar_misses.add(radar_target)
+                            if origin not in blocked_descent_origins:
+                                radar_misses.add(radar_target)
                             radar_target = None
                         descent_stopped = True
                         shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None

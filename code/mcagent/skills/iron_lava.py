@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from heapq import heappop, heappush
-from itertools import islice
+from itertools import chain, islice
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -83,12 +83,12 @@ def _lava_source(block):
     return is_lava_bucket_source(bare(block.get("name")), block.get("properties"))
 
 
-def observe_lava_source(ex, state, source):
+def observe_lava_source(ex, state, source, *, sky=None):
     scope = state.world_scope()
     block = _observe(ex, source, force=True)
     if state.world_scope() != scope:
         return False
-    memo_for(state).observe_lava(source, block, dimension=scope[0], fresh=True)
+    memo_for(state).observe_lava(source, block, dimension=scope[0], fresh=True, sky=sky)
     return _lava_source(block)
 
 
@@ -834,7 +834,7 @@ def _surface_lava_wait(state, status):
     )
 
 
-def _fill_expedition(ex, state):
+def _fill_expedition(ex, state, *, only_source=None):
     if not state.count("bucket"):
         return False
 
@@ -845,7 +845,7 @@ def _fill_expedition(ex, state):
             return True
         return False
 
-    return (yield from visit_memo_lava(ex, state, fill, bucket=True))
+    return (yield from visit_memo_lava(ex, state, fill, bucket=True, only_source=only_source))
 
 
 def _fill_underground(ex, state, sources=None, *, covered_only=False):
@@ -941,10 +941,12 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
     raise _blocked("safe_lava_access" if found else "lava_source")
 
 
-def _covered_lava_source(ex, source):
+def _covered_lava_source(ex, source, *, record_cover=False):
     x, y, z = source
     roof = _observe(ex, (x, y + _MAX_BANK_DROP, z), force=True)
-    return (bare(roof.get("name")) == OCCLUDED or _dry_support(roof)) and _observed_mine_source(ex, source)
+    if not _dry_support(roof) and (record_cover or bare(roof.get("name")) != OCCLUDED):
+        return False
+    return observe_lava_source(ex, ex.state, source, sky=False if record_cover else None)
 
 
 def _covered_lava_slope(ex, start, source):
@@ -1010,7 +1012,7 @@ def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
     if is_night_shelter_window(status):
         # A confirmed roof is a daylight-only approach, not evidence of an impassable pool.
         if any(start[1] - source[1] > _MAX_BANK_DROP and _covered_lava_source(ex, source)
-               for source in sources):
+               for source in chain(sources, (anchor,) if anchor is not None else ())):
             card_hit("C-1217", "抵达有顶岩浆后入夜，待天亮再查坡道，不冷却泉眼")
             raise EnvBlocked("已确认有顶岩浆源，等待天亮后沿干燥坡道接近",
                              missing_predicate="safe_landmark_travel", searched_volume="已观测岩浆源上方",
@@ -1025,16 +1027,23 @@ def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
     if (slope_source is not None
             and (yield from _start_covered_lava_from_slope(ex, state, status, start, slope_source))):
         status = state.st
-        slope_start = block_cell(status["pos"])
+        start = block_cell(status["pos"])
         covered = [source for source in sources
-                   if lava_tunnel_range(slope_start, source) and _covered_lava_source(ex, source)]
+                   if lava_tunnel_range(start, source) and _covered_lava_source(ex, source)]
         covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
         if covered and covered[0] != slope_source:
             card_hit("C-1200", "下坡后按新站位复核源格，优先下探更近的岩浆源")
-        if (slope_source not in sources and lava_tunnel_range(slope_start, slope_source)
+        if (slope_source not in sources and lava_tunnel_range(start, slope_source)
                 and _covered_lava_source(ex, slope_source)):
             covered.append(slope_source)
     if not covered:
+        # A surface waypoint locates the column, not the source's actual floor.
+        # If the short slope/tunnel cannot reach it, use the bounded dry stairs.
+        if (anchor is not None and anchor[1] >= SURFACE_LAVA_MIN_Y
+                and _horizontal_steps(start, anchor) <= 6  # Surface waypoints offset up to 3 on each axis.
+                and start[1] - anchor[1] > _MAX_BANK_DROP and not lava_tunnel_range(start, anchor)
+                and _covered_lava_source(ex, anchor, record_cover=True)):
+            return (yield from _fill_expedition(ex, state, only_source=anchor))
         return False
     card_hit("C-1131", "现场见到浅层有顶岩浆源，复用限额下探巷道而非地表取浆")
     return (yield from _fill_underground(ex, state, covered, covered_only=True))

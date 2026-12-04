@@ -382,7 +382,7 @@ class DiamondPushTests(unittest.TestCase):
                 with self.subTest(gear=gear, strategy=strategy):
                     state = state_with(*picks, **gear)
                     see_fish(state)
-                    see_lava(state, pos=(24, 64, 1))  # Known lava, outside the immediate-opportunity radius.
+                    see_lava(state, pos=(65, 64, 1))  # Known lava outside the 64-block surface opportunity.
                     eligible, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                     self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {
                         "tactical_fishing": True, "mine_diamond": True,

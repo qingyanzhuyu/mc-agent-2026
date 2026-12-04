@@ -2191,10 +2191,12 @@ def _climb_out_stairs(
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
                     raise
-                yield rec("dig", pos=list(cell), error_code=failure(err)[0], reason="mine_return_climb")
+                yield rec("dig", pos=list(cell), collect=False, error_code=failure(err)[0], reason="mine_return_climb")
                 break
             vc.invalidate(cell, dimension=dim)
-            yield rec("dig", res, pos=list(cell), reason="mine_return_climb")
+            if bn == "snow_block" and res.get("warning") == "no proper tool: block drops nothing":
+                card_hit("C-1309", "返表清除雪块只开路不拾取，审计不报无掉落告警")
+            yield rec("dig", res, pos=list(cell), collect=False, reason="mine_return_climb")
             if cause := res.get("interrupted_by"):
                 raise Replan(f"矿井返表开阶被中断：{cause}")
             _require_exit_dig_tool(res, tool)

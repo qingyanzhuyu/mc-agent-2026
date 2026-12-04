@@ -62,6 +62,8 @@ class IronGolemPriorityTests(unittest.TestCase):
         completed = _DONE | {_DIAMOND}
         ranked = rank_actionable_goals(state, _LEDGER, completed_advs=completed)
         self.assertEqual([step.step_goal.id for step in ranked[:2]], [_GOLEM, _NETHER])
+        candidates, _ = collect_objective_candidates(state, ledger=_LEDGER, completed_advs=completed)
+        self.assertEqual(candidates[0].goal_id, _GOLEM)
 
     def test_diamond_gear_allows_funded_golem_through_first_iron_gate(self):
         _, state = self._world(iron_block=4, carved_pumpkin=1, diamond_sword=1,

@@ -278,6 +278,7 @@ _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
+_FOCUSED_ENV_RELOCATION_LIMIT = 6
 _PIT_FOOD_WAKE_ITEMS = (*FOOD_RESTORE, "kelp", "hay_block", "wheat")
 _ROUTINE_EXPLORE_PER_GOAL_CELL = 2
 _ROUTINE_EXPLORE_GOAL_STREAK_LIMIT = 6
@@ -358,6 +359,7 @@ class PlanDecision:
     brake_relocation: tuple[brake_ledger.Response, brake_ledger.Relocation] | None = None
     filler: bool = False
     work_budget_s: Optional[float] = None
+    focused_env_relocation: bool = False
 
     @property
     def mine_recovery(self) -> bool:
@@ -1374,6 +1376,7 @@ class RulePlanner:
         self._close_fight: Optional[_CloseFight] = None
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
+        self._focused_env_relocations = 0
         self._first_iron_relocate_until: dict[tuple[str, int, int], float] = {}
         self._routine_explore_counts: dict[tuple[_Chunk, str], int] = {}
         self._goal_routine_explore_streak: dict[str, int] = {}
@@ -2719,6 +2722,21 @@ class RulePlanner:
                 if block is not None:
                     targets[gid] = block
         return targets
+
+    def _focused_relocation_stop(self) -> Optional[PlanDecision]:
+        if not self.target_goal or self._autonomous_target:
+            return None
+        if self._focused_env_relocations < _FOCUSED_ENV_RELOCATION_LIMIT:
+            return None
+        reason = f"聚焦目标 {self.target_goal} 环境外迁已达 {_FOCUSED_ENV_RELOCATION_LIMIT} 次，本轮止损"
+        card_hit("C-1179", reason)
+        return PlanDecision(None, "idle", reason, stop_episode=True)
+
+    def _record_focused_relocation(self, decision: PlanDecision) -> PlanDecision:
+        if self.target_goal and not self._autonomous_target:
+            self._focused_env_relocations += 1
+            decision.focused_env_relocation = True
+        return decision
 
     def targets_exhausted(self, state: State) -> bool:
         """聚焦目标尚未全部达成、当前无可执行步骤且未因环境条件挂起时判定为本轮止损。"""
@@ -6019,6 +6037,8 @@ class RulePlanner:
                 if ranked_goal_id != "iron_tools":
                     self._goal_routine_explore_streak[ranked_goal_id] = streak + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
+        if (stop := self._focused_relocation_stop()) is not None:
+            return stop
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
         if chunk_wake and skill is None:
@@ -6052,7 +6072,7 @@ class RulePlanner:
             card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
             if target[1].wake_on == "cell_or_inventory_changed":
                 card_hit("C-610", f"{target[1].missing_predicate} 区域挂起，派发 {skill.name} {skill.args['radius']} 格")
-        return PlanDecision(skill, "rule", reason, environment_recovery=True)
+        return self._record_focused_relocation(PlanDecision(skill, "rule", reason, environment_recovery=True))
 
     def choose(self, state: State, *, shelter_fallback: Optional[PlanDecision] = None) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
@@ -6326,6 +6346,8 @@ class RulePlanner:
                                         objective_deferred=True, idle_wake_on="day")
                 if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
                     return ocean
+                if (stop := self._focused_relocation_stop()) is not None:
+                    return stop
                 cell = self._env_recovery_cell(state)
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
                     scout = self._try_make("scout_island", {"radius": 36}, state)
@@ -6338,7 +6360,9 @@ class RulePlanner:
                         )) is not None:
                             return wait
                         self._env_recovery_counts[cell] = self._env_recovery_counts.get(cell, 0) + 1
-                        return PlanDecision(scout, "rule", reason, environment_recovery=True)
+                        return self._record_focused_relocation(
+                            PlanDecision(scout, "rule", reason, environment_recovery=True),
+                        )
                 if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                     return recovery
                 st = state.snapshot()
@@ -7048,6 +7072,17 @@ class CampaignPlanner:
                 _, _, cell, amount = source
                 distance = eye_to_block_dist(state.st, cell)
                 card_hit("C-1143", f"派发取箱补料 {item} ×{amount}（随身目标 {count}），箱位 {cell}，眼距 {distance:.1f} 格")
+        if (self.target_goal and choice.source == "llm" and choice.skill is not None
+                and choice.skill.name in (ScoutIsland.name, SurveyIsland.name) and (
+                    choice.environment_recovery or (
+                        self.rules.blocked_targets(state, self.target_goal, refresh=False)
+                        and not self.rules._rank(state)
+                    )
+                )):
+            if (stop := self.rules._focused_relocation_stop()) is not None:
+                return stop
+            choice.environment_recovery = True
+            self.rules._record_focused_relocation(choice)
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"
@@ -7060,7 +7095,8 @@ class CampaignPlanner:
         return choice
 
     def retry_void_interruption(self, decision: PlanDecision) -> None:
-        if not (decision.safety_escape or decision.filler):
+        # Focused scouting must re-enter normal planning and spend another attempt.
+        if not (decision.safety_escape or decision.filler or decision.focused_env_relocation):
             self._void_resume = decision, self._last_selected_goal_id
 
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:

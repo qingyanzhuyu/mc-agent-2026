@@ -65,7 +65,7 @@ from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS,
     QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
@@ -80,7 +80,8 @@ from .gear_rebuild import (
 from .goal_environment import goal_env_scope
 from .objective_opportunities import (
     bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
-    immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
+    has_surface_lava_lead, immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready,
+    nearby_hostile_observed,
     opening_score_ready, sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
@@ -2843,11 +2844,13 @@ def goal_opportunity_available(
             return False
         card_hit("C-1343", f"原 C-1298：没有首把铁镐，现有铁料已可筹齐 {plan[0]}")
     if goal.id == "lava_bucket":
-        dim = (state.st or {}).get("dimension") or "overworld"
+        dim = state.world_scope()[0]
         m = memo_for(state) if memo is None else memo
         if not m.query("lava_source", dimension=dim):
-            card_hit("C-330", "未见岩浆源，不给岩浆桶分配目标成本")
-            return False
+            if not has_surface_lava_lead(m, dim):
+                card_hit("C-330", "未见岩浆源，不给岩浆桶分配目标成本")
+                return False
+            card_hit("C-1366", "没有旧岩浆源记录，允许岩浆池或地表地标进入战术复核")
         if not state.count("bucket") and not iron_pick_count(state):
             card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
@@ -4138,9 +4141,10 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
+            # Underground casts without mold stock keep their normal priority: the skill must find a backed face.
             if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
                     and cast_supplied(state) and nether_preflight_ready(state)
-                    and (cast_scaffold(state) or (is_underground(state) and best_pickaxe(state)))):
+                    and cast_scaffold(state)):
                 if golem_ready:
                     card_hit("C-644", "钻后铁傀儡可立即开工，铸门沿用常规铁后顺序")
                 else:
@@ -4148,9 +4152,11 @@ def rank_actionable_goals(
                     card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
             if (
                 root_id == step_id and quick_opportunity_goal(root_id, state)
+                and not (root_id == "enter_the_nether" and golem_ready)
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
                 and immediate_opportunity_ready(
                     root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
+                    completed_advs=completed_advs,
                 )
             ):
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
@@ -4162,6 +4168,8 @@ def rank_actionable_goals(
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
                 elif root_id == "lava_bucket":
                     card_hit("C-1359", "有空桶和近场可用岩浆源，战术排序提前兑现岩浆桶")
+                elif root_id in LAVA_FOLLOWUP_GOALS:
+                    card_hit("C-1366", f"装桶后铸造物资和岩浆线索就绪，战术提前 {root_id}")
             opening_score = opening_score_ready(step.root_goal, step.step_goal, state, status,
                                                 resolved_memo, completed_advs)
             post_pick_boots = (opening_score and has_iron_pick and root_id == "obtain_armor"

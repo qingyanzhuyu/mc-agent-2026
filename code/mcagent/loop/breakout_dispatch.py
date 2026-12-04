@@ -8,7 +8,7 @@ from ..client import ApiError, FATAL
 from ..runtime import safety_proximity_hostile
 from ..skills.breakout import BreakoutPitCraft, BreakoutTerrain, BreakoutTravel
 from ..skills.combat_materials import carried_sword
-from ..skills.items import SOLID_SUPPORT, bare
+from ..skills.items import SOLID_SUPPORT, bare, best_pickaxe, total_placeable
 from ..skills.night_shelter import is_night_shelter_window, shelter_at_stance, shelter_hazard
 from ..skills.safety_escape import EmergencyEscape
 from ..skills.sightline import block_cell
@@ -125,7 +125,12 @@ def choose_breakout_defense(rules, state):
         return None
     cfg = control.config
     sword = carried_sword(state)
-    cover = state.hp < cfg.retreat_hp or not sword
+    needs_cover = state.hp < cfg.retreat_hp or not sword
+    cover = needs_cover and (state.count('cobblestone') > 0 if best_pickaxe(state) else total_placeable(state) > 0)
+    if needs_cover and not cover:
+        control.clear_flee(rules._clock())
+        card_hit('C-1353', 'L5 无可用封口材料，解除锁定交还普通避险')
+        return None
     if not cover and dist > cfg.melee_distance:
         return PlanDecision(None, 'idle', '破局 L5 停止追逃，等可就地反击的距离', safety_escape=True)
     if not (escape := rules._build_emergency_escape('flee', state, ignore_cooldown=True)):
@@ -135,5 +140,6 @@ def choose_breakout_defense(rules, state):
     escape.stalled_flee = True
     escape.counter_target = (bare(target.get('name')), target['id'])
     escape.breakout_defense = (None if cover else sword, cfg.retreat_hp, cfg.melee_distance)
+    escape.finish_breakout_defense = lambda: control.clear_flee(rules._clock())
     card_hit('C-1342', '破局 L5：撤退改原地封口' if cover else '破局 L5：撤退改原地持剑反击')
     return PlanDecision(escape, 'rule', '破局 L5 原地封口' if cover else '破局 L5 原地反击', safety_escape=True)

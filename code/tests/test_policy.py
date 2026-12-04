@@ -438,7 +438,7 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         for bucket, source_x, cooled, expected in (
             (1, 3, False, "lava_bucket"),
             (1, 3, True, "shiny_gear"),
-            (1, 24, False, "shiny_gear"),
+            (1, 65, False, "shiny_gear"),
             (0, 3, False, "shiny_gear"),
         ):
             with self.subTest(bucket=bucket, source_x=source_x, cooled=cooled):
@@ -459,6 +459,83 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                     self.assertEqual(decision.skill.name if decision.skill else None, "fill_lava_bucket", decision.reason)
                     planner.rules.completed_advancements.add("minecraft:story/lava_bucket")
                     self.assertEqual(planner.rule_objective(state).goal_id, "shiny_gear")
+
+    def test_campaign_dispatches_one_bucket_for_surface_leads_forty_blocks_away(self):
+        from mcagent.loop.objective_opportunities import immediate_opportunity_ready
+        from tests.test_diamond_push import IRON_TOOLS, SMELTED, state_with
+
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "lava_bucket"))
+        for evidence in ("landmark", "pool"):
+            with self.subTest(evidence=evidence):
+                state = state_with(("iron_pickaxe", 220), bucket=1, oak_log=10, cobblestone=32)
+                memo = memo_for(state)
+                pos = (40, 64, 0)
+                if evidence == "landmark":
+                    memo.record_landmark("surface_lava", pos)
+                else:
+                    memo.observe_lava(pos, "lava", sky=True)
+                self.assertTrue(immediate_opportunity_ready("lava_bucket", state, state.st, memo))
+                planner = CampaignPlanner(ledger=ledger, strategy="rule")
+                planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
+                decision = planner.select(state, [])
+                self.assertEqual(decision.objective and decision.objective.goal_id, "lava_bucket", decision.reason)
+                self.assertEqual(decision.skill and decision.skill.name, "fill_lava_bucket", decision.reason)
+
+                memo.cool_lava_source(pos, cooldown_s=300)
+                self.assertFalse(immediate_opportunity_ready("lava_bucket", state, state.st, memo))
+                self.assertEqual(planner.rule_objective(state).goal_id, "mine_diamond")
+
+    def test_covered_source_only_gets_priority_within_32_blocks_and_a_usable_pick(self):
+        from mcagent.loop.objective_opportunities import immediate_opportunity_ready
+        from tests.test_diamond_push import state_with
+
+        for distance, uses, expected in ((32, 100, True), (33, 100, False), (12, 0, False)):
+            with self.subTest(distance=distance, uses=uses):
+                state = state_with(("iron_pickaxe", uses), bucket=1)
+                state.set_status({**state.st, "pos": [0.5, 64.5, 0.5]})
+                memo = memo_for(state)
+                memo.observe_lava((distance, 64, 0), {"name": "lava", "properties": {"level": 0}}, sky=False)
+                self.assertEqual(immediate_opportunity_ready("lava_bucket", state, state.st, memo), expected)
+
+    def test_lava_bucket_followups_outrank_diamond_stage_only_with_ready_inputs(self):
+        from mcagent.loop.goals import rank_actionable_goals
+        from tests.test_diamond_push import IRON_TOOLS, SMELTED, state_with
+
+        for goal, extra, lava_done, cooled, buried, expected in (
+            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, False, False, False, "enter_the_nether"),
+            ("enter_the_nether", {"flint": 1, "iron_ingot": 1}, True, False, False, "enter_the_nether"),
+            ("enter_the_nether", {"flint_and_steel": 1}, True, True, False, "mine_diamond"),
+            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, True, False, True, "mine_diamond"),
+            ("form_obsidian", {"diamond_pickaxe": 1}, True, False, False, "form_obsidian"),
+            ("form_obsidian", {"diamond_pickaxe": 1}, False, False, False, "mine_diamond"),
+        ):
+            with self.subTest(goal=goal, extra=extra, lava_done=lava_done, cooled=cooled, buried=buried):
+                ledger = tuple(GOAL_MAP[gid] for gid in (
+                    "smelt_iron", "iron_tools", "mine_diamond", "prep_diamond_pickaxe", "form_obsidian",
+                ) + (("enter_the_nether",) if goal == "enter_the_nether" else ()))
+                items = dict(extra)
+                diamond_pick = items.pop("diamond_pickaxe", 0)
+                picks = [("iron_pickaxe", 220)]
+                if diamond_pick:
+                    picks.append(("diamond_pickaxe", 500))
+                state = state_with(*picks, water_bucket=1, shield=1, iron_helmet=1, oak_log=10,
+                                   cobblestone=16 if buried else 64, **items)
+                if buried:
+                    surface_return.remember_underground(state)
+                memo = memo_for(state)
+                pos = (40, 64, 0)
+                memo.record_landmark("surface_lava", pos)
+                if cooled:
+                    memo.cool_lava_source(pos, cooldown_s=300)
+                completed = {SMELTED, IRON_TOOLS}
+                if lava_done:
+                    completed.add("minecraft:story/lava_bucket")
+                planner = CampaignPlanner(ledger=ledger, strategy="rule")
+                planner.rules.completed_advancements.update(completed)
+                self.assertEqual(planner.rule_objective(state).goal_id, expected)
+                self.assertEqual(
+                    rank_actionable_goals(state, ledger, completed_advs=completed)[0].step_goal.id, expected,
+                )
 
     def test_lava_with_completed_iron_does_not_report_a_skipped_prerequisite(self):
         state = State()

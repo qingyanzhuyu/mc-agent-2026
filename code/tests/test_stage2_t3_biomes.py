@@ -1348,7 +1348,7 @@ class AllayDeliverItemTests(unittest.TestCase):
         self.assertIn("drop", ex.acts)
         self.assertEqual(state.count("cookie"), 2)
 
-    def test_loop_keeps_allay_available_after_two_distinct_route_failures(self):
+    def test_loop_cools_down_allay_after_route_failure_then_allows_new_approach(self):
         from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
         from mcagent.skills.base import _COOLDOWN
 
@@ -1361,22 +1361,34 @@ class AllayDeliverItemTests(unittest.TestCase):
         memo_for(state).record_landmark("pillager_outpost", (40, 68, 0))
         goal = "allay_deliver_item_to_player"
         planner = CampaignPlanner(target_goal=goal)
+        sleeps = []
 
         def run(max_steps):
             config = LoopConfig(target_goal=goal, max_steps=max_steps, idle_sleep_s=0, enable_monitor=False,
                                 enable_roadside_scan=False, enable_mob_relog=False)
-            return MainLoop(world, state, ex, planner, config=config, log=lambda *_: None).run()
+            return MainLoop(world, state, ex, planner, config=config, log=lambda *_: None, sleep=sleeps.append).run()
 
-        with patch.dict(_COOLDOWN, clear=True):
+        with (
+            patch.dict(_COOLDOWN, clear=True),
+            patch("mcagent.skills.base.time.time", return_value=1000) as clock,
+            patch("mcagent.skills.allay_approach.monotonic", side_effect=clock),
+        ):
             with self._fail_outpost(world, ApiError("path_not_found", "No path")):
-                run(1)
+                self.assertEqual(run(2).skills_replan, 1)
                 world.st["pos"] = [16.5, 64.0, 0.5]
-                run(1)
+                clock.return_value = 1029.5
+                self.assertTrue(AllayDeliverItem().is_cooling(state))
+                moves_before = ex.acts.count("move_to")
+                self.assertEqual(run(1).skills_replan, 0)
+                self.assertEqual(ex.acts.count("move_to"), moves_before)
+                clock.return_value = 1030
+                self.assertFalse(AllayDeliverItem().is_cooling(state))
+                self.assertEqual(run(2).skills_replan, 1)
+                self.assertTrue(AllayDeliverItem().is_cooling(state))
+            clock.return_value = 1060
             world.entities.append({"id": 54, "name": "allay", "type": "other", "pos": [17.5, 64.5, 0.5]})
-            run(3)
-        outpost_moves = [args for name, args in world.calls
-                         if name == "move_to" and args.get("pos") and args["pos"][0] >= 20]
-        self.assertEqual(len(outpost_moves), 2)
+            run(6)
+        self.assertEqual(sleeps, [0.5, 0.5])
         self.assertIn("drop", ex.acts)
 
     def test_interrupted_outpost_move_does_not_block_fresh_attempt(self):

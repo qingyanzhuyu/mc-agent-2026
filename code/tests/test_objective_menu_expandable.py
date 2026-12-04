@@ -439,9 +439,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assertIsNone(planner.rule_objective(self.state))
 
         memo.record_landmark("surface_lava", [5, 64, 1])
-        # C-330 still requires a confirmed source, not just a lava landmark.
-        self.assertIsNone(planner.rule_objective(self.state))
-        memo.record_seen("lava_source", "lava", [5, 64, 1])
+        # A same-dimension surface lead is enough to plan; the skill verifies the source on arrival.
         self.assertEqual(planner.rule_objective(self.state).goal_id, goal.id)
         obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger)
         self.assertEqual(errors, [])
@@ -671,9 +669,9 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
 
         self.inventory(iron_pickaxe=1, bucket=2, shield=1)
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
-        memo.record_seen("lava_source", "lava", [17, 64, 0])
+        memo.record_seen("lava_source", "lava", [65, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id})
-        memo.record_seen("lava_source", "lava", [15, 64, 0])
+        memo.record_landmark("surface_lava", [40, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id, "lava_bucket"})
         self.state.set_status(self.status)
         self.assertEqual(offered("lava_bucket"), {core.id})

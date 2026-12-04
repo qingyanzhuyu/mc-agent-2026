@@ -1,11 +1,14 @@
 """Starvation may not strand a healthy bot on a verified mine-exit tread."""
 import unittest
+from tempfile import TemporaryDirectory
 
 from mcagent.client import ApiError
 from mcagent.loop import brake_ledger
+from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
-from mcagent.skills import mine_exit_steps, surface_return
+from mcagent.skills import mine_exit_steps, mine_return, surface_return
+from mcagent.skills.registry import make
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from tests.test_underground_surface_return_gate import CutPillarWorld, PillarExitWorld
@@ -254,6 +257,34 @@ class PillarSupportTest(unittest.TestCase):
                     ex, origin, 24, [("stone_pickaxe", 30)], state=state)), [])
                 run()
                 self.assertEqual(world.attempts, [origin])
+
+
+class ClimbDigAuditTest(unittest.TestCase):
+    def test_stair_clearance_records_no_collection_and_does_not_warn(self):
+        world, ex, state = session(blocks={
+            **ROOFED_START, (1, 59, 0): "stone", (1, 60, 0): "snow_block", (1, 61, 0): "dirt",
+        })
+
+        def clearance(w, *, pos, **_):
+            block = w.blocks.pop(tuple(pos))
+            result = {"dug": block}
+            if block == "snow_block":
+                result["warning"] = "no proper tool: block drops nothing"
+            return result
+
+        world.queue("dig", clearance, clearance)
+        steps = drive(mine_return._climb_out_stairs(ex, state, target_y=60, max_steps=1), ex, state)
+        digs = [step for step in steps if step["op"] == "dig"]
+        self.assertCountEqual([step["result"]["dug"] for step in digs], ["snow_block", "dirt"])
+        with TemporaryDirectory() as tmp:
+            auditor = SoakObserver(tmp)
+            skill = make("scout_island", {"radius": 12})
+            auditor.on_skill_start(skill, "focus", "mining exit", state)
+            for step in digs:
+                self.assertIs(step.get("collect"), False)
+                auditor.on_step(skill, step, state)
+            self.assertNotIn("DIG_TOOL_WARNING", {inc["code"] for inc in auditor._incidents.values()})
+        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
 
 
 class ShortTreadPlacementTest(unittest.TestCase):

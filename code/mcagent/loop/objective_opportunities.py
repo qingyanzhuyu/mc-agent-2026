@@ -22,8 +22,12 @@ from ..skills.iron import SmeltIron
 from ..skills.iron_gear import first_pick_and_armor_funded, opening_iron_armor
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
+from ..skills.landmark_nav import SURFACE_LAVA_MIN_Y
 from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
 from ..skills.mine_return import _ceiling_cells, is_in_known_mine
+from ..skills.nether_mining import _durable_pick
+from ..skills.nether_portal import cast_scaffold
+from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
@@ -42,11 +46,13 @@ from ..skills.target import bullseye_kit_ready
 from ..skills.t4_quick_exploits import CrafterChain
 from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
-    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
+    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS,
+    READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
     diamond_milestone_reached, diamond_pick_available, side_landmark_travel,
 )
 from .side_goal_prep import dynamic_supplies, lodestone_redstone_available
+from .subgoals import tool_ready
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -335,8 +341,90 @@ def _ready_score_site(state: State, status: Mapping[str, Any]) -> bool:
             and not status.get("is_sleeping") and safe_for_night_work(state, status, clear_dist=8, min_hp=10))
 
 
+def has_surface_lava_lead(memo: WorldResourceMemo, dimension: str) -> bool:
+    # Unverified flows in lava_candidates are not surface-pool evidence on their own.
+    return memo.has_landmark("surface_lava", dimension=dimension) or any(
+        pool.sky is True for pool in memo.lava_pools(dimension=dimension)
+    )
+
+
+def _lava_lead_available(memo: WorldResourceMemo, dim: str, pos: tuple[int, int, int]) -> bool:
+    return (not memo.lava_cooling(pos, dimension=dim)
+            and not memo.is_blocked(pos, dimension=dim, category="landmark"))
+
+
+def _surface_lava_distance(memo: WorldResourceMemo, status: Mapping[str, Any], origin: Sequence[float]) -> float:
+    """Distance to an available surface routing lead, not a verified bucket stance."""
+    dim = "overworld"
+    candidates = memo.lava_candidates(dimension=dim, origin=status)
+    if not candidates:
+        return math.inf
+    surface = set(memo.landmarks("surface_lava", dimension=dim))
+    for pool in memo.lava_pools(dimension=dim, origin=status):
+        cells = pool.sources or (pool.pos,)
+        if pool.sky is False or pool.route_kind in ("mine", "stairs", "cave"):
+            surface.difference_update(cells)
+        elif pool.sky is True:
+            surface.update(cells)
+        else:
+            # High Y is only a routing hint, and an unclassified flow alone isn't a pool.
+            surface.update(cell for cell in pool.sources if cell[1] >= SURFACE_LAVA_MIN_Y)
+    return min((
+        math.hypot(pos[0] + 0.5 - origin[0], pos[2] + 0.5 - origin[2])
+        for pos in candidates if pos in surface and _lava_lead_available(memo, dim, pos)
+    ), default=math.inf)
+
+
+def _lava_opportunity_ready(
+    goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, completed_advs: Collection[str],
+) -> bool:
+    if state.inventory_dirty:
+        return False
+    dim = state.world_scope()[0]
+    if goal_id == "lava_bucket":
+        if not state.count("bucket"):
+            return False
+    elif dim != "overworld" or not state.count("water_bucket") or not (
+        state.count("lava_bucket") or "minecraft:story/lava_bucket" in completed_advs
+        or "minecraft:story/lava_bucket" in state.completed_advancements
+    ):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    underground = dim == "overworld" and (state.is_in_sealed_shelter() or is_underground(state))
+    if goal_id == "lava_bucket":
+        if dim == "overworld" and not underground:
+            distance = _surface_lava_distance(memo, status, origin)
+            if distance <= 64:
+                if distance > 16:
+                    card_hit("C-1366", "16 至 64 格内有未冷却地表岩浆线索，开放单桶近场机会")
+                return True
+        if dim == "overworld" and not tool_ready(state, "pickaxe", "stone"):
+            return False
+        radius = 32 if dim == "overworld" else 16
+        for entry in memo.query("lava_source", dimension=dim, origin=status):
+            distance = math.dist(origin, block_center(entry.pos))
+            if distance <= radius and _lava_lead_available(memo, dim, entry.pos):
+                if distance > 16:
+                    card_hit("C-1366", "32 格内有未冷却地下岩浆源且有可用镐，开放装桶机会")
+                return True
+        return False
+
+    if goal_id == "form_obsidian":
+        if not _durable_pick(state):
+            return False
+    elif not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
+        return False
+    elif underground and not cast_scaffold(state):
+        return False
+    return bool(state.count("lava_bucket")) or _surface_lava_distance(memo, status, origin) <= 64
+
+
 def immediate_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
+    completed_advs: Collection[str] = (),
 ) -> bool:
     if goal_id == SleepInBed.name:
         early = dusk_bed_target(state, status, memo=memo) is not None
@@ -372,15 +460,9 @@ def immediate_opportunity_ready(
         ))
     if goal_id == "tame_an_animal":
         return observed_taming_target(state, status, memo, radius=24) is not None
-    dim = state.world_scope()[0]
-    try:
-        origin = feet_pos(status)
-    except Replan:
-        return False
-    return bool(state.count("bucket")) and any(
-        math.dist(origin, block_center(e.pos)) <= 16 and not memo.is_blocked(e.pos, dimension=dim)
-        for e in memo.query("lava_source", dimension=dim)
-    )
+    if goal_id == "lava_bucket" or goal_id in LAVA_FOLLOWUP_GOALS:
+        return _lava_opportunity_ready(goal_id, state, status, memo, completed_advs)
+    return False
 
 
 def has_ominous_bottle_source(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
@@ -418,12 +500,8 @@ def local_opportunity_reason(
         return "未观测到可用蜂巢（距离、高差、不可达冷却或身处地下矿道/封口洞）"
     if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:
         dim = state.world_scope()[0]
-        if not (state.count("lava_bucket")
-                or memo.has_landmark("surface_lava", dimension=dim)
-                or memo.has_landmark("lava", dimension=dim)
-                or memo.biome_or_landmark_positions("lava", dimension=dim)
-                or memo.query("lava", dimension=dim)
-                or memo.query("lava_source", dimension=dim)):
+        if not (state.count("lava_bucket") or memo.query("lava_source", dimension=dim)
+                or has_surface_lava_lead(memo, dim)):
             card_hit("C-335", "无岩浆观测，挂起 lava_bucket")
             return "尚未观测到岩浆源，待探明岩浆后再舀"
         return ""

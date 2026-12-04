@@ -109,6 +109,47 @@ class EnvironmentBlockTests(unittest.TestCase):
         planner.record_environment_block(FindIron(), _no_iron(), self.state)
         self.assertEqual(planner.choose(self.state).skill.name, Scout.name)
 
+    def test_focused_relocation_budget_survives_crossing_cells_and_reblocked_goal(self):
+        for use_model in (False, True):
+            with self.subTest(use_model=use_model):
+                planner = CampaignPlanner(
+                    registry=_REGISTRY, ledger=(_IRON, _OTHER), target_goal="iron",
+                    strategy="rule", use_llm=use_model,
+                )
+                with patch("mcagent.loop.policy.skill_choice.choose", return_value=(Scout(), [], 1)):
+                    for hop in range(7):
+                        self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
+                        self.assertEqual(planner.blocked_targets(self.state, "iron"), {})
+                        planner.record_environment_block(FindIron(), _no_iron(), self.state)
+                        decision = planner.select(self.state, [])
+                        if hop < 6:
+                            self.assertIsInstance(decision.skill, Scout)
+                            self.assertTrue(decision.environment_recovery)
+                            planner.record_skill_outcome(Scout.name, ok=hop % 2 == 0, elapsed_s=4.0,
+                                                         count_for_stop_loss=False)
+                            if hop == 5:
+                                planner.retry_void_interruption(decision)
+                        else:
+                            self.assertIsNone(decision.skill)
+                            self.assertTrue(decision.stop_episode)
+
+                planner.release_target_goal(self.state, stopped_out=True)
+                planner.use_llm = False
+                self.assertIsInstance(planner.select(self.state, []).skill, FindShelter)
+
+    def test_focused_goal_can_use_last_relocation_to_resume_work(self):
+        planner = RulePlanner(_REGISTRY, (_IRON,), target_goal="iron")
+        for hop in range(6):
+            self.state.set_status({"pos": [32 * hop + 1, 64, 1]})
+            planner.refresh_environment_blocks(self.state)
+            planner.record_environment_block(FindIron(), _no_iron(), self.state)
+            self.assertIsInstance(planner.choose(self.state).skill, Scout)
+
+        self.state.set_status({"pos": [193, 64, 1]})
+        decision = planner.choose(self.state)
+        self.assertIsInstance(decision.skill, FindIron)
+        self.assertFalse(decision.stop_episode)
+
     def test_campaign_limits_successful_relocations_for_a_blocked_pot_goal(self):
         pot = GoalSpec(
             "craft_decorated_pot_using_only_sherds", "陶罐", "T4", 30, DecoratedPotSherds.name,

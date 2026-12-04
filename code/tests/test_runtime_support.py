@@ -72,6 +72,37 @@ class FallSupportTests(unittest.TestCase):
         self.assertEqual(sum(call.args[0] == "C-1342" for call in hit.call_args_list), 2)
         self.assertEqual(self.log.call_count, 2)
 
+    def test_shallow_stone_landings_do_not_preempt_at_five_hp(self):
+        for drop in (0, 1, 3):
+            with self.subTest(drop=drop):
+                self.floor(63 - drop)
+                self.observe(64, grounded=True, vy=0, health=5)
+                self.observe(64)
+                landing = self.state.support["fall_landing"]
+                self.assertEqual((landing["drop"], landing["damage"]), (drop, 0))
+                self.assertNotIn("risk", self.state.support)
+                self.assertEqual(self.client.stops, 0)
+                self.client.blocks.clear()
+
+    def test_damaging_shallow_fall_leaving_three_hp_logs_once_without_stopping(self):
+        self.floor(59)
+        self.observe(64, grounded=True, vy=0, health=4)
+        self.observe(63)
+        self.observe(62)
+        self.assertEqual(self.state.support["fall_landing"]["health_after"], 3)
+        self.assertEqual(self.client.stops, 0)
+        self.log.assert_called_once()
+        self.assertIn("落地后血量 3", self.log.call_args.args[0])
+        self.assertIn("不抢占", self.log.call_args.args[0])
+
+    def test_thirty_block_fall_preempts_even_with_verified_stone(self):
+        self.state.config = replace(self.state.config, void_fall_probe_depth=32)
+        self.monitor = SafetyMonitor(self.client, self.state, self.monitor.executor)
+        self.floor(33)
+        self.assert_risk(self.observe(64, health=20))
+        landing = self.state.support["fall_landing"]
+        self.assertEqual((landing["drop"], landing["health_after"]), (30, -7))
+
     def test_twenty_five_block_fall_without_a_landing_in_the_probe_preempts(self):
         self.floor(38)
         self.assert_risk(self.observe(64))
@@ -87,7 +118,7 @@ class FallSupportTests(unittest.TestCase):
     def test_guarded_fall_into_lava_underfoot_is_still_urgent(self):
         self.state.set_risk_context(void_guard=True)
         self.floor(63, "lava")
-        self.assert_risk(self.observe(64))
+        self.assert_risk(self.observe(64, health=5))
         self.assertIn("岩浆", self.state.support["risk"])
         self.assertEqual(self.client.block_calls, [(0, 63, 0)])
 
@@ -103,10 +134,10 @@ class FallSupportTests(unittest.TestCase):
         self.assert_risk(self.observe(64))
         self.assertIn("净空", self.state.support["risk"])
 
-    def test_ten_block_fall_at_nine_hp_preempts_even_with_verified_stone(self):
-        self.floor(53)
+    def test_six_block_fall_at_five_hp_preempts_even_with_verified_stone(self):
+        self.floor(57)
         with patch("mcagent.runtime.card_hit") as hit:
-            self.assert_risk(self.observe(64, health=9))
+            self.assert_risk(self.observe(64, health=5))
         self.assertEqual(self.state.support["fall_landing"]["health_after"], 2)
         self.assertNotIn("C-1342", [call.args[0] for call in hit.call_args_list])
 

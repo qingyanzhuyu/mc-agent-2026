@@ -60,20 +60,25 @@ def expedition_cooling(memo, source):
                            unreachable_cooldown_s=_COOLDOWN)
 
 
-def _memo_sources(memo, here):
+def _memo_sources(memo, here, *, pools=()):
+    covered = {source for pool in pools if pool.sky is False for source in pool.sources
+               if source[1] >= SURFACE_LAVA_MIN_Y}
     for category in ("lava_source", "lava"):
         max_y = SURFACE_LAVA_MIN_Y - 1 if category == "lava_source" else 0
         for entry in memo.query(category):
             pos = entry.pos
-            if (entry.block == "lava" and -64 <= pos[1] <= max_y
+            if (entry.block == "lava" and -64 <= pos[1]
+                    and (pos[1] <= max_y or (category == "lava_source" and pos in covered))
                     and hypot(here[0] - pos[0], here[2] - pos[2]) <= _RADIUS
                     and not expedition_cooling(memo, pos)):
                 yield pos, category != "lava_source"
 
 
 def has_memo_lava_expedition(state, status):
-    return (bare(status.get("dimension")) == "overworld" and bool(_picks(state, 1))
-            and next(_memo_sources(memo_for(state), block_cell(status["pos"])), None) is not None)
+    if bare(status.get("dimension")) != "overworld" or not _picks(state, 1):
+        return False
+    memo = memo_for(state)
+    return next(_memo_sources(memo, block_cell(status["pos"]), pools=memo.lava_pools()), None) is not None
 
 
 def _saved_route(state, memo):
@@ -81,19 +86,21 @@ def _saved_route(state, memo):
     return saved_shaft_route(shaft) or (shaft_waypoints(state, shaft, target_y=-64) if shaft else [])
 
 
-def _leads(state, status, excluded, *, bucket):
+def _leads(state, status, excluded, *, bucket, only_source=None):
     here = block_cell(status["pos"])
     memo = memo_for(state)
     route = _saved_route(state, memo)
     tails = [block_cell(trail[-1]) for trail in recorded_mine_waypoints(state) if trail]
+    pools = memo.lava_pools(origin=status)
     leads = {}
-    for pos, tentative in _memo_sources(memo, here):
-        if pos not in excluded and (not bucket or not memo.lava_cooling(pos)):
+    for pos, tentative in _memo_sources(memo, here, pools=pools if bucket else ()):
+        if ((only_source is None or pos == only_source) and pos not in excluded
+                and (not bucket or not memo.lava_cooling(pos))):
             leads.setdefault(pos, tentative)
     if not leads:
         return [], route
     # Keep the existing route cost for legacy leads within each verified tier.
-    priority = {p: rank for pool in memo.lava_pools(origin=status)
+    priority = {p: rank for pool in pools
                 if (rank := {"good": 0, "confirmed": 1}.get(pool.status)) is not None
                 for p in pool.sources}
     starts = [here, *tails, *route]
@@ -146,13 +153,16 @@ def _miss(memo, source, reason):
     return cooled
 
 
-def _steps(here, source, dy, *, bypass=False):
+def _steps(here, source, dy, *, bypass=False, compact=False):
     x, y, z = here
 
     def rank(p):
         # A lateral cut must rank ahead of backtracking when the direct edge is blocked.
         distance = hypot(p[0] - source[0], p[2] - source[2]) if bypass else _gap(p, source)
-        return (max(0, 3 - distance) if dy < 0 else 0, distance)
+        # For a covered source directly below, prefer circling in a Manhattan
+        # tie. A straight outward cut leaves its own treads blocking the way back.
+        radial = (p[0] - source[0]) ** 2 + (p[2] - source[2]) ** 2 if compact else 0
+        return (max(0, 3 - distance) if dy < 0 else 0, distance, radial)
 
     return sorted(((x + dx, y + dy, z + dz) for dx, dz in CARDINALS), key=rank)
 
@@ -394,11 +404,12 @@ class _Expedition:
                          missing_predicate="lava_dry_shore", searched_volume="沙砾岸四个同层邻格",
                          wake_on="chunk_moved")
 
-    def route(self, start, source, saved, *, bypass=None):
+    def route(self, start, source, saved, *, bypass=None, from_rendezvous=False):
         ex, state = self.ex, self.state
         target_y = source[1] + 1
         here = start
-        if saved and bypass is None and abs(here[1] - source[1]) > 2:
+        compact = self.bucket and source[1] >= SURFACE_LAVA_MIN_Y
+        if saved and bypass is None and not from_rendezvous and abs(here[1] - source[1]) > 2:
             endpoint = min(saved, key=lambda p: (abs(p[1] - target_y), dist(p, source)))
             entry = saved[0]
             if (abs(here[1] - target_y) > abs(endpoint[1] - target_y)
@@ -453,7 +464,7 @@ class _Expedition:
 
                 landing = None
                 for dy in grades:
-                    for step in _steps(here, source, dy, bypass=bypass is not None):
+                    for step in _steps(here, source, dy, bypass=bypass is not None, compact=compact):
                         if step in visited or step[::2] == source[::2]:
                             continue
                         if bypass is not None and here in bypass.edge and step in bypass.edge:
@@ -498,12 +509,12 @@ class _Expedition:
                               saved_route=saved, allow_level=True, allow_rise=True)
 
 
-def _try_route(trip, source, saved, *, bypass=None):
+def _try_route(trip, source, saved, *, bypass=None, from_rendezvous=False):
     state = trip.state
     start = block_cell(state.st["pos"])
     memo = memo_for(state)
     try:
-        yield from trip.route(start, source, saved, bypass=bypass)
+        yield from trip.route(start, source, saved, bypass=bypass, from_rendezvous=from_rendezvous)
     except Replan as err:
         code, detail = failure(err)
         if (not isinstance(err, (_RouteMiss, MineStepUnsafe, NavRouteBlocked)) and code not in _ROUTE_FAILURES
@@ -535,12 +546,13 @@ def bypass_memo_lava_edge(ex, state, source, stall):
     return (yield from _try_route(trip, source, _saved_route(state, memo_for(state)), bypass=stall))
 
 
-def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False):
+def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False, only_source=None):
     """Reach a verified bank; bucket work cools a missed source without waiting to try its neighbor."""
+    # An exact source from a surface rendezvous already has a nearby departure.
     st = state.refresh_status(ex.client, max_age_s=0)
     if not _ready(state, st, ex) or not _picks(state, 1):
         return False
-    leads, saved = _leads(state, st, excluded, bucket=bucket)
+    leads, saved = _leads(state, st, excluded, bucket=bucket, only_source=only_source)
     if not leads:
         return False
     trip = _Expedition(ex, state, st, bucket=bucket)
@@ -557,7 +569,9 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False):
         if source[1] > 0:
             card_hit("C-1273", "对已观测的零层以上地下岩浆走干燥远征路线")
         card_hit("C-1140", f"选择记忆岩浆 {source}，水平距 {distance:.1f} 格，Y={source[1]}")
-        if not (yield from _try_route(trip, source, saved)):
+        if bucket and source[1] >= SURFACE_LAVA_MIN_Y:
+            card_hit("C-1364", "高海拔有顶源格转地下干燥阶梯，保留装桶安全复核")
+        if not (yield from _try_route(trip, source, saved, from_rendezvous=only_source is not None)):
             cooled = True
             continue
         if (yield from work(source)):
@@ -568,6 +582,8 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False):
             memo_for(state).cool_lava_source(source, cooldown_s=_COOLDOWN)
             card_hit("C-1304", "已到岸但无法安全取浆，仅冷却所试源格")
             cooled = True
+    if cooled and only_source is not None:
+        raise _pause("有顶岩浆通路未确认，稍后继续其他台账线索")
     if cooled and any(p not in excluded for p in leads[3:]):
         raise _pause("本趟已复核三处地下岩浆，稍后继续其他台账线索")
     if cooled:

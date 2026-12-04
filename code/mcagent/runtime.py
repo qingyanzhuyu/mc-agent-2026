@@ -138,7 +138,7 @@ class RuntimeConfig:
     support_ttl_s: float = 5.0
     void_fall_delta: float = 0.5
     void_fall_probe_depth: int = 16
-    void_fall_min_hp: float = 8.0
+    void_fall_min_hp: float = 8.0  # 低于此值记录受伤落地警告，不决定是否抢占。
     safe_cooldown_s: float = 65.0
     model_timeout_s: float = 8.0
     model_min_interval_s: float = 20.0
@@ -3360,8 +3360,10 @@ class SafetyMonitor:
             health_after = hp - damage
             evidence["fall_landing"] = {"pos": list(cell), "name": bname, "layers": dy + 1,
                                         "drop": drop, "damage": damage, "health_after": health_after}
-            if health_after < self.config.void_fall_min_hp:
+            if damage > 0 and health_after <= 2:
                 evidence["risk"] = f"预计落差 {drop:g} 格、落地后血量 {health_after:g}，不能安全落地"
+            elif damage == 0 and health_after < self.config.void_fall_min_hp:
+                card_hit("C-1375", "残血下落无摔伤，允许落到已确认的落点")
             return
         if not incomplete:
             evidence["risk"] = "脚下连续空气且正在下落：疑似坠落/深坑"
@@ -3488,11 +3490,19 @@ class SafetyMonitor:
         # 在 get_block 返回后打时间戳，防官方慢 RTT 下刚返回即超过 support_ttl_s
         evidence["at"] = time.monotonic()
         if (s._publish_support(revision, evidence) and not self._fall_landing_logged
-                and not evidence.get("risk") and (landing := evidence.get("fall_landing"))
-                and (guard or landing["layers"] > _LEGACY_FALL_PROBE_DEPTH)):
+                and not evidence.get("risk") and (landing := evidence.get("fall_landing"))):
+            low_hp = landing["health_after"] < self.config.void_fall_min_hp
+            if low_hp and landing["damage"] > 0:
+                label = "受伤后低血量落点"
+                card_hit("C-1375", "落点已确认且摔伤后血量大于 2，记录警告而不抢占")
+            elif not low_hp and (guard or landing["layers"] > _LEGACY_FALL_PROBE_DEPTH):
+                label = "确认安全落点"
+            else:
+                return
             self._fall_landing_logged = True
-            message = f"确认安全落点 {landing['pos']}，预计落差 {landing['drop']:g} 格、落地后血量 {landing['health_after']:g}"
-            card_hit("C-1342", message)
+            message = f"{label} {landing['pos']}，预计落差 {landing['drop']:g} 格、落地后血量 {landing['health_after']:g}"
+            if not low_hp:
+                card_hit("C-1342", message)
             self.executor.log(f"  [safety] {message}，不抢占")
 
     def _observe_lower_melee(self, st: dict) -> None:

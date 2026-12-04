@@ -298,10 +298,14 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
             return None
         target = next((mob for mob in seen if mob["id"] == target_id and bare(mob["name"]) == name), None)
         if target is None:
+            if breakout is not None:
+                return None  # A vanished target is not a confirmed L5 kill or seal.
             return "clear"
         if breakout is not None and state.inventory_dirty:
             state.refresh_inventory(ex.client)
         if breakout is not None and (not weapon or state.count(weapon) < 1 or state.hp < retreat_hp):
+            if not (state.count("cobblestone") if best_pickaxe(state) else total_placeable(state)):
+                return None
             base = block_cell(st["pos"])
             if (yield from emergency_stalled_cover(
                 ex, state, st, target,
@@ -310,7 +314,7 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
             )):
                 card_hit("C-1342", "L5 已围成可验收且能出洞的四壁封顶")
                 return "sealed"
-            break  # Do not chase or swing with a missing sword after a failed seal.
+            return None  # Do not wait or swing after a failed seal.
         close = [mob for mob in seen if mob["dist"] <= strike_range
                  and not safety_mob_screened(state, st, mob, client=ex.client)]
         if evaluate_combat_power(state, close).force_flee:
@@ -327,6 +331,8 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
         aim = _target_aim_point(target) if target.get("pos") is not None else None
         reachable = aim is not None and eye_to_point_dist(st, aim) <= ENTITY_EYE_REACH
         if target["dist"] > strike_range and not (extended and reachable):
+            if breakout is not None:
+                return None
             now = time.monotonic()
             if wait_until is None or (extended and not waiting_for_reach):
                 waiting_for_reach = extended
@@ -377,6 +383,8 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
             break
         wait_until = None
         waiting_for_reach = False
+    if breakout is not None:
+        return None
     # Don't report a kill or seal when the world hasn't confirmed either. Pace rechecks
     # of inaccessible enemies or impossible cover without entering the flee fallback.
     time.sleep(_RETURN_WAIT_S)

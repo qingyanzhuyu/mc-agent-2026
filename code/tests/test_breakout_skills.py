@@ -4,12 +4,16 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner
+from mcagent.loop.breakout_control import BreakoutConfig, BreakoutControl
+from mcagent.loop.breakout_dispatch import choose_breakout_defense
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import breakout
 from mcagent.skills.night_shelter import BURY_MODE, NightShelter, shelter_at_stance
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.surface_return import remember_underground
+from tests.test_cooldown_state_machine import _FakeClock
 from tests.test_night_respawn_bury import CAP, D1, D2, RespawnWorld, edits, shaft
 from tests.test_loop_soak import RichGridWorld
 
@@ -34,6 +38,75 @@ class TravelWorld(GridWorld):
 
 def road(length=72):
     return {(x, 63, 0): "stone" for x in range(-length, length + 1)}
+
+
+class BreakoutDefenseTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock(initial=0)
+        self.world = RichGridWorld()
+        self.enemy = {"name": "zombie", "id": 8, "type": "hostile", "dist": 2.8, "pos": [3.3, 64, 0.5]}
+        self.world.st.update(dimension="overworld", nearest_hostile=self.enemy)
+        self.rules = CampaignPlanner(strategy="legacy", clock=self.clock).rules
+        self.control = self.rules.breakout = BreakoutControl(BreakoutConfig(), lambda *_: None)
+
+    def start(self, *, hp=20, **items):
+        self.world.st["health"] = hp
+        self.world.items.update(items)
+        ex, state = self.world.session()
+        self.stall(state)
+        return ex, state
+
+    def stall(self, state):
+        for _ in range(self.control.config.flee_count):
+            self.control.flee(self.clock(), state.pos, state.pos, "水平位移不足")
+
+    def test_no_sword_or_usable_blocks_hands_off_to_normal_escape(self):
+        for items in ({}, {"stone_pickaxe": 1, "dirt": 16}):
+            with self.subTest(items=items):
+                self.setUp()
+                _, state = self.start(**items)
+                self.assertIsNone(choose_breakout_defense(self.rules, state))
+                self.assertFalse(self.control.flee_pending(self.clock()))
+
+    def test_failed_cover_and_missing_target_are_not_success_or_repeat_dispatch(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                self.setUp()
+                ex, state = self.start(cobblestone=16, stone_pickaxe=1)
+                decision = choose_breakout_defense(self.rules, state)
+
+                def fail_cover(*args, **kwargs):
+                    yield from ()
+                    return False
+
+                with (patch.object(self.world, "get_entities", return_value={"entities": [self.enemy] if present else []}),
+                      patch("mcagent.skills.stalled_defense.emergency_stalled_cover", side_effect=fail_cover) as cover,
+                      patch("mcagent.skills.stalled_defense.time.sleep") as sleep):
+                    with self.assertRaisesRegex(Replan, "破局 L5"):
+                        drive(decision.skill, ex, state)
+                self.assertEqual(cover.call_count, int(present))
+                sleep.assert_not_called()
+                self.assertFalse(ex.acts)
+                self.clock.sleep(14)
+                self.stall(state)
+                self.assertIsNone(choose_breakout_defense(self.rules, state))
+                self.clock.sleep(1)
+                self.stall(state)
+                self.assertIsNotNone(choose_breakout_defense(self.rules, state))
+
+    def test_verified_cover_releases_l5_without_needing_displacement(self):
+        ex, state = self.start(cobblestone=16, stone_pickaxe=1)
+        decision = choose_breakout_defense(self.rules, state)
+
+        def seal(*args, **kwargs):
+            yield from ()
+            return True
+
+        with (patch.object(self.world, "get_entities", return_value={"entities": [self.enemy]}),
+              patch("mcagent.skills.stalled_defense.emergency_stalled_cover", side_effect=seal)):
+            drive(decision.skill, ex, state)
+        self.assertEqual(decision.skill.verify_done(state), "")
+        self.assertIsNone(choose_breakout_defense(self.rules, state))
 
 
 class BreakoutTests(unittest.TestCase):
@@ -150,6 +223,59 @@ class BreakoutTests(unittest.TestCase):
         self.assertTrue(skill.unstuck)
         self.assertEqual(world.moves, 0)
         self.hit.assert_called_once()
+
+    def test_underground_local_step_cuts_or_pads_one_dry_side_column(self):
+        dest = (1, 64, 0)
+        head, floor = (1, 65, 0), (1, 63, 0)
+        for pad in (False, True):
+            with self.subTest(pad=pad):
+                blocks = {(0, 63, 0): "stone", (0, 66, 0): "stone", (1, 66, 0): "stone",
+                          (-1, 64, 0): "lava", (0, 64, -1): "water",
+                          (1, 62, 0): "stone"}
+                if not pad:
+                    blocks.update({dest: "stone", head: "stone", floor: "stone"})
+                world = TravelWorld(blocks)
+                world.items.update(stone_pickaxe=1, dirt=1)
+                ex, state = world.session()
+                remember_underground(state)
+                origin = tuple(state.pos)
+
+                def step(_ex, _state, target, **kwargs):
+                    self.assertEqual(block_cell(target), dest)
+                    self.assertEqual(kwargs["max_steps"], 1)
+                    self.assertNotIn(dest, world.blocks)
+                    self.assertNotIn(head, world.blocks)
+                    self.assertEqual(world.blocks[floor], "dirt" if pad else "stone")
+                    world.st["pos"] = list(target)
+                    yield {"op": "control"}
+                    return True
+
+                with (patch.object(breakout.nav_control, "available", return_value=True),
+                      patch.object(breakout.nav_control, "control_step_to", side_effect=step)):
+                    skill = breakout.BreakoutTerrain()
+                    steps = drive(skill, ex, state)
+                self.assertTrue(skill.unstuck)
+                self.assertGreaterEqual(math.dist(origin, state.pos), 0.3)
+                self.assertEqual([row["op"] for row in steps], ["place", "control"] if pad else ["dig", "dig", "control"])
+                self.assertFalse(world.moves)
+
+    def test_underground_rejects_liquid_behind_cut_or_protected_landing(self):
+        dest = (1, 64, 0)
+        for protected in (False, True):
+            with self.subTest(protected=protected):
+                blocks = {(0, 63, 0): "stone", (0, 66, 0): "stone", (1, 66, 0): "stone",
+                          dest: "stone", (1, 63, 0): "stone"}
+                if not protected:
+                    blocks[(2, 64, 0)] = "lava"
+                world = TravelWorld(blocks)
+                world.items["stone_pickaxe"] = 1
+                ex, state = world.session()
+                remember_underground(state)
+                with (patch.object(breakout.nav_control, "available", return_value=True),
+                      patch.object(breakout, "is_protected_cell", side_effect=lambda cell: protected and cell == dest),
+                      self.assertRaises(EnvBlocked)):
+                    drive(breakout.BreakoutTerrain(), ex, state)
+                self.assertFalse(ex.acts)
 
     def test_shore_step_edits_supported_water_then_uses_short_control_not_pathfinding(self):
         pad = (1, 64, 0)

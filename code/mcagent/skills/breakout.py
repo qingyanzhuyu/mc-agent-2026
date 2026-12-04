@@ -10,7 +10,7 @@ from . import nav, nav_control
 from .action_cell_backoff import cell_action_blocked
 from .base import Skill, rec
 from .camp_plan import is_protected_cell
-from .items import AIR, pick_placeable, standing_cells, total_placeable
+from .items import AIR, best_pickaxe, pick_placeable, standing_cells, total_placeable
 from .night_shelter import (
     BURY_MODE, NightShelter, _box_wall_matches, _bury_cells, _bury_full, _bury_stock, _plan_emergency_barehand_bury,
     hostile_clear, shelter_at_stance, shelter_hazard, should_open_shelter,
@@ -494,6 +494,89 @@ def _pillar(ex, state, st, protected):
     return False
 
 
+def _underground_step(ex, state, st, scope, protected):
+    """Make at most one adjacent, level foothold; never dig into an unobserved face."""
+    from . import mine_exit_steps as steps
+    from .escape import _avoids_recent_seal, _is_fast_breachable
+
+    if not nav_control.available(ex) or not hostile_clear(st, 8.0):
+        return False
+    origin = block_cell(st["pos"])
+    x, y, z = origin
+    state.refresh_inventory(ex.client)
+    for dx, dz in steps.CARDINALS:
+        dest = x + dx, y, z + dz
+        floor, _, head = steps.stance_cells(dest)
+        below = steps.above(floor, -1)
+        if any(protected(p) for p in (floor, dest, head)) or not _avoids_recent_seal(state, floor, dest, head):
+            continue
+        if cell_action_blocked(state, "move_to", dest):
+            continue
+        cells = {*steps.faces(head), *steps.faces(dest), below}
+        blocks = steps.read(ex, cells, force=True)
+        if not all(steps._pillar_dry(blocks.get(p, {})) for p in cells):
+            continue
+        cuts = tuple(p for p in (head, dest) if steps.name(blocks[p]) not in _DRY_AIR)
+        pad = not steps.floor(blocks[floor])
+        if (not cuts and not pad
+                or any(cell_action_blocked(state, "dig", p) or not _is_fast_breachable(
+                    blocks[p], bool(best_pickaxe(state))) for p in cuts)):
+            continue
+        if pad and (steps.name(blocks[floor]) not in _DRY_AIR or protected(below)
+                    or not steps.floor(blocks[below]) or not total_placeable(state)
+                    or cell_action_blocked(state, "place", floor)):
+            continue
+
+        for cell in cuts:
+            st = _fresh(ex, state, scope)
+            if not (_dry_landed(st) and block_cell(st["pos"]) == origin and hostile_clear(st, 8.0)):
+                return False
+            blocks = steps.read(ex, cells, force=True)
+            if steps.name(blocks[cell]) in _DRY_AIR:
+                continue
+            if (protected(cell) or not _is_fast_breachable(blocks[cell], bool(best_pickaxe(state)))
+                    or not all(steps._pillar_dry(blocks.get(p, {})) for p in cells)
+                    or not steps._safe_cut(ex, st, cell, blocks)
+                    or not steps._stable_roof(blocks[steps.above(cell, 1)])):
+                return False
+            if not (yield from steps.action(
+                "dig", lambda: ex.dig(list(cell), collect=False, stop_on=_STOP, retries=0),
+                cell, state=state, reason="breakout_side_cut",
+            )):
+                return False
+            voxel_cache_for(state).invalidate(cell, dimension=scope[0])
+            state.refresh_inventory(ex.client)
+
+        st = _fresh(ex, state, scope)
+        if not (_dry_landed(st) and block_cell(st["pos"]) == origin and hostile_clear(st, 8.0)):
+            return False
+        if pad:
+            blocks = steps.read(ex, (floor, below, dest, head), force=True)
+            if (protected(floor) or protected(below) or not steps.floor(blocks[below])
+                    or not all(steps.name(blocks[p]) in _DRY_AIR for p in (floor, dest, head))
+                    or not total_placeable(state) or not can_reach_block(
+                        ex, st, floor, reach=nav.PLACE_REACH, sneaking=True, reject_waterlogged=True)):
+                return False
+            item = pick_placeable(state)
+            if not (yield from steps.action(
+                "place", lambda: ex.place(item, pos=list(floor), stop_on=_STOP, retries=0),
+                floor, state=state, reason="breakout_side_pad",
+            )):
+                return False
+            voxel_cache_for(state).invalidate(floor, dimension=scope[0])
+            st = _fresh(ex, state, scope)
+            if not (_dry_landed(st) and block_cell(st["pos"]) == origin and hostile_clear(st, 8.0)):
+                return False
+        if _dry_at(ex, state, dest):
+            yield from nav_control.control_step_to(
+                ex, state, _center(dest), max_steps=1, protected_fn=protected, stop_on=lambda: _STOP,
+            )
+            st = _fresh(ex, state, scope)
+            return _dry_landed(st) and block_cell(st["pos"]) == dest
+        return False
+    return False
+
+
 class BreakoutTerrain(Skill):
     """Leave a stalled stance without retrying pathfinding, or build a strictly local night seal."""
 
@@ -508,6 +591,8 @@ class BreakoutTerrain(Skill):
             self.goal = "recovery:breakout_night_shelter"
 
     def run(self, ex, state):
+        from .surface_return import is_underground
+
         self.unstuck = False
         st = _fresh(ex, state)
         scope, origin = state.world_scope(), tuple(st["pos"])
@@ -526,15 +611,20 @@ class BreakoutTerrain(Skill):
                 tactic = "短控离开受阻脚格"
             if tactic is None:
                 st = _fresh(ex, state, scope)
-                if (_dry_landed(st) and block_cell(st["pos"]) == block_cell(origin)
-                        and (yield from _pillar(ex, state, st, protected))):
-                    tactic = "垫柱登上已核验的干燥边沿"
+                if _dry_landed(st) and block_cell(st["pos"]) == block_cell(origin):
+                    if is_underground(state):
+                        if (yield from _underground_step(ex, state, st, scope, protected)):
+                            tactic = "地下侧挖或垫脚后短控移离"
+                    elif (yield from _pillar(ex, state, st, protected)):
+                        tactic = "垫柱登上已核验的干燥边沿"
             if tactic is not None:
                 st = _fresh(ex, state, scope)
                 cell = block_cell(st["pos"])
                 if not (_dry_landed(st) and (was_wet or math.dist(st["pos"], origin) >= 0.30)
                         and not protected(cell) and _dry_at(ex, state, cell)):
                     tactic = None
+                elif tactic == "地下侧挖或垫脚后短控移离":
+                    card_hit("C-1353", tactic)
         if (tactic is None and is_night_shelter_window(st) and not protected(block_cell(st["pos"]))
                 and (yield from _seal_pit(ex, state, st, scope, night_work=self.shelter_only))):
             tactic = "落位并封好两格竖坑"
