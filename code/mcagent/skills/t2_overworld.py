@@ -1414,16 +1414,22 @@ class SniperDuel(_OverworldSkill):
         eid = target["id"]
         weapon = "bow" if state.count("bow") else "crossbow"
 
+        def tracked_target():
+            return next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+
+        def check_safety(status):
+            self._check_safety(state, status, scope, hp, started)
+
         for shot in range(6):
             if _hdist(st["pos"], target["pos"]) < self._min_range:
                 dest = self._step_back_site(ex, st, target["pos"], short=shot > 0)
                 if dest is None or not _grounded(ex, st):
                     raise _blocked("无法找到 51 格以上安全后退站位", "sniper_range:>=51", f"半径 {radius} 格")
                 yield from move_local(ex, state, dest, rng=0, max_distance=6 if shot else 64,
-                                      stop_on=("hurt", "death"))
-                target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+                                      stop_on=("hurt", "death"), check_start=check_safety)
+                target = tracked_target()
                 st = state.st
-                self._check_safety(state, st, scope, hp, started)
+                check_safety(st)
                 if shot and (_completed(ex, self._advancement) or (target is not None and entity_dead(target))):
                     self._done = True
                     return
@@ -1436,17 +1442,35 @@ class SniperDuel(_OverworldSkill):
             refresh_inventory(ex, state)
             if not state.count(weapon) or not any(state.count(a) for a in _ARROWS):
                 raise Replan("狙击已没有可用弓弩或箭矢")
-            retreat = find_level_retreat(ex, st["pos"], target["pos"])
-            x, y, z = target["pos"]
-            lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
-                                    min_horizontal=self._min_range, max_distance=64)
-            if lane["status"] != "clear":
-                raise Replan(lane["reason"])
-            self._check_safety(state, state.st, scope, hp, started)
-            if _hdist(state.pos, target["pos"]) > self._max_range:
-                raise Replan("骷髅已超出狙击射距")
+            for check in range(2):
+                checked_pos = target["pos"]
+                x, y, z = checked_pos
+                retreat = find_level_retreat(ex, st["pos"], checked_pos)
+                lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
+                                        min_horizontal=self._min_range, max_distance=64)
+                if lane["status"] != "clear":
+                    raise Replan(lane["reason"])
+                target = tracked_target()
+                st = state.st
+                check_safety(st)
+                if target is None or entity_dead(target):
+                    if shot and ((target is not None and entity_dead(target)) or _completed(ex, self._advancement)):
+                        self._done = True
+                        return
+                    raise Replan("射道复核期间失去活骷髅，未确认击杀")
+                horizontal = _hdist(st["pos"], target["pos"])
+                if not self._min_range <= horizontal <= self._max_range:
+                    card_hit("C-614", "射道复核时骷髅移出 51–60 格，取消发射")
+                    raise Replan("射道复核后骷髅已离开 51–60 格射距")
+                if (math.dist(checked_pos, target["pos"]) <= 0.5
+                        and math.dist(lane["origin"], st["pos"]) <= 0.25):
+                    if check:
+                        card_hit("C-614", "骷髅或站位移动后重新核实射道")
+                    break
+            else:
+                raise Replan("射道复核期间实体或站位持续移动")
             receipt = ex.shoot(entity_id=eid, weapon=weapon, charge_ms=1100, stop_on=("hurt", "death"))
-            yield rec("shoot", receipt, entity_id=eid, weapon=weapon, horizontal=lane["horizontal_dist"])
+            yield rec("shoot", receipt, entity_id=eid, weapon=weapon, horizontal=horizontal)
             if receipt.get("interrupted_by") or receipt.get("dimension_changed") or receipt.get("fired") is not True:
                 raise Replan("狙击发射被中断或未确认")
             if shot:
@@ -1457,11 +1481,11 @@ class SniperDuel(_OverworldSkill):
             ticks = (receipt.get("aim") or {}).get("flight_ticks")
             delay = min(2.2, max(1.5, ticks / 20 + 0.2)) if type(ticks) in (int, float) else 1.8
             for _ in range(4):
-                self._check_safety(state, state.refresh_status(ex.client, max_age_s=0), scope, hp, started)
+                check_safety(state.refresh_status(ex.client, max_age_s=0))
                 time.sleep(delay / 4)
-            target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+            target = tracked_target()
             st = state.st
-            self._check_safety(state, st, scope, hp, started)
+            check_safety(st)
             if _completed(ex, self._advancement) or (target is not None and entity_dead(target)):
                 self._done = True
                 return

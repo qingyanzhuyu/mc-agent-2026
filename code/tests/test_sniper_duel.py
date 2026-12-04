@@ -150,6 +150,21 @@ class SniperDuelTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["shoot"])
                 self.assertNotEqual(skill.verify_done(state, {"arrow": 8}), "")
 
+    def test_never_fires_at_distance_that_expired_during_lane_check(self):
+        world = SniperWorld()
+        ex, state = world.session()
+        read_block = world.get_block
+
+        def read_during_aim(pos):
+            if tuple(pos) == (16, 65, 0):
+                world.target["pos"] = [49.5, 64.0, 0.5]
+            return read_block(pos)
+
+        with patch.object(world, "get_block", side_effect=read_during_aim):
+            with self.assertRaisesRegex(Replan, "射距"):
+                world.execute(SniperDuel(), ex, state)
+        self.assertEqual(ex.acts, [])
+
     def test_stops_when_ammo_or_shot_budget_runs_out_without_a_kill(self):
         for arrows, shots in ((4, 4), (8, 6)):
             with self.subTest(arrows=arrows):

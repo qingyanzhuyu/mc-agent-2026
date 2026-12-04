@@ -277,6 +277,25 @@ class TargetTests(unittest.TestCase):
         self.assertTrue(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
 
+    def test_waits_for_delayed_ammo_debit_before_retrying(self):
+        world = TargetWorld()
+        world.queue("find_blocks", _find(("target", _TARGET)))
+        world.queue("advancements", _progress(), _progress(), _progress(), _progress(True))
+        world.queue("shoot", {"fired": True}, _fire)
+        ex, state = world.session()
+
+        def settle_ammo(_delay):
+            if world.items["arrow"] == 2:
+                world.items["arrow"] -= 1
+
+        with patch("mcagent.skills.target.time.sleep", side_effect=settle_ammo):
+            steps = drive(HitBullseye(), ex, state)
+
+        self.assertEqual(ex.acts, ["shoot", "shoot"])
+        self.assertEqual(world.items["arrow"], 0)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        world.assert_exhausted()
+
     def test_no_follow_up_when_nearby_hostile_arrives(self):
         world = TargetWorld()
         world.queue("find_blocks", _find(("target", _TARGET)))

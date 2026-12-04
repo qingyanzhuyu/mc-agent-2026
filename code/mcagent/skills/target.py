@@ -13,9 +13,10 @@ from .camp_access import camp_chests, chest_in_opening_reach, observe_chest_geom
 from .chest_observation import record_opened_chest, save_chest_view
 from .combat_control import world_stamp
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
-from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
+from .encounter import _AMMO, _ARROWS, _completed, _hp_critical, _retreat_clear, verify_shot_lane
 from .field import _cell, _observed_block, _standable_cell, move_local, scan_blocks
 from .items import AIR, bare
+from .observations import refresh_inventory
 from .registry import register
 from .sightline import STATION_EYE_REACH, eye_pos, eye_to_block_dist, feet_pos, ray_clear_to_point
 from .voxel_cache import voxel_cache_for
@@ -282,13 +283,19 @@ def _shoot_center(ex, state, pos, weapon):
     hp, started, scope = state.hp, time.monotonic(), world_stamp(start)
     if _completed(ex, _ADVANCEMENT):
         return
-    for offset in (0.0, -0.15, 0.15, -0.3):
-        st = _site_state(ex, state)
+
+    def check_safety(st):
         if world_stamp(st) != scope or _hp_critical(state, st) or state.hp < hp or state.last_hurt_at > started:
+            card_hit("C-614", "标靶射位受伤、残血或世界变化，停止射击")
             raise Replan("标靶射击期间受伤、血量不足或世界变化")
         dist = (st.get("nearest_hostile") or {}).get("dist")
         if type(dist) in (int, float) and dist <= 12:
+            card_hit("C-614", "标靶射位发现 12 格内近敌，停止射击")
             raise Replan("标靶射位出现近敌")
+
+    for offset in (0.0, -0.15, 0.15, -0.3):
+        st = _site_state(ex, state)
+        check_safety(st)
         if bare(_observed_block(ex, pos).get("name")) != _TARGET:
             raise Replan("射位复核时标靶已变化")
         aim = _face_center(st["pos"], pos)
@@ -296,22 +303,33 @@ def _shoot_center(ex, state, pos, weapon):
         retreat = _retreat(ex, st["pos"], pos)
         if not _range_ok(st, aim) or retreat is None:
             raise Replan("当前位置未确认是距离合格的安全射位")
-        state.invalidate_inventory()
-        state.refresh_inventory(ex.client)
+        refresh_inventory(ex, state)
+        if not state.count(weapon):
+            raise Replan("标靶射位缺少本次使用的弓弩")
         if _crossbow_has_rockets(state, weapon):
             raise Replan("弩同时有烟花，不能确保发射箭矢")
-        kinds = sum(state.count(name) > 0 for name in _ARROWS)
+        ammo = {name: state.count(name) for name in _AMMO}
+        kinds = sum(ammo[name] > 0 for name in _ARROWS)
         if not kinds:
             break
+        lane = verify_shot_lane(ex, state, aim, retreat_pos=retreat,
+                                min_horizontal=_MIN_RANGE, max_distance=_MAX_RANGE)
+        if lane["status"] != "clear":
+            raise Replan(lane["reason"])
+        check_safety(state.st)
         try:
-            result = yield from shoot_projectile(ex, state, pos=aim, weapon=weapon, retreat_pos=retreat,
-                                                 min_horizontal=_MIN_RANGE, max_distance=_MAX_RANGE)
+            receipt = ex.shoot(pos=aim, weapon=weapon, charge_ms=1100, stop_on=("hurt", "death"))
+            yield rec("shoot", receipt, weapon=weapon, pos=aim)
         finally:
             _stop_active_draw(ex, weapon)
-        receipt = result["receipt"]
+        if receipt.get("fired") is not True:
+            raise Replan("标靶射击没有确认发射")
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
             raise Replan("标靶射击被中断")
-        debit = result["ammo_spent"]
+        # 射击回执不保证背包更新已到达；在同一飞行窗口内让两者收敛。
+        time.sleep(1.5)
+        refresh_inventory(ex, state)
+        debit = {name: count - state.count(name) for name, count in ammo.items() if count != state.count(name)}
         spent = sum(debit.get(name, 0) for name in _ARROWS)
         if spent not in (0, 1) or debit.get("firework_rocket", 0) > 0:
             raise Replan("标靶射击实扣与所声明的单箭物资不一致")
@@ -319,9 +337,8 @@ def _shoot_center(ex, state, pos, weapon):
             card_hit("C-614", "混合箭矢仍可射标靶，按总箭量对账")
         if offset:
             card_hit("C-614", "标靶进度未确认，微调瞄点后补射")
-        yield rec("bullseye_shot_evidence", None, horizontal=result["lane"]["horizontal_dist"],
+        yield rec("bullseye_shot_evidence", None, horizontal=lane["horizontal_dist"],
                   ammo_spent=debit, aim=receipt.get("aim"))
-        time.sleep(1.5)
         if _completed(ex, _ADVANCEMENT):
             yield rec("bullseye_advancement_evidence", None, advancement_confirmed=True)
             return
