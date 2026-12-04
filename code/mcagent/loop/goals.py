@@ -60,6 +60,7 @@ from ..skills.t3_biomes import SpyglassObserve
 from ..skills.target import bullseye_kit_ready
 from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_hunt import bed_shears_funded
+from ..skills.water_source import remembered_water
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -275,15 +276,23 @@ class GoalSpec:
             if water_inputs:
                 return replace(self, prereq_items=(water_inputs[-1][0],),
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
-        if self.id == "enter_the_nether" and not self.prereq_items:
+        if (self.id == "enter_the_nether" and not self.prereq_items
+                and not memo_for(state).has_active_portal(dimension="overworld")):
             iron = _portal_cast_prep_iron(state)
-            if iron is not None and not memo_for(state).has_active_portal(dimension="overworld"):
+            if iron is not None and (shortfall := iron - state.count("iron_ingot")) > 0:
                 need = f"iron_ingot>={iron}"
-                shortfall = iron - state.count("iron_ingot")
-                if shortfall > 0:
-                    card_hit("C-1258", "已知岩浆源，先补铸门工具所缺的铁锭，不展开钻镐链")
-                    return replace(self, prereq_items=(need,),
-                                   gather_fallbacks=((need, "smelt_iron", (("count", shortfall),)),))
+                card_hit("C-1258", "已知岩浆源，先补铸门工具所缺的铁锭，不展开钻镐链")
+                return replace(self, prereq_items=(need,),
+                               gather_fallbacks=((need, "smelt_iron", (("count", shortfall),)),))
+            if (not state.inventory_dirty and state.st.get("pos") and not state.count("water_bucket")
+                    and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                    and state.count("lava_bucket") < PORTAL_OBSIDIAN_COUNT
+                    and (iron is not None or cast_supplied(state))
+                    and (not is_underground(state) or remembered_water(state))):
+                card_hit("C-1278", "铸门铁料齐备且有地表或台账取水机会，先装水再派铸门")
+                return replace(self, prereq_items=(_OBSIDIAN_WATER_SUPPLY[0],),
+                               gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY, _OBSIDIAN_WATER_SUPPLY))
+            if iron is not None:
                 card_hit("C-1258", "铸门桶铁料齐备，不等钻石镐")
                 return replace(self, prereq_items=(_OBSIDIAN_BUCKET_SUPPLY[0],),
                                gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,))

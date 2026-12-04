@@ -2812,17 +2812,19 @@ class RulePlanner:
             state, stone_plus=stone_plus,
         ) is not None
         rebuild_armor = rebuild_armor and issubclass(cls, CraftIronGear)
-        if not (local_prep or rebuild_armor) and (blk := cls.blocked(state)):
-            return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
+        # Fill-only uses its own can_start check; the class gate is for mining obsidian.
+        fill_only = name == MineObsidian.name and bound["fill_bucket"]
+        if not (local_prep or rebuild_armor or fill_only) and (blk := cls.blocked(state)):
+            return None, f"技能 {name} 前置受阻（{blk}）", None
         if name == MineDiamond.name and (quota := self._post_diamond_quota(state)) is not None:
             if state.count("diamond") >= quota:
                 card_hit("C-1021", f"钻石已达计分和备用镐预算 {quota}，不派采钻")
                 return None, "钻石已达计分与备用镐预算", None
             bound["count"] = min(bound["count"], quota)
-        if (name == MineObsidian.name and not bound["fill_bucket"] and state.world_scope()[0] == "overworld"
+        if (name == MineObsidian.name and not fill_only and state.world_scope()[0] == "overworld"
                 and self._post_diamond_quota(state) is not None and state.count("obsidian") < bound["count"]
                 and not obsidian_work_evidence(state)):
             return None, "先确认现成黑曜石或带水桶赴已知岩浆点", None

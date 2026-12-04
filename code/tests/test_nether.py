@@ -25,6 +25,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.structure_loot import LootStructure, RUINED_PORTAL_CHEST_LOOTED, RUINED_PORTAL_LOOTED
 from mcagent.skills.water_source import scan_surface_water
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.world_memo import memo_for
 from test_terrain_view import _Gateway
 
@@ -273,6 +274,12 @@ class NetherContractTests(unittest.TestCase):
 
         world.items.update(iron_ingot=1, bucket=1)
         state.set_inventory(world.inventory())
+        fill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(fill, MineObsidian, reason)
+        self.assertTrue(fill.args["fill_bucket"])
+
+        world.items.update(bucket=0, water_bucket=1)
+        state.set_inventory(world.inventory())
         igniter, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(igniter, reason)
         self.assertEqual((igniter.name, igniter.args["item"]), ("craft_iron_gear", "flint_and_steel"))
@@ -282,6 +289,55 @@ class NetherContractTests(unittest.TestCase):
         build, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
         self.assertTrue(build.args["strict_preflight"])
+
+    def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
+        world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1))
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo_for(state).record_landmark("lava_source", (12, 63, 0))
+        planner = RulePlanner().for_objective("enter_the_nether")
+
+        fill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(fill, MineObsidian, reason)
+        self.assertTrue(fill.args["fill_bucket"])
+
+        world.items.update(bucket=0, water_bucket=1)
+        state.set_inventory(world.inventory())
+        build, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+
+    def test_focused_portal_only_adds_water_prep_underground_with_same_world_water_hint(self):
+        world = NetherWorld(items=_departure_supplies(obsidian=9, lava_bucket=9, bucket=1))
+        world.st.update(is_day=True, pos=[0.5, 40, 0.5])
+        _, state = world.session()
+        remember_underground(state)
+        memo = memo_for(state)
+        memo.record_landmark("lava_source", (12, 40, 0))
+        memo.record_landmark("water_source", (8, 40, 0), dimension="the_nether")
+        planner = RulePlanner().for_objective("enter_the_nether")
+
+        build, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+
+        memo.record_landmark("water_source", (8, 40, 0), dimension="overworld")
+        fill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(fill, MineObsidian, reason)
+        self.assertTrue(fill.args["fill_bucket"])
+
+    def test_focused_portal_skips_water_prep_with_complete_stock_or_active_portal(self):
+        for supplies, active in (({"obsidian": 10}, False), ({"lava_bucket": 10}, False), ({}, True)):
+            with self.subTest(supplies=supplies, active=active):
+                world = NetherWorld(items={**_departure_supplies(obsidian=0, bucket=1), **supplies})
+                world.st["is_day"] = True
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("lava_source", (12, 63, 0))
+                if active:
+                    memo.record_active_portal(_ACTIVE.inside[0], dimension="overworld")
+                planner = RulePlanner().for_objective("enter_the_nether")
+
+                build, reason = planner.expand_objective_skill(state)
+                self.assertIsInstance(build, BuildAndEnterPortal, reason)
 
     def test_supplied_cast_ranks_before_new_diamond_chain(self):
         _, state = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=1, iron_pickaxe=1)).session()
@@ -1952,6 +2008,13 @@ class PortalTests(unittest.TestCase):
             self.assertEqual([step["op"] for step in steps], ["move_to", "stop", "portal_landing"])
         elif unmapped_water:
             planner = RulePlanner().for_objective("enter_the_nether")
+            fill, reason = planner.expand_objective_skill(state)
+            self.assertIsInstance(fill, MineObsidian, reason)
+            self.assertTrue(fill.args["fill_bucket"])
+            drive(fill, ex, state)
+            self.assertEqual(state.count("water_bucket"), 1)
+            self.assertFalse(fetched | poured)
+
             build, reason = planner.expand_objective_skill(state)
             self.assertIsInstance(build, BuildAndEnterPortal, reason)
             with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
@@ -2735,8 +2798,6 @@ class PoolPortalTests(unittest.TestCase):
         world.queue("interact", *([use_bucket] * 4), *then)
 
     def _wall(self, **items):
-        from mcagent.skills.surface_return import remember_underground
-
         extra = {(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)}
         extra.update({(x, y, z): "stone" for x in range(-1, 3) for y in range(64, 69) for z in (1, 2)})
         world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1, "iron_pickaxe": 1,
