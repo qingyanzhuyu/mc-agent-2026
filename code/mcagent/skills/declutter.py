@@ -358,10 +358,14 @@ class DropJunk(Skill):
         slots = empty_slot_count(state)
         if slots is None or slots > PRESSURE_SLOTS:
             return "背包未确认将满"
-        plan = select_junk(state)
-        if not plan:
+        if not select_junk(state) and not select_junk(state, aggressive=True):
             return "没有可安全丢弃的杂物"
         return "疑似在原地吸回刚丢的杂物，暂缓重复清包" if pickup_backoff_remaining(state) > 0 else ""
 
     def run(self, ex: Executor, state: State):
         yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)
+        slots = empty_slot_count(state)
+        if slots is not None and slots <= PRESSURE_SLOTS:
+            yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS, aggressive=True)
+            if (after := empty_slot_count(state)) is not None and after > slots:
+                card_hit("C-1069", f"常规清包后仍背包紧张，紧急配额将空槽从 {slots} 增至 {after}")

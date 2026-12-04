@@ -17,6 +17,7 @@ from mcagent.skills.furnace import _free_slot_for_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.ore_ledger import ensure_ore_pickup_space
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from mcagent.skills.windows import _output_take_scope
@@ -233,15 +234,75 @@ class DeclutterTests(unittest.TestCase):
                           ("gravel", 64), ("bread", 16), *(("stone", 64),) * 31])
         ex, state = world.session()
         drive(DropJunk(), ex, state)
-        self.assertEqual([args for op, args in world.calls if op == "drop"],
-                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4},
-                          {"item": "gravel", "count": 32}])
-        self.assertEqual(state.inventory["empty_slots"], 1)
-        self.assertEqual(state.count("gravel"), 32)
+        self.assertEqual([args for op, args in world.calls if op == "drop"], [
+            {"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4}, {"item": "gravel", "count": 32},
+            {"item": "rotten_flesh", "count": 8}, {"item": "gravel", "count": 24},
+        ])
+        self.assertEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual(state.count("gravel"), 8)
         self.assertFalse(DropJunk().can_start(state))
 
 
 class AggressiveDeclutterTests(unittest.TestCase):
+    def test_drop_junk_is_dispatchable_with_only_emergency_surplus(self):
+        ex, state = BagWorld([
+            *(("cobblestone", 64),) * 4, ("dirt", 64), ("dandelion", 1), ("wildflowers", 4),
+            *(("stone", 64),) * 29,
+        ]).session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        self.assertEqual(select_junk(state), [])
+        self.assertEqual(DropJunk.blocked(state), "")
+
+        drive(DropJunk(), ex, state)
+
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("stone"), 29 * 64)
+
+    def test_full_bag_hunt_requires_space_for_the_prey_meat(self):
+        for meat, junk, expected in (
+            (("beef", 1), "dandelion", ["drop", "attack"]),
+            (("mutton", 64), "dandelion", ["drop", "attack"]),
+            (("mutton", 1), "dandelion", ["attack"]),
+            (("beef", 1), "raw_iron", []),
+        ):
+            with self.subTest(meat=meat, junk=junk):
+                sheep = dict(id=1, name="sheep", type="passive", pos=[1.5, 64, 0.5])
+                world = BagWorld([meat, (junk, 1), *(("stone", 64),) * 34],
+                                 blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
+                                 drops=[sheep])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                before = state.count("mutton")
+
+                def attack(entity_id, *_args, **_kwargs):
+                    self.assertEqual(entity_id, sheep["id"])
+                    world.drops.remove(sheep)
+                    # Script meat pickup at the kill site only if the bag can accept it.
+                    for stack in world.stacks:
+                        if stack["name"] == "mutton" and stack["count"] < 64:
+                            stack["count"] += 1
+                            break
+                    else:
+                        free = set(range(36)) - {stack["slot"] for stack in world.stacks}
+                        if free:
+                            world.stacks.append({"name": "mutton", "count": 1, "slot": min(free)})
+                    return {"killed": True, "hits": 1}
+
+                skill = GatherFood(cook=False, target_restore=192)
+                skill.idle_hunt_radius = 8
+                with patch.object(world, "attack", attack, create=True):
+                    if expected:
+                        steps = drive(skill, ex, state)
+                        self.assertEqual([step["gained"] for step in steps if step["op"] == "food_hunt_pickup"],
+                                         [{"mutton": 1}])
+                        self.assertEqual(state.count("mutton"), before + 1)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(skill, ex, state)
+                        self.assertEqual(world.drops, [sheep])
+                self.assertEqual(ex.acts, expected)
+
     def test_sand_gravel_and_flint_use_lower_emergency_quotas(self):
         # Positive quotas retain one stack per item; splitting sand allows a slot to clear.
         world = BagWorld([("sand", 32), ("sand", 32), ("gravel", 32), ("flint", 16),

@@ -13,11 +13,12 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
-from .camp_plan import EDIBLE_FOODS, empty_slot_count
+from .camp_plan import EDIBLE_FOODS, empty_slot_count, full_without_pickup_stack
 from .combat_control import (
     check_interrupted, check_preempted, control_available, control_chase_and_strike,
     dry_combat_stance, entity_dead, hostile_near, world_stamp,
 )
+from .declutter import drop_junk_in_place
 from .field import LocalMoveMiss, _standable_cell, scan_blocks
 from .food_forage import (
     APPLE_LEAVES, FOOD_MOVE_FAILURES, LOCAL_FOOD_RADIUS, LOCAL_FOOD_RETRY_S, SHORE_KELP_RADIUS,
@@ -72,7 +73,8 @@ RAW_MEAT_TO_COOKED: dict[str, str] = {
     "chicken": "cooked_chicken", "rabbit": "cooked_rabbit", "cod": "cooked_cod", "salmon": "cooked_salmon",
 }
 _COOKED_TARGET_DROPS = COOKED_FOODS | RAW_MEAT_TO_COOKED.keys() | {"kelp"}
-PASSIVE_FOOD_MOBS: tuple[str, ...] = ("cow", "pig", "sheep", "chicken", "rabbit")
+_MEAT_BY_PREY = {"cow": "beef", "pig": "porkchop", "sheep": "mutton", "chicken": "chicken", "rabbit": "rabbit"}
+PASSIVE_FOOD_MOBS = tuple(_MEAT_BY_PREY)
 _EMERGENCY_DROP_FOODS = ("rotten_flesh",)
 _WEAPONS = (
     "netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "wooden_sword",
@@ -1558,7 +1560,8 @@ class GatherFood(Skill):
         for ent in entities:
             if not _is_food_prey(ent):
                 continue
-            rabbit = bare(ent.get("name")) == "rabbit"
+            name = bare(ent.get("name"))
+            rabbit = name == "rabbit"
             try:
                 pos = point3(ent["pos"])
                 dist = math.dist(origin, pos)
@@ -1580,7 +1583,7 @@ class GatherFood(Skill):
                     far = dist > _HUNT_NEAR_RADIUS
                     wool_prey = need_wool and dist <= WOOL_RADIUS and wool_sheep(ent)
                     color_rank = sheep_priority(state, ent) if wool_prey else (0, 0)
-                    prey.append((rabbit, far, not wool_prey, color_rank, dist, ent["id"]))
+                    prey.append((rabbit, far, not wool_prey, color_rank, dist, ent["id"], _MEAT_BY_PREY[name]))
                     if not rabbit and dist <= _HUNT_CONTROL_RANGE and abs(pos[1] - origin[1]) <= 2:
                         nearby_prey[ent["id"]] = pos
             except Replan:
@@ -1592,7 +1595,7 @@ class GatherFood(Skill):
             if len(herd) <= _BASE_HUNT_ANIMALS:
                 herd.clear()
         stalls = 0
-        for rabbit, _, _, _, _, eid in sorted(prey):
+        for rabbit, _, _, _, _, eid, meat in sorted(prey):
             if (monotonic() >= deadline or hunted >= MAX_HUNT_ANIMALS_PER_RUN
                     or len(attempted) - hunted >= MAX_HUNT_ATTEMPTS):
                 break
@@ -1613,6 +1616,19 @@ class GatherFood(Skill):
             if rabbit and self._made_progress(state):
                 card_hit("C-724", "已有其他补粮进展，跳过候补兔子")
                 break
+            if state.inventory_dirty:
+                state.refresh_inventory(ex.client)
+            if full_without_pickup_stack(state, (meat,)):
+                for aggressive in (False, True):
+                    if monotonic() >= deadline or (empty_slot_count(state) or 0) > 0:
+                        break
+                    self._validate_hunt_stance(ex, state, state.refresh_status(ex.client, max_age_s=0),
+                                               before_forage, epoch)
+                    yield from drop_junk_in_place(ex, state, target_slots=1, aggressive=aggressive,
+                                                  stop_on=("hurt", "death"))
+                if not empty_slot_count(state):
+                    continue  # A different prey may still have a compatible stack.
+                card_hit("C-1069", f"满包无法堆叠 {meat}，狩猎前就地清出拾取槽")
             if rabbit:
                 now = monotonic()
                 if self._rabbit_deadline is None:
