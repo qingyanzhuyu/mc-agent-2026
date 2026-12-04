@@ -13,7 +13,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
-from .camp_plan import empty_slot_count
+from .camp_plan import EDIBLE_FOODS, empty_slot_count
 from .combat_control import (
     check_interrupted, check_preempted, control_available, control_chase_and_strike,
     dry_combat_stance, entity_dead, hostile_near, world_stamp,
@@ -59,6 +59,7 @@ FOOD_RESTORE: dict[str, int] = {
     "glow_berries": 2, "melon_slice": 2, "cookie": 2, "potato": 1, "beetroot": 1,
     "dried_kelp": 1, "tropical_fish": 1, "mushroom_stew": 6, "beetroot_soup": 6, "rabbit_stew": 10,
 }
+_READY_FOOD_RESTORE = tuple((item, points) for item, points in FOOD_RESTORE.items() if item in EDIBLE_FOODS)
 COOKED_FOODS: frozenset[str] = frozenset({
     "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_salmon",
     "cooked_cod", "cooked_rabbit", "bread", "baked_potato", "golden_carrot", "pumpkin_pie",
@@ -286,6 +287,11 @@ def inventory_food_restore(state) -> int:
     return sum(state.count(item) * pts for item, pts in FOOD_RESTORE.items())
 
 
+def ready_food_restore(state) -> int:
+    """Carried ready-to-eat reserve, including produce but not raw meat or furnace leases."""
+    return sum(state.count(item) * points for item, points in _READY_FOOD_RESTORE)
+
+
 def _direct_food_restore(state) -> int:
     return sum(state.count(item) * pts for item, pts in FOOD_RESTORE.items() if item not in RAW_MEAT_TO_COOKED)
 
@@ -293,7 +299,7 @@ def _direct_food_restore(state) -> int:
 def cooked_food_count(state) -> int:
     return sum(state.count(item) for item in COOKED_FOODS)
 def cooked_food_restore(state) -> int:
-    """背包中已熟/即食食物的总饱食回复量（不含生肉）。"""
+    """背包中 COOKED_FOODS 所列食物的总饱食回复量。"""
     return sum(state.count(item) * FOOD_RESTORE.get(item, 0) for item in COOKED_FOODS)
 def raw_meat_count(state) -> int:
     return sum(state.count(item) for item in RAW_MEAT_TO_COOKED)
@@ -682,10 +688,12 @@ class GatherFood(Skill):
     def _ready_food_stock(self, state) -> int:
         if self.args["target_cooked"] or not self.args["cook"]:
             return self._food_stock(state)
-        return cooked_food_restore(state)
+        return ready_food_restore(state)
 
     def _target_reached(self, state) -> bool:
         if self._ready_food_stock(state) >= self._target:
+            if self.args["cook"] and not self.args["target_cooked"] and cooked_food_restore(state) < self._target:
+                card_hit("C-701", "即食储备含浆果等食物已达补粮目标，不再追加狩猎")
             return True
         # Raw meat and pending leases predict future stock; they are not proof of work this run.
         return (self.args["cook"] and not self.args["target_cooked"]

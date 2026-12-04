@@ -278,6 +278,25 @@ class FoodFallbackTests(unittest.TestCase):
                 planner.rules.refresh_environment_blocks(state)
                 self.assertEqual(planner.rules.environment_block(make("gather_food", {}).goal) is None, wakes)
 
+    def test_dusk_gather_stops_if_carried_berries_already_cover_the_reserve(self):
+        world = FoodWorld(items={"stone_sword": 1, "bread": 2, "sweet_berries": 2},
+                          time_of_day=11000, entities=[_animal("cow", 1, (2.5, 64, 0.5))])
+        ex, state = world.session()
+        planner = CampaignPlanner()
+        choice = PlanDecision(make("smelt_iron", {}), "rule", "mine")
+        gather = planner._apply_pre_mine_food_gate(state, choice).skill
+        self.assertEqual(gather.name, "gather_food")
+        self.assertTrue(gather.args["hunt"])
+
+        # Berries picked up after planning bring the carried reserve from 14 to 16.
+        world.items["sweet_berries"] += 1
+        state.set_inventory(world.inventory())
+        drive(gather, ex, state)
+
+        self.assertEqual(state.count("sweet_berries"), 3)
+        self.assertNotIn("attack", ex.acts)
+        self.assertIs(planner._apply_pre_mine_food_gate(state, choice), choice)
+
     def test_daytime_food_below_one_day_precedes_mine_even_when_well_fed(self):
         world = FoodWorld(items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 3, "wheat_seeds": 1},
                           blocks={(2, 63, 0): "farmland"})

@@ -4,7 +4,6 @@ from math import dist, inf, isfinite
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from ..skills.camp_plan import EDIBLE_FOODS
 from ..skills.field import _drop_name
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
@@ -14,7 +13,7 @@ from ..skills.survival_food import (
     FOOD_RESERVE_LOW_WATER, FOOD_RESTORE, FOOD_SOURCE_SCAN_RADIUS, PASSIVE_FOOD_MOBS, TWO_DAY_FOOD_RESTORE,
     _FOOD_LANDMARK_KEY, _STATIC_FOOD_KEY, _STATIC_FOOD_RADIUS, _is_food_prey,
     effective_food_restore, food_hunt_stance_ready, has_ready_food_lease, leased_food_restore, local_food_seen,
-    raw_meat_count,
+    raw_meat_count, ready_food_restore,
 )
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
@@ -26,7 +25,6 @@ _TRAVEL_SKILLS = frozenset({
     "biome_quick_action", "build_and_enter_portal", "enter_the_end", "enter_end_gateway",
 })
 _KNOWN_FOOD_LANDMARKS = (*PASSIVE_FOOD_MOBS, "sheep_flock")
-_READY_FOOD_RESTORE = tuple((item, points) for item, points in FOOD_RESTORE.items() if item in EDIBLE_FOODS)
 _FOOD_SCOUT_BACKOFF_S = 60.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
@@ -129,7 +127,7 @@ def choose_food_prep(rules, state, st, *, dusk: bool, critical=False, departing=
         return None
 
     # Near dusk prioritize edible inventory over uncooked stock and pending furnace output.
-    carried = sum(state.count(item) * points for item, points in _READY_FOOD_RESTORE)
+    carried = ready_food_restore(state)
     reserve = carried if dusk else effective_food_restore(state)
     phase = "黄昏前" if dusk else "白天行前"
     if dusk and carried and float(st.get("food", 20)) < 18:
