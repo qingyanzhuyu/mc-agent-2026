@@ -10,6 +10,7 @@ from mcagent.skills.lodestone import AttuneLodestone, _StoneFuel, _fire_stone
 from mcagent.skills.recipes import RECIPES, _ingredient_items
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 
 _STONE = (2, 64, 0)
@@ -97,11 +98,12 @@ class LodestoneTests(unittest.TestCase):
         world.blocks[table_pos] = "crafting_table"
         table = _find(("crafting_table", table_pos))
         world.queue("advancements", _progress())
-        world.queue("find_blocks", _find(), _find(), table, table)
+        world.queue("find_blocks", _find(), _find(), table)
         world.queue("craft", _craft, _craft)
         world.queue("equip", _equip)
         world.queue("interact", _bind)
         ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table_pos)
 
         steps = drive(AttuneLodestone(), ex, state)
 
@@ -202,12 +204,15 @@ class LodestoneTests(unittest.TestCase):
                 world.queue("equip", *([_equip] if reuse else [_equip, _equip]))
                 world.queue("interact", _bind)
                 ex, state = world.session()
+                if reuse:
+                    memo_for(state).record_station("crafting_table", _CHEST)
 
                 self.assertTrue(AttuneLodestone.materials_ready(state))
                 plan = AttuneLodestone.material_plan({}, state)
                 self.assertIn(("cobblestone", 12 if reuse else 20, "consume"), plan)
                 if "oak_log" in items:
-                    self.assertIn(("oak_log", 2, "consume"), plan)
+                    expected_logs = 2 if "crafting_table" in items else 3
+                    self.assertEqual(sum(n for item, n, _ in plan if item == "oak_log"), expected_logs)
                 steps = drive(AttuneLodestone(), ex, state)
 
                 self.assertTrue(steps[-1]["variant_confirmed"])
@@ -216,6 +221,57 @@ class LodestoneTests(unittest.TestCase):
                 self.assertEqual([pos for pos, name in world.blocks.items() if name == "furnace"],
                                  [_STONE] if reuse else [])
                 world.assert_exhausted()
+
+    def test_table_stock_gates_dispatch_and_is_reserved_separately_from_fuel(self):
+        for wood, ready, table_material in (
+            ({}, False, ("crafting_table", 1, "borrow")),
+            ({"oak_planks": 3}, False, ("crafting_table", 1, "borrow")),
+            ({"oak_planks": 4}, True, ("oak_planks", 4, "consume")),
+            ({"oak_log": 1}, True, ("oak_log", 1, "consume")),
+            ({"crafting_table": 1}, True, ("crafting_table", 1, "borrow")),
+        ):
+            with self.subTest(wood=wood):
+                _, state = LodestoneWorld(items={
+                    "iron_ingot": 5, "redstone": 1, "cobblestone": 20, "coal": 2, **wood,
+                }, placed=False).session()
+                self.assertEqual(AttuneLodestone.materials_ready(state), ready)
+                self.assertEqual(AttuneLodestone().can_start(state), ready)
+                self.assertIn(table_material, AttuneLodestone.material_plan({}, state))
+
+    def test_logs_for_the_table_cannot_also_cover_the_fuel(self):
+        world = LodestoneFurnaceWorld(items={
+            "iron_ingot": 5, "redstone": 1, "cobblestone": 20, "oak_log": 2,
+        }, placed=False)
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        self.assertFalse(AttuneLodestone.materials_ready(state))
+        self.assertFalse(AttuneLodestone().can_start(state))
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(AttuneLodestone(), ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(ex.acts, [])
+
+    def test_crafts_and_places_table_from_local_logs_before_binding(self):
+        world = LodestoneFurnaceWorld(items={
+            "iron_ingot": 5, "redstone": 1, "chiseled_stone_bricks": 8,
+            "oak_log": 3, "birch_log": 1,
+        }, placed=False)
+        world.queue("advancements", _progress())
+        world.queue("equip", _equip)
+        world.queue("interact", _bind)
+        ex, state = world.session()
+
+        self.assertTrue(AttuneLodestone.materials_ready(state))
+        self.assertEqual(sum(n for item, n, _ in AttuneLodestone.material_plan({}, state)
+                             if item in {"oak_log", "birch_log"}), 1)
+        steps = drive(AttuneLodestone(), ex, state)
+
+        self.assertTrue(steps[-1]["variant_confirmed"])
+        self.assertIn("crafting_table", world.blocks.values())
+        self.assertEqual(world.items["oak_log"] + world.items["birch_log"], 3)
+        self.assertEqual(world.blocks[world.binding], "lodestone")
+        world.assert_exhausted()
 
     def test_smelt_stone_without_placement_site_waits_for_chunk_move(self):
         world = LodestoneFurnaceWorld(items={
@@ -262,6 +318,8 @@ class LodestoneTests(unittest.TestCase):
         world.queue("equip", _equip)
         world.queue("interact", _bind)
         ex, state = world.session()
+        memo_for(state).record_station("lodestone", _STONE)
+        self.assertTrue(AttuneLodestone.materials_ready(state))
         got = drive(AttuneLodestone(), ex, state)
         self.assertEqual(ex.acts, ["equip", "interact"])
         self.assertEqual(world.binding, _STONE)
@@ -316,11 +374,12 @@ class LodestoneTests(unittest.TestCase):
         world.blocks[_CHEST] = "crafting_table"
         table = _find(("crafting_table", _CHEST))
         world.queue("advancements", _progress())
-        world.queue("find_blocks", _find(), _find(), table, table)
+        world.queue("find_blocks", _find(), _find(), table)
         world.queue("craft", _craft, _craft)
         world.queue("equip", _equip)
         world.queue("interact", _bind)
         ex, state = world.session()
+        memo_for(state).record_station("crafting_table", _CHEST)
         plan = AttuneLodestone.material_plan({}, state)
         self.assertEqual(set(plan), {("iron_ingot", 5, "consume"), ("redstone", 1, "consume"),
                                     ("chiseled_stone_bricks", 8, "consume")})
@@ -333,6 +392,7 @@ class LodestoneTests(unittest.TestCase):
         world = LodestoneWorld(items={"iron_ingot": 1, "compass": 1, "stone_brick_slab": 4,
                                       "chiseled_stone_bricks": 2, "stone": 8}, placed=False)
         _, state = world.session()
+        memo_for(state).record_station("crafting_table", _CHEST)
         self.assertEqual(set(AttuneLodestone.material_plan({}, state)), {
             ("compass", 1, "consume"), ("iron_ingot", 1, "consume"), ("stone", 8, "consume"),
             ("stone_brick_slab", 4, "consume"), ("chiseled_stone_bricks", 2, "consume"),
@@ -340,7 +400,7 @@ class LodestoneTests(unittest.TestCase):
 
     def test_stone_budget_prefers_eight_stone_with_existing_cutter(self):
         world = LodestoneWorld(items={"compass": 1, "iron_ingot": 1, "stonecutter": 1,
-                                      "cobblestone": 12, "coal": 2}, placed=False)
+                                      "cobblestone": 12, "coal": 2, "crafting_table": 1}, placed=False)
         _, state = world.session()
         plan = AttuneLodestone.material_plan({}, state)
         self.assertIn(("cobblestone", 8, "consume"), plan)
