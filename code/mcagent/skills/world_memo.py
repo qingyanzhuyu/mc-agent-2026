@@ -2894,8 +2894,12 @@ class WorldResourceMemo:
             existing = self._camps.get(dim)
             home = existing.get("home_room") if existing is not None else None
             if home is not None and list(pos_cell) != home["entry"]:
-                # Only set_home_room may move this anchor. Legacy remote camp writes
-                # must not attach their fixtures or aggregate stock to the active room.
+                # Keep the active room's geometry, fixtures and stock, but retain a
+                # verified shelter tier upgrade from an explicit remote update.
+                if shelter_tier is not None and (tier := int(shelter_tier)) > existing["shelter_tier"]:
+                    existing["shelter_tier"] = tier
+                    self.checkpoint_revision += 1
+                    card_hit("C-1360", "保留远端验收的避难所等级升级，不覆盖室内据点")
                 return _copy_camp(existing)
             camp = _copy_camp(existing) if existing is not None else _new_camp(pos_cell)
             camp["pos"] = list(pos_cell)
