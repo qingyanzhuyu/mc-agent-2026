@@ -12,7 +12,7 @@ from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
-from mcagent.skills import make
+from mcagent.skills import diamond, make
 from mcagent.skills.base import rec
 from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
@@ -1261,6 +1261,87 @@ class DiamondTests(unittest.TestCase):
         world.st["is_day"] = True
         world.items["cobblestone"] = fill
         return world
+
+    def test_open_descent_probes_only_through_first_dry_direction(self):
+        y = -54
+        origin, east, south = (0, y, 0), (1, y - 1, 0), (0, y - 1, 1)
+        for east_face, expected in (("stone", [east]), ("cave_air", [east, south])):
+            with self.subTest(east_face=east_face):
+                world = self._blocked_stair_world(y=y, hazard="stone")
+                world.blocks[2, y + 1, 0] = east_face
+                ex, state = world.session()
+                with (
+                    patch.object(diamond, "monotonic", _Clock()),
+                    patch.object(diamond, "_observe_excavation", wraps=diamond._observe_excavation) as probe,
+                    patch.object(diamond, "column_touches_natural_cave",
+                                 wraps=diamond.column_touches_natural_cave) as cave,
+                ):
+                    drive(MineDiamond(count=1)._down_step(
+                        ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None,
+                    ), ex)
+                self.assertEqual(tuple(map(floor, state.pos)), expected[-1])
+                self.assertEqual([call.kwargs["landing"] for call in probe.call_args_list], expected)
+                self.assertEqual([call.args[1] for call in cave.call_args_list], expected)
+
+    def test_open_descent_resumes_probing_after_cave_breach(self):
+        y = -54
+        origin, east, south = (0, y, 0), (1, y - 1, 0), (0, y - 1, 1)
+        world = self._blocked_stair_world(y=y, hazard="stone", fill=1)
+        original_dig = world.dig
+
+        def dig_and_open_cave(pos, **kwargs):
+            result = original_dig(pos, **kwargs)
+            if tuple(pos) == (1, y, 0):
+                world.blocks[2, y, 0] = "cave_air"
+                world.invalidate_block_cache((2, y, 0))
+            return result
+
+        ex, state = world.session()
+        reasons = {}
+        with (
+            patch.object(diamond, "monotonic", _Clock()),
+            patch.object(world, "dig", dig_and_open_cave),
+            patch.object(diamond, "_observe_excavation", wraps=diamond._observe_excavation) as probe,
+        ):
+            steps = drive(MineDiamond(count=1)._down_step(
+                ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None, reasons=reasons,
+            ), ex)
+        self.assertEqual(tuple(map(floor, state.pos)), south)
+        self.assertEqual(reasons, {"east": "cave_breach"})
+        self.assertEqual([step["op"] for step in steps[:2]], ["dig", "place"])
+        self.assertEqual(world.blocks[1, y, 0], "cobblestone")
+        self.assertEqual([call.kwargs["landing"] for call in probe.call_args_list], [east, south])
+
+    def test_open_descent_tries_deferred_cave_before_more_probes(self):
+        y = -54
+        origin, east, south = (0, y, 0), (1, y - 1, 0), (0, y - 1, 1)
+        world = self._blocked_stair_world(y=y, hazard="stone", fill=1)
+        world.blocks[east] = world.blocks[1, y, 0] = "air"
+        world.blocks[2, y + 1, 0] = "cave_air"
+        original_dig = world.dig
+
+        def dig_and_open_cave(pos, **kwargs):
+            result = original_dig(pos, **kwargs)
+            if tuple(pos) == (0, y, 1):
+                world.blocks[0, y, 2] = "cave_air"
+                world.invalidate_block_cache((0, y, 2))
+            return result
+
+        ex, state = world.session()
+        reasons = {}
+        with (
+            patch.object(diamond, "monotonic", _Clock()),
+            patch.object(world, "dig", dig_and_open_cave),
+            patch.object(diamond, "_observe_excavation", wraps=diamond._observe_excavation) as probe,
+        ):
+            drive(MineDiamond(count=1)._down_step(
+                ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None, reasons=reasons,
+            ), ex)
+        self.assertEqual(tuple(map(floor, state.pos)), east)
+        self.assertEqual(reasons, {"south": "cave_breach"})
+        # Revalidate the deferred cave fallback after the plug, without probing west or north.
+        self.assertEqual([call.kwargs["landing"] for call in probe.call_args_list], [east, south, east])
+        self.assertTrue(probe.call_args.kwargs["force"])
 
     def test_surface_descent_clears_only_dry_ground_cover(self):
         y = 60

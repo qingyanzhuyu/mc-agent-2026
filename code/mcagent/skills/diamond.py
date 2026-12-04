@@ -3172,21 +3172,54 @@ class MineDiamond(Skill):
             return None
 
         safe_dirs = {}
-        for dx, dz in dirs:
-            direction = (dx, dz)
+        force_probe = False
+
+        def observe_direction(direction):
+            dx, dz = direction
+            label = _DESCENT_DIRECTIONS[direction]
             if (x + dx, z + dz) in visited_columns:
-                reasons[_DESCENT_DIRECTIONS[direction]] = "visited"
-                continue
+                reasons[label] = "visited"
+                return None
             issue = _DescentRejection()
-            observed = probe((x + dx, y - 1, z + dz), issue=issue)
+            observed = probe((x + dx, y - 1, z + dz), issue=issue, force=force_probe)
             if observed is not None:
                 safe_dirs[direction] = observed
             else:
                 rejected[direction] = issue
-                reasons[_DESCENT_DIRECTIONS[direction]] = issue.reason
+                reasons[label] = issue.reason
+            return observed
+
+        def lazy_directions():
+            caves = []
+            tried_cave = False
+            for i, direction in enumerate(dirs):
+                observed = observe_direction(direction)
+                if observed is None:
+                    continue
+                if column_touches_natural_cave(
+                    ex, observed.landing, prev_cell=origin, snapshot=observed.blocks,
+                ):
+                    caves.append(direction)
+                    continue
+                if any((x + dx, z + dz) not in visited_columns for dx, dz in dirs[i + 1:]):
+                    card_hit("C-935", "下探优先开凿首个干燥非洞阶梯，暂不探测其余方向")
+                yield direction
+                # Try the first deferred cave before further reads; keep other
+                # cave columns behind the remaining non-cave candidates.
+                if caves and not tried_cave:
+                    tried_cave = True
+                    yield caves.pop(0)
+            yield from caves
+
         enclosed = known_air is not None
+        lazy = not enclosed and ore_hint is None and patch_guard is None
+        if not lazy:
+            for direction in dirs:
+                observe_direction(direction)
         cave_fallback = False
-        if enclosed or len(safe_dirs) > 1:
+        if lazy:
+            ordered_dirs = lazy_directions()
+        elif enclosed or len(safe_dirs) > 1:
             non_cave = [
                 d for d in safe_dirs
                 if not column_touches_natural_cave(ex, (x + d[0], y - 1, z + d[1]),
@@ -3203,8 +3236,8 @@ class MineDiamond(Skill):
                 ordered_dirs = non_cave + [d for d in safe_dirs if d not in non_cave]
         else:
             ordered_dirs = list(safe_dirs)
-        habitual = ordered_dirs[0] if ordered_dirs else None
         if ore_hint is not None:
+            habitual = ordered_dirs[0] if ordered_dirs else None
             prefer_enclosed = not enclosed and len(safe_dirs) > 1
             # Keep enclosure preference ahead of ore direction; only reorder equally safe routes.
             def ore_rank(direction):
@@ -3241,6 +3274,7 @@ class MineDiamond(Skill):
                 reasons[label] = exc.reason or f"unsafe_{exc.stage}"
                 # Even a failed dig may change terrain without incrementing n_actions.
                 safe_dirs.clear()
+                force_probe = True
         card_hit("C-775", "记录下探四向否决原因")
         yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
         remaining = _MAX_STAIR_PATCH
