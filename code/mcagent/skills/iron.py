@@ -4904,7 +4904,9 @@ class SmeltIron(Skill):
                 if not has_more and not (same_vein and any(tuple(p) not in excluded.points for p in candidates)):
                     if state.count("raw_iron"):
                         return
-                    raise
+                    previous_loss = None
+                    card_hit("C-1009", "首批铁矿失收且近场无备选，保留排除点并继续搜矿或探矿")
+                    continue
                 previous_loss = None if same_vein else tuple(pos)
                 continue
             except (_UnsafeOreBatch, MiningToolUnavailable):

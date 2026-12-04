@@ -3247,11 +3247,43 @@ class SmeltIronTests(unittest.TestCase):
             self.run_skill(world)
         self.assertFalse(any(c[0] == "dig" for c in world.calls))
 
-    def test_mining_no_drop_replans(self):
+    def test_mining_no_drop_and_no_safe_prospecting_blocks_on_exposed_iron(self):
         world = IronWorld(blocks={(2, 64, 0): "iron_ore"})
         world.no_drop = True
-        with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
+        with self.assertRaises(EnvBlocked) as blocked:
             self.run_skill(world)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
+
+    def test_mining_failed_drop_pickup_continues_to_ore_outside_nearby_scan(self):
+        first, other = (2, 64, 0), (12, 64, 0)
+        drop_pos = [3.5, 64.0, 0.5]
+        floor = {(x, 63, z): "stone" for x in range(10, 15) for z in range(-2, 3)}
+        world = IronWorld(blocks={**floor, first: "iron_ore", other: "iron_ore"})
+        dig, move = world.dig, world.move_to
+
+        def dig_with_missing_first_drop(pos, **kwargs):
+            world.no_drop = tuple(pos) == first
+            return dig(pos, **kwargs)
+
+        def scan_drops(*, radius, types):
+            if first not in world.blocks:
+                return {"entities": [{"id": 1, "name": "item", "item": "raw_iron", "pos": drop_pos}]}
+            return {"entities": []}
+
+        def reject_pickup(*args, pos, **kwargs):
+            if pos == drop_pos:
+                raise ApiError("path_not_found", "no safe pickup route", {"dist_left": 3})
+            return move(*args, pos=pos, **kwargs)
+
+        world.dig = dig_with_missing_first_drop
+        world.get_entities = scan_drops
+        world.move_to = reject_pickup
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        self.assertTrue(any(s.get("error_code") == "path_not_found" and s.get("pos") == drop_pos for s in steps))
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [first, other])
+        self.assertEqual(state.count("raw_iron"), 1)
 
     def test_pickup_during_empty_drop_scan_does_not_dig_the_next_ore(self):
         first, second = (1, 65, 0), (2, 65, 0)
@@ -3287,7 +3319,7 @@ class SmeltIronTests(unittest.TestCase):
 
         world.get_entities = scan_drops
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
+        with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=2, async_lease=False), ex, state)
         mining = [(op, args.get("pos", args.get("radius"))) for op, args in world.calls
                   if op in ("dig", "get_entities")]
