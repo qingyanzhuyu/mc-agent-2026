@@ -108,6 +108,7 @@ _FOOD_WINDOW_RETRY_S = 0.3
 _FOOD_WINDOW_BACKOFF_S = 15.0
 _FOOD_COOK_SITE_KEY = "gather_food:cook_site"
 _FOOD_COOK_SITE_BACKOFF_S = 15.0
+_FOOD_STATION_RETRY_S = 180.0
 _MAX_MEMO_STATION_DIST: float = 32.0
 _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
@@ -561,7 +562,10 @@ def _try_harvest(op: str, fn, pos):
     return True
 
 
-def _reach_block(ex, state, pos, reach: float, *, deadline: float = math.inf, local_only=False, stationary=False):
+def _reach_block(
+    ex, state, pos, reach: float, *, deadline: float = math.inf, local_only=False, stationary=False,
+    station_cache_key: str | None = None,
+):
     if monotonic() >= deadline:
         return False
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -573,12 +577,23 @@ def _reach_block(ex, state, pos, reach: float, *, deadline: float = math.inf, lo
     if local_only and stand is None:
         return False
     timeout = min(5.0, deadline - monotonic())
-    if not (yield from forage_move(ex, list(stand or pos), rng=1 if stand else 2,
-                                   timeout=timeout, reason="food_reach_block",
-                                   stop_on=("hurt", "death") if local_only else None)):
-        return False
-    after = state.refresh_status(ex.client, max_age_s=0)
-    return _state_dim(after) == _state_dim(st) and can_reach_block(ex, after, pos, reach=reach)
+    if (yield from forage_move(ex, list(stand or pos), rng=1 if stand else 2,
+                              timeout=timeout, reason="food_reach_block",
+                              stop_on=("hurt", "death") if local_only else None)):
+        after = state.refresh_status(ex.client, max_age_s=0)
+        if _state_dim(after) != _state_dim(st):
+            return False
+        if can_reach_block(ex, after, pos, reach=reach):
+            return True
+
+    if station_cache_key is not None and st.get("pos") and monotonic() < deadline:
+        # Cache the failed approach from its starting stance, not where it may have stopped.
+        voxel_cache_for(state).mark_unreachable(
+            station_cache_key, pos, dimension=_state_dim(st), stance_cell=block_cell(st["pos"]),
+            ttl_s=_FOOD_STATION_RETRY_S,
+        )
+        card_hit("C-1112", "补粮抵达工作站失败，按出发脚格退避 180 秒")
+    return False
 
 
 def _food_fuel_plan(ex, state, qty):
@@ -1056,6 +1071,7 @@ class GatherFood(Skill):
                 attempted.add(pos)
                 if not (yield from _reach_block(
                     ex, state, pos, TEMP_STATION_REACH, deadline=deadline, stationary=stationary,
+                    station_cache_key=self.name,
                 )):
                     continue
                 if book.get_lease(pos, dimension=dim) is None and (yield from self._cook_at_food_station(
@@ -1715,7 +1731,9 @@ class GatherFood(Skill):
                 available=lambda cell: cell not in attempted and not craft_table_cooling(state, cell),
             ):
                 attempted.add(pos)
-                if (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)):
+                if (yield from _reach_block(
+                    ex, state, pos, STATION_EYE_REACH, deadline=deadline, station_cache_key=self.name,
+                )):
                     yield from bake_at(pos)
                     return
         if monotonic() >= deadline:

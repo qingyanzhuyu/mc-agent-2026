@@ -354,6 +354,43 @@ class TestCookingOutput(unittest.TestCase):
         self.assertNotEqual(skill.verify_done(state), "")
 
 
+class TestFoodStationApproach(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.enterContext(patch("mcagent.skills.survival_food.monotonic", new=lambda: self.now))
+
+    def blocked_station(self, kind, items):
+        pos = (8, 64, 0)  # Outside interaction reach, inside both memo and fresh scan range.
+        world = FoodWorld(blocks={pos: kind}, items=items)
+        ex, state = world.session()
+        memo_for(state).record_station(kind, pos, dimension="overworld")
+        self.enterContext(patch.object(voxel_cache_for(state), "_clock", new=lambda: self.now))
+
+        def timeout_move(*args, timeout, **kwargs):
+            self.now += timeout
+            raise ApiError("timeout", "station approach timed out")
+
+        move = self.enterContext(patch.object(world, "move_to", side_effect=timeout_move))
+        return ex, state, move
+
+    def test_cook_skips_timed_out_memo_furnace_until_cooldown_expires(self):
+        ex, state, move = self.blocked_station("furnace", {"beef": 1, "coal": 1})
+        for delay, expected_calls in ((0, 1), (179.0, 1), (1.0, 2)):
+            self.now += delay
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertEqual(move.call_count, expected_calls)
+
+    def test_bread_retries_when_budget_cut_off_move_then_cools_full_timeout(self):
+        ex, state, move = self.blocked_station("crafting_table", {"wheat": 3})
+
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 2.0), ex)
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 20.0), ex)
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 20.0), ex)
+
+        self.assertEqual([call.kwargs["timeout"] for call in move.call_args_list], [2.0, 5.0])
+
+
 class TestStaticHunting(unittest.TestCase):
     def test_refreshes_moving_prey_and_uses_two_short_coordinate_moves(self):
         world = MovingCowWorld([10.5, 64, 0.5])
