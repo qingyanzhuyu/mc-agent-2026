@@ -13,14 +13,16 @@ from .block_table import BLOCK_TABLE
 from .camp_plan import empty_slot_count
 from .combat_control import check_interrupted
 from .declutter import drop_junk_in_place
+from .expedition_water import cross_water, water_crossing_width
 from .field import LocalMoveMiss, _support_cells, move_local, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, total_placeable
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, total_placeable
 from .landmark_nav import (
-    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor,
+    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, _nearby_landmark_anchors, available_landmark_anchors,
+    walk_to_landmark_anchor,
 )
 from .lava_mine_route import walk_recorded_lava_route
-from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_underground, underground_lava_sources
+from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
 from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
@@ -31,7 +33,7 @@ from .observations import completed_advancements, observe_block
 from .registry import register
 from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos, voxel_line_cells
 from .surface_return import is_underground
-from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS
 from .world_memo import is_lava_bucket_source, memo_for
 
 
@@ -41,6 +43,7 @@ _MEMO_MAX_VERTICAL_GAP = 12
 _MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
+_MAX_BANK_DROP = 4
 _ROUTE_COOLDOWN_S = 300.0
 _BUCKET_EYE_REACH = 3.75
 _MINE_LAVA_RADIUS = 24
@@ -288,7 +291,7 @@ def _choose_approach(ex, status, start, sources, *, rescan=False):
         rise = start[1] - y
         if -1 <= rise <= 2:
             steps, max_gap = (0, 1, -1), 2
-        elif not rescan and 3 <= rise <= 4 and _in_local_range(status, source):
+        elif not rescan and 3 <= rise <= _MAX_BANK_DROP and _in_local_range(status, source):
             steps, max_gap = (0, -1, -2), 3
         else:
             continue
@@ -493,6 +496,70 @@ def _cool_lava_anchor(memo, anchor, dimension):
     card_hit("C-933", "岩浆锚点路线确认受阻，冷却 300 秒")
 
 
+def _cross_lava_gap(ex, state, status, anchor):
+    """Board only from at most three dry steps away and with a checked landing."""
+    scope, epoch, hp = state.world_scope(), ex._preempt_epoch, status.get("health", 20)
+
+    approach_steps = 3
+
+    def safe(pose):
+        return (state.world_scope() == scope and ex._preempt_epoch == epoch
+                and not state.safety_intent and not state.get_active_escape()
+                and not is_night_shelter_window(pose) and pose.get("health", 20) >= hp
+                and safe_for_night_work(state, {**pose, "in_vehicle": None}, clear_dist=8.0, min_hp=12.0))
+
+    if scope[0] != "overworld" or state.night_water_reentry_locked() or not safe(status):
+        return False
+    start = _grounded_cell(ex, status)
+    sx, sy, sz = start
+    offsets = range(-approach_steps, approach_steps + 1)
+    nearby = ((sx + dx, sy + dy, sz + dz) for dx in offsets for dz in offsets
+              if abs(dx) + abs(dz) <= approach_steps for dy in offsets)
+    snapshot = _stance_snapshot(ex, nearby)
+    parents = {start: None}
+    pending = [(start, 0)]
+    ax, _, az = anchor
+    closer_than = math.hypot(ax - sx, az - sz)
+    for here, depth in pending:
+        x, y, z = here
+        for direction in _CARDINALS:
+            dx, dz = direction
+            if (ax - x) * dx + (az - z) * dz <= 0:
+                continue
+            if (width := water_crossing_width(ex, state, here, direction)) is None:
+                continue
+            if math.hypot(ax - x - (width + 1) * dx, az - z - (width + 1) * dz) >= closer_than:
+                continue
+            path, cell = [], here
+            while cell != start:
+                path.append(cell)
+                cell = parents[cell]
+            current = start
+            for step in reversed(path):
+                pose = state.refresh_status(ex.client, max_age_s=0)
+                if not safe(pose) or _grounded_cell(ex, pose) != current:
+                    raise Replan("赴岩浆岸边时安全状态或站位已变化")
+                if not _step_clear(ex, current, step, None, force=True):
+                    return False
+                yield from move_local(ex, state, _foot_center(step), rng=0, max_distance=3,
+                                      require_move=True, retries=0, stop_on=("hurt", "death"))
+                current = step
+            if _grounded_cell(ex, state.st) != here:
+                return False
+            if (yield from cross_water(ex, state, direction, safe=safe)):
+                card_hit("C-1131", "地表岩浆干路被水截断，经双岸复核的短水道乘船抵达对岸")
+                return True
+            return False
+        if depth < approach_steps:
+            for dx, dz in _CARDINALS:
+                for dy in (0, -1, 1):
+                    step = x + dx, y + dy, z + dz
+                    if step not in parents and _step_clear(ex, here, step, snapshot):
+                        parents[step] = here
+                        pending.append((step, depth + 1))
+    return False
+
+
 def _rescan_landmark(ex, state, status, start, observed):
     """Visit a landmark only from outside underground lava worksites."""
     if lava_underground(state, ex):
@@ -503,8 +570,8 @@ def _rescan_landmark(ex, state, status, start, observed):
     anchors, surface_anchors = _lava_anchors(memo, dimension)
     candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE)
     last_blocked = None
-    for anchor in sorted(available_landmark_anchors(memo, candidates, dimension=dimension),
-                         key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell))):
+    ordered = sorted(candidates, key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell)))
+    for anchor in available_landmark_anchors(memo, ordered, dimension=dimension):
         if dimension == "overworld" and anchor[1] < SURFACE_LAVA_MIN_Y:
             continue  # Underground sources only go through the dry mine corridor path.
         surface = _is_surface_anchor(anchor, surface_anchors)
@@ -532,8 +599,10 @@ def _rescan_landmark(ex, state, status, start, observed):
             else:
                 card_hit("C-706", "远距岩浆地标交给分段导航，到干燥站位后再查源格与高差")
                 if surface:
-                    yield from walk_to_landmark_anchor(ex, state, status, anchor, label="surface_lava",
-                                                       rng=5, surface=True)
+                    yield from walk_to_landmark_anchor(
+                        ex, state, status, anchor, label="surface_lava", rng=5, surface=True,
+                        cross_gap=lambda pose: _cross_lava_gap(ex, state, pose, anchor),
+                    )
                 else:
                     yield from walk_to_landmark_anchor(ex, state, status, anchor, label="lava_source", rng=4)
         except LandmarkRouteBlocked as err:
@@ -542,6 +611,18 @@ def _rescan_landmark(ex, state, status, start, observed):
             if lava_underground(state, ex):
                 return None
             _cool_lava_anchor(memo, anchor, dimension)
+            if dimension == "overworld" and surface and not local:
+                # The approach failed, not the individual liquid cell. Avoid
+                # repeating it for every other source block in the same pool.
+                cooled = False
+                for neighbor in _nearby_landmark_anchors(
+                        state, ("surface_lava", "lava_source"), anchor, dimension=dimension):
+                    if not memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
+                        memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
+                                              error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
+                        cooled = True
+                if cooled:
+                    card_hit("C-1131", "同一岩浆池的邻近源格共享受阻路线冷却")
             last_blocked = err
             current = state.st
             if current["pos"] != status["pos"]:
@@ -603,7 +684,7 @@ def _surface_lava_wait(state, status):
     )
 
 
-def _fill_underground(ex, state, sources=None):
+def _fill_underground(ex, state, sources=None, *, covered_only=False):
     """Use recorded treads before cutting, then share one short-tunnel budget."""
     if bare(state.st["dimension"]) != "overworld":
         return False
@@ -641,8 +722,8 @@ def _fill_underground(ex, state, sources=None):
         yield from _fill_source(ex, state, source, underground=True)
         return True
 
-    memo = memo_for(state)
-    for entry in memo.query("lava_source", dimension="overworld", origin=state.st):
+    entries = () if covered_only else memo_for(state).query("lava_source", dimension="overworld", origin=state.st)
+    for entry in entries:
         source = entry.pos
         if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y:
             continue
@@ -662,7 +743,8 @@ def _fill_underground(ex, state, sources=None):
 
     if sources is None:
         return False  # Caller is still evaluating surface options.
-    for source in underground_lava_sources(ex, state, state.st, sources, allow_cauldron=True):
+    candidates = sources if covered_only else underground_lava_sources(ex, state, state.st, sources, allow_cauldron=True)
+    for source in candidates:
         found = True
         if source not in tried and (yield from fill_from_tunnel(source)):
             return True
@@ -670,6 +752,27 @@ def _fill_underground(ex, state, sources=None):
     if not found and (pause := _surface_lava_wait(state, state.st)) is not None:
         raise pause
     raise _blocked("safe_lava_access" if found else "lava_source")
+
+
+def _fill_covered_lava(ex, state, status, start, sources):
+    """An exposed scan hit can still be under solid rock at a surface-like Y."""
+    if (status["dimension"] != "overworld" or is_night_shelter_window(status) or state.safety_intent
+            or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)
+            or not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0)):
+        return False
+    covered = []
+    for source in sources:
+        x, y, z = source
+        if start[1] - y <= _MAX_BANK_DROP or not lava_tunnel_range(start, source):
+            continue
+        roof = _observe(ex, (x, y + _MAX_BANK_DROP, z), force=True)
+        if (bare(roof.get("name")) == OCCLUDED or _dry_support(roof)) and _observed_mine_source(ex, source):
+            covered.append(source)
+    if not covered:
+        return False
+    covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
+    card_hit("C-1131", "现场见到浅层有顶岩浆源，复用限额下探巷道而非地表取浆")
+    return (yield from _fill_underground(ex, state, covered, covered_only=True))
 
 
 def mine_lava_sources(ex, state, status, *, radius=5, limit=12):
@@ -924,6 +1027,8 @@ class FillLavaBucket(Skill):
             choice = _choose_approach(ex, status, start, sources)
             anchor = None
             if choice is None:
+                if (yield from _fill_covered_lava(ex, state, status, start, sources)):
+                    return
                 before = status["pos"]
                 if (yield from _fill_underground(ex, state)):
                     return
@@ -946,6 +1051,8 @@ class FillLavaBucket(Skill):
                         return
                     sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
                     choice = _choose_approach(ex, status, start, sources)
+                    if choice is None and (yield from _fill_covered_lava(ex, state, status, start, sources)):
+                        return
             if choice is None:
                 if anchor is not None:
                     _LOCAL_MISS[state] = (_scan_region(state, status), monotonic())

@@ -383,6 +383,7 @@ def walk_to_landmark_anchor(
     final_stands: Callable[[Point3], list[Cell]] | None = None,
     follow_surface_grade: bool = False, resume_key: str | None = None,
     buried: BuriedTravel | None = None, cool_on_failure: bool = True,
+    cross_gap: Callable[[dict], Generator[dict, None, bool]] | None = None,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = (approach is not None and not surface) or final_stands is not None
@@ -542,6 +543,18 @@ def walk_to_landmark_anchor(
                     card_hit("C-1138", "无航点退出前短时复读确认落地")
             check_damage(st, after)
             after = yield from guard(after)
+            if surface and cross_gap is not None and leg + 1 < max_legs:
+                crossing, cross_gap = cross_gap, None
+                crossed = yield from crossing(after)
+                after = state.refresh_status(ex.client, max_age_s=0)
+                check_interruption()
+                check_damage(st, after)
+                after = yield from guard(after)
+                if crossed:
+                    st = after
+                    attempted.clear()
+                    stalled_hops = 0
+                    continue
             if check_status is not None:
                 check_status(after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")

@@ -10,6 +10,8 @@ from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF, village_lead
 from mcagent.skills.expedition_water import cross_water
+from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.sightline import block_cell, eye_to_block_dist
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.village_run import village_run_anchor
@@ -165,6 +167,79 @@ class WaterWorld(GridWorld):
         records = drive(flow(), ex)
         assert len(ex.acts) == len([row for row in records if row["op"] != "look"])
         return result[0], records, state
+
+
+class LavaAcrossWaterTests(unittest.TestCase):
+    class World(WaterWorld):
+        source = (38, 63, 0)
+
+        def __init__(self, *, blocked):
+            super().__init__(items={"oak_boat": 1, "bucket": 1})
+            self.st.update(pos=[-0.5, 64.0, 0.5], is_day=True, time_of_day=1000)
+            self.blocks[self.source] = "lava"
+            if blocked:
+                self.blocks.update({(3, 64, z): "stone" for z in range(-4, 5)})
+
+        def get_block(self, pos):
+            x, y, z = cell = block_cell(pos)
+            if cell == self.source and cell in self.blocks:
+                return {"name": "lava", "properties": {"level": 0}}
+            # The straight long-hop corridor is water, but the far bank
+            # connects to the pool by a dry strip just off that corridor.
+            if y == 63 and 9 <= x < 30 and abs(z) < 2:
+                return {"name": "water", "properties": {"level": 0}}
+            return super().get_block(pos)
+
+        def find_blocks(self, types=None, radius=16, limit=20, **_):
+            return super().find_blocks(types, radius, limit)
+
+        def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+            if self.st["in_vehicle"]:
+                return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
+            self._assert_dry()
+            tx, ty, tz = block_cell(pos)
+            assert self.get_block((tx, ty - 1, tz))["name"] == "grass_block"
+            if self.st["pos"][0] < 0:
+                assert (tx, ty, tz) == (0, 64, 0)
+            return GridWorld.move_to(self, pos=pos, rng=rng, stop_on=stop_on)
+
+        def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+            if entity_id is not None:
+                return super().interact(pos, entity_id, item, stop_on=stop_on)
+            self._assert_dry()
+            assert tuple(pos) == self.source and item == "bucket"
+            assert self.items["bucket"] == 1
+            self.blocks.pop(self.source)
+            self.items.update(bucket=0, lava_bucket=1)
+            return {"changed": True}
+
+        def advancements(self, **_):
+            return {"ready": True, "advancements": []}
+
+    def test_uses_observed_shore_crossing_before_rescanning_remembered_lava(self):
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                world = self.World(blocked=blocked)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", world.source)
+                if blocked:
+                    # Resource-backed source cells are not surface-lava landmarks.
+                    neighbor = (39, 63, 0)
+                    memo.ingest_find_blocks({"blocks": [{"pos": neighbor, "name": "lava",
+                                                         "properties": {"level": 0}}]})
+                    with self.assertRaises(LandmarkRouteBlocked):
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(state.count("bucket"), 1)
+                    self.assertTrue(memo.is_blocked(world.source, category="landmark"))
+                    self.assertTrue(memo.is_blocked(neighbor, category="landmark"))
+                    self.assertIn(neighbor, [entry.pos for entry in memo.query("lava_source")])
+                else:
+                    steps = drive(FillLavaBucket(), ex, state)
+                    self.assertIn("dismount", ex.acts)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertTrue(steps[-1]["inventory_confirmed"])
 
 
 class ExpeditionWaterTests(unittest.TestCase):
