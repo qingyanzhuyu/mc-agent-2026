@@ -22,32 +22,6 @@ from tests.test_phase1_mine_return_shelter_death import _sealed_room, _sealed_se
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
 
 
-class _IdleMineWorld(RichGridWorld):
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        worn = next((stack for stack in inv["items"] if stack["name"] == "stone_pickaxe"), None)
-        if worn is not None:
-            copies = worn["count"]
-            worn.update(count=1, durability=[7, 131])
-            inv["held"] = worn.copy()
-            # A newly crafted pick is a separate, undamaged stack.
-            inv["items"].extend(
-                {"name": "stone_pickaxe", "count": 1, "slot": len(self.items) + i, "durability": [131, 131]}
-                for i in range(copies - 1)
-            )
-        return inv
-
-    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
-        if tool is not None:
-            self._need(tool)
-        return {**super().dig(pos, collect, stop_on=stop_on), "tool": tool}
-
-
-def _mine_tunnel():
-    return {(x, y, z): "andesite" for x in range(-2, 3) for z in range(-2, 3)
-            for y in range(33, 38) if (x, y, z) not in ((0, 34, 0), (0, 35, 0))}
-
-
 class IdleFillerTests(unittest.TestCase):
     def setUp(self):
         self.clock = _FakeClock(initial=0)
@@ -71,56 +45,19 @@ class IdleFillerTests(unittest.TestCase):
         self.assertEqual(world.blocks[(3, 65, 0)], "iron_ore")
         self.assertNotIn("move_to", ex.acts)
 
-    def _mine_pick_session(self, blocks, **stock):
-        world = _IdleMineWorld(pos=(0.5, 34, 0.5), blocks=blocks,
-                               items={"cobblestone": 3, "stick": 2, **stock})
-        world.st.update(is_day=True, dimension="overworld")
+    def test_underground_replaces_low_durability_pick_without_moving(self):
+        world = RichGridWorld(pos=(0.5, 34, 0.5), blocks={
+            (0, 33, 0): "stone", (0, 36, 0): "stone", (1, 34, 0): "crafting_table",
+        }, items={"stone_pickaxe": 1, "cobblestone": 3, "stick": 2})
         ex, state = world.session()
+        inventory = world.inventory()
+        next(stack for stack in inventory["items"] if stack["name"] == "stone_pickaxe")["durability"] = [29, 131]
+        state.set_inventory(inventory)
         remember_underground(state)
-        self.planner.rules.station_client = world
-        return world, ex, state
-
-    def test_underground_reuses_reachable_table_without_wood_or_a_pick(self):
-        table = (1, 34, 0)
-        blocks = {**_mine_tunnel(), table: "crafting_table"}
-        world, ex, state = self._mine_pick_session(blocks)
         dec = self.planner._choose_idle_filler(state, self.idle)
         drive(dec.skill, ex, state)
+        self.assertEqual(state.count("stone_pickaxe"), 2)
         self.assertNotIn("move_to", ex.acts)
-        self.assertEqual(world.blocks, blocks)
-        self.assertEqual(state.count("stone_pickaxe"), 1)
-
-    def test_underground_carves_one_recess_for_spare_pick_and_reclaims_table(self):
-        blocks = _mine_tunnel()
-        world, ex, state = self._mine_pick_session(
-            blocks, stone_pickaxe=1, cobblestone=423, stick=4, spruce_log=3,
-        )
-        dec = self.planner._choose_idle_filler(state, self.idle)
-        self.assertEqual((dec.skill.name, dec.skill.args["item"]), ("idle_gear", "stone_pickaxe"))
-        steps = drive(dec.skill, ex, state)
-        carve, place, reclaim = [step for step in steps if step["op"] in ("dig", "place")]
-        self.assertEqual((carve["op"], place["op"], reclaim["op"]), ("dig", "place", "dig"))
-        self.assertEqual(carve["pos"], place["pos"])
-        self.assertEqual(place["pos"], reclaim["pos"])
-        self.assertEqual(state.pos, [0.5, 34, 0.5])
-        self.assertNotIn("move_to", ex.acts)
-        del blocks[tuple(carve["pos"])]
-        self.assertEqual(world.blocks, blocks)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual([stack["durability"][0] for stack in state.inventory["items"]
-                          if stack["name"] == "stone_pickaxe"], [7, 131])
-
-    def test_underground_skips_spare_pick_without_a_usable_table_plan(self):
-        blocks = {**_mine_tunnel(), (2, 34, 0): "crafting_table"}
-        for stock, expected in (
-            ({"stone_pickaxe": 1}, "idle_ore"),
-            ({"stone_pickaxe": 1, "oak_planks": 2, "spruce_planks": 2}, "idle_ore"),
-            ({"spruce_log": 3}, None),
-        ):
-            with self.subTest(stock=stock):
-                _, _, state = self._mine_pick_session(blocks, **stock)
-                dec = self.planner._choose_idle_filler(state, self.idle)
-                self.assertEqual(dec.skill.name if dec else None, expected)
 
     def test_day_surface_tops_up_two_logs(self):
         world = RichGridWorld(items={"oak_log": 3})

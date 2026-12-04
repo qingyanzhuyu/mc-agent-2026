@@ -1,8 +1,6 @@
 """Local work variants reserved for the campaign's idle dispatcher."""
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
@@ -10,37 +8,18 @@ from .base import Param, Skill, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
 from .field import scan_blocks
-from .items import bare, best_pickaxe
+from .items import bare
 from .mine_return import is_underground_in_mine
-from .mining import _local_craft_planks, _nearby_work_tables, try_craft_spare_stone_pick
+from .mining import try_craft_spare_stone_pick
 from .night_shelter import hostile_clear, is_night_shelter_window, shelter_at_stance
 from .observations import observe_block
 from .ore_ledger import mine_reachable_ores_and_record
-from .recipes import _at_table, _table_position, craft_recipe, craft_table_cooling
+from .recipes import _table_position, craft_recipe
 from .sightline import block_cell, can_reach_block, eye_to_block_dist
 from .survival_farm import _gather_wheat
 from .survival_food import GatherFood, food_hunt_stance_ready
 from .voxel_cache import track_local_mutation
 from .world_memo import ALL_LOG_BLOCKS, memo_for
-
-
-def idle_spare_pick_worksite_ready(state, st, client, *, can_carve):
-    """A reachable table or the supplies and tool to set up one locally."""
-    if can_carve and (state.count("crafting_table")
-                      or _local_craft_planks(state, make_table=True, make_sticks=False) is not None):
-        return True
-    if not callable(getattr(client, "find_blocks", None)):
-        return False
-    terrain = SimpleNamespace(client=client, state=state)
-    scope = state.world_scope()
-    try:
-        return (any(not craft_table_cooling(state, cell) and _at_table(terrain, state, cell)
-                    for cell in _nearby_work_tables(terrain, st))
-                and state.world_scope() == scope and state.pos == st["pos"])
-    except ApiError as exc:
-        if exc.code not in ("not_loaded", "not_ready"):
-            raise
-        return False
 
 
 def idle_surface_threat_clear(state, st):
@@ -164,9 +143,7 @@ class IdleGear(Skill):
             state.refresh_inventory(ex.client)
             yield from craft_recipe(ex, state, item, goal_qty=state.count(item) + 1, shelter_only=True,
                                     allow_slot_clear=False)
-        elif item != "stone_pickaxe" or not (yield from try_craft_spare_stone_pick(
-                ex, state, preemptive=True, can_carve=bool(best_pickaxe(state)),
-                on_carve=lambda: card_hit("C-890", "填充补镐在矿道侧壁开出安全工作台凹位"))):
+        elif item != "stone_pickaxe" or not (yield from try_craft_spare_stone_pick(ex, state, preemptive=True)):
             raise Replan("无可达工作台或安全工位，未补备用石镐")
 
 
