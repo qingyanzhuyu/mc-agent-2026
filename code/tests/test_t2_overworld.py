@@ -279,6 +279,55 @@ class TacticalFishingLandmarkTests(unittest.TestCase):
             now += 120
             self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo), "")
 
+    def test_first_empty_water_stop_can_continue_to_the_next_anchor_while_wading(self):
+        first, second = (10, 63, 0), (26, 63, 0)
+        world = OverworldTestWorld(blocks={first: "water", second: "water"}, items={"water_bucket": 1})
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("water", "water", first)
+        memo.record_landmark("river", second)
+        move_to = world.move_to
+
+        def move(*args, **kwargs):
+            result = move_to(*args, **kwargs)
+            world.st.update(on_ground=False, in_water=True, submerged=False)
+            if result["pos"][0] >= second[0]:
+                world.entities = [{"id": 11, "name": "salmon", "type": "animal", "pos": [27.5, 63, 0.5]}]
+            return result
+
+        with patch.object(world, "move_to", side_effect=move):
+            drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual([params["pos"] for op, params in world.calls if op == "move_to"],
+                         [[10.5, 63.0, 0.5], [26.5, 63.0, 0.5]])
+        self.assertEqual(state.count("salmon_bucket"), 1)
+
+    def test_underground_water_neither_wakes_nor_routes_surface_fishing(self):
+        for kind in ("low_landmark", "low_source", "mine_source", "mine_route"):
+            with self.subTest(kind=kind):
+                world = OverworldTestWorld(items={"water_bucket": 1})
+                world.st.update(is_day=True, time_of_day=6000)
+                ex, state = world.session()
+                memo = memo_for(state)
+                cell = (9, 48 if kind.startswith("low_") else 61, 0)
+                if kind == "low_source":
+                    memo.record_seen("water", "water", cell)
+                else:
+                    memo.record_landmark("water", cell)
+                    if kind == "mine_source":
+                        memo.confirm_water_source(cell, access="mine")
+                    elif kind == "mine_route":
+                        route = ((6, 64, 0), (7, 63, 0), (8, 62, 0), cell)
+                        memo.set_mine_shaft(route[0], lowest_pos=cell, route=route)
+
+                self.assertFalse(t2_overworld.fishing_water_anchor_seen(state, state.st, memo))
+                with self.assertRaises(EnvBlocked) as ctx:
+                    drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+                self.assertEqual((ctx.exception.missing_predicate, ctx.exception.wake_on),
+                                 ("fish_at_water", "entity_seen"))
+                self.assertEqual(ex.acts, [])
+
     def test_fish_found_after_landmark_travel_allows_bucket_crafting(self):
         water = (26, 64, 0)
         world = OverworldTestWorld(

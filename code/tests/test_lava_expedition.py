@@ -1,12 +1,13 @@
 import unittest
+from unittest.mock import patch
 
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.iron_lava import FillLavaBucket, _fill_expedition
 from mcagent.skills.lava_expedition import visit_memo_lava
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
 from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.mining import MineStepUnsafe
-from mcagent.skills.sightline import block_cell, eye_to_block_dist
+from mcagent.skills.sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_iron_lava import ExpeditionWorld
@@ -43,7 +44,7 @@ class BankWorld(ExpeditionWorld):
         return super().dig(pos, collect, tool=tool, stop_on=stop_on)
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
-        assert eye_to_block_dist(self.st, pos) <= 3.75, (self.st['pos'], pos)
+        assert eye_to_block_dist(self.st, pos) <= DIG_EYE_REACH, (self.st['pos'], pos)
         return super().interact(pos, entity_id, item, stop_on=stop_on)
 
     def start_expedition(self):
@@ -53,6 +54,88 @@ class BankWorld(ExpeditionWorld):
 
 
 class MemoLavaBankTests(unittest.TestCase):
+    def test_bucket_cools_only_the_blocked_source_and_cuts_to_its_pool_neighbor(self):
+        world = BankWorld(source_x=2)
+        start, blocked = (0, -20, 0), (0, -21, 1)
+        world.blocks[blocked] = 'lava'
+        # The +X tread is the only cut available. The real pool neighbor in its
+        # shell makes it unsafe for the first lead, but legal for the second.
+        for cell in ((0, -18, 0), (-1, -20, 0), (0, -20, -1), (0, -20, 1)):
+            world.blocks[cell] = 'bedrock'
+        ex, state = world.session()
+        memo = memo_for(state)
+        for source in (blocked, world.source):
+            memo.record_seen('lava_source', 'lava', source)
+        self.assertEqual([set(pool.sources) for pool in memo.lava_pools()], [{blocked, world.source}])
+        # The route miss must not become a third pool-wide failure.
+        for _ in range(2):
+            memo.record_lava_failure(blocked)
+
+        with patch('mcagent.skills.lava_expedition.card_hit') as marker:
+            drive(_fill_expedition(ex, state), ex)
+
+        self.assertTrue(memo.lava_cooling(blocked))
+        self.assertFalse(memo.lava_cooling(world.source))
+        pool, = memo.lava_pools()
+        self.assertEqual((pool.status, pool.sources, pool.successes), ('good', (blocked,), 1))
+        self.assertEqual((state.count('bucket'), state.count('lava_bucket')), (0, 1))
+        self.assertEqual([tuple(q['pos']) for op, q in world.calls if op == 'interact'], [world.source])
+        self.assertEqual({tuple(q['pos']) for op, q in world.calls if op == 'dig'},
+                         {(1, -20, 0), (1, -19, 0)})
+        self.assertEqual(world.get_block(blocked)['name'], 'lava')
+        self.assertIn((start, (1, -20, 0)), [tuple(map(block_cell, p)) for p in recorded_mine_waypoints(state)])
+        self.assertEqual(sum(call.args[0] == 'C-1304' for call in marker.call_args_list), 2)
+        self.assertEqual(drive(visit_memo_lava(ex, state, lambda _: self.fail('源格仍在冷却'), bucket=True), ex), [])
+
+    def test_only_bucket_hands_off_from_a_bank_beyond_casting_reach(self):
+        for bucket in (True, False):
+            with self.subTest(bucket=bucket):
+                world = BankWorld(y=-18, source_x=3)
+                for stance in ((-1, -18, 0), (1, -18, 0), (2, -19, 0)):
+                    world.open_stance(stance)
+                ex, state = world.start_expedition()
+                self.assertGreater(eye_to_block_dist(state.st, world.source), 3.75)
+
+                if bucket:
+                    drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(state.count('lava_bucket'), 1)
+                    self.assertEqual(block_cell(state.pos), (0, -18, 0))
+                    self.assertNotIn('move_to', ex.acts)
+                else:
+                    def work(source):
+                        self.assertEqual(source, world.source)
+                        self.assertLessEqual(eye_to_block_dist(state.st, source), 3.75)
+                        yield from ()
+                        return True
+
+                    drive(visit_memo_lava(ex, state, work), ex)
+                    self.assertEqual(block_cell(state.pos), (1, -18, 0))
+
+                self.assertNotIn('dig', ex.acts)
+
+    def test_bucket_does_not_cool_a_lead_when_excavation_is_interrupted(self):
+        world = BankWorld()
+        other = (13, -20, 0)
+        world.blocks[other] = 'lava'
+        ex, state = world.start_expedition()
+        memo = memo_for(state)
+        memo.record_seen('lava_source', 'lava', world.source)
+        memo.record_seen('lava_source', 'lava', other)
+        dig = world.dig
+
+        def hurt_during_dig(*args, **kwargs):
+            receipt = dig(*args, **kwargs)
+            world.st['health'] -= 1
+            return receipt
+
+        with patch.object(world, 'dig', side_effect=hurt_during_dig), self.assertRaises(Replan):
+            drive(_fill_expedition(ex, state), ex)
+
+        self.assertEqual(ex.acts.count('dig'), 1)
+        self.assertNotIn('interact', ex.acts)
+        self.assertFalse(memo.lava_cooling(world.source))
+        self.assertFalse(memo.lava_cooling(other))
+
     def test_cuts_twelve_block_same_level_approach_without_opening_lava_at_feet(self):
         world = BankWorld()
         ex, state = world.start_expedition()

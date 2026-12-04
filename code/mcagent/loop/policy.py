@@ -3682,8 +3682,11 @@ class RulePlanner:
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
         st = state.st
+        night = is_night_shelter_window(st)
         if (self._post_diamond_quota(state) is not None or st.get("on_ground") is not True
-                or not safe_for_night_work(state, st, clear_dist=12.0) or not diamond_push_ready(state, is_daytime(state))):
+                or not safe_for_night_work(state, st, clear_dist=12.0, client=self.station_client if night else None,
+                                           verify_isolation=night)
+                or not diamond_push_ready(state, is_daytime(state))):
             return None
         for gid in (*DIAMOND_GEAR_PHASES, "mine_diamond"):
             goal = self.ledger_map.get(gid)
@@ -4473,7 +4476,15 @@ class RulePlanner:
         if probe_first_iron:
             active_goals = tuple(g for g in active_goals if g.id in FIRST_IRON_GOALS)
         elif not state.inventory_dirty and state.count("bucket") and "lava_bucket" in normalize_goal_ids(self.target_goal):
-            active_goals = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
+            pruned = resolve_active_goals(active_goals, target_goal=self.target_goal, state=state)
+            lava = self.ledger_map["lava_bucket"]
+            if (not self._autonomous_target and len(pruned) < len(active_goals)
+                    and not is_goal_achieved(lava, state, self.completed_advancements)):
+                kept_ids = {g.id for g in pruned}
+                if any(g.id in lava.prereq_goals and g.id not in kept_ids
+                       and not is_prereq_satisfied(g, state, self.completed_advancements) for g in active_goals):
+                    card_hit("C-1260", "定向取浆持空桶，裁掉尚未满足的炼铁或铁镐前置")
+            active_goals = pruned
         elif self._gate_campaign_tiers and not self.target_goal:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:
@@ -4682,6 +4693,7 @@ class RulePlanner:
             state, info, now=now, extra_work=diamond_candidates(), first_iron=iron_rush,
             protection_work=protection, armor_earned=iron_armor_earned(state, self.completed_advancements),
             defer_food=iron_rush and not first_iron_needs_food(float(st.get("food", 20)), state.hp),
+            client=self.station_client,
         )
         for name, args in candidates:
             if diamond is not None and name == diamond[0].name:
@@ -4690,7 +4702,7 @@ class RulePlanner:
                 if name == "eat_food":
                     skill.shelter_only = True
                 return skill, upgrade[3] if (name, args) in protection else None
-        if shelter_descent_ready(state, st, info):
+        if shelter_descent_ready(state, st, info, client=self.station_client):
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info, diamond=diamond)
             if choice is not None and choice.skill is not None:
                 return choice.skill, diamond[1] if diamond is not None and diamond[0] is choice.skill else None
@@ -5075,6 +5087,7 @@ class RulePlanner:
                 iron_count=8 if needs_gear else shield_iron, bucket_prep_only=quota is not None,
                 first_iron=self._first_iron_phase(state),
                 armor_iron_count=helmet_iron,
+                client=self.station_client,
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == CraftIronGear.name and args["item"] == "iron_pickaxe":

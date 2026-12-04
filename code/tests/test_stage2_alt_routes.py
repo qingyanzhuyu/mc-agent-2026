@@ -209,7 +209,7 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
         anchor = (20, 64, 0)
         world = ScriptedWorld(blocks={(0, 63, 0): "stone"}, items={"bucket": 1})
         world.st.update(dimension="overworld", is_day=True)
-        world.queue("find_blocks", {"blocks": []})
+        world.queue("find_blocks", {"blocks": []}, {"blocks": []})
         ex, state = world.session()
         memo = memo_for(state)
         now = 1000.0
@@ -253,7 +253,7 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
                                       items={"bucket": 1})
                 world.st.update(dimension="overworld", is_day=True)
                 if wake_on != "day":
-                    world.queue("find_blocks", {"blocks": []})
+                    world.queue("find_blocks", {"blocks": []}, {"blocks": []})
                 ex, state = world.session()
                 memo = memo_for(state)
                 memo.set_mine_shaft((0, 70, 0), lowest_pos=(0, y, 0))

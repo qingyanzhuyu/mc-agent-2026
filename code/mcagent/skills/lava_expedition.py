@@ -26,7 +26,7 @@ from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_for_night_work, shelter_at_stance
 from .reach_check import _protected
-from .sightline import block_cell, can_reach_block
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .voxel_cache import get_block_snapshot
 from .world_memo import is_lava_bucket_source, memo_for
 
@@ -74,14 +74,14 @@ def _saved_route(state, memo):
     return saved_shaft_route(shaft) or (shaft_waypoints(state, shaft, target_y=-64) if shaft else [])
 
 
-def _leads(state, status, excluded):
+def _leads(state, status, excluded, *, bucket):
     here = block_cell(status["pos"])
     memo = memo_for(state)
     route = _saved_route(state, memo)
     tails = [block_cell(trail[-1]) for trail in recorded_mine_waypoints(state) if trail]
     leads = {}
     for pos, tentative in _memo_sources(memo, here):
-        if pos not in excluded:
+        if pos not in excluded and (not bucket or not memo.lava_cooling(pos)):
             leads.setdefault(pos, tentative)
     if not leads:
         return [], route
@@ -182,8 +182,10 @@ def _return_prefix(state, here, saved):
 
 
 class _Expedition:
-    def __init__(self, ex, state, status):
+    def __init__(self, ex, state, status, *, bucket=False):
         self.ex, self.state = ex, state
+        self.bucket = bucket
+        self.excavated = False
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.hp = status["health"]
         self.underground = _underground(ex, state)
@@ -230,8 +232,9 @@ class _Expedition:
         gap = _gap(here, source)
         if not 1 <= gap <= 3 or not 0 <= here[1] - source[1] <= 2:
             return False
+        reach = DIG_EYE_REACH if self.bucket else 3.75
         if (not dry_footing(ex, here, SOLID_SUPPORT)
-                or not can_reach_block(ex, status, source, reach=3.75, passable=_DRY_AIR, reject_waterlogged=True,
+                or not can_reach_block(ex, status, source, reach=reach, passable=_DRY_AIR, reject_waterlogged=True,
                                        read_block=lambda p: mining_block(ex, p, force=True))):
             return False
         block = get_block_snapshot(ex.client, source, force=True)
@@ -307,9 +310,11 @@ class _Expedition:
             return total_placeable(state) >= _SEAL_RESERVE
 
         if y > here[1]:
-            return (yield from cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, self.check,
-                                                 allowed_sources=allowed_sources))
-        if y < here[1]:
+            if not (yield from cut_lava_bank_step(
+                ex, state, here, step, cuts, allowed, before_action, self.check, allowed_sources=allowed_sources,
+            )):
+                return False
+        elif y < here[1]:
             yield from mine_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
                                  before_dig=before_dig, collect_ores=(), plug_caves=False,
                                  strict=True, explicit_pick=True, surface=surface)
@@ -319,6 +324,9 @@ class _Expedition:
                                        allowed_fluids=allowed_sources)
             if cuts:
                 card_hit("C-1220", f"挖通并走入朝岩浆 {source} 的一格 1×2 横巷")
+        if cuts and self.bucket and not self.excavated:
+            self.excavated = True
+            card_hit("C-1304", f"沿安全阶梯或横巷开凿，从 {here} 走到干燥落点 {step} 去装桶")
         return True
 
     def route(self, start, source, saved, *, bypass=None):
@@ -435,6 +443,10 @@ def _try_route(trip, source, saved, *, bypass=None):
                 or detail.get("interrupted_by") or detail.get("dimension_changed")):
             raise
         trip.check(state.st)
+        if trip.bucket:
+            memo.cool_lava_source(source, cooldown_s=_COOLDOWN)
+            card_hit("C-1304", f"装桶路线 {source} 不通，仅冷却该源格并换线索：{err}")
+            return False
         # A quarantined tread is a source-specific route miss, not a failed pool worksite.
         if bypass is None:
             memo.record_lava_failure(source)
@@ -456,15 +468,15 @@ def bypass_memo_lava_edge(ex, state, source, stall):
     return (yield from _try_route(trip, source, _saved_route(state, memo_for(state)), bypass=stall))
 
 
-def visit_memo_lava(ex, state, work, *, excluded=()):
-    """Try the highest-ranked memo source after near-field work; hand off only after a fresh reach check."""
+def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False):
+    """Reach a verified bank; bucket work cools a missed source without waiting to try its neighbor."""
     st = state.refresh_status(ex.client, max_age_s=0)
     if not _ready(state, st, ex) or not _picks(state, 1):
         return False
-    leads, saved = _leads(state, st, excluded)
+    leads, saved = _leads(state, st, excluded, bucket=bucket)
     if not leads:
         return False
-    trip = _Expedition(ex, state, st)
+    trip = _Expedition(ex, state, st, bucket=bucket)
     if _night(st) and not trip.underground:
         return False
     cooled = False
@@ -484,6 +496,11 @@ def visit_memo_lava(ex, state, work, *, excluded=()):
         if (yield from work(source)):
             return True
         card_hit("C-1140", f"已到 {source}，现有装桶/浇铸安全检查未产出")
+        if bucket:
+            trip.check(state.refresh_status(ex.client, max_age_s=0))
+            memo_for(state).cool_lava_source(source, cooldown_s=_COOLDOWN)
+            card_hit("C-1304", "已到岸但无法安全取浆，仅冷却所试源格")
+            cooled = True
     if cooled and any(p not in excluded for p in leads[3:]):
         raise _pause("本趟已复核三处地下岩浆，稍后继续其他台账线索")
     if cooled:

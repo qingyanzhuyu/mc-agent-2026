@@ -186,11 +186,12 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         world.st.update(pos=[.5, -50, 16.5], on_ground=True, is_day=True, time_of_day=6000)
         world.blocks = {(0, -51, z): "stone" for z in range(17)}
         world.blocks.update({(x, -51, 0): "stone" for x in range(-5, 1)})
-        world.blocks.update({source: "lava", (-2, -50, 0): "stone", (0, -48, 16): "stone"})
+        world.blocks.update({source: "lava", (-2, -50, 0): "stone",
+                             (-2, -49, 0): "stone", (0, -48, 16): "stone"})
         world.properties[source] = {"level": 0}
 
         def cut(w, *, pos, **kwargs):
-            self.assertEqual(tuple(pos), (-2, -50, 0))
+            self.assertIn(tuple(pos), ((-2, -49, 0), (-2, -50, 0)))
             return _dig(w, pos=pos, **kwargs)
 
         def scoop(w, *, pos, item, **_):
@@ -205,13 +206,14 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         memo.set_mine_shaft(shaft[0], lowest_pos=shaft[-1], route=shaft)
         memo.record_seen("lava_source", "lava", source)
         world.queue("move_to", *([_move] * 19))
-        world.queue("dig", cut)
+        world.queue("dig", cut, cut)
         world.queue("interact", scoop)
         world.queue("advancements", {"ready": True, "advancements": []})
         available, control = self.control_steps()
         with available, control:
             drive(FillLavaBucket(), ex, state)
         self.assertEqual(ex.acts[:17], ["move_to"] * 17)
+        self.assertEqual(ex.acts.count("dig"), 2)
         self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
 

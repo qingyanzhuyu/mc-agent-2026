@@ -22,8 +22,8 @@ from .mining import (
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
-    DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_CLEARANCE, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
-    _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
+    DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
+    _box_solid, _is_solid_stable, _night_mine_hostile_blocker, deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
 from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
@@ -199,17 +199,18 @@ def check_mine_seals(ex, state, info):
     return True
 
 
-def mine_work_safe(state, st, info, *, in_place=False):
+def mine_work_safe(state, st, info, *, in_place=False, client=None):
     return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
             and state.is_in_sealed_shelter() and is_mine_night_window(st)
             and st.get('on_ground') is True
             and (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st))
-            and safe_for_night_work(state, st, clear_dist=12.0, in_place=in_place))
+            and safe_for_night_work(state, st, clear_dist=12.0, in_place=in_place, client=client,
+                                    verify_isolation=True))
 
 
-def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
+def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS, *, client=None):
     return (not (info.get('mining_exhausted') or info.get('shallow_descent_blocked'))
-            and mine_work_safe(state, st, info)
+            and mine_work_safe(state, st, info, client=client)
             and state.count(_BUILDING_BLOCK) > 0
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
 
@@ -236,9 +237,10 @@ def _descent_target(state, info, y):
 
 def mine_work_candidates(
     state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False, first_iron=False, armor_iron_count=None,
+    client=None,
 ):
     stations = info.get('work_stations') or {}
-    static_safe = mine_work_safe(state, st, info, in_place=True)
+    static_safe = mine_work_safe(state, st, info, in_place=True, client=client)
     bucket = False
     if static_safe:
         from .iron_gear import _can_craft
@@ -653,7 +655,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     allowed = _picks(state, reserve, picks)
 
     def ready(st):
-        return mine_work_ready(state, st, info, picks)
+        return mine_work_ready(state, st, info, picks, client=ex.client)
 
     def has_budget():
         return deadline is None or monotonic() < deadline
@@ -782,7 +784,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         return (yield from guarded(mine_reachable_ores_and_record(
             ex, state, eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
             blocks=blocks, candidates=candidates, skip_ore=(lambda cell: not candidate(cell)) if blocks else None,
-            in_place_hostile_clearance=DEEP_MINE_WORK_CLEARANCE if deep_sealed_mine(state, state.st) else 8.0,
+            in_place_hostile_safe=lambda status: not _night_mine_hostile_blocker(state, status, ex.client, 12.0),
         ))) or 0
 
     def mine_branch():

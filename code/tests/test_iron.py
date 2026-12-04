@@ -4381,6 +4381,14 @@ class LavaFixture(ScriptedWorld):
         if scan:
             self.queue("find_blocks", self._find_source)
 
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
+        if types == ["lava", "lava_cauldron"] and properties is None:
+            # The fallback sees the same terrain, without consuming a later
+            # scripted source-only scan made after the bot reaches a landmark.
+            self.calls.append(("find_blocks", dict(types=types, radius=radius, limit=limit, properties=properties)))
+            return self._find_source(self, radius=radius, limit=limit)
+        return super().find_blocks(types=types, radius=radius, limit=limit, properties=properties, mature=mature)
+
     @staticmethod
     def _find_source(world, radius, **_):
         source = world.source
@@ -4455,7 +4463,9 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertNotIn("interact", ex.acts)
                     self.assertEqual(block_cell(state.pos), (0, -55, 0))
                     self.assertEqual(world.blocks[(4, -55, 0)], "stone")
-                    self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+                    memo = memo_for(state)
+                    self.assertTrue(memo.lava_cooling(source))
+                    self.assertEqual([entry.pos for entry in memo.query("lava_source")], [source])
                 else:
                     drive(FillLavaBucket(), ex, state)
                     self.assertEqual(ex.acts[0], "move_to")

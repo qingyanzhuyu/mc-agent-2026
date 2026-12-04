@@ -267,7 +267,7 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertEqual(ex.acts.count("dig"), 21)
         world.assert_exhausted()
 
-    def test_landmark_with_no_safe_descent_cools_pool_not_observations(self):
+    def test_landmark_with_no_safe_descent_cools_only_the_tested_cell(self):
         source, neighbor, other = (14, 84, 0), (15, 84, 0), (25, 84, 0)
         terrain = {(0, 95, 0): "stone", (14, 88, 0): "stone", (1, 94, 0): "water"}
         world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
@@ -284,8 +284,8 @@ class UndergroundLavaTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
         self.assertEqual(ex.acts, [])  # No blind jump, cut, or fill.
-        for cell in (source, neighbor):
-            self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="no_safe_lava_access"))
+        self.assertTrue(memo.is_blocked(source, category="landmark", error_code="no_safe_lava_access"))
+        self.assertFalse(memo.lava_cooling(neighbor))
         self.assertFalse(memo.is_blocked(other, category="landmark"))
         self.assertEqual({entry.pos for entry in memo.query("lava_source")}, {source, neighbor, other})
 
@@ -308,7 +308,7 @@ class UndergroundLavaTests(unittest.TestCase):
                         self.assertEqual(world.blocks[(2, -30, 0)], "stone")
                     world.assert_exhausted()
 
-    def test_failed_step_is_regional_miss_not_landmark_cooldown(self):
+    def test_failed_step_cools_that_source_without_forgetting_it(self):
         source = (8, -30, 0)
         world = Cave({(x, -31, 0): "stone" for x in range(9)}, source, bucket=1)
         world.queue("move_to", ApiError("path_not_found", "fixture"))
@@ -316,7 +316,9 @@ class UndergroundLavaTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as caught:
             drive(FillLavaBucket(), ex, state)
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+        memo = memo_for(state)
+        self.assertTrue(memo.lava_cooling(source))
+        self.assertEqual([entry.pos for entry in memo.query("lava_source")], [source])
 
     def test_budget_never_digs_a_twenty_fifth_block(self):
         source = (22, -30, 0)

@@ -7,7 +7,7 @@ walkable cells, proof of a natural cave, or permission to dig toward it.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from math import dist, isfinite
+from math import dist, hypot, isfinite
 from time import monotonic
 
 from ..cardhit import card_hit
@@ -21,7 +21,11 @@ from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
 
 _RADIUS = 128
 _SCAN_SPACING = 12
+GUIDANCE_RADIUS = 64
+ORE_LAVA_RADIUS = 16
+LAVA_TYPES = ("lava", "flowing_lava")
 _FIND_LIMIT = 128
+_LAVA_LIMIT = 1024
 _SECTION_BUDGET = 3  # Stance section plus up to two relevant hit/neighbor sections.
 _NEAR_HIT_RADIUS = 24
 _DIAMONDS = CATEGORY_BLOCKS["diamond_ore"]
@@ -49,11 +53,11 @@ def _stance(status: Mapping) -> Point3 | None:
     return pos if pos[1] <= 40 else None
 
 
-def _find_hits(result: Mapping, types: tuple[str, ...], origin: Point3) -> Iterator[_Hit]:
+def _find_hits(result: Mapping, types: tuple[str, ...], origin: Point3, *, limit=_FIND_LIMIT) -> Iterator[_Hit]:
     rows = result.get("blocks")
     if not isinstance(rows, list):
         return
-    for row in rows[:_FIND_LIMIT]:
+    for row in rows[:limit]:
         if not isinstance(row, Mapping) or (name := bare(row.get("name"))) not in types:
             continue
         pos = row.get("pos")
@@ -103,6 +107,7 @@ class OreRadar:
     def __init__(self) -> None:
         self._last_scan: Point3 | None = None
         self._scanned_deep = False
+        self._lava_scan: tuple[Point3, float, tuple[Cell, ...]] | None = None
         self._sections_unsupported = False
         self._section_retry_at = 0.0
         self._anchors: dict[Cell, Cell] = {}
@@ -177,6 +182,42 @@ class OreRadar:
             for cell, (name, distance) in hits.items():
                 memo.record_exposed_ore(_ORES[name], name, cell, cave_adjacent=_cave_adjacency(cell, sections),
                                         dist=distance)
+
+    def lava_clear(self, ex, status: Mapping, ore: Cell) -> bool:
+        """Filter guidance by observed lava; the opening must still be checked afresh."""
+        origin = feet_pos(status)
+        center = block_center(ore)
+        if self._lava_scan is None or dist(origin, self._lava_scan[0]) >= _SCAN_SPACING:
+            radius = GUIDANCE_RADIUS + ORE_LAVA_RADIUS + _SCAN_SPACING + 1
+            result = ex.client.find_blocks(types=list(LAVA_TYPES), radius=radius, limit=_LAVA_LIMIT)
+            rows = result.get("blocks")
+            hits = tuple(_find_hits(result, LAVA_TYPES, origin, limit=_LAVA_LIMIT))
+            if not isinstance(rows, list) or len(hits) != len(rows):
+                return False
+            # A capped result only covers the ball inside its last (furthest) hit.
+            coverage = radius
+            if result.get("total", len(rows)) > len(rows):
+                coverage = max((distance for _, _, distance in hits), default=0) - 1
+            self._lava_scan = (origin, coverage, tuple(cell for cell, _, _ in hits))
+        anchor, coverage, lava = self._lava_scan
+        return (dist(anchor, center) + ORE_LAVA_RADIUS < coverage
+                and all(dist(ore, cell) > ORE_LAVA_RADIUS for cell in lava))
+
+    def guided_target(self, ex, state, status: Mapping, *, excluded, eligible) -> Cell | None:
+        """Pick the nearest eligible exposed-ore cluster by horizontal travel plus drop."""
+        origin = _stance(status)
+        if origin is None or ledger_dimension(state, status.get("dimension")) != "overworld":
+            return None
+        x, y, z = block_cell(origin)
+        candidates = []
+        for entry in memo_for(state).query("diamond_ore", dimension="overworld", origin=origin):
+            ore = entry.pos
+            if (entry.ore_confirmed_at is None or ore in excluded or ore[1] > y + 1
+                    or dist(origin, block_center(ore)) > GUIDANCE_RADIUS or not eligible(entry)):
+                continue
+            xz = hypot(ore[0] - x, ore[2] - z)
+            candidates.append((xz + abs(ore[1] - y), ore))
+        return next((ore for _, ore in sorted(candidates) if self.lava_clear(ex, status, ore)), None)
 
     def cave_anchors(self, state, status: Mapping) -> tuple[Cell, ...]:
         """Return nearby underground survey hints, nearest first and one per section."""

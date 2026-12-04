@@ -20,8 +20,9 @@ from .night_furnace import local_iron_furnaces
 from .night_shelter import (
     DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_MIN_FOOD,
     _HARD_DIG_BLOCKS, _SHORT_SOFT_FLOORS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
-    _can_dig_cell, _is_finite_num, _is_solid_stable, _known_box_solid, hostile_clear, is_night_shelter_window,
-    safe_for_shelter_work, shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker,
+    _can_dig_cell, _is_finite_num, _is_solid_stable, _known_box_solid, is_night_shelter_window,
+    safe_for_night_work, safe_for_shelter_work, shelter_at_stance, shelter_hazard, shelter_static_allowed,
+    shelter_work_blocker,
     shelter_exit_needs_pick, shelter_exit_pick_work_safe,
     should_open_shelter,
 )
@@ -202,15 +203,20 @@ def clear_shelter_mining_safety_pause(state, info=None):
         state.set_sealed_shelter(info)
 
 
-def shelter_mining_allowed(state, st, info):
-    return info.get("kind") not in ("surface_box", "spawn_shelter") and safe_for_shelter_work(state, st)
+def shelter_mining_allowed(state, st, info, *, descent=False, client=None):
+    if info.get("kind") in ("surface_box", "spawn_shelter"):
+        return False
+    if descent:
+        return (state.is_in_sealed_shelter()
+                and safe_for_night_work(state, st, clear_dist=12.0, client=client, verify_isolation=True))
+    return safe_for_shelter_work(state, st)
 
 
-def shelter_descent_ready(state, st, info):
+def shelter_descent_ready(state, st, info, *, client=None):
     from ..loop.starter_skills import total_cobble
 
     if not (st.get("on_ground") is True and shelter_static_allowed(state, st, info)
-            and shelter_mining_allowed(state, st, info) and hostile_clear(st, 12.0)
+            and shelter_mining_allowed(state, st, info, descent=True, client=client)
             and (pick := best_pickaxe(state)) in STONE_OR_BETTER_PICKS
             and not shelter_mining_safety_pause(state, info)
             and next(_shelter_leases(state, info), None) is None):
@@ -316,7 +322,7 @@ def shelter_station_needs(state, info, *, now):
 
 def shelter_work_candidates(
     state, info, *, now=None, extra_work=(), protection_work=(), first_iron=False, defer_food=False,
-    armor_earned=False,
+    armor_earned=False, client=None,
 ):
     """Inventory prerequisites and priority shared by the waiting skill and planner."""
     from ..loop.starter_skills import total_cobble
@@ -348,9 +354,14 @@ def shelter_work_candidates(
                   if not first_iron and (table_work_possible or state.count(args["item"])))
     if not furnace_first:
         yield from protection
-    if can_mine and not local_leases and not shelter_mining_safety_pause(state, info):
+    if extra_work and not local_leases and not shelter_mining_safety_pause(state, info) and (
+        can_mine or shelter_mining_allowed(state, st, info, descent=True, client=client)
+    ):
         for name, args in extra_work:
-            if name != "mine_diamond" or not (shelter_mining_spent(info) or shelter_descent_ready(state, st, info)):
+            if name == "mine_diamond":
+                if not (shelter_mining_spent(info) or shelter_descent_ready(state, st, info)):
+                    yield name, args
+            elif can_mine:
                 yield name, args
     if table_work_possible and not furnace_first:
         yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron, armor_earned=armor_earned)
@@ -519,7 +530,7 @@ def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):
             raise Replan("避难所出现需立即撤离的险情")
         raise Replan("避难所已到黎明出洞时段")
     if info.get("kind") == MINE_SHELTER:
-        if (mining_site is not None or excavating or not mine_work_safe(state, st, info, in_place=True)
+        if (mining_site is not None or excavating or not mine_work_safe(state, st, info, in_place=True, client=ex.client)
                 or not check_mine_seals(ex, state, info)):
             raise Replan("矿道的就地工位或封口未通过复核")
         if st["food"] < DEEP_MINE_WORK_MIN_FOOD:
@@ -530,7 +541,7 @@ def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):
     if mining_site is None:
         if not shelter_static_allowed(state, st, info):
             raise Replan("避难所不适合继续就地作业：状态不安全")
-        if excavating and not shelter_mining_allowed(state, st, info):
+        if excavating and not shelter_mining_allowed(state, st, info, descent=True, client=ex.client):
             raise Replan("避难所不适合继续开挖工位")
         if not shelter_surroundings_clear(ex, state, info):
             raise Replan("未确认封口完好及八格内无危险敌怪，暂停室内作业")

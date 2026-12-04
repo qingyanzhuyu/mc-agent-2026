@@ -408,6 +408,24 @@ class TerrainView:
             self._saved += len(out)
             return out
 
+    def section_snapshot(self, section: Cell, *, dimension: str, max_age_s: float,
+                         cache_only: bool = False) -> list[str | None]:
+        """Copy one recent §3.4.1 geometry sample, retaining opaque and unknown cells."""
+        with self._lock:
+            dim, epoch = self._dimension, self._scope_epoch
+        if dim.removeprefix('minecraft:') != dimension.removeprefix('minecraft:'):
+            return []
+        key = dim, section
+        since = self.now() - max_age_s
+        if not cache_only and not self._load(key, range(_SIZE), since, force=False):
+            return []
+        with self._lock:
+            snap = self._sections.get(key)
+            if (epoch != self._scope_epoch or not self._in_range(section, self.now())
+                    or snap is None or snap.sampled_at < since):
+                return []
+            return snap.names.copy()
+
     def invalidate(self, cell: Cell, radius: int, above: int = 0, *, edit: bool = False,
                    replacement: str | None = None) -> None:
         """Invalidate intersecting reads; edits also invalidate visibility and falling columns."""

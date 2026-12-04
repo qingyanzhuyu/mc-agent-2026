@@ -51,6 +51,7 @@ from .items import (
     AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
 )
 from .nav import PLACE_REACH, PLAYER_HEIGHT, dig_with_recovery, overlaps_player_aabb
+from .night_mine_threat import isolated_night_mine_hostiles
 from .observations import WORKSITE_HOSTILE_Y_GAP, refresh_inventory, worksite_hostile_position
 from .pick_budget import iron_pick_status
 from .recipes import EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS, RECIPES, _ingredient_items, craft_recipe
@@ -222,6 +223,7 @@ _BOX_STATIONS = ("crafting_table", "furnace", "smoker", "blast_furnace")
 _BOX_FULL_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | set(PLACEABLE_BLOCKS) | {"bedrock", *_BOX_STATIONS}) - {
     "farmland", "dirt_path", "soul_sand",
 }
+_NIGHT_MINE_FULL_BLOCKS = _BOX_FULL_BLOCKS - _SHORT_SOFT_FLOORS - _GRAVITY_BLOCKS - {"muddy_mangrove_roots"}
 
 # Keep the skill's existing material, hazard and passability rules. Request
 # state only for blocks that can affect waterlogging or snow-layer checks.
@@ -765,9 +767,10 @@ def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
 def night_work_safety(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float, client=None,
     ignore_recent_hurt: bool = False, in_place: bool = False,
-    verified_tread: Cell | None = None,
+    verified_tread: Cell | None = None, verify_isolation: bool = False,
 ) -> tuple[str, bool]:
     """Return the blocker (if any) and whether the vertical hostile exemption was used."""
+    mine_clearance = None if verify_isolation else DEEP_MINE_WORK_CLEARANCE
     if deep_sealed_mine(state, st):
         food = st.get("food")
         if not _is_finite_num(food):
@@ -779,16 +782,21 @@ def night_work_safety(
             if not _is_finite_num(st.get("health")):
                 return "health", False
             reason = _night_work_blocker(
-                state, st, clear_dist=DEEP_MINE_WORK_CLEARANCE, min_hp=10.0, hurt_window_s=4.0,
+                state, st, clear_dist=mine_clearance, min_hp=10.0, hurt_window_s=4.0,
                 ignore_recent_hurt=ignore_recent_hurt,
             )
+            if not reason and verify_isolation:
+                reason = _night_mine_hostile_blocker(state, st, client, clear_dist)
             if not reason and not in_place:
                 card_hit("C-1023", "深层封口矿道无粮，饱食至少八且安全，放行夜间矿务")
             return reason, False
-        reason = _night_work_blocker(state, st, clear_dist=DEEP_MINE_WORK_CLEARANCE, min_hp=DEEP_MINE_WORK_MIN_HP,
+        reason = _night_work_blocker(state, st, clear_dist=mine_clearance, min_hp=DEEP_MINE_WORK_MIN_HP,
                                      ignore_recent_hurt=ignore_recent_hurt)
-        if not reason and (st.get("health", 20.0) < min_hp or not hostile_clear(st, clear_dist)):
-            card_hit("C-967", "深层封口矿道饱食达标，按八血和三格敌情继续作业")
+        if not reason and verify_isolation:
+            reason = _night_mine_hostile_blocker(state, st, client, clear_dist)
+        if not reason and (st.get("health", 20.0) < min_hp
+                           or (not verify_isolation and not hostile_clear(st, clear_dist))):
+            card_hit("C-967", "深层封口矿道饱食达标，降低血量或原敌情距离门槛")
         return reason, False
     # A recent hit invalidates sealed state; don't fall through to the shorter open-site guard.
     if (not ignore_recent_hurt and _is_finite_num(food := st.get("food")) and food < DEEP_MINE_WORK_MIN_FOOD
@@ -797,6 +805,8 @@ def night_work_safety(
     reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp, ignore_recent_hurt=ignore_recent_hurt)
     if reason:
         return reason, False
+    if verify_isolation:
+        return _night_mine_hostile_blocker(state, st, client, clear_dist, verified_tread), False
     hostile = st.get("nearest_hostile")
     if not hostile:
         return "", False
@@ -823,14 +833,28 @@ def night_work_safety(
     return "hostile_clearance", False
 
 
+def _night_mine_hostile_blocker(state, st, client, clear_dist, verified_tread=None):
+    if hostile_clear(st, clear_dist):
+        return ""
+    if (hostile_clear(st, DEEP_MINE_WORK_CLEARANCE) and not state.get_recent_hurt(max_age_s=4.0)
+            and st.get("on_ground") is True and _move_position(st.get("pos"))
+            and (_covered_night_stance(state, st, client)
+                 or (bare(st.get("dimension")) == "overworld" and block_cell(st["pos"]) == verified_tread))
+            and isolated_night_mine_hostiles(client, state, st, radius=clear_dist,
+                                            min_dist=DEEP_MINE_WORK_CLEARANCE, full_blocks=_NIGHT_MINE_FULL_BLOCKS)):
+        card_hit("C-1299", "区块段已确认封闭连通域且无八格内可见敌怪，继续夜矿")
+        return ""
+    return "hostile_clearance"
+
+
 def safe_for_night_work(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
     ignore_recent_hurt: bool = False, in_place: bool = False,
-    verified_tread: Cell | None = None,
+    verified_tread: Cell | None = None, verify_isolation: bool = False,
 ) -> bool:
     reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client,
                                        ignore_recent_hurt=ignore_recent_hurt, in_place=in_place,
-                                       verified_tread=verified_tread)
+                                       verified_tread=verified_tread, verify_isolation=verify_isolation)
     if waived:
         card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
     return not reason
@@ -3754,7 +3778,7 @@ class NightShelter(Skill):
         )
         if not (sleep_ready or kinds or pause or check_face
                 or next(shelter_work_candidates(state, info, now=now), None)
-                or (self.work_ready is not None and shelter_descent_ready(state, st, info))):
+                or (self.work_ready is not None and shelter_descent_ready(state, st, info, client=ex.client))):
             return False
         if not shelter_surroundings_clear(ex, state, info):
             self._mining_safe_sample = None
@@ -3764,7 +3788,7 @@ class NightShelter(Skill):
         previous_stations = info.get("work_stations", {})
         if check_face:
             refresh_shelter_mining_evidence(ex, state, st, info, now=now)
-            if shelter_descent_ready(state, st, info):
+            if shelter_descent_ready(state, st, info, client=ex.client):
                 kinds.update(shelter_station_needs(state, info, now=now))
         if kinds:
             info = observe_shelter_stations(ex, state, st, info, kinds)

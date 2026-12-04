@@ -14,6 +14,7 @@ from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
+from tests.test_client_get_section import bind_sections
 from tests.test_night_mine_entry import _SurfaceWorld
 from tests.test_sprint1_camp_base import CampGridWorld
 from tests.test_terrain_view import _Gateway
@@ -167,7 +168,10 @@ class NightMiningTests(unittest.TestCase):
                 if name == 'mine_diamond':
                     del world.items['diamond']
                 self.seal(rules, ex, state)
-                world.st['nearest_hostile'] = {'name': 'zombie', 'dist': 8, 'pos': [0.5, 10, 0.5]}
+                world.st['nearest_hostile'] = {'id': 42, 'name': 'zombie', 'dist': 8}
+                world.hostiles = [{**world.st['nearest_hostile'], 'pos': [0.5, 10, 0.5]}]
+                rules.station_client = world
+                bind_sections(world, state)
                 state.set_status(world.status())
                 bag = world.inventory()
                 bag['items'].extend({'name': 'bread', 'count': 64, 'slot': i}
