@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
-from mcagent.runtime import Executor, Replan, State
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills.base import failure
 from mcagent.skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, _plan_dig2_anchor_fill1, _plan_dig3_fill1, _probe_shelter,
@@ -374,6 +375,62 @@ class NightShelterMineRefugeTests(unittest.TestCase):
                 self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], list(reversed(rear)))
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertFalse(set(rear) & world.blocks.keys())
+
+    def test_partial_mine_refuge_waits_behind_cover_from_same_level_zombie(self):
+        world, ex, state, landing, rear = self._mine({"cobblestone": 2})
+        world.st.update(health=20, food=20)
+        drive(NightShelter(mine_refuge_only=True, max_wait_s=0), ex, state)
+        x, y, z = landing
+        world.st["nearest_hostile"] = {"id": 1, "name": "zombie", "dist": 6.7}
+        world.hostiles = [{**world.st["nearest_hostile"], "pos": [x + 0.5, y, z + 7.2]}]
+        # At foot and eye level, the zombie is separated by the mine's side wall.
+        world.blocks.update({(x, y + dy, z + 1): "stone" for dy in (0, 1)})
+
+        rules = RulePlanner()
+        wait = rules.choose_urgent_survival_or_safe_mode(state).skill
+        clock = SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: world.set_dawn(23600))
+        with patch("mcagent.skills.night_shelter.time", clock):
+            steps = drive(wait, ex, state)
+
+        self.assertEqual(steps[0]["result"]["mode"], "sealed_mine_refuge")
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], list(reversed(rear)))
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_unproven_refuge_cover_does_not_redispatch_wait_or_block_safety(self):
+        world, ex, state, landing, rear = self._mine({"cobblestone": 2})
+        world.st.update(health=20, food=20)
+        drive(NightShelter(mine_refuge_only=True, max_wait_s=0), ex, state)
+        x, y, z = landing
+        # Only head-height cover in this direction. Don't count one blocked ray as isolation.
+        del world.blocks[x, y, z + 1]
+        world.st["nearest_hostile"] = {"id": 1, "name": "zombie", "dist": 6.7}
+        world.hostiles = [{**world.st["nearest_hostile"], "pos": [x + 0.5, y, z + 7.2]}]
+        world.st["armor_points"] = 2
+        world.st["offhand"] = {"name": "shield"}
+        state.refresh_status(world, max_age_s=0)
+        now = [100.0]
+        rules = RulePlanner(clock=lambda: now[0])
+
+        wait = rules.choose_urgent_survival_or_safe_mode(state).skill
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(wait, ex, state)
+        rules.record_environment_block(wait, blocked.exception, state)
+        hold = rules.choose_urgent_survival_or_safe_mode(state)
+        self.assertIsNone(hold.skill)
+        self.assertTrue(hold.safety_escape)
+        self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in rear))
+
+        world.st["nearest_hostile"] = {"id": 1, "name": "zombie", "dist": 2}
+        state.refresh_status(world, max_age_s=0)
+        escape = rules.choose_urgent_survival_or_safe_mode(state)
+        self.assertEqual(escape.skill.name, "emergency_escape")
+        self.assertTrue(escape.safety_escape)
+
+        world.set_dawn(18000)
+        state.refresh_status(world, max_age_s=0)
+        now[0] += blocked.exception.retry_after_s
+        rules.refresh_environment_blocks(state)
+        self.assertEqual(rules.choose_urgent_survival_or_safe_mode(state).skill.name, "night_shelter")
 
     def test_preempted_rear_seal_can_reopen_the_single_built_plug(self):
         world, ex, state, landing, rear = self._mine({"dirt": 2})

@@ -58,7 +58,7 @@ from ..skills.mine_return import (
 )
 from ..skills.mine_shelter import (
     KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, can_seal_mine, mine_needs_dusk_resupply, mine_night_site,
-    mine_shelter_retreat, mine_work_candidates,
+    mine_shelter_retreat, mine_work_candidates, mine_work_scope,
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
@@ -4577,6 +4577,10 @@ class RulePlanner:
                                         objective_deferred=True, goal_work_for=goal_id)
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
+                if info.get("refuge_only") and self.environment_block(mine_work_scope(NightShelter.goal, info)):
+                    return self._choose_safety_escape(state) or PlanDecision(
+                        None, "idle", "保留矿梯封口，短等复核近敌与掩体", safety_escape=True,
+                    )
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
