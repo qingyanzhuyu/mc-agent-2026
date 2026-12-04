@@ -22,7 +22,9 @@ from .diamond_site import (
     _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
-from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
+from .field import (
+    DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, place_block, scan_blocks,
+)
 from .food_forage import collect_visible_drops, forage_move
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare
@@ -42,7 +44,8 @@ from .mine_shaft import (
 )
 from .mining import (
     CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
-    cuttable_ground_cover, low_conservation_pick_budget, mine_step, restock_conservation_pick, select_conservation_pick,
+    cuttable_ground_cover, dry_footing, low_conservation_pick_budget, mine_step, restock_conservation_pick,
+    safe_mine_column, select_conservation_pick,
     try_craft_spare_iron_pick,
 )
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
@@ -80,6 +83,8 @@ _CLEAR_FAIL_CODES = frozenset({
     "not_loaded", "cannot_interact", "no_los", "los_blocked", "cannot_clear",
     "timeout", "replan",
 })
+_ORE_APPROACH_CACHE = "mine_diamond_approach"
+_ORE_APPROACH_MOVE_CODES = frozenset((*NAV_FAIL_CODES, "timeout"))
 _MAX_ORES = 24
 _MAX_EXTRA_DIAMOND_ORES = 8
 _DIAMOND_DIG_SKIPS = frozenset(("dig_unconfirmed", "out_of_reach", "protected_region"))
@@ -1688,6 +1693,8 @@ class MineDiamond(Skill):
             check_worksite(status)
             if not same_prospect() or _cell(status["pos"]) != origin:
                 raise Replan("钻矿近接期间站位变化或安全抢占")
+            if status.get("on_ground") is not True or _stance_hazard(status):
+                raise DiamondStanceUnconfirmed("钻矿近接期间未确认干燥落脚")
 
         def clear_ore_view(origin, ore):
             def protected(cell):
@@ -1704,27 +1711,72 @@ class MineDiamond(Skill):
                     raise Replan("夜间清理钻矿视线前未确认封闭干燥站位")
                 guard_ore_wear(ore)
 
+            def check_cut_budget(_cell):
+                # Keep guarded digs (including retries) inside the prospecting budget.
+                # check_stance already enforces the stronger C-787 wear reserve.
+                check_budget()
+                yield from ()
+
             changed = False
             with closing(reach_mod.clear_line_of_sight(
-                ex, state, ore, max_clear=2, reach=DIG_EYE_REACH, protected_fn=protected, check_stance=check_stance,
+                ex, state, ore, max_clear=2, reach=DIG_EYE_REACH, protected_fn=protected,
+                check_stance=check_stance, before_dig=check_cut_budget,
             )) as cuts:
                 for action in cuts:
                     yield action
-                    if action["op"] == "dig" and (action.get("result") or {}).get("dug"):
+                    result = action.get("result") or {}
+                    if result.get("interrupted_by") or result.get("dimension_changed"):
+                        raise Replan("钻矿清障被中断") from ApiError("interrupted", extra=result)
+                    if action["op"] == "dig" and result.get("dug"):
                         cell = tuple(action["pos"])
                         if _dry_name(mining_block(ex, cell, force=True)) in AIR:
                             verified_air.add(cell)  # This opened pocket is not an unknown natural cave.
                             changed = True
             return changed
 
+        def clear_reachable_ore(status, origin, ore):
+            if (reach_mod is None or eye_to_block_dist(status, ore) > DIG_EYE_REACH
+                    or ore_preserved(ore, origin) or not _safe_excavation(ex, origin, (ore,), path)):
+                return None
+            try:
+                cleared = yield from within_budget(clear_ore_view(origin, ore), preserve_prospect=True)
+            except Replan as exc:
+                code, detail = failure(exc)
+                if (isinstance(exc, EnvBlocked) or "抢占" in str(exc) or code not in _CLEAR_FAIL_CODES
+                        or detail.get("interrupted_by") or detail.get("dimension_changed")
+                        or detail.get("cause") in ("stop", "hurt", "death", "server_changed")):
+                    raise
+                return None
+            if cleared:
+                checked = _safe_status(ex, state, "overworld")
+                check_ore_action(checked, origin)
+                if (_in_reach(ex, checked, ore, reach=DIG_EYE_REACH)
+                        and not ore_preserved(ore, origin) and _safe_excavation(ex, origin, (ore,), path)):
+                    return checked
+            return None
+
+        def approach_missed(exc):
+            code, detail = failure(exc)
+            if (isinstance(exc, (EnvBlocked, MiningToolUnavailable)) or "抢占" in str(exc)
+                    or detail.get("interrupted_by") or detail.get("dimension_changed")
+                    or detail.get("cause") in ("stop", "hurt", "death", "server_changed")):
+                return False
+            # diamond_site also reports a bare Replan when the receipt and actual cell disagree.
+            return (code in _ORE_APPROACH_MOVE_CODES
+                    or (code == "localmovemiss" and isinstance(exc, LocalMoveMiss))
+                    or (code == "replan" and str(exc) == "移动回执未确认到达钻矿旁的观察站位"))
+
         def step_toward_ore(origin, ore):
             # One checked tread or corridor cut, then rescan and reconsider descent.
-            if night_work and (not enclosed_ore_stance(origin) or ore_preserved(ore, origin)):
+            enclosed = night_work
+            if enclosed and (not enclosed_ore_stance(origin) or ore_preserved(ore, origin)):
                 return None
             guard_ore_wear(ore, origin=origin)
 
             def check_action(status, cell):
                 check_ore_action(status, origin)
+                if night_work and not enclosed:
+                    raise Replan("入夜后不沿开放洞腔近接钻矿")
                 if cell is not None:
                     guard_ore_wear(ore)
 
@@ -1738,24 +1790,51 @@ class MineDiamond(Skill):
                 if ((target[0], target[2]) in visited_columns
                         or (ore[1] < origin[1] and (target[0], target[2]) == (ore[0], ore[2]))):
                     continue
-                if (not safe_horizontal_cell(ex, target, solid=_DETOUR_ROCK, avoid_caves=True,
+                if (not safe_horizontal_cell(ex, target, solid=_DETOUR_ROCK, avoid_caves=enclosed,
                                              known_air=air, player_cell=origin, force=True, require_observed=True)
-                        or (night_work and _dry_name(mining_block(ex, _above(target, 2), force=True))
+                        or (enclosed and _dry_name(mining_block(ex, _above(target, 2), force=True))
                             not in _DETOUR_ROCK)):
                     continue
-                picks = yield from prepare_branch_picks((target, _above(target, 1)))
+                cuts = (target, _above(target, 1))
+                picks = yield from prepare_branch_picks(cuts)
                 if picks is None:
                     continue
                 try:
-                    return (yield from horizontal_step(
+                    cave_tread = not enclosed and column_touches_natural_cave(
+                        ex, cuts, known_air=air, player_cell=origin,
+                    )
+                    advanced = yield from horizontal_step(
                         ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
-                        avoid_caves=True, plug_caves=False, known_air=air,
-                        before_dig=guard_enclosed_cut if night_work else None,
-                        before_action=check_action,
-                    ))
+                        avoid_caves=enclosed, plug_caves=False, known_air=air,
+                        before_dig=guard_enclosed_cut if enclosed else None, before_action=check_action,
+                    )
+                    if cave_tread:
+                        card_hit("C-808", "在干燥有承重的临洞格完成暴露钻矿水平近接")
+                    return advanced
                 except MineStepUnsafe as exc:
                     if exc.stage != "cut" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                         raise
+            if not enclosed and origin[1] > ore[1]:
+                for dx, dz in dirs:
+                    if _oreward_distance(origin, ore, (dx, dz)) >= gap:
+                        break
+                    landing = (origin[0] + dx, origin[1] - 1, origin[2] + dz)
+                    column = landing[0], landing[2]
+                    if column in visited_columns or column == (ore[0], ore[2]):
+                        continue
+                    # Walk an existing tread only; the extra headroom also permits climbing back.
+                    if (not safe_mine_column(ex, landing, solid=_DETOUR_ROCK, force=True)
+                            or not dry_footing(ex, landing, _DETOUR_ROCK)
+                            or _dry_name(mining_block(ex, _above(landing, 2), force=True)) not in AIR):
+                        continue
+                    after = yield from move_local(
+                        ex, state, _center(landing), rng=0, retries=0,
+                        stop_on=("hurt", "death"), check_start=lambda st: check_action(st, None),
+                    )
+                    if _cell(after["pos"]) != landing:
+                        raise DiamondStanceUnconfirmed("沿钻矿下阶后未确认在预定站位")
+                    card_hit("C-808", "同层受阻时沿已观察干燥台阶向暴露钻矿下一格")
+                    return after["pos"]
             return None
 
         def skip_branch_target(ore):
@@ -2193,25 +2272,37 @@ class MineDiamond(Skill):
                             continue
                         stand = None  # Night movement uses only guarded corridor steps below.
                     else:
-                        stand = yield from _approach(ex, state, ore, status, dimension="overworld", protected=path)
-                    if stand is None:
-                        if reach_mod is not None and eye_to_block_dist(status, ore) <= DIG_EYE_REACH:
-                            cleared = False
+                        stand = None
+                        if vc is None or not vc.is_unreachable(
+                            _ORE_APPROACH_CACHE, ore, dimension="overworld", stance_cell=origin,
+                        ):
                             try:
-                                cleared = yield from within_budget(clear_ore_view(origin, ore), preserve_prospect=True)
+                                stand = yield from within_budget(
+                                    _approach(ex, state, ore, status, dimension="overworld", protected=path),
+                                    preserve_prospect=True,
+                                )
                             except Replan as exc:
-                                code, _ = failure(exc)
-                                if (isinstance(exc, EnvBlocked) or code == "interrupted"
-                                        or "抢占" in str(exc) or code not in _CLEAR_FAIL_CODES):
+                                if not approach_missed(exc):
                                     raise
-                            if cleared:
-                                cand = _safe_status(ex, state, "overworld")
-                                if (_in_reach(ex, cand, ore, reach=5)
-                                        and _safe_excavation(ex, _cell(cand["pos"]), (ore,), path)):
-                                    stand = cand
-                                    if night_work:
-                                        check_ore_action(stand, origin)
-                                        card_hit("C-654", "夜间封闭干燥矿道内清出钻矿视线")
+                                status = _safe_status(ex, state, "overworld", force=True)
+                                landed = _cell(status["pos"])
+                                check_ore_action(status, landed)
+                                if landed != origin:
+                                    if origin != path[-1] or landed[1] != origin[1] or not _stair_edge(origin, landed):
+                                        raise
+                                    record_advance(status["pos"])
+                                if vc is not None:
+                                    # Only cool the micro-step from this stance, not the ore or corridor guidance.
+                                    vc.mark_unreachable(_ORE_APPROACH_CACHE, ore, dimension="overworld", stance_cell=origin)
+                                origin = landed
+                                card_hit("C-808", "钻矿微步未到达，冷却该站位的近接并从实际落脚回退")
+                                if (_in_reach(ex, status, ore, reach=DIG_EYE_REACH)
+                                        and _safe_excavation(ex, origin, (ore,), path)):
+                                    stand = status
+                    if stand is None:
+                        stand = yield from clear_reachable_ore(status, origin, ore)
+                        if stand is not None and night_work:
+                            card_hit("C-654", "夜间封闭干燥矿道内清出钻矿视线")
                         if stand is None:
                             if vc is not None and ore in memo_ore_cells:
                                 vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
@@ -2321,14 +2412,24 @@ class MineDiamond(Skill):
                         ore_hint = retry_ore
                         distance = eye_to_block_dist(status, retry_ore)
                     if (ore_hint is not None and origin == path[-1]
-                            and abs(ore_hint[1] - origin[1]) <= 3
+                            and abs(ore_hint[1] - origin[1]) <= 4
                             and distance <= (_NIGHT_ORE_REACH if night_work else _LEVEL_ORE_REACH)):
                         advance = yield from within_budget(step_toward_ore(origin, ore_hint), preserve_prospect=True)
                         if advance is not None:
-                            landed = _safe_status(ex, state, "overworld")
+                            landed = _safe_status(ex, state, "overworld", force=True)
                             check_ore_action(landed, _cell(advance))
+                            landing = _cell(landed["pos"])
                             record_advance(landed["pos"])
-                            card_hit("C-654", "沿已探明钻矿方向确认安全水平近接落脚")
+                            if landing[1] < origin[1]:
+                                stairs += 1
+                            else:
+                                card_hit("C-654", "沿已探明钻矿方向确认安全水平近接落脚")
+                            if abs(ore_hint[1] - origin[1]) == 4:
+                                card_hit("C-808", "四格高差内的露钻方向已确认近接落脚")
+                            if (eye_to_block_dist(landed, ore_hint) <= DIG_EYE_REACH
+                                    and not _in_reach(ex, landed, ore_hint, reach=DIG_EYE_REACH)
+                                    and (yield from clear_reachable_ore(landed, landing, ore_hint)) is not None):
+                                card_hit("C-808", "沿露钻方向落脚后原地清开眼距内的阻挡")
                             descent_stopped = False
                             continue
                     if descent_stopped:

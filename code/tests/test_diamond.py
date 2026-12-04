@@ -1821,6 +1821,107 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual([(row["op"], tuple(row["pos"])) for row in actions], [("dig", ore)])
         self.assertEqual(state.count("diamond"), 1)
 
+    def test_guided_diamond_step_enters_dry_cavity_then_clears_sightline(self):
+        landing, ore = (1, -53, 0), (5, -52, 0)
+        blocker = (3, -52, 0)
+        blocks = {(x, y, z): "deepslate" for x in range(-2, 8)
+                  for y in range(-57, -49) for z in range(-2, 3)}
+        for x in range(5):
+            blocks[x, -53, 0] = blocks[x, -52, 0] = "air"
+        blocks[1, -52, 1] = "cave_air"
+        blocks[blocker], blocks[ore] = "deepslate", "deepslate_diamond_ore"
+        world = ProspectWorld(start=START, blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([(row["op"], tuple(map(floor, row["pos"]))) for row in steps],
+                         [("move_to", landing), ("dig", blocker), ("dig", ore)])
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_guided_diamond_step_does_not_enter_fluid_or_drop_more_than_one_block(self):
+        ore = (6, -22, 0)
+        for hazard in ("water", "lava", "deep_drop"):
+            with self.subTest(hazard=hazard):
+                blocks = {(x, y, z): "deepslate" for x in range(-3, 9)
+                          for y in range(-26, -16) for z in range(-3, 4)}
+                for x in (0, 1):
+                    blocks[x, -20, 0] = blocks[x, -19, 0] = "air"
+                blocks[ore] = "deepslate_diamond_ore"
+                blocks[6, -22, 1] = "cave_air"
+                if hazard == "deep_drop":
+                    blocks[1, -21, 0] = blocks[1, -22, 0] = "cave_air"
+                else:
+                    blocks[1, -19, 1] = hazard
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                ex, state = world.session()
+                skill = MineDiamond(count=1)
+
+                with closing(skill.run(ex, state)) as prospect:
+                    for step in prospect:
+                        if step["op"] == "move_to":
+                            self.assertNotEqual(tuple(map(floor, step["pos"]))[::2], (1, 0))
+                            break
+                    else:
+                        self.fail("expected prospecting to continue in another direction")
+
+    def test_four_level_ore_hint_uses_an_open_one_block_downstep(self):
+        landing, ore = (1, -59, 0), (3, -62, 0)
+        blocks = {(x, y, z): "deepslate" for x in range(-3, 6)
+                  for y in range(-64, -54) for z in range(-3, 4)}
+        blocks[0, -58, 0] = blocks[0, -57, 0] = "air"
+        for dy in (0, 1, 2):
+            blocks[1, landing[1] + dy, 0] = "cave_air"
+        blocks[1, -59, 1] = blocks[3, -62, 1] = "cave_air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -58, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        ex, state = world.session()
+        skill = MineDiamond(count=1)
+        self.addCleanup(skill.abort)
+
+        self.assertFalse(skill.step(ex, state))
+
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(tuple(map(floor, world.st["pos"])), landing)
+
+    def test_diamond_missed_micro_step_falls_back_to_clearing_from_actual_stance(self):
+        ore, blocker = (3, -52, 1), (1, -52, 0)
+
+        def inexact_landing(world, **_):
+            world.st["pos"][2] = 0.86  # Within move_local's tolerance, still in the original cell.
+            return {"pos": list(world.st["pos"])}
+
+        for reply in (ApiError("path_not_found"), inexact_landing, ApiError("interrupted")):
+            with self.subTest(reply=reply):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 6)
+                          for y in range(-57, -49) for z in range(-2, 4)}
+                blocks[0, -53, 0] = blocks[0, -52, 0] = "air"
+                blocks[0, -53, 1] = "air"
+                for x in range(3):
+                    blocks[x, -52, 1] = "air"
+                blocks[2, -52, 0] = "air"
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=START, blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                world.queue("move_to", reply)
+                ex, state = world.session()
+
+                if isinstance(reply, ApiError) and reply.code == "interrupted":
+                    with self.assertRaises(Replan):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(ex.acts, ["move_to"])
+                    self.assertIn(blocker, world.blocks)
+                else:
+                    steps = drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps if row["op"] == "dig"],
+                                     [("dig", blocker), ("dig", ore)])
+                    self.assertEqual(ex.acts, ["move_to", "dig", "dig"])
+                    self.assertEqual(state.count("diamond"), 1)
+                world.assert_exhausted()
+
     def test_night_approaches_close_diamond_only_with_dry_enclosed_footing(self):
         origin, ore = (0, -20, 0), (0, -19, -6)
         for hazard in ("air", "water", "gravel", "cave_air"):
@@ -2635,15 +2736,15 @@ class DiamondTests(unittest.TestCase):
         upper = [(1, 11, -1), (0, 10, -1), (0, 9, 0)]
         detour = [(-1, 9, 0), (-2, 9, 0)]
         lower = [(-3, 8, 0), (-4, 7, 0), (-5, 6, 0)]
-        hint, ore = (-11, 3, 0), (-5, 6, 1)
+        hint, ore = (-11, 1, 0), (-5, 6, 1)
         blocks = {(x, y, z): "stone" for x in range(-12, 4)
-                  for y in range(3, 16) for z in range(-3, 4)}
+                  for y in range(0, 16) for z in range(-3, 4)}
         # Force the first three stairs to turn around the middle stance. Its
         # east and north columns are then visited, west and south overlook air.
         holes = (start, (1, 13, 0), (2, 10, 0), (0, 10, 0), (1, 10, 1),
                  (1, 9, -2), (2, 9, -1), (-1, 8, -1), (0, 8, -2),
                  (-1, 7, 0), (0, 7, 1), (-2, 7, 0),
-                 (-11, 3, 1), (-5, 7, 1),  # Exposed faces for the hint and final ore.
+                 (-11, 1, 1), (-5, 7, 1),  # Hint points downhill but stays out of the near-ore band.
                  *((x, 7, z) for x in (-2, -1) for z in (-1, 1)),
                  *((x, y - 2, z) for x, y, _ in lower for z in (-1, 1)))
         blocks.update(dict.fromkeys(holes, "air"))
