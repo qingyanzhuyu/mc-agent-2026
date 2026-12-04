@@ -33,6 +33,7 @@ from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
+from ..skills.ruined_portal import ruined_portal_site
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
@@ -160,6 +161,8 @@ class GoalSpec:
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
             return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
+            return ()  # Chest loot can unlock the advancement without a diamond pick.
         if self.id == "enter_the_nether" and (
             memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state)
         ):
@@ -174,6 +177,12 @@ class GoalSpec:
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
+        if (self.id == "enter_the_nether" and state.count("obsidian") < 10
+                and not memo_for(state).has_active_portal(dimension="overworld")
+                and not cast_supplied(state) and ruined_portal_site(state) is not None):
+            *ignition_fallbacks, obsidian_fallback = self.gather_fallbacks
+            return replace(self, prereq_items=("obsidian>=10",),
+                           gather_fallbacks=(obsidian_fallback, *ignition_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
             if state.count("enchanting_table"):
                 return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
@@ -806,9 +815,9 @@ GOALS: tuple[GoalSpec, ...] = (
         done_advancements=("minecraft:story/enter_the_nether",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("flint|flint_and_steel>=1", "gather_flint", ()),
-            ("iron_ingot|flint_and_steel>=1", "smelt_iron", (("count", 1),)),
-            ("flint_and_steel>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
+            ("flint|flint_and_steel|fire_charge>=1", "gather_flint", ()),
+            ("iron_ingot|flint_and_steel|fire_charge>=1", "smelt_iron", (("count", 1),)),
+            ("flint_and_steel|fire_charge>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
             ("obsidian>=10", "mine_obsidian", (("count", 10),)),
         ),
         budget_s=240.0,

@@ -7,6 +7,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .camp_plan import empty_slot_count
+from .combat_control import check_interrupted
 from .declutter import drop_junk_in_place
 from .field import equip_item, scan_blocks
 from .gravel import _ROLLS, dig_gravel, gravel_face, has_ignition_material, recycle_gravel
@@ -22,8 +23,10 @@ from .nav import NavRouteBlocked
 from .nether_site import (
     GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _cell, _center, _dimension,
     _flag, _ground, _grounded_status, _near, _neighbors, _pos, _stable_block, _stance_clear, _standing, _walk,
+    portal_igniter,
 )
 from .observations import observe_block
+from .ruined_portal import visit_ruined_portal
 from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_to_block_dist, ray_clear_to_point, voxel_line_cells
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for
@@ -36,7 +39,6 @@ _WINDOW_UNREACHABLE = {
 _PICKS = PICKAXE_ORDER[:2]
 _LAVA_RADIUS = 24
 _LAVA_LIMIT = 48
-_RUINED_PORTAL_RANGE = 96.0
 
 
 def _durable_pick(state):
@@ -298,11 +300,13 @@ def _cool_ore(ex, state, pos, dimension):
     return mining_name(ex, water, force=True) == "water" and _ore_environment(ex, pos) == "wet"
 
 
-def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reach=3.75):
+def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reach=3.75, check=None):
     pick = _durable_pick(state)
     if pick is None:
         raise Replan("钻石级镐已无可证实的耐久，换镐再采")
     yield from equip_item(ex, state, pick, min_durability=1)
+    if check is not None:
+        check()
     allowed = {"dry"} if dry else {"dry", "wet"}
     if ((check_site is not None and not check_site(state.refresh_status(ex.client, max_age_s=0)))
             or not _at_work_site(ex, state, dimension, pos, wet=not dry, reach=reach)
@@ -319,11 +323,16 @@ def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reac
         if code not in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
             raise
         yield rec("dig", item=OBSIDIAN, pos=list(pos), error_code=code, error=extra)
+        if check is not None:
+            check()
         state.refresh_inventory(ex.client)
         if not _still_safe(ex, state, dimension, pos, health, reach=max(4, reach)):
             raise Replan("黑曜石挖掘未确认且站位变化，停止采掘") from exc
         return
     yield rec("dig", result, item=OBSIDIAN, pos=list(pos))
+    check_interrupted(result)
+    if check is not None:
+        check()
     state.refresh_inventory(ex.client)
     cleared = AIR if dry else AIR | {"water"}
     if (result.get("warning") or state.count(OBSIDIAN) <= before
@@ -747,6 +756,25 @@ def _goto_obsidian_landmark(ex, state, kinds, **kwargs):
         return False
 
 
+def _harvest_ruined_portal(ex, state, goal_qty):
+    trip = yield from visit_ruined_portal(ex, state)
+    if trip is None:
+        return False
+    if state.count(OBSIDIAN) >= goal_qty or not _durable_pick(state):
+        return True
+    # Start higher so removing a lower block doesn't destroy the upper block's safe drop floor.
+    for pos in sorted(trip.scan((OBSIDIAN,), 32, radius=16), key=lambda cell: -cell[1]):
+        before = state.count(OBSIDIAN)
+        if before >= goal_qty or not _durable_pick(state) or (not before and not empty_slot_count(state)):
+            break
+        if _ore_environment(ex, pos) != "dry" or not (yield from trip.approach(pos, 3.75)):
+            continue
+        yield from _dig_obsidian(ex, state, pos, "overworld", dry=True, check=trip.status)
+        if state.count(OBSIDIAN) > before:
+            card_hit("C-989", "废弃门残框黑曜石实收入包")
+    return True
+
+
 def _harvest_obsidian(ex, state, goal_qty, dimension):
     start = _cell(_pos(state.st))
     underground = _obsidian_underground(ex, state)
@@ -756,22 +784,6 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
     searched = "16 格内最多 16 个露面矿点，8 格内最多 3 个容器"
     if not underground and _cell(_pos(state.st)) != start:
         underground = _obsidian_underground(ex, state)
-    if not underground and dimension == "overworld" and memo_for(state).has_landmark("ruined_portal", dimension=dimension):
-        searched += "，96 格内未冷却废弃传送门"
-        if (yield from _goto_obsidian_landmark(
-            ex, state, ("ruined_portal",), max_distance=_RUINED_PORTAL_RANGE,
-        )):
-            card_hit("C-898", "近场黑曜石不足，抵达废弃传送门复扫箱子和门框")
-            status = state.refresh_status(ex.client, max_age_s=0)
-            if _dimension(status) != dimension or not _work_standing(ex, status, force=True):
-                raise Replan("废弃传送门附近未确认主世界干燥站位，停止采收")
-            yield from _take_available(ex, state, OBSIDIAN, goal_qty, dimension)
-            underground = _obsidian_underground(ex, state)
-            if state.count(OBSIDIAN) < goal_qty:
-                yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=underground)
-            if state.count(OBSIDIAN) >= goal_qty:
-                return
-        underground = underground or _obsidian_underground(ex, state)
     if not underground and dimension == "overworld" and (state.count("water_bucket") or state.count("bucket")):
         yield from _cast_obsidian(ex, state, goal_qty)
         if state.count(OBSIDIAN) >= goal_qty:
@@ -816,11 +828,21 @@ def _gravel_approach(ex, status, pos):
     return _work_route_to(ex, start, stands, max_steps=2 * _GRAVEL_RADIUS)
 
 
-def _gather_flint(ex, state, dimension):
+def _gather_flint(ex, state, dimension, *, portal_only=False):
+    if portal_igniter(state) is not None:
+        return
+    swept_portal = False
+    if dimension == "overworld":
+        swept_portal = yield from _harvest_ruined_portal(ex, state, 1)
+        if swept_portal and (state.count("flint") or portal_igniter(state) is not None):
+            return
+    if portal_only:
+        return  # One recorded site per supply attempt; ordinary crafting/mining can follow.
     rolls = yield from recycle_gravel(ex, state, dimension, remaining=_ROLLS)
     if has_ignition_material(state):
         return
-    yield from _take_available(ex, state, "flint", 1, dimension)
+    if not swept_portal:
+        yield from _take_available(ex, state, "flint", 1, dimension)
     if has_ignition_material(state):
         return
     found = scan_blocks(ex, state, "gravel", radius=_GRAVEL_RADIUS, limit=_GRAVEL_LIMIT, verify=False)

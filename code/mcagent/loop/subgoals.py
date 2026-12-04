@@ -9,6 +9,7 @@ from typing import Any
 from ..cardhit import card_hit
 from ..runtime import State
 from ..skills.items import bare
+from ..skills.nether_site import portal_igniter
 from ..skills.world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
 
 _TOOL_TIER = {"wooden": 1, "golden": 1, "stone": 2, "copper": 2,
@@ -681,9 +682,7 @@ def active_portal(
     m = memo if memo is not None else memo_for(state)
     if hasattr(m, "has_active_portal") and m.has_active_portal(dimension=dim):
         return True
-    if not state.inventory_dirty and state.count("obsidian") >= 10 and state.count("flint_and_steel") >= 1:
-        return True
-    return False
+    return not state.inventory_dirty and state.count("obsidian") >= 10 and portal_igniter(state) is not None
 
 
 def evaluate_all_subgoals(

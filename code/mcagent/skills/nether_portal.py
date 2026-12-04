@@ -16,7 +16,7 @@ from .mining_terrain import mining_name
 from .nether_cast import cast_frame_cells, plan_cast_access
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .survival_food import cooked_food_count
@@ -431,7 +431,7 @@ def nether_preflight_missing(state) -> list[str]:
         ("shield", state.count("shield") >= 1 or "shield" in equipped),
         (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN),
         (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
-        ("flint_and_steel", state.count("flint_and_steel") >= 1),
+        ("flint_and_steel", portal_igniter(state) is not None),
     )
     missing = [code for code, ok in checks if not ok]
     if not missing and (

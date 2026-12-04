@@ -134,10 +134,13 @@ def select_landmark_anchor(
     return (dim, best_cell) if best_cell is not None else None
 
 
-def _landmark_leg(ex: Executor, dest: Point3, *, rng: int, timeout: float, label: str) -> Generator[dict, None, None]:
+def _landmark_leg(
+    ex: Executor, dest: Point3, *, rng: int, timeout: float, label: str, stop_on: tuple[str, ...] = (),
+) -> Generator[dict, None, None]:
     pos = list(dest)
     try:
-        receipt = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+        kwargs = {"stop_on": stop_on} if stop_on else {}
+        receipt = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, **kwargs)
     except Replan as err:
         yield rec("move_to", pos=pos, landmark=label, timeout=timeout, error_code=failure(err)[0])
         raise
@@ -274,6 +277,7 @@ def walk_to_landmark_anchor(
     ex: Executor, state: State, st: dict, cell: Cell, *, label: str, rng: int = 4, approach: Cell | None = None,
     surface: bool = False, surface_support: frozenset[str] = _LANDMARK_SUPPORT,
     before_leg: Callable[[], None] | None = None, passive_geode: bool = False,
+    check_status: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = approach is not None and not surface
@@ -306,6 +310,8 @@ def walk_to_landmark_anchor(
         # A nearby shelter allows retreat; a segmented trip still needs safe departure.
         if field_travel or not direct:
             _check_landmark_travel(state, st, passive_geode=passive_geode)
+        if check_status is not None:
+            check_status(st)
         if final:
             # Surface travel aims for a dry stand cell, not the buried block.
             target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
@@ -319,6 +325,8 @@ def walk_to_landmark_anchor(
             _check_landmark_interruption(ex, state, scope, epoch)
             _check_landmark_damage(st, after)
             _check_landmark_travel(state, after, passive_geode=passive_geode)
+            if check_status is not None:
+                check_status(after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
             raise _cool_landmark_route(state, after, cell, scope[0], label)
         if final and exact and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
@@ -329,7 +337,8 @@ def walk_to_landmark_anchor(
             before_leg()
         try:
             yield from _landmark_leg(ex, target, rng=arrival_rng if final else 0,
-                                     timeout=30.0 if direct else _LEG_TIMEOUT, label=label)
+                                     timeout=30.0 if direct else _LEG_TIMEOUT, label=label,
+                                     stop_on=("hurt", "death") if check_status is not None else ())
         except Replan as err:
             # Allay delivery owns its outpost backoff and allows an early retry from a mine exit.
             if label == "pillager_outpost" and not deep_final:
@@ -344,6 +353,8 @@ def walk_to_landmark_anchor(
             after = state.refresh_status(ex.client, max_age_s=0)
             _check_landmark_interruption(ex, state, scope, epoch)
             _check_landmark_damage(st, after)
+            if check_status is not None:
+                check_status(after)
             _check_landmark_travel(state, after, passive_geode=passive_geode)
             if not final:
                 attempted.add(block_cell(target))
@@ -369,6 +380,8 @@ def walk_to_landmark_anchor(
         after = state.refresh_status(ex.client, max_age_s=0)
         _check_landmark_interruption(ex, state, scope, epoch)
         _check_landmark_damage(st, after)
+        if check_status is not None:
+            check_status(after)
         if direct and not deep_final and not exact:
             return
         st = after

@@ -2675,6 +2675,9 @@ class RulePlanner:
             return None, "", eff_args
 
         if "flint_and_steel" in missing:
+            cand, _, _ = self._diagnose_skill("gather_flint", {"portal_only": True}, state)
+            if cand is not None:
+                return cand, "下界行前检查：先到已知废弃门取点火物", eff_args
             if state.count("iron_ingot") >= 1 and state.count("flint") >= 1:
                 cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": "flint_and_steel"}, state)
                 if cand is not None:

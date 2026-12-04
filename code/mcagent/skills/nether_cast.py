@@ -14,7 +14,7 @@ from .mining_terrain import mining_block, mining_name
 from .nether_mining import _fetch_water, _water_source, _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
-    _neighbors, _pos, _standable, _walk,
+    _neighbors, _pos, _standable, _walk, portal_igniter,
 )
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
 from .world_memo import is_lava_bucket_source, memo_for
@@ -38,7 +38,7 @@ def cast_supplied(state) -> bool:
     """Cheap dispatch evidence only. The caster rechecks sources, stance, and containment."""
     if not state.ready or _dimension(state.st) != "overworld":
         return False
-    if not (state.count("flint_and_steel") or (state.count("flint") and state.count("iron_ingot"))):
+    if not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
         return False
     if not (state.count("water_bucket") or (state.count("bucket") and _local(
             state.st, _anchors(state, "water", "water_source")))):

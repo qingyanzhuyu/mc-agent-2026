@@ -26,6 +26,7 @@ from .windows import _receipt_inventory_full, is_storage_window, window_section,
 from .world_memo import BED_BLOCKS, memo_for
 
 _SITE_RANGE = {"village": 32, "ruined_portal": 24}
+RUINED_PORTAL_LOOTED = "ruined_portal_looted"
 _PICK_TIERS = {"gold_block": PICKAXE_ORDER[:3], "crying_obsidian": PICKAXE_ORDER[:2]}
 STOP_ON = ("hurt", "death")
 _LOCAL_MISS = {
@@ -65,9 +66,14 @@ _visits: WeakKeyDictionary = WeakKeyDictionary()
 def _available_site(state, st):
     memo, origin, now = memo_for(state), sightline.feet_pos(st), monotonic()
     visits = _visits.get(state, {})
+    looted_portals = memo.landmarks(RUINED_PORTAL_LOOTED)
     best, nearest = None, math.inf
     for kind, radius in _SITE_RANGE.items():
         for cell in memo.landmarks(kind):
+            if kind == "ruined_portal" and any(
+                _Site(kind, cell).same_area(_Site(kind, prior)) for prior in looted_portals
+            ):
+                continue
             if abs(cell[1] - origin[1]) > 8:
                 continue
             distance = math.dist(origin, sightline.block_center(cell))
@@ -119,8 +125,9 @@ def _dry_neighbors(ex, cell):
 
 
 class _LootTrip:
-    def __init__(self, ex, state, site, st):
+    def __init__(self, ex, state, site, st, *, support=nav._HOP_SUPPORT):
         self.ex, self.state, self.site = ex, state, site
+        self.support = support
         self.scope = state.world_scope()
         self.epoch, self.hurt_at = ex._preempt_epoch, state.last_hurt_at
         self.session = (state.connection_epoch, getattr(ex.client, "token", None))
@@ -137,30 +144,38 @@ class _LootTrip:
 
     def status(self, *, grounded=True, min_hp=14):
         st = self.state.refresh_status(self.ex.client, max_age_s=0)
+        self.check_status(st, grounded=grounded, min_hp=min_hp)
+        return st
+
+    def check_status(self, st, *, grounded=True, min_hp=14):
         if (not self.owns_actions() or self.state.last_hurt_at > self.hurt_at
                 or not _safe(self.state, st, grounded=grounded, min_hp=min_hp) or st["health"] < self.hp):
             raise Replan("结构搜刮安全条件变化，停止支线")
         self.hp = st["health"]
         if monotonic() >= self.deadline:
             raise Replan("结构搜刮已达时间上限")
-        return st
 
-    def scan(self, names, limit):
+    def scan(self, names, limit, *, radius=None):
         st = self.status()
         portal = self.site.kind == "ruined_portal"
-        radius = min(36, math.ceil(math.dist(sightline.feet_pos(st), sightline.block_center(self.site.cell)) + 12)) if portal else 24
+        if radius is None:
+            extent = 12 if portal else 32
+            radius = min(36, math.ceil(math.dist(sightline.feet_pos(st), sightline.block_center(self.site.cell)) + extent)) if portal else 24
+        else:
+            extent = radius
         obs = scan_blocks(self.ex, self.state, names, radius=radius, limit=limit, verify=False)
         if not obs["ready"] or not self.owns_actions():
             raise Replan("结构扫描时世界未就绪或动作被抢占")
         return {cell: block["name"] for block in obs["blocks"]
-                if block["name"] in names and math.dist(self.site.cell, cell := sightline.block_cell(block["pos"])) <= (12 if portal else 32)}
+                if block["name"] in names and math.dist(self.site.cell, cell := sightline.block_cell(block["pos"])) <= extent}
 
     def move(self, point, *, rng=0, timeout=7):
         ex, state = self.ex, self.state
         st = self.status()
         cell = sightline.block_cell(point)
         if (not -3.1 <= point[1] - st["pos"][1] <= 4
-                or not nav._dry_stance(get_cached_blocks(ex, nav._hop_stance(cell), force=True), cell, shore=True)):
+                or not nav._dry_stance(get_cached_blocks(ex, nav._hop_stance(cell), force=True), cell,
+                                       shore=True, support=self.support)):
             raise LocalMoveMiss("结构搜刮目标未确认安全落脚")
         if self.status()["pos"] != st["pos"]:
             raise LocalMoveMiss("结构搜刮移动前站位变化")
@@ -187,7 +202,7 @@ class _LootTrip:
             blocks = get_cached_blocks(self.ex, [p for c in group for p in nav._hop_stance(c)])
             for c in group:
                 point = nav._hop_center(c)
-                if nav._dry_stance(blocks, c, shore=True) and self.reach(point, cell, reach):
+                if nav._dry_stance(blocks, c, shore=True, support=self.support) and self.reach(point, cell, reach):
                     return self.reach((yield from self.move(point)), cell, reach)
         return False
 
@@ -207,32 +222,36 @@ class _LootTrip:
             return cell == tuple(furnace)
         return False
 
-    def loot_chest(self, cell):
+    def loot_chest(self, cell, *, priority=None, prepare=None):
+        """Return (drained, inventory_full). A priority list opts in to taking every item."""
         ex, state = self.ex, self.state
         reach = sightline.STATION_EYE_REACH
         if not (yield from self.approach(cell, reach)) or self.owned(cell, "chest"):
-            return False
+            return False, False
+        if prepare is not None and not (yield from prepare(cell)):
+            return False, False
         if bare(observe_block(ex, cell, force=True).get("name")) != "chest":
-            return False
+            return False, False
         target = {"pos": list(cell)}
         view = yield from window_view(ex, target, retries=0)
         check_interrupted(view)
         if not is_storage_window(view, "chest"):
-            return False
+            return False, False
         counts = {}
         for row in window_section(view, "container"):
             item, count = bare(row.get("name")), row.get("count")
             if item and type(count) is int and count > 0:
                 counts[item] = counts.get(item, 0) + count
-        items = [item for item in _VALUABLES if item in counts]
-        items.extend(sorted(item for item in counts.keys() - _VALUABLES if item.endswith(_GEAR)))
+        items = [item for item in (_VALUABLES if priority is None else priority) if item in counts]
+        items.extend(sorted(item for item in counts.keys() - items
+                            if priority is not None or item.endswith(_GEAR)))
         if not items:
-            return False
+            return not counts, False
         refresh_inventory(ex, state)
         st = self.status()
         if (self.owned(cell, "chest") or bare(observe_block(ex, cell, force=True).get("name")) != "chest"
                 or not self.reach(st, cell, reach)):
-            return False
+            return False, False
         before = {item: state.count(item) for item in items}
         ops = [{"op": "take", "from": "container", "item": item, "count": counts[item]} for item in items]
         try:
@@ -247,10 +266,19 @@ class _LootTrip:
         check_interrupted(result)
         self.status()
         refresh_inventory(ex, state)
-        if any(state.count(item) > n for item, n in before.items()):
+        gains = {item: state.count(item) - n for item, n in before.items()}
+        if any(n > 0 for n in gains.values()):
             self.gained = True
-            card_hit("C-305", f"{self.site.kind} 箱子实收高价值物资")
-        return _receipt_inventory_full(result)
+            if priority is None:
+                card_hit("C-305", f"{self.site.kind} 箱子实收高价值物资")
+            else:
+                if gains.get("obsidian", 0) > 0:
+                    card_hit("C-989", "废弃门箱子拿到黑曜石")
+                if any(gains.get(item, 0) > 0 for item in ("flint", "flint_and_steel", "fire_charge")):
+                    card_hit("C-989", "废弃门拿到燧石或打火石或火焰弹")
+        full = _receipt_inventory_full(result)
+        drained = not full and len(items) == len(counts) and all(gains[item] >= counts[item] for item in items)
+        return drained, full
 
     def pickup(self, item, before, origin, *, authorize=None):
         ex, state = self.ex, self.state
@@ -373,7 +401,8 @@ class LootStructure(Skill):
             chests = (cell for cell in trip.scan(("chest",), 24) if not trip.owned(cell, "chest"))
             for cell, _ in zip(chests, range(6)):
                 try:
-                    if (yield from trip.loot_chest(cell)):
+                    _, full = yield from trip.loot_chest(cell)
+                    if full:
                         if trip.gained:
                             return
                         raise Replan("背包装不下结构物资")
