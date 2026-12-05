@@ -28,8 +28,8 @@ from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
 from .fixture_sites import extended_fixture_paths, move_to_fixture_stance, raised, within_fixture_radius
 from .furnace_lease import lease_book_for
 from .items import (
-    AIR, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe,
-    stack_remaining_durability,
+    AIR, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, best_axe,
+    best_pickaxe, stack_remaining_durability,
 )
 from .sightline import (
     DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
@@ -692,7 +692,7 @@ def temp_station_site(ex, state, st, *, excavate=True, available=None):
 
 
 def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-                   *, on_carve=None, slots=None, recess=None, check_recess=None):
+                   *, on_carve=None, slots=None, recess=None, check_recess=None, carved=None):
     from .field import _fresh_block, _support_cells
     from .nav import overlaps_player_aabb
 
@@ -772,6 +772,8 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                 continue
             voxel_cache_for(state).invalidate(cell, dimension=dim)
             excavated |= dig
+            if dig and carved is not None and bare(receipt.get("dug")) == name:
+                carved.add(cell)
             if cell == recess and bare(receipt.get("dug")) == name:
                 card_hit("C-1026", f"低血封口内为随身 {kind} 开凿一格干燥壁龛")
             if bare(receipt.get("dug")) == "snow" and receipt.get("warning") == "no proper tool: block drops nothing":
@@ -961,6 +963,73 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *
         if state.count(kind) <= before and not (yield from _recover_station_drop(
                 ex, state, kind, before, block_cell(now["pos"]), scope, epoch, check=checked_stance)):
             yield rec("station_drop_pending", pos=pos, item=kind, dimension=dim)
+    return removed or missing
+
+
+def _shelter_room_interior(info):
+    """Cells the sealed shelter already treats as its protected interior."""
+    x, y, z = block_cell(info["pos"])
+    inside = {(x, y, z), (x, y + 1, z)}
+    for key in ("work_air", "mine_cells", "exit_cells", "breach_plugs", "bed_recess_air"):
+        inside.update(info.get(key, ()))
+    return inside
+
+
+def _fill_open_station_recess(ex, state, cell, scope, epoch):
+    """Plug a carved station niche that opens the sealed shelter to the outside.
+
+    A niche fully enclosed by solid blocks except the interior face is a useful work
+    recess and stays open. One with any exposed face is a hole a mob can climb through.
+    """
+    from .field import _fresh_block, _support_cells
+    from .nav import overlaps_player_aabb
+    from .night_shelter import shelter_at_stance
+    from .shelter_terrain import point_blocks
+
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        return
+    now = state.refresh_status(ex.client, max_age_s=0)
+    if now.get("ready") is False or now.get("alive") is False:
+        return
+    info = shelter_at_stance(state, now)
+    if info is None or info.get("kind") == "mine" or info.get("opening"):
+        return
+    inside = _shelter_room_interior(info)
+    faces = tuple(_temp_faces(cell))
+    try:
+        blocks = point_blocks(ex.client, faces, force=True)
+    except ApiError:
+        return
+    if all(neighbour in inside or _temp_solid(bare(blocks.get(neighbour, {}).get("name")))
+           for neighbour in faces):
+        return
+    feet = feet_pos(now)
+    if not _temp_reachable(ex, now, cell) or overlaps_player_aabb(feet, cell) or cell in _support_cells(feet):
+        return
+    actual = bare(_fresh_block(ex, cell).get("name"))
+    if _temp_solid(actual):
+        return
+    state.refresh_inventory(ex.client)
+    item = next((name for name in PLACEABLE_BLOCKS if state.count(name) > 0), None)
+    if item is None:
+        state.set_sealed_shelter({**info, "wall_gap": list(cell), "seal_unverified": True})
+        card_hit("C-1541", "临时工位回收后洞壁壁龛仍开放且无垫块，标记封口未封严待重封")
+        return
+    try:
+        receipt = ex.place(item, pos=list(cell), retries=0, stop_on=("hurt", "death"))
+    except (ApiError, Replan) as exc:
+        if _reclaim_interrupted(ex, epoch, exc):
+            raise
+        state.set_sealed_shelter({**info, "wall_gap": list(cell), "seal_unverified": True})
+        card_hit("C-1541", f"临时工位回收后回填洞壁失败 {failure(exc)[0]}，标记封口未封严待重封")
+        return
+    yield rec("place", receipt, item=item, pos=list(cell), reason="temp_station_backfill")
+    if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+            or bare(receipt.get("placed")) != item):
+        state.set_sealed_shelter({**info, "wall_gap": list(cell), "seal_unverified": True})
+        card_hit("C-1541", "临时工位回收后回填未确认，标记封口未封严待重封")
+        return
+    card_hit("C-1541", f"临时工位回收后已回填开放洞壁 {cell}，封口恢复")
 
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
@@ -1018,7 +1087,7 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             return
         try:
-            yield from _reclaim_temp_station(
+            removed = yield from _reclaim_temp_station(
                 ex, state, kind, cell, scope, epoch, checked_stance,
                 check_recess=check_recess if cell == recess else None,
             )
@@ -1026,6 +1095,9 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
             if _reclaim_interrupted(ex, epoch, exc):
                 raise
             yield rec("temp_station_retained", item=kind, pos=list(cell), error_code=failure(exc)[0])
+            return
+        if removed and cell in carved:
+            yield from _fill_open_station_recess(ex, state, cell, scope, epoch)
 
     st = checked_stance()
     room = active_home(state, st)
@@ -1091,11 +1163,12 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
             raise
         st = checked_stance()
     placed = []
+    carved: set[tuple[int, int, int]] = set()
 
     def position_station(now, candidates):
         return (yield from _temp_position(
             ex, state, now, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-            on_carve=on_carve, slots=candidates, recess=recess, check_recess=check_recess,
+            on_carve=on_carve, slots=candidates, recess=recess, check_recess=check_recess, carved=carved,
         ))
 
     def position_mine_table():
