@@ -30,6 +30,9 @@ APPLE_LEAVES = ("oak_leaves", "dark_oak_leaves")
 _APPLE_DIG_LIMIT = 4
 LOCAL_FOOD_RADIUS = 12
 LOCAL_FOOD_RETRY_S = 60.0
+EMPTY_FOOD_RETRY_S = 180.0
+EMPTY_FOOD_SITE_RADIUS = 48.0  # A relocation must leave the original animal scan.
+_empty_food_sites = WeakKeyDictionary()
 _source_misses = WeakKeyDictionary()
 
 
@@ -43,6 +46,26 @@ def cool_food_source(state, source, *, inputs=None):
     _source_misses.setdefault(state, {})[source] = (
         state.world_scope(), tuple(state.pos), monotonic() + LOCAL_FOOD_RETRY_S, inputs,
     )
+
+
+def empty_food_site_wait(state, status):
+    """Return (last scan timestamp, retry delay) for this site's current miss."""
+    if not status.get("pos") or not (entry := _empty_food_sites.get(state)) or entry[0] != state.world_scope():
+        return 0.0, 0.0
+    here = feet_pos(status)
+    now = monotonic()
+    for pos, until, observed_at in reversed(entry[1]):
+        if until > now and math.dist(pos, here) < EMPTY_FOOD_SITE_RADIUS:
+            return observed_at, until - now
+    return 0.0, 0.0
+
+def cool_empty_food_site(state, pos):
+    scope, now = state.world_scope(), monotonic()
+    entry = _empty_food_sites.get(state)
+    sites = [] if entry is None or entry[0] != scope else [
+        (old, until, observed_at) for old, until, observed_at in entry[1] if until > now and old != pos
+    ]
+    _empty_food_sites[state] = scope, [*sites[-7:], (pos, now + EMPTY_FOOD_RETRY_S, now)]
 
 
 def _apple_stance(ex, state, epoch):

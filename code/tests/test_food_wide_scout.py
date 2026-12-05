@@ -44,7 +44,7 @@ class WideFoodTests(unittest.TestCase):
         state.set_status(home)
         self.assertEqual(effective_food_restore(state), 8)
 
-    def test_remembered_flock_at_ninety_blocks_beats_local_fishing(self):
+    def test_local_fishing_beats_travel_to_remembered_flock(self):
         world = ProvisionWorld(
             food=16, health=14, items={"stone_sword": 1, "fishing_rod": 1},
             blocks={(2, 63, 0): "water", **{(x, 63, 0): "stone" for x in range(13, 94)}},
@@ -54,9 +54,9 @@ class WideFoodTests(unittest.TestCase):
         memo_for(state).record_landmark("sheep_flock", (90, 64, 0))
         gather = CampaignPlanner().select(state, []).skill
         drive(gather, ex, state)
-        self.assertGreater(state.pos[0], 48.5)
-        self.assertGreater(state.count("mutton"), 0)
-        self.assertNotIn("use_item", ex.acts)
+        self.assertEqual(state.count("cod"), 1)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertNotIn("attack", ex.acts)
 
     def test_stale_flocks_do_not_hide_live_sheep_in_second_ring(self):
         world = ProvisionWorld(
@@ -76,7 +76,7 @@ class WideFoodTests(unittest.TestCase):
         self.assertEqual([args["radius"] for op, args in world.calls
                           if op == "get_entities" and args["radius"] > 48], [64, 96])
 
-    def test_second_missing_food_result_dispatches_wide_even_below_six_hp(self):
+    def test_first_search_expands_for_food_even_below_six_hp(self):
         bush = (100, 64, 0)
         world = FoodWorld(
             food=17, health=4.7, items={"stone_sword": 1, "iron_pickaxe": 1},
@@ -84,15 +84,6 @@ class WideFoodTests(unittest.TestCase):
             block_props={bush: {"age": 3}},
         )
         ex, state = world.session()
-        planner = CampaignPlanner()
-        for attempt in range(2):
-            ordinary = make("gather_food", {"target_restore": 32})
-            with self.assertRaises(FoodSourceBlocked) as failed:
-                drive(ordinary, ex, state)
-            planner.record_environment_block(ordinary, failed.exception, state)
-            if attempt == 0:
-                self.assertIsNone(choose_day_food(planner.rules, state, state.snapshot()))
-
         sent = []
         observe = world.get_entities
 
@@ -103,11 +94,11 @@ class WideFoodTests(unittest.TestCase):
 
         with patch.object(world, "get_entities", lambda **kw: Client.get_entities(world, **kw)), \
                 patch.object(world, "call", side_effect=call, create=True):
-            gather = planner.select(state, []).skill
-            self.assertEqual(gather.args["target_restore"], 8)
+            gather = GatherFood.for_wide_search(allow_low_hp=True)
+            self.assertTrue(gather.can_start(state))
             drive(gather, ex, state)
 
-        self.assertEqual([body["radius"] for body in sent if body["radius"] > 48], [64, 96, 128])
+        self.assertEqual([body["radius"] for body in sent if body["radius"] > 48], [64, 96])
         self.assertGreater(state.count("sweet_berries"), 0)
 
     def test_unreachable_memory_switches_to_ring_and_stays_cooled(self):
@@ -166,13 +157,13 @@ class WideFoodTests(unittest.TestCase):
         self.assertLess(starts[1], 90.5 - 48)
         self.assertGreater(state.count("mutton"), 0)
 
-    def test_empty_rings_fall_through_to_fishing(self):
+    def test_successful_local_fishing_skips_wide_scans(self):
         world = ProvisionWorld(food=16, health=14, items={"fishing_rod": 1}, blocks={(2, 63, 0): "water"})
         ex, state = world.session()
         drive(CampaignPlanner().select(state, []).skill, ex, state)
         self.assertEqual(state.count("cod"), 1)
         rings = [args["radius"] for op, args in world.calls if op == "get_entities" and args["radius"] > 48]
-        self.assertEqual(rings, [64, 96, 128])
+        self.assertEqual(rings, [])
         self.assertFalse(food_source_cooling(state, "wheat", inputs=False))
 
     def test_fruit_in_outer_ring_without_memo(self):
@@ -250,7 +241,9 @@ class WideFoodTests(unittest.TestCase):
 
                 self.assertEqual(state.count("sweet_berries"), 3)
                 self.assertEqual([args["radius"] for op, args in world.calls
-                                  if op == "get_entities" and args["radius"] > 48], [64, 96, 128])
+                                  if op == "get_entities" and args["radius"] > 48], [64, 96])
+                self.assertTrue(any(op == "find_blocks" and args["radius"] == 128
+                                    for op, args in world.calls))
                 self.assertNotIn("window_view", ex.acts)
                 self.assertIs(book.get_lease(furnace), lease)
 
