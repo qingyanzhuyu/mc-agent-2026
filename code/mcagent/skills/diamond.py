@@ -3239,6 +3239,13 @@ class MineDiamond(Skill):
                 if vc is not None:
                     vc.clear_stance_blacklist_if_moved(status["pos"])
                 origin = _cell(status["pos"])
+                if origin[1] < 40:
+                    from .string_gather import PASSIVE_STOCK, cut_incidental_webs
+
+                    if state.count("string") < PASSIVE_STOCK:
+                        yield from cut_incidental_webs(ex, state)
+                        status = state.st if state.st.get("pos") else status
+                        origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
                 if (origin[1] <= 0 and origin == path[-1] and dry_waypoints

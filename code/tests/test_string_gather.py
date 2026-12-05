@@ -6,9 +6,13 @@ from mcagent.loop import CampaignPlanner, GOAL_MAP, LoopConfig, MainLoop, RulePl
 from mcagent.planner.skill_choice import from_choice, validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.mine_shaft import horizontal_step
-from mcagent.skills.string_gather import GatherString, _NO_SOURCE_RETRY_S, _lone_spider, string_source_observed
+from mcagent.skills.string_gather import (
+    GatherString, _NO_SOURCE_RETRY_S, _lone_spider, _next_string_product, cut_incidental_webs,
+    string_source_observed,
+)
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.tunnel_seal import TunnelSeal
 from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 from mcagent.client import ApiError
 
@@ -527,3 +531,183 @@ class GatherStringTests(unittest.TestCase):
                     world.mobs.remove(alternative)
                     clock.return_value = first_available
                     self.assertEqual(_lone_spider(ex, state.snapshot(), state=state), spider)
+
+
+def _mineshaft_tunnel_blocks():
+    blocks = {(x, y, z): "stone" for x in range(-3, 9) for y in range(-28, -14) for z in range(-4, 5)}
+    for x in (-1, 0):
+        for y in (-20, -19):
+            blocks[x, y, 0] = "air"
+    for x in range(4, 7):
+        for y in (-24, -23, -22):
+            for z in range(-2, 3):
+                blocks[x, y, z] = "air"
+    for z in (-1, 0, 1):
+        for x in (4, 5):
+            blocks[x, -24, z] = "cobweb"
+    return blocks
+
+
+class MineshaftTunnelWorld(StringWorld):
+    """A remembered mineshaft four levels below a sealed mine corridor."""
+
+    def __init__(self):
+        super().__init__(webs=(), sword="iron_sword")
+        self.blocks = _mineshaft_tunnel_blocks()
+        self.items.update(stone_pickaxe=1, cobblestone=8)
+        self.st.update(pos=[0.5, -20, 0.5], is_day=False, health=20)
+        self.mobs = []
+
+    def get_block(self, pos):
+        return {"name": self.blocks.get(tuple(pos), "air")}
+
+
+class PortHuntWorld(StringWorld):
+    """A 1x2 cobblestone plug in front of a single spider; no pre-cut mouth geometry."""
+
+    def __init__(self):
+        super().__init__(webs=(), sword="iron_sword")
+        self.blocks = {
+            (x, y, z): "stone" for x in range(-5, 9) for y in range(-27, -14) for z in range(-4, 5)
+        }
+        for x in (-2, -1, 0):
+            for y in (-20, -19):
+                self.blocks[x, y, 0] = "air"
+        for y in (-20, -19):
+            self.blocks[1, y, 0] = "cobblestone"
+        for x in (2, 3, 4):
+            for y in (-20, -19):
+                self.blocks[x, y, 0] = "air"
+        self.items.update(stone_pickaxe=1, cobblestone=8)
+        self.st.update(pos=[0.5, -20, 0.5], is_day=False, health=20)
+        self.mobs = [mob(pos=(2.5, -20, 0.5), category="hostile")]
+        self.hits = 0
+
+    def get_block(self, pos):
+        return {"name": self.blocks.get(tuple(pos), "air")}
+
+    def status(self, timeout=10):
+        st = super().status(timeout)
+        if hostiles := [e for e in self.mobs if e["type"] == "hostile"]:
+            enemy = min(hostiles, key=lambda e: dist(st["pos"], e["pos"]))
+            st["nearest_hostile"] = {**enemy, "dist": dist(st["pos"], enemy["pos"])}
+        return st
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"pos": tuple(pos)}))
+        return {}
+
+    def attack(self, entity_id, timeout_ms, *, max_hits, interval_ms, chase, weapon, stop_on):
+        self.calls.append(("attack", {"id": entity_id, "chase": chase, "weapon": weapon}))
+        self.hits += 1
+        if self.hits == 1:
+            return {"hits": 1, "killed": False}
+        target = next(e for e in self.mobs if e["id"] == entity_id)
+        self.mobs[:] = [{"id": 22, "name": "item", "type": "item", "item": "stringx2", "pos": target["pos"]}]
+        return {"hits": 1, "killed": True}
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, **_):
+        if entity_id == 22:
+            self.items["string"] = self.items.get("string", 0) + 2
+            self.mobs[:] = []
+            return {"pos": list(self.st["pos"])}
+        if pos is not None and tuple(pos) == (-0.5, -20, 0.5) and not self.hits and self.mobs:
+            self.mobs[0]["pos"] = [1.5, -20, 0.5]
+        return super().move_to(x, z, y, rng=rng, pos=pos, timeout=timeout)
+
+
+class MineshaftTunnelTests(unittest.TestCase):
+    def test_remembered_mineshaft_is_reached_by_a_dug_stair_then_webs_are_cut(self):
+        world = MineshaftTunnelWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 60, 0), lowest_y=-20, lowest_pos=(0, -20, 0))
+        memo.record_landmark("mineshaft", (4, -24, 0))
+        self.assertTrue(string_source_observed(state, memo, is_day=False))
+        drive(GatherString(count=3), ex, state)
+        stone_cuts = [args["pos"] for action, args in world.calls if action == "dig"]
+        self.assertIn((1, -20, 0), stone_cuts)
+        self.assertIn((2, -21, 0), stone_cuts)
+        self.assertGreaterEqual(state.count("string"), 3)
+        self.assertGreaterEqual(world.web_scan_count, 2)
+
+    def test_incidental_web_cut_uses_existing_observation_and_restores_pick(self):
+        world = StringWorld(webs=((2, 64, 1),))
+        world.items["stone_pickaxe"] = 1
+        world.held = "stone_pickaxe"
+        ex, state = world.session()
+        voxel_cache_for(state).get_block(world, (2, 64, 1), force=True)
+        drive(cut_incidental_webs(ex, state), ex, state)
+        self.assertEqual(state.count("string"), 1)
+        self.assertEqual(world.web_scan_count, 0)
+        self.assertEqual(ex.acts, ["equip", "dig", "equip"])
+        self.assertEqual(world.held, "stone_pickaxe")
+
+    def test_incidental_web_is_skipped_without_a_fresh_observation(self):
+        world = StringWorld(webs=((2, 64, 1),))
+        world.items["stone_pickaxe"] = 1
+        ex, state = world.session()
+        drive(cut_incidental_webs(ex, state), ex, state)
+        self.assertEqual((state.count("string"), ex.acts), (0, []))
+
+    def test_product_order_is_bow_then_rod_then_crossbow(self):
+        world = StringWorld(stock=7)
+        world.items.update(stick=9, iron_ingot=2, cobblestone=1, oak_planks=4)
+        _, state = world.session()
+        self.assertEqual(_next_string_product(state, "auto"), "bow")
+        world.items["bow"] = 1
+        state.set_inventory(world.inventory())
+        self.assertEqual(_next_string_product(state, "auto"), "fishing_rod")
+        world.items["fishing_rod"] = 1
+        state.set_inventory(world.inventory())
+        self.assertEqual(_next_string_product(state, "auto"), "tripwire_hook")
+        world.items["tripwire_hook"] = 1
+        state.set_inventory(world.inventory())
+        self.assertEqual(_next_string_product(state, "auto"), "crossbow")
+
+    def test_three_string_crafts_bow_before_finishing(self):
+        world = StringWorld(stock=3)
+        world.items.update(stick=3)
+        ex, state = world.session()
+        crafted = []
+
+        def fake_craft(ex, state, item, **kwargs):
+            crafted.append(item)
+            ex.client.items[item] = ex.client.items.get(item, 0) + 1
+            yield {"op": "craft", "item": item}
+
+        with patch("mcagent.skills.string_gather.craft_recipe", side_effect=fake_craft):
+            drive(GatherString(count=3, product="bow"), ex, state)
+        self.assertEqual(crafted, ["bow"])
+        self.assertEqual(state.count("bow"), 1)
+        self.assertEqual(ex.acts, [])
+
+
+class PortHuntTests(unittest.TestCase):
+    def test_sealed_tunnel_port_is_opened_fought_through_and_sealed_again(self):
+        world = PortHuntWorld()
+        ex, state = world.session()
+        state.tunnel_seal = TunnelSeal(
+            (1, -20, 0), (0, -20, 0), 7, (state.world_scope(), state.connection_epoch),
+            state.last_hurt_at, state.last_hurt_seq, 20,
+        )
+        with patch("mcagent.skills.mine_spider.wait_attack_cooldown"):
+            drive(GatherString(count=2), ex, state)
+        self.assertIn("dig", ex.acts)
+        self.assertIn("attack", ex.acts)
+        self.assertEqual(state.count("string"), 2)
+        self.assertEqual((world.blocks.get((1, -20, 0)), world.blocks.get((1, -19, 0))),
+                         ("cobblestone", "cobblestone"))
+
+    def test_port_is_not_opened_at_hp_13(self):
+        world = PortHuntWorld()
+        world.st["health"] = 13
+        ex, state = world.session()
+        state.tunnel_seal = TunnelSeal(
+            (1, -20, 0), (0, -20, 0), 7, (state.world_scope(), state.connection_epoch),
+            state.last_hurt_at, state.last_hurt_seq, 13,
+        )
+        with self.assertRaises(EnvBlocked):
+            drive(GatherString(count=2), ex, state)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(world.blocks.get((1, -20, 0)), "cobblestone")

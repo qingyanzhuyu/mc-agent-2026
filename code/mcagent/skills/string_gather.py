@@ -7,10 +7,11 @@ from math import dist
 from time import monotonic
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .brake_remedies import place_own_station, reclaim_own_station
+from .camp_plan import is_protected_cell
 from .combat_materials import carried_sword
 from .combat_control import check_interrupted, check_preempted
 from .combat_scene import Encounter, _aim, _open_retreat, gate_reason, interrupted
@@ -25,20 +26,27 @@ from .field import (
     LocalMoveMiss, _drop_name, _grounded, _standable_cell, collect_drops, equip_item, move_local, scan_blocks,
     scan_entities,
 )
-from .items import AIR, PASSABLE_COVER, bare
+from .items import (
+    AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, best_pickaxe, is_open_air_block, pick_placeable,
+    total_placeable,
+)
 from .mine_return import _local_crafting_table, is_in_known_mine
+from .mine_shaft import horizontal_step
 from .mine_spider import (
-    ACTIVE_STOCK, PASSIVE_STOCK, _enemies, close_spider_candidate, fight_mine_spider, lone_mine_spider,
+    ACTIVE_STOCK, PASSIVE_STOCK, Mouth, _enemies, close_spider_candidate, fight_mine_spider, lone_mine_spider,
     mine_mouth, mine_weapon, underground_spider_context,
 )
+from .mining import mine_step
 from .nav import _hop_center
 from .night_shelter import hostile_clear
 from .observations import observe_block, refresh_inventory
 from .ore_ledger import _dry_edge, _walk_edge
-from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
+from .recipes import (
+    RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason, has_craft_materials,
+)
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
-from .voxel_cache import voxel_cache_for
+from .voxel_cache import track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 _WEB_RADIUS = 24
@@ -47,6 +55,17 @@ _MINE_LEAD_Y = 16
 _KNOWN_MINE_RADIUS = 24
 _MINE_STAIR_STEPS = 32
 _MINE_STAIR_SEARCH = 64
+# 自挖联络隧道：只从已登记矿道/封口隧道出发，水平 28 格、向下 16 格、最多 40 步。
+_MINE_CONNECT_RADIUS = 28
+_MINE_CONNECT_DEPTH = 16
+_MINE_CONNECT_STEPS = 40
+_MINE_WEB_BULK = 6
+_INCIDENTAL_RADIUS = 5
+_INCIDENTAL_OBSERVATION_S = 120.0
+_PORT_MIN_HP = 14
+_PORT_MIN_DIST = 1.5
+_PORT_MAX_DIST = 6.0
+_PORT_PERP_SLACK = 1.2
 _WEB_REACH = 4.2
 _NO_SOURCE_RETRY_S = 180
 _TWO_STRING_TARGET = 2
@@ -159,6 +178,10 @@ def string_source_observed(state, memo, *, is_day):
             return True
     elif next(_mineshaft_leads(state, st, memo), None) is not None and _can_prepare_web_sword(state, st, memo):
         card_hit("C-977", "已登记矿井且安全近场可制剑，开放缺剑采线")
+        return True
+    if (sword and best_pickaxe(state) and _mineshaft_tunnel_leads(state, st, memo=memo)
+            and _connector_worksite(state, st)):
+        card_hit("C-1536", "已登记矿井在自挖联络隧道航程内，开放采线")
         return True
     held = state.count("string")
     if held >= ACTIVE_STOCK or gate_reason(state, st, min_health=12):
@@ -329,6 +352,258 @@ def _follow_mine_stairs(ex, state, st, dest, scope, epoch):
         src = point
 
 
+def _mineshaft_tunnel_leads(state, st, *, memo=None):
+    """Remembered mineshaft cells a bounded dry stair/tunnel can still reach from this stance."""
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return []
+    if bare(st.get("dimension")) != "overworld":
+        return []
+    stance = block_cell(origin)
+    memo = memo or memo_for(state)
+    vc = voxel_cache_for(state)
+    rows = []
+    for cell in memo.landmarks("mineshaft", dimension="overworld"):
+        dy = cell[1] - stance[1]
+        if dy > 0 or dy < -_MINE_CONNECT_DEPTH:
+            continue
+        horizontal = ((cell[0] - stance[0]) ** 2 + (cell[2] - stance[2]) ** 2) ** 0.5
+        if horizontal > _MINE_CONNECT_RADIUS:
+            continue
+        if eye_to_block_dist(st, cell) <= _WEB_REACH:
+            continue
+        if vc.is_unreachable("gather_string", cell, dimension="overworld", stance_cell=stance):
+            continue
+        rows.append((dy < -2, horizontal, cell))
+    return [cell for _, _, cell in sorted(rows)]
+
+
+def _connector_worksite(state, st):
+    """Only the bot's own mine or a sealed tunnel earns a fresh excavation toward a hint."""
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    return (best_pickaxe(state) is not None
+            and not state.is_in_sealed_shelter()
+            and underground_spider_context(state, st)
+            and (state.tunnel_seal is not None or is_in_known_mine(state, origin)))
+
+
+def _connector_abort_ok(ex, state, scope, epoch, exc):
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        return False
+    if (state.safety_intent or {}).get("severity") == "urgent" or state.get_active_escape():
+        return False
+    code, _ = failure(exc)
+    return code not in {FATAL, "interrupted", "safety_preempted", "death", "void_risk",
+                        "in_lava", "on_fire", "lava_hurt"}
+
+
+def _column_has_spawner(ex, state, cell, height):
+    cells = [(cell[0], cell[1] + dy, cell[2]) for dy in range(height)]
+    blocks = voxel_cache_for(state).get_blocks_batch(
+        ex.client, cells, dimension="overworld", force=True, require_snapshot=True,
+    )
+    return any("spawner" in bare((blocks.get(c) or {}).get("name")) for c in cells)
+
+
+def _dig_to_mineshaft(ex, state, st, dest, scope, epoch):
+    """Cut a bounded 1x2 stair/tunnel from the current known mine toward one remembered web."""
+    if not _connector_worksite(state, st):
+        return None
+    for _ in range(_MINE_CONNECT_STEPS):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        _check_attempt(ex, state, scope, epoch)
+        if state.safety_intent or state.get_active_escape():
+            return None
+        _require_web_stance(ex, state, st)
+        here = block_cell(st["pos"])
+        if abs(dest[1] - here[1]) <= 2 and eye_to_block_dist(st, dest) <= _WEB_REACH:
+            card_hit("C-1536", "自挖矿道抵达已登记矿井，转采蜘蛛网")
+            return st
+        dx = (dest[0] > here[0]) - (dest[0] < here[0])
+        dz = (dest[2] > here[2]) - (dest[2] < here[2])
+        if dest[1] <= here[1] - 2:
+            if not dx and not dz:
+                dx = 1  # A straight-down lead still needs a one-block stair tread.
+            choices = [(dx, 0), (0, dz), (dx, dz)] if dx and dz else ([(dx, 0)] if dx else [(0, dz)])
+            for sx, sz in choices:
+                target = (here[0] + sx, here[1] - 1, here[2] + sz)
+                if is_protected_cell(target) or _column_has_spawner(ex, state, target, 3):
+                    continue
+                try:
+                    landed, _ = yield from mine_step(ex, state, target)
+                except (Replan, ApiError) as exc:
+                    if not _connector_abort_ok(ex, state, scope, epoch, exc):
+                        raise
+                    landed = None
+                if landed is None:
+                    continue  # Try the other dry heading before retiring this lead.
+                card_hit("C-1536", "自挖干燥阶梯向已登记矿井下探一格")
+                break
+            else:
+                return None
+            continue
+        if dx == 0 and dz == 0:
+            return None
+        target = (here[0] + dx, here[1], here[2] + dz)
+        if is_protected_cell(target) or _column_has_spawner(ex, state, target, 2):
+            return None
+        try:
+            yield from horizontal_step(
+                ex, state, target, collect_ores=False, avoid_caves=True, plug_caves=False,
+            )
+        except (Replan, ApiError) as exc:
+            if not _connector_abort_ok(ex, state, scope, epoch, exc):
+                raise
+            return None
+        card_hit("C-1536", "自挖干燥水平矿道接近已登记矿井")
+    return None
+
+
+def _port_geometry(stance, spider):
+    x, y, z = stance
+    tx, ty, tz = spider["pos"]
+    if abs(ty - y) > 1.0:
+        return None
+    ax, az = tx - (x + 0.5), tz - (z + 0.5)
+    if abs(ax) >= abs(az):
+        direction, along, perp = (1 if ax > 0 else -1, 0), abs(ax), abs(az)
+    else:
+        direction, along, perp = (0, 1 if az > 0 else -1), abs(az), abs(ax)
+    if perp > _PORT_PERP_SLACK or not _PORT_MIN_DIST <= along <= _PORT_MAX_DIST:
+        return None
+    dx, dz = direction
+    cells = ((x + dx, y, z + dz), (x + dx, y + 1, z + dz))
+    beyond = ((x + 2 * dx, y, z + 2 * dz), (x + 2 * dx, y + 1, z + 2 * dz))
+    return cells, beyond, direction
+
+
+def _port_solid(block):
+    name = bare((block or {}).get("name"))
+    return (name in SOLID_SUPPORT or name in PLACEABLE_BLOCKS) and name not in {
+        "water", "flowing_water", "lava", "flowing_lava", "bubble_column",
+    } and (block or {}).get("diggable") is not False
+
+
+def _port_mouth(ex, state, st, spider, direction):
+    """A deliberately cut 1x2 port is a mouth even when the corridor walls are flush."""
+    x, y, z = gate = block_cell(st["pos"])
+    dx, dz = direction
+    firing, retreat = (x - dx, y, z - dz), (x - 2 * dx, y, z - 2 * dz)
+    plan = Mouth(gate, firing, retreat, direction)
+    if not plan.ahead(spider):
+        return None
+    solid, air = [], []
+    for a, b, c in (gate, firing, retreat):
+        solid.extend(((a, b - 1, c), (a, b + 2, c), (a - dz, b, c + dx), (a + dz, b, c - dx),
+                      (a - dz, b + 1, c + dx), (a + dz, b + 1, c - dx)))
+        air.extend(((a, b, c), (a, b + 1, c)))
+    air.extend(((x + dx, y, z + dz), (x + dx, y + 1, z + dz),
+                (x + 2 * dx, y, z + 2 * dz), (x + 2 * dx, y + 1, z + 2 * dz)))
+    blocks = voxel_cache_for(state).get_blocks_batch(
+        ex.client, (*solid, *air), dimension="overworld", force=True, require_snapshot=True,
+    )
+    if all(_port_solid(blocks.get(cell)) for cell in solid) and all(
+        is_open_air_block(blocks.get(cell, {})) for cell in air
+    ):
+        return plan
+    return None
+
+
+def _port_worksite(ex, state, st):
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    return (not state.is_in_sealed_shelter()
+            and (state.tunnel_seal is not None or is_in_known_mine(state, origin))
+            and not gate_reason(state, st, min_health=_PORT_MIN_HP)
+            and not state.safety_intent and not state.get_active_escape()
+            and state.get_in_wall() is None and not state.has_contact_fire(st)
+            and _grounded(ex, st))
+
+
+def _seal_web_port(ex, state, cells):
+    """Close a freshly dug 1x2 port; return whether both cells are observed solid again."""
+    sealed = True
+    for cell in cells:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not is_open_air_block(observe_block(ex, cell, force=True)):
+            continue
+        if not total_placeable(state) or is_protected_cell(cell) or not can_reach_block(ex, st, cell, reach=4.5):
+            sealed = False
+            break
+        block = pick_placeable(state)
+        with track_local_mutation(ex, state, cell, kind="place", dimension="overworld"):
+            result = ex.place(block, pos=list(cell), stop_on=_STOP_ON, retries=0)
+        yield rec("place", result, pos=cell, item=block)
+        if result.get("interrupted_by"):
+            sealed = False
+            break
+        if bare(observe_block(ex, cell, force=True).get("name")) != block:
+            sealed = False
+            break
+    return sealed
+
+
+def _hunt_through_port(ex, state, st, spider, weapon, scope, epoch):
+    """Open a 1x2 observation port in the sealed mine wall, fight one spider, seal it again."""
+    if state.count("string") >= PASSIVE_STOCK or not weapon.endswith("_sword"):
+        return 0
+    geometry = _port_geometry(block_cell(st["pos"]), spider)
+    if geometry is None or not _port_worksite(ex, state, st):
+        return 0
+    cells, beyond, direction = geometry
+    pick = best_pickaxe(state)
+    if pick is None or total_placeable(state) < 2:
+        return 0
+    if any(is_protected_cell(cell) for cell in cells):
+        return 0
+    blocks = voxel_cache_for(state).get_blocks_batch(
+        ex.client, (*cells, *beyond), dimension="overworld", force=True, require_snapshot=True,
+    )
+    if (not all(_port_solid(blocks.get(cell)) for cell in cells)
+            or not all(is_open_air_block(blocks.get(cell, {})) for cell in beyond)):
+        return 0
+    before, sealed, aborted = state.count("string"), True, False
+    try:
+        yield from equip_item(ex, state, pick)
+        for cell in cells:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _check_attempt(ex, state, scope, epoch)
+            if not _port_worksite(ex, state, st) or not _port_solid(observe_block(ex, cell, force=True)):
+                raise Replan("观察口开凿前站位或目标格已变化")
+            with track_local_mutation(ex, state, cell, kind="dig", dimension="overworld"):
+                result = ex.dig(list(cell), collect=True, tool=pick, stop_on=_STOP_ON, retries=0)
+            yield rec("dig", result, pos=cell)
+            check_interrupted(result)
+            if not is_open_air_block(observe_block(ex, cell, force=True)):
+                raise Replan("观察口未确认打通")
+        card_hit("C-1536", "矿道封口处开 1x2 观察口，隔口打单只蜘蛛")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        mouth = _port_mouth(ex, state, st, spider, direction)
+        if mouth is None:
+            raise Replan("观察口未形成可防守的矿道口")
+        yield from equip_item(ex, state, weapon)
+        yield from fight_mine_spider(ex, state, st, spider, weapon, mouth=mouth)
+    except GeneratorExit:
+        aborted = True
+        raise
+    finally:
+        if not aborted and state.world_scope() == scope and ex._preempt_epoch == epoch:
+            try:
+                sealed = yield from _seal_web_port(ex, state, cells)
+            except (Replan, ApiError):
+                sealed = False
+    refresh_inventory(ex, state)
+    if not sealed:
+        raise _unavailable("观察口未确认重新封口，停止夜间采线", retry_after_s=45)
+    return state.count("string") - before
+
+
 def _cut_webs(ex, state, target_count, sword, scope, epoch):
     scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
     _check_attempt(ex, state, scope, epoch)
@@ -336,30 +611,51 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
         raise _unavailable("区块尚未就绪，不能确认蜘蛛网", retry_after_s=_NO_SOURCE_RETRY_S)
     st = state.snapshot()
     local_web = any(abs(row["pos"][1] - st["pos"][1]) <= 3 for row in scan["blocks"])
+    mine_target = target_count
     approach = None if local_web else _known_mineshaft(ex, state, st, stairs_only=bool(scan["blocks"]))
+    missed = None
     if approach is not None:
         dest, stairs = approach
         _require_web_stance(ex, state, st)
         if stairs:
-            miss = yield from _follow_mine_stairs(ex, state, st, dest, scope, epoch)
-            if miss and not scan["blocks"]:
-                raise _unavailable(miss)
+            missed = yield from _follow_mine_stairs(ex, state, st, dest, scope, epoch)
         else:
             try:
                 card_hit("C-612", "沿已记录矿井到确认的落脚点后复扫蜘蛛网")
                 yield from move_local(ex, state, dest, rng=0, max_distance=34, retries=0, stop_on=_STOP_ON)
-            except LocalMoveMiss as exc:
-                raise _unavailable("矿井线索的安全站位暂不可达") from exc
-            miss = None
-        if miss is None:
+            except LocalMoveMiss:
+                missed = "矿井线索的安全站位暂不可达"
+        if missed is None:
             scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
             _check_attempt(ex, state, scope, epoch)
             if not scan["ready"]:
                 raise _unavailable("进矿道后区块尚未就绪，不能确认蜘蛛网")
-        st = state.snapshot()
+            st = state.snapshot()
+    vc = voxel_cache_for(state)
+    if not local_web and (approach is None or missed is not None):
+        for lead in _mineshaft_tunnel_leads(state, st)[:2]:
+            if not _connector_worksite(state, st):
+                break
+            landed = yield from _dig_to_mineshaft(ex, state, st, lead, scope, epoch)
+            if landed is None:
+                vc.mark_unreachable("gather_string", lead, dimension="overworld",
+                                    stance_cell=block_cell(st["pos"]), ttl_s=300)
+                continue
+            st = landed
+            scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
+            _check_attempt(ex, state, scope, epoch)
+            if not scan["ready"]:
+                raise _unavailable("自挖矿道后区块尚未就绪，不能确认蜘蛛网")
+            if not scan["blocks"]:
+                vc.mark_unreachable("gather_string", lead, dimension="overworld",
+                                    stance_cell=block_cell(st["pos"]), ttl_s=300)
+                continue
+            mine_target = min(PASSIVE_STOCK, max(target_count, _MINE_WEB_BULK))
+            break
+    if local_web and _connector_worksite(state, st):
+        mine_target = min(PASSIVE_STOCK, max(target_count, _MINE_WEB_BULK))
     cells = sorted({block_cell(row["pos"]) for row in scan["blocks"] if row["name"] == "cobweb"},
                    key=lambda cell: eye_to_block_dist(st, cell))
-    vc = voxel_cache_for(state)
     dimension = scope[0]
     moves_left = 2
     inaccessible = False
@@ -420,7 +716,7 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
         refresh_inventory(ex, state)
         if state.count("string") <= before:
             raise _unavailable("砍网后背包未确认丝线增加")
-        if state.count("string") >= target_count:
+        if state.count("string") >= mine_target:
             return False
     return inaccessible
 
@@ -579,7 +875,15 @@ def _hunt_mine_spider(ex, state, st, target_count, scope, epoch):
             raise Replan("地下猎蛛需要干地、12 点生命和剑、斧或镐")
         spider = lone_mine_spider(state, st, _enemies(ex.client))
         _check_attempt(ex, state, scope, epoch)
-        if spider is None or (mouth := mine_mouth(ex, state, st, spider)) is None:
+        if spider is None:
+            raise Replan("未确认落单蜘蛛及安全的 1×2 矿道口")
+        if (mouth := mine_mouth(ex, state, st, spider)) is None:
+            # 封口矿道里现开 1x2 观察口：只打单只、血 >=14，打完立即封回。
+            gained = yield from _hunt_through_port(ex, state, st, spider, weapon, scope, epoch)
+            if gained:
+                if state.count("string") >= target_count:
+                    return
+                raise Replan("矿道蜘蛛已击杀，但背包丝线未攒足目标数量")
             raise Replan("未确认落单蜘蛛及安全的 1×2 矿道口")
         card_hit("C-999", "地下任何时间放行猎蛛")
         yield from fight_mine_spider(ex, state, st, spider, weapon, mouth=mouth)
@@ -666,13 +970,129 @@ def collect_day_spider_drops(ex, state, target_id, target_count):
     return (yield from collect_drops(ex, state, "string", radius=4, max_targets=1, observed=drops))
 
 
+def cut_incidental_webs(ex, state, *, radius=_INCIDENTAL_RADIUS):
+    """顺手收线：只砍已观测、可伸手、无近敌的蜘蛛网；不移动、不搜索新格。"""
+    if state.count("string") >= PASSIVE_STOCK:
+        return 0
+    sword, pick = carried_sword(state), best_pickaxe(state)
+    if sword is None or pick is None:
+        return 0
+    try:
+        here = feet_pos(state.st)
+    except Replan:
+        return 0
+    dimension, stance = state.world_scope()[0], block_cell(here)
+    vc = voxel_cache_for(state)
+    observed = [
+        cell for cell in vc.observed_positions(
+            {"cobweb"}, dimension=dimension, origin=here, radius=radius,
+            after=monotonic() - _INCIDENTAL_OBSERVATION_S,
+        )
+        if not is_protected_cell(cell)
+        and not vc.is_unreachable("gather_string", cell, dimension=dimension, stance_cell=stance)
+    ]
+    if not observed:
+        return 0  # No observed web: do not spend a status call inside the mining loop.
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (gate_reason(state, st, min_health=12) or not hostile_clear(st, 8.0) or state.safety_intent
+            or state.get_in_wall() is not None or state.has_contact_fire(st) or not _grounded(ex, st)):
+        return 0
+    cells = [cell for cell in observed if _web_reachable(ex, st, cell)]
+    if not cells:
+        return 0
+    held = (state.inventory or {}).get("held") or {}
+    held = bare(held.get("name")) if isinstance(held, dict) else bare(held)
+    start = before = state.count("string")
+    for cell in sorted(cells, key=lambda row: eye_to_block_dist(st, row)):
+        if state.count("string") >= PASSIVE_STOCK:
+            break
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (gate_reason(state, st, min_health=10) or not hostile_clear(st, 6.0)
+                or state.get_in_wall() is not None or not _web_reachable(ex, st, cell)):
+            continue
+        web = observe_block(ex, cell, force=True)
+        if bare(web.get("name")) != "cobweb" or web.get("diggable") is False:
+            continue
+        yield from equip_item(ex, state, sword)
+        with track_local_mutation(ex, state, cell, kind="dig", dimension=dimension):
+            result = ex.dig(list(cell), collect=True, tool="hand", stop_on=_STOP_ON, retries=0)
+        yield rec("dig", result, pos=cell)
+        check_interrupted(result)
+        refresh_inventory(ex, state)
+        if state.count("string") <= before:
+            break
+        card_hit("C-1536", "挖矿顺路砍掉已观测蜘蛛网收线")
+        before = state.count("string")
+    gained = state.count("string") - start
+    if gained and held and held != sword and state.count(held):
+        yield from equip_item(ex, state, held)
+    return gained
+
+
+def _stock_for(state, item):
+    recipe = RECIPES[item]
+    return {
+        name: state.count(name)
+        for ingredient, _ in recipe.ingredients for name in _ingredient_items(ingredient)
+    }
+
+
+def _next_string_product(state, product):
+    """卡片顺序：弓（3 线）→ 钓竿（2 线）→ 弩（铁锭 + 绊线钩 + 2 线）。"""
+    if product not in ("auto", "bow", "fishing_rod", "crossbow"):
+        return None
+    if (product in ("auto", "bow") and not state.count("bow") and state.count("string") >= 3
+            and has_craft_materials("bow", _stock_for(state, "bow"))):
+        return "bow"
+    if (product in ("auto", "fishing_rod") and not state.count("fishing_rod") and state.count("string") >= 2
+            and has_craft_materials("fishing_rod", _stock_for(state, "fishing_rod"))):
+        return "fishing_rod"
+    if product in ("auto", "crossbow") and not state.count("crossbow") and state.count("string") >= 2:
+        if not state.count("tripwire_hook"):
+            return "tripwire_hook" if (
+                state.count("iron_ingot") and has_craft_materials("tripwire_hook", _stock_for(state, "tripwire_hook"))
+            ) else None
+        if has_craft_materials("crossbow", _stock_for(state, "crossbow")):
+            return "crossbow"
+    return None
+
+
+def _finish_gather(ex, state, product):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    for _ in range(5):
+        item = _next_string_product(state, product)
+        if item is None:
+            return
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (gate_reason(state, st, min_health=12) or not hostile_clear(st, 8.0)
+                or state.safety_intent or state.get_active_escape()):
+            return
+        try:
+            yield from craft_recipe(ex, state, item, goal_qty=1, empty_retries=0)
+        except (Replan, ApiError) as exc:
+            if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                    or (state.safety_intent or {}).get("severity") == "urgent"):
+                raise
+            code, _ = failure(exc)
+            if code in {FATAL, "interrupted", "safety_preempted", "death"}:
+                raise
+            card_hit("C-1536", f"线已够但 {item} 未合成，保留丝线给目标技能")
+            return
+        refresh_inventory(ex, state)
+        if not state.count(item):
+            return
+        card_hit("C-1536", f"用采到的线合成 {item}")
+
+
 @register
 class GatherString(Skill):
     name = "gather_string"
     goal = "acq:string"
-    description = "用剑采蜘蛛网，或在矿道口及白天地表猎取落单蜘蛛的丝线"
+    description = "砍蜘蛛网/猎单只蜘蛛取线，可从自挖矿道接去废弃矿井并在凑够后合弓、竿或弩"
     params = {
         "count": Param(int, "背包丝线最终持有量", default=2, min=1, max=6),
+        "product": Param(str, "顺带合成：弓、钓竿或弩", default="auto",
+                         choices=("auto", "bow", "fishing_rod", "crossbow")),
         "defend": Param(bool, "矿道近身防守", default=False, internal=True),
     }
 
@@ -703,9 +1123,10 @@ class GatherString(Skill):
                 if (yield from fight_mine_spider(ex, state, st, spider, mine_weapon(state, close=True))):
                     return
             raise Replan("未确认可原地防守的落单蜘蛛，交还安全调度")
-        if state.count("string") >= target_count:
-            return
         scope, epoch = state.world_scope(), ex._preempt_epoch
+        if state.count("string") >= target_count:
+            yield from _finish_gather(ex, state, self.args["product"])
+            return
         if (sword := carried_sword(state)) is None:
             memo = memo_for(state)
             can_craft = (next(_mineshaft_leads(state, st, memo), None) is not None
@@ -718,6 +1139,7 @@ class GatherString(Skill):
             card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
             inaccessible = yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
             if state.count("string") >= target_count:
+                yield from _finish_gather(ex, state, self.args["product"])
                 return
             st = state.refresh_status(ex.client, max_age_s=0)
         if state.count("string") >= ACTIVE_STOCK:
@@ -739,3 +1161,4 @@ class GatherString(Skill):
             raise
         if state.count("string") < target_count:
             raise _unavailable("已有三根丝线，不再主动猎蛛")
+        yield from _finish_gather(ex, state, self.args["product"])
