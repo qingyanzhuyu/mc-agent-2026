@@ -20,6 +20,7 @@ from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
 from ..skills.diamond_camp import trial_tunnel_objective_budget_s
+from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
@@ -560,6 +561,23 @@ class StrategyOrchestrator:
             "tame_an_animal", state, state.st, memo_for(state),
         )
 
+    def _nether_portal_sticky(self, state: State) -> bool:
+        """C-1553: ten obsidian plus an igniter pins the strategic menu to the portal.
+
+        Side trips used to win the menu while the bot carried a ready frame; after the
+        first interrupted build it wandered into wax/trials/axolotl and never came back.
+        Safety preemption stays outside this method; sleep is kept in ``rule_objective``.
+        """
+        rules = self.planner.rules
+        spec = rules.ledger_map.get("enter_the_nether")
+        if spec is None or self.planner.target_goal:
+            return False
+        if not str(state.st.get("dimension") or "overworld").endswith("overworld"):
+            return False
+        return (state.count("obsidian") >= 10
+                and portal_igniter(state) is not None
+                and not is_goal_achieved(spec, state, rules.completed_advancements))
+
     def _first_iron_exclusions(self, state: State) -> set[str]:
         excluded = self.planner.rules.first_iron_exclusions(state)
         if "tame_an_animal" in excluded and self._taming_opportunity_ready(state):
@@ -612,6 +630,17 @@ class StrategyOrchestrator:
             candidates = core
         if not candidates:
             return None
+        if direct_goal is None and self._nether_portal_sticky(state):
+            nether = next((c for c in candidates if c.goal_id == "enter_the_nether"), None)
+            if nether is None or not nether.prereqs_met:
+                # C-1553: do not spend the environment block on wax/trials/axolotl; the
+                # generic retry loop re-checks this stance within the 120 s block TTL.
+                card_hit("C-1553", "黑曜石与点火物已齐：下界门暂挂，等复核而不改派支线")
+                return None
+            candidates = [c for c in candidates
+                          if c.goal_id == "enter_the_nether" or c.sleep_now
+                          or c.progression_priority == PICK_RESTORE_PRIORITY]
+            card_hit("C-1553", f"黑曜石与点火物已齐：锁住下界门，只保留 {len(candidates)} 个候选")
 
         focused = set(normalize_goal_ids(p.target_goal))
         memo = memo_for(state)
@@ -722,7 +751,9 @@ class StrategyOrchestrator:
         return True
 
     def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
-        if self.planner.target_goal or state.inventory_dirty:
+        if (self.planner.target_goal or state.inventory_dirty
+                or self._nether_portal_sticky(state)):
+            # C-1553: a carried frame outranks a roadside taming side trip too.
             return None
         held = has_taming_items(state)
         gained = held and not self._had_taming_items
@@ -1287,6 +1318,17 @@ class StrategyOrchestrator:
                 failure_kind="none" if expanded.cooldown_blocked else classify_failure_kind("", expanded.reason),
                 failure_detail=expanded.reason,
             )
+
+        if (self.current_objective is None and shelter_fallback is None
+                and self._nether_portal_sticky(state)):
+            # C-1553: the portal objective is only suspended (short environment block);
+            # idle to the re-check instead of letting the generic menu pick a side trip.
+            # A real night shelter keeps precedence through ``shelter_fallback``.
+            from .policy import PlanDecision
+
+            card_hit("C-1553", "下界门目标暂挂：空转到复核，不落入通用支线菜单")
+            return PlanDecision(None, "idle", "黑曜石与点火物已齐，等待下界门环境复核",
+                                idle_wake_on="cooldown", cooldown_remaining_s=15.0)
 
         base_dec = (p.rules.choose(state) if shelter_fallback is None
                     else p.rules.choose(state, shelter_fallback=shelter_fallback))

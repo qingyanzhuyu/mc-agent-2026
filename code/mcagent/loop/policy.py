@@ -73,6 +73,7 @@ from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import MineObsidian
 from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
+from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     focused_nether_entry_ready, nether_blast_block_shortfall, nether_optional_gear_missing,
@@ -121,6 +122,7 @@ from ..skills.spawn_shelter import (
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
+    surface_confirmation,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -4257,6 +4259,14 @@ class RulePlanner:
         )
         return record_shelter_yield(choice)
 
+    def _nether_portal_sticky(self, state: State) -> bool:
+        """C-1553: a carried frame plus igniter outranks routine supply top-ups."""
+        return (not self.target_goal
+                and str(state.st.get("dimension") or "overworld").endswith("overworld")
+                and state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
+                and portal_igniter(state) is not None
+                and "minecraft:story/enter_the_nether" not in self.completed_advancements)
+
     def _choose_proactive_survival(
         self, state: State, postponed: list[PlanDecision], *, prefer_side_work: bool = False,
     ) -> Optional[PlanDecision]:
@@ -4370,8 +4380,18 @@ class RulePlanner:
                 scout.wood_descent = wood_block
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
-        if not self.target_goal and (wood := self._surface_wood.take(self, state)) is not None:
-            return PlanDecision(wood, "rule", "返表后顺路补足原木库存")
+        if not self.target_goal:
+            if self._nether_portal_sticky(state):
+                # C-1553: this exact refill used to consume the post-ascent tick while
+                # ten obsidian + igniter were waiting; leave the tick to the portal.
+                returned = surface_confirmation(state)
+                if (returned is not None and self._surface_wood.last_refill != returned
+                        and not state.inventory_dirty and total_logs(state) < 16
+                        and is_daytime(state) is True and not is_night_shelter_window(st)
+                        and st.get("on_ground") is True and safe_for_night_work(state, st, clear_dist=12)):
+                    card_hit("C-1553", "门框与点火物已齐：原本返表补木的这一拍改留给建门")
+            elif (wood := self._surface_wood.take(self, state)) is not None:
+                return PlanDecision(wood, "rule", "返表后顺路补足原木库存")
         if (self.environment_block(_GATHER_FOOD_SPACE_SCOPE) is not None and not state.inventory_dirty
                 and _camp_plan.empty_slot_count(state) == 0 and st.get("on_ground") is True
                 and not is_underground(state) and not field_work_blocker(state, st) and hostile_clear(st, 12)):

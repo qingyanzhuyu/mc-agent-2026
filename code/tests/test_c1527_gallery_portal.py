@@ -21,7 +21,12 @@ _TUNNEL = {(x, 54, 0) for x in range(-9, 11)} | {(x, 55, 0) for x in range(-9, 1
 def _tunnel_blocks(hazards=None):
     blocks = {cell: "stone" for x in range(-9, 11) for y in range(48, 64) for z in range(-4, 5)
               if (cell := (x, y, z)) not in _TUNNEL}
-    blocks.update(hazards or {})
+    # ``None`` removes a cell (open air); a name overrides it (lava/water/gravel).
+    for cell, name in (hazards or {}).items():
+        if name is None:
+            blocks.pop(cell, None)
+        else:
+            blocks[cell] = name
     return blocks
 
 
@@ -113,6 +118,41 @@ class GalleryPortalTests(unittest.TestCase):
         self.assertTrue(set(frame.ring) <= set(world.blocks))
         world.assert_exhausted()
 
+    def test_open_face_with_air_backing_builds_in_place(self):
+        # North wall is only one block high (y=54); above it is open air and the cave
+        # behind it is empty.  C-1553 must not call that face air "undiggable".
+        open_face = {}
+        for x in range(-6, 9):
+            for y in range(54, 59):
+                open_face[(x, y, -2)] = None
+                if y >= 55:
+                    open_face[(x, y, -1)] = None
+        world = _TunnelWorld(self, hazards=open_face)
+        ex, state = world.session()
+
+        self._drive(world, ex, state, enter=True)
+
+        frame = world.frame
+        self.assertIsNotNone(frame, "open face with air backing was still rejected")
+        self.assertEqual(frame.base[2], -1, "did not build through the open north face")
+        places = [call for op, call in world.calls if op == "place" and call["item"] == "obsidian"]
+        self.assertEqual(len(places), 10)
+        world.assert_exhausted()
+
+    def test_lava_behind_the_face_rejects_that_wall(self):
+        # Both z walls have a lava cell exactly behind the door plane.
+        world = _TunnelWorld(self, hazards={(-1, 54, -2): "lava", (-1, 54, 2): "lava"})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(BuildAndEnterPortal(build_only=True), ex, state, max_steps=400)
+
+        reasons = " | ".join(gallery_failures(state).values())
+        self.assertIn("门框后一格", reasons)
+        self.assertIn("lava", reasons)
+        self.assertIsNone(world.frame)
+        self.assertNotIn("dig", [op for op, _ in world.calls])
+
     def test_two_rejected_walls_return_to_the_surface(self):
         world = _TunnelWorld(self, hazards={(-1, 55, -1): "lava", (-1, 55, 1): "water"})
         ex, state = world.session()
@@ -121,10 +161,12 @@ class GalleryPortalTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as caught:
             drive(BuildAndEnterPortal(build_only=True), ex, state, max_steps=400)
 
-        self.assertIn("地下门厅两面墙均不合格", str(caught.exception))
+        self.assertIn("地下门厅四向邻墙均不合格", str(caught.exception))
         self.assertEqual(caught.exception.missing_predicate, "safe_portal_site")
         self.assertEqual(caught.exception.wake_on, "cooldown")
-        self.assertEqual(len(gallery_failures(state)), 2)
+        # Two real faces (both z sides) plus the "no further face" sentinel.
+        self.assertEqual(len(gallery_failures(state)), 3)
+        self.assertTrue(any(axis == "all" for _wall, axis in gallery_failures(state)))
         self.assertTrue(gallery_exhausted(state))
         self.assertTrue(needs_surface_portal_cast(state))
         self.assertTrue(RulePlanner._requires_surface_skill("build_and_enter_portal", state))

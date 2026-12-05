@@ -40,8 +40,8 @@ def needs_surface_portal_cast(state) -> bool:
 
     Under ten obsidian there is no sill to pour on inside a closed mine, so the cast is
     made at a pool reached from the surface (C-1502).  With a full stack of obsidian the
-    gallery is tried in place first; only after two walls are rejected does the surface
-    worksite search take over (C-1527).
+    gallery is tried in place first; only after every adjacent face is rejected does the
+    surface worksite search take over (C-1527, four orientations since C-1553).
     """
     if memo_for(state).has_active_portal(dimension="overworld"):
         return False
