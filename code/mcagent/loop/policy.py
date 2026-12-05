@@ -250,6 +250,7 @@ _HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
 _NIGHT_RESPAWN_EXPOSED_SKILLS = frozenset({"gather_wood", "scout_island", "survey_island", "mine_stone"})
+_LOW_FOOD_LOCAL_WORK = frozenset({"mine_stone"})
 _PICKUP_STACK_ITEMS = {
     "smelt_iron": ("raw_iron",),
     "mine_diamond": ("diamond",),
@@ -2236,10 +2237,15 @@ class RulePlanner:
                     and safe_for_night_work(state, state.st, clear_dist=12.0)):
                 card_hit("C-967", "深层封口内采矿不是离站，低血无余粮仍保留已可派作业")
             else:
-                gated = (self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
-                         if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
-                return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
-                               objective_trigger=choice.objective_trigger)
+                if is_underground(state) and not return_deferred(state):
+                    gated = self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
+                else:
+                    gated = choose_critical_food(
+                        self, state, local_work=choice if skill.name in _LOW_FOOD_LOCAL_WORK else None,
+                    )
+                if gated is not choice:
+                    return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
+                                   objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state):
             if skill.name in _SURFACE_TRIP_SKILLS or skill.name == DecoratedPotSherds.name:
                 card_hit("C-1161", f"地下暂不派发地表任务 {skill.name}，交由返表门控")
