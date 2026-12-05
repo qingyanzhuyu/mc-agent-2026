@@ -114,15 +114,16 @@ class FoodFallbackTests(unittest.TestCase):
             memo.record_landmark("sheep", cell)
         memo.record_landmark("village", (85, 64, 0))
 
-        with self.assertRaisesRegex(FoodSourceBlocked, r"\(70, 64, 0\) 方向复扫仍未获食"):
-            drive(make("gather_food", {"cook": False}), ex, state)
+        with patch("mcagent.skills.food_forage.monotonic", return_value=100.0) as clock:
+            with self.assertRaisesRegex(FoodSourceBlocked, r"\(70, 64, 0\) 方向复扫仍未获食"):
+                drive(make("gather_food", {"cook": False}), ex, state)
+            self.assertEqual(memo.landmarks("sheep"), [outside])
+            self.assertEqual(memo.landmarks("village"), [(85, 64, 0)])
+            # The retained village is nearer than the sheep beyond the empty scan's prune radius.
+            clock.return_value = 280.0
+            with self.assertRaisesRegex(FoodSourceBlocked, r"\(85, 64, 0\) 方向复扫仍未获食"):
+                drive(make("gather_food", {"cook": False}), ex, state)
 
-        self.assertEqual(memo.landmarks("sheep"), [outside])
-        self.assertEqual(memo.landmarks("village"), [(85, 64, 0)])
-
-        # The retained village is nearer than the sheep beyond the empty scan's prune radius.
-        with self.assertRaisesRegex(FoodSourceBlocked, r"\(85, 64, 0\) 方向复扫仍未获食"):
-            drive(make("gather_food", {"cook": False}), ex, state)
 
     def test_low_health_picks_up_nearby_rotten_flesh_when_no_food(self):
         for wide in (False, True):
@@ -177,7 +178,8 @@ class FoodFallbackTests(unittest.TestCase):
             blocks={**dict.fromkeys(plots, "farmland"), (0, 64, -2): "crafting_table"},
         )
         ex, state = world.session()
-        with self.assertRaises(FoodSourceBlocked):
+        with (patch("mcagent.skills.food_forage.monotonic", return_value=100.0),
+              self.assertRaises(FoodSourceBlocked)):
             drive(make("gather_food", {"target_restore": 5, "cook": False}), ex, state)
         crops = {(x, y + 1, z) for x, y, z in plots}
         self.assertEqual({p for p in crops if world.blocks.get(p) == "wheat"}, crops)
@@ -187,7 +189,8 @@ class FoodFallbackTests(unittest.TestCase):
         world.blocks[immature] = "wheat"
         world.block_props[immature] = {"age": 6}
         harvest = make("gather_food", {"target_restore": 5, "cook": False})
-        drive(harvest, ex, state)
+        with patch("mcagent.skills.food_forage.monotonic", return_value=280.0):
+            drive(harvest, ex, state)
         self.assertEqual(harvest.verify_done(state), "")
         self.assertEqual(state.count("bread"), 1)
         self.assertEqual(world.block_props[immature]["age"], 6)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOALS, GOAL_MAP, goal_opportunity_available, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nether_gold, t2_workstations, village_supplies
 from mcagent.skills.base import _COOLDOWN
@@ -45,6 +46,7 @@ class WorkstationWorld(ScriptedWorld):
         self.armor = dict(armor or {})
         self.merchant_options = list(merchant_options or [])
         self.smith = {"template": [], "base": [], "addition": [], "output": []}
+        self.chest = []
         self.brew = {"bottles": [], "ingredient": [], "fuel": []}
         self.brew_fuel = self.brew_polls = self.brew_time = 0
         self.smith_empty_output = self.brew_hang = False
@@ -55,6 +57,8 @@ class WorkstationWorld(ScriptedWorld):
         "brewing_stand": ({"blaze_rod": 1, "cobblestone": 3}, 1, True),
         "blaze_powder": ({"blaze_rod": 1}, 2, False),
         "glass_bottle": ({"glass": 3}, 3, True),
+        "sugar": ({"sugar_cane": 1}, 1, False),
+        "fermented_spider_eye": ({"spider_eye": 1, "brown_mushroom": 1, "sugar": 1}, 1, False),
         "ender_eye": ({"blaze_powder": 1, "ender_pearl": 1}, 1, False),
     }
     _ARMOR_RECIPES = {
@@ -89,6 +93,12 @@ class WorkstationWorld(ScriptedWorld):
                     hits.append({"name": name, "pos": [bx, by, bz], "dist": round(d, 2)})
         hits.sort(key=lambda b: b["dist"])
         return {"total": len(hits), "blocks": hits[:limit]}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block.get("name") == "water":
+            block["properties"] = {"level": 0}
+        return block
 
     def get_entities(self, radius=32, types=None):
         if "get_entities" in self._replies:
@@ -141,6 +151,22 @@ class WorkstationWorld(ScriptedWorld):
         if "interact" in self._replies:
             return self._reply("interact", req)
         self.calls.append(("interact", {"pos": pos, "entity_id": entity_id, "item": item}))
+        cell = tuple(pos) if pos is not None else None
+        if item == "glass_bottle" and self.blocks.get(cell) == "water":
+            self._take_item(item)
+            self.items["potion"] = self.items.get("potion", 0) + 1
+            self.item_meta["potion"] = {"potion": "water"}
+            return {"gained": {"potion": 1}, "target": pos}
+        if item == "water_bucket" and cell is not None and cell not in self.blocks:
+            self._take_item(item)
+            self.items["bucket"] = self.items.get("bucket", 0) + 1
+            self.blocks[cell] = "water"
+            return {"changed": True, "target": pos}
+        if item == "bucket" and self.blocks.get(cell) == "water":
+            self._take_item(item)
+            self.items["water_bucket"] = self.items.get("water_bucket", 0) + 1
+            del self.blocks[cell]
+            return {"changed": True, "target": pos}
         if item is not None:
             self._take_item(item, 1)
         return {"entity": {"id": entity_id}, "used": {item: 1} if item else {}}
@@ -153,6 +179,8 @@ class WorkstationWorld(ScriptedWorld):
         block = self.blocks.get(tuple(target["pos"]), "air")
         if block == "smithing_table":
             return {"window": "smithing", "target": "smithing_table", "sections": deepcopy(self.smith)}
+        if block == "chest":
+            return {"window": "generic_9x3", "target": "chest", "sections": {"container": deepcopy(self.chest)}}
         if block == "brewing_stand":
             if self.brew_polls > 0:
                 self.brew_polls -= 1
@@ -202,12 +230,13 @@ class WorkstationWorld(ScriptedWorld):
                     self.smith[k] = []
                 self.items[row["name"]] = self.items.get(row["name"], 0) + row["count"]
                 done.append({"op": "take", "took": {row["name"]: row["count"]}, "from": "output"})
-            elif op["op"] == "take" and block == "brewing_stand":
-                b = self.brew["bottles"].pop(0)
+            elif op["op"] == "take" and block in ("brewing_stand", "chest"):
+                rows = self.brew["bottles"] if block == "brewing_stand" else self.chest
+                b = rows.pop(next(i for i, row in enumerate(rows) if row["name"] == op["item"]))
                 self.items[b["name"]] = self.items.get(b["name"], 0) + b["count"]
                 if "potion" in b:
                     self.item_meta[b["name"]] = {"potion": b["potion"]}
-                done.append({"op": "take", "took": {b["name"]: b["count"]}, "from": "bottles"})
+                done.append({"op": "take", "took": {b["name"]: b["count"]}, "from": op["from"]})
         return {"done": done, "window": self.window_view(target)}
 
 
@@ -740,6 +769,124 @@ class Stage2WorkstationsTests(unittest.TestCase):
 
         with self.assertRaises(Replan):
             drive(BrewPotion(recipe="mundane"), *WorkstationWorld(blocks={(2, 64, 0): "brewing_stand"}, items={}).session())
+
+    def test_brew_fills_empty_bottle_before_loading_stand(self):
+        water = (1, 63, 0)
+        for bottle in ({"glass_bottle": 1}, {"glass": 3}):
+            with self.subTest(bottle=bottle):
+                items = {"redstone": 1, "blaze_rod": 1, **bottle}
+                world = WorkstationWorld(
+                    blocks={water: "water", (2, 64, 0): "brewing_stand", (0, 64, 2): "crafting_table"},
+                    items=items,
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("water_source", water, dimension="overworld")
+                skill = BrewPotion()
+                skill._sleep_fn = lambda _: None
+                self.assertEqual(BrewPotion.blocked(state), "")
+                self.assertTrue(skill.can_start(state))
+                drive(skill, ex, state)
+                fill = next(i for i, (op, args) in enumerate(world.calls)
+                            if op == "interact" and args["item"] == "glass_bottle")
+                load = next(i for i, (op, args) in enumerate(world.calls)
+                            if op == "window_act" and args["ops"][0].get("to") == "bottles")
+                self.assertEqual(world.calls[fill][1]["pos"], list(water))
+                self.assertLess(fill, load)
+                self.assertEqual(world.item_meta["potion"]["potion"], "mundane")
+                self.assertEqual(skill.verify_done(state, items), "")
+
+    def test_brew_recovers_temporary_water_before_loading_stand(self):
+        basin = (1, 63, 0)
+        world = WorkstationWorld(
+            blocks={(1, 62, 0): "stone", (-2, 64, 0): "brewing_stand"},
+            items={"redstone": 1, "blaze_rod": 1, "glass_bottle": 1, "water_bucket": 1},
+        )
+        world.blocks.pop(basin)
+        ex, state = world.session()
+        skill = BrewPotion()
+        skill._sleep_fn = lambda _: None
+        self.assertEqual(BrewPotion.blocked(state), "")
+        drive(skill, ex, state)
+        self.assertEqual([(args["item"], args["pos"]) for op, args in world.calls if op == "interact"],
+                         [(item, list(basin)) for item in ("water_bucket", "glass_bottle", "bucket")])
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(world.item_meta["potion"]["potion"], "mundane")
+
+    def test_brew_refuses_to_load_stand_after_unconfirmed_fill(self):
+        water = (1, 63, 0)
+        world = WorkstationWorld(
+            blocks={water: "water", (2, 64, 0): "brewing_stand"},
+            items={"redstone": 1, "blaze_rod": 1, "glass_bottle": 1},
+        )
+        world.queue("interact", {"changed": True})
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(BrewPotion(), ex, state)
+        self.assertEqual(state.count("redstone"), 1)
+        self.assertNotIn("window_act", ex.acts)
+
+    def test_brew_ledger_orders_sand_glass_and_redstone_without_overgathering(self):
+        goal = GOAL_MAP["brew_potion"]
+        _, state = WorkstationWorld(items={"blaze_rod": 1, "glass": 1}).session()
+        pending = goal.for_state(state)
+        self.assertIn("redstone>=1", pending.prereq_items)
+        self.assertIn(("sand|red_sand>=2", "gather_sand", (("count", 2),)), pending.gather_fallbacks)
+        self.assertIn(("glass>=3", "smelt_glass", (("count", 3),)), pending.gather_fallbacks)
+        _, state = WorkstationWorld(items={"blaze_rod": 1, "glass_bottle": 1}).session()
+        self.assertEqual([name for _, name, _ in goal.for_state(state).gather_fallbacks], ["gather_redstone"])
+
+    def test_cure_ledger_direct_with_real_kit_and_no_geographic_or_brew_prerequisites(self):
+        goal = GOAL_MAP["cure_zombie_villager"]
+        for apple in ({"golden_apple": 1}, {"gold_ingot": 8, "apple": 1}):
+            with self.subTest(apple=apple):
+                _, state = WorkstationWorld(items={"splash_potion": 1, **apple},
+                                            item_meta={"splash_potion": {"potion": "weakness"}}).session()
+                self.assertTrue(goal_opportunity_available(goal, state))
+                self.assertEqual(next(step.step_goal.id for step in rank_actionable_goals(
+                    state, GOALS, target_goal=goal.id,
+                ) if step.root_goal.id == goal.id), goal.id)
+        _, state = WorkstationWorld(items={"splash_potion": 1, "golden_apple": 1},
+                                    item_meta={"splash_potion": {"potion": "poison"}}).session()
+        self.assertFalse(goal_opportunity_available(goal, state))
+
+    def test_cure_takes_only_missing_supplies_from_nearby_chest_and_stand(self):
+        world = WorkstationWorld(
+            blocks={(0, 64, 2): "chest", (0, 64, -2): "brewing_stand"},
+            entities=[{"id": 203, "name": "zombie_villager", "pos": [2.5, 64.0, 0.5]}],
+        )
+        world.chest = [{"name": "golden_apple", "count": 1}, {"name": "redstone", "count": 1},
+                       {"name": "splash_potion", "count": 1, "potion": "poison"}]
+        world.brew["bottles"] = [{"name": "splash_potion", "count": 1, "potion": "weakness"}]
+        ex, state = world.session()
+        state.st["nearest_hostile"] = {"name": "zombie_villager", "dist": 2}
+        self.assertTrue(goal_opportunity_available(GOAL_MAP["cure_zombie_villager"], state))
+        self.assertEqual(CureZombieVillager.blocked(state), "")
+        skill = CureZombieVillager()
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state, {}), "")
+        self.assertEqual([row["name"] for row in world.chest], ["redstone", "splash_potion"])
+        self.assertEqual(world.brew["bottles"], [])
+        self.assertEqual(world.item_meta["splash_potion"]["potion"], "weakness")
+        self.assertEqual([args["target"] for op, args in world.calls if op == "use_item"], [{"entity_id": 203}])
+
+    def test_cure_brews_weakness_with_carried_ingredients_when_no_potion_loot(self):
+        world = WorkstationWorld(
+            blocks={(2, 64, 0): "brewing_stand", (1, 63, 0): "water"},
+            items={"golden_apple": 1, "blaze_powder": 1, "glass_bottle": 1, "gunpowder": 1,
+                   "spider_eye": 1, "brown_mushroom": 1, "sugar_cane": 1},
+            entities=[{"id": 203, "name": "zombie_villager", "pos": [2.5, 64.0, 0.5]}],
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("water_source", (1, 63, 0), dimension="overworld")
+        skill = CureZombieVillager()
+        with patch.object(BrewPotion, "_sleep_fn", new=staticmethod(lambda _: None)):
+            drive(skill, ex, state)
+        bottle_types = [op["potion"] for method, args in world.calls if method == "window_act"
+                        for op in args["ops"] if op.get("to") == "bottles"]
+        self.assertEqual(bottle_types, ["water", "weakness"])
+        self.assertEqual(skill.verify_done(state, {"golden_apple": 1}), "")
+        self.assertEqual(state.count("spider_eye"), 0)
+        self.assertEqual(state.count("gunpowder"), 0)
 
     def test_brew_crafts_stand_at_portable_table_and_makes_fuel(self):
         for stone in ("cobblestone", "blackstone"):

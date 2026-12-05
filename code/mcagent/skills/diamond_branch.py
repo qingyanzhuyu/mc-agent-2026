@@ -12,6 +12,14 @@ from .world_memo import memo_for
 
 SHAFT_TREAD_JOIN_RADIUS = 7
 DIAMOND_RIB_SPACING = 2  # C-1259: diamond ribs only; shared/iron spacing remains three.
+DEEP_DIAMOND_Y = -54
+DEEP_DIAMOND_RIB_LENGTH = 24
+DEEP_DIAMOND_RIB_SPACING = 3
+DEEP_DIAMOND_MIN_CUTS = 120
+
+
+def mark_deep_diamond_rib():
+    card_hit("C-1584", "深层鱼骨支道满 24 格")
 
 
 def primary_diamond_spine(shaft):

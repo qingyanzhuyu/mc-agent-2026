@@ -9,9 +9,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Collection, Mapping, Optional, Sequence
 
+from ..cardhit import card_hit
 from ..planner.objective import (
     OBJECTIVE_MENU_HEADER,
     Objective,
@@ -542,6 +543,56 @@ class DecisionContext:
         return compact if len(compact) <= max_chars else compact[:max_chars]
 
 
+_STOCK_BLOCKS = ("cobblestone", "cobbled_deepslate", "dirt", "stone", "deepslate", "netherrack")
+_PICK_STOCK_LABELS = {
+    "wooden_pickaxe": "木镐", "stone_pickaxe": "石镐", "golden_pickaxe": "金镐",
+    "iron_pickaxe": "铁镐", "diamond_pickaxe": "钻镐", "netherite_pickaxe": "下界镐",
+}
+
+
+def key_stock_line(state: State) -> str:
+    """C-1565：模型菜单用的关键物资摘要（不含坐标/实体，压到一行）。"""
+    from ..skills.nether_site import portal_igniter
+
+    blocks = sum(state.count(name) for name in _STOCK_BLOCKS) + total_planks(state)
+    pick = best_pickaxe(state)
+    pick_label = _PICK_STOCK_LABELS.get(pick, pick) if pick else "无"
+    return (
+        f"黑曜石{state.count('obsidian')}/10,火{'有' if portal_igniter(state) else '无'},"
+        f"食物{effective_food_restore(state)},块{blocks},镐{pick_label}"
+    )
+
+
+def prepare_llm_candidates(
+    eligible: Sequence[ObjectiveCandidate], *, state: State, ledger: Sequence[GoalSpec],
+    completed_advs: Collection[str] = (), goal_failures: Optional[Mapping[str, str]] = None,
+    goal_rates: Optional[Mapping[str, float]] = None,
+) -> tuple[ObjectiveCandidate, ...]:
+    """C-1565：只把现在真能展开的未达成目标交给模型，并附成功率/最近失败/关键物资。"""
+    ledger_map = {g.id: g for g in ledger}
+    stock = key_stock_line(state)
+    kept: list[ObjectiveCandidate] = []
+    dropped_done = dropped_blocked = 0
+    for cand in eligible:
+        spec = ledger_map.get(cand.goal_id)
+        if spec is not None and is_goal_achieved(spec, state, completed_advs):
+            dropped_done += 1
+            continue
+        if cand.env_retry:
+            dropped_blocked += 1
+            continue
+        rate = (goal_rates or {}).get(cand.goal_id)
+        success_rate = (min(1.0, float(rate)) if isinstance(rate, (int, float))
+                        and not isinstance(rate, bool) and 0.0 < float(rate) < 1.0 else cand.success_rate)
+        kept.append(replace(
+            cand, stock_note=stock, success_rate=success_rate,
+            last_failure=str((goal_failures or {}).get(cand.goal_id, ""))[:120],
+        ))
+    if dropped_done or dropped_blocked:
+        card_hit("C-1565", f"LLM 候选过滤：去掉已达成 {dropped_done}、环境退避 {dropped_blocked}")
+    return tuple(kept)
+
+
 def build_decision_context(
     state: State,
     *,
@@ -570,6 +621,8 @@ def build_decision_context(
     exclude_goals: Collection[str] = (),
     side_trip_fails: Optional[Mapping[str, int]] = None,
     side_trip_timeouts: Collection[str] = (),
+    goal_success: Optional[Mapping[str, float]] = None,
+    goal_failures: Optional[Mapping[str, str]] = None,
 ) -> DecisionContext:
     """由 harness 客观组装战略决策上下文（不含 current_goal_hint、科技硬编码、坐标与实体 id）。"""
     total_budget_s = float(max_match_seconds) if max_match_seconds > 0.0 else DEFAULT_MATCH_SECONDS
@@ -595,6 +648,12 @@ def build_decision_context(
         remaining_match_s=remaining_s,
         side_trip_fails=side_trip_fails,
         side_trip_timeouts=side_trip_timeouts,
+        model_menu=True,
+    )
+    # 成功率只作为菜单证据展示；ROI 折价仍由规则层（C-1537）负责，避免两个口径混用。
+    eligible = prepare_llm_candidates(
+        eligible, state=state, ledger=ledger, completed_advs=completed_advs,
+        goal_failures=goal_failures, goal_rates=goal_success,
     )
 
     cleaned_suspended = tuple(

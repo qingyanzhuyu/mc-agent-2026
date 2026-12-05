@@ -9,13 +9,13 @@ from .iron_lava import observe_lava_source
 from .items import best_pickaxe
 from .landmark_nav import LandmarkRouteBlocked, _ROUTE_COOLDOWN_S
 from .mine_return import ensure_crafting_table_ready
-from .nether_cast import cast_supplied
-from .nether_cast_access import UnstableLavaBank, approach_lava_pool, lava_anchors
+from .nether_cast import _HURT, cast_supplied
+from .nether_cast_access import MIN_LAVA_APPROACH_HP, UnstableLavaBank, approach_lava_pool, lava_anchors
 from .nether_mining import _obsidian_underground, _work_standing
 from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal, cast_leveled_foundation
 from .nether_portal_gallery import gallery_exhausted
 from .nether_portal_site import local_portal_anchors, portal_failure
-from .nether_site import OBSIDIAN, _above, _cell, _center, _pos, _standable, _standing
+from .nether_site import OBSIDIAN, _above, _cell, _center, _hazard, _pos, _standable, _standing
 from .recipes import RECIPES, craft_recipe
 from .surface_return import is_underground
 from .world_memo import memo_for
@@ -188,10 +188,14 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
             route_blocked = err
         except Replan as err:
             raise portal_failure("站位不稳", err) from err
+    arrival_hp = state.hp
     status = state.refresh_status(ex.client, max_age_s=0)
-    if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt_at
-            or state.hp < health or state.safety_intent or state.get_active_escape()):
+    if (state.world_scope() != scope or ex._preempt_epoch != epoch or _hazard(status)
+            or state.hp < MIN_LAVA_APPROACH_HP or arrival_hp - state.hp >= _HURT
+            or state.safety_intent or state.get_active_escape()):
         raise Replan("站位不稳：接近岩浆池时受伤、被抢占或世界状态变化，交由避险") from route_blocked
+    if state.last_hurt_at > hurt_at or state.hp < health:
+        card_hit("C-1589", "赴池小伤未触发避险，仍复核施工站位")
     start = _cell(_pos(status))
     # A supported gravity block may be the unchanged departure tile, not a pour or scoop stance.
     local_departure = route_blocked is None and start == departure and _standing(ex, status)

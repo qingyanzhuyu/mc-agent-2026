@@ -521,6 +521,7 @@ class LLMClient:
         total_timeout: Optional[float] = None,
         *,
         usage_out: Optional[dict[str, int]] = None,
+        max_tokens: int = 900,
     ) -> tuple[Optional[dict], list[str], int]:
         """问模型要一个 JSON 对象，用 `check` 校验；不合法就把错误原文回喂重问。
 
@@ -559,7 +560,8 @@ class LLMClient:
             messages.append({"role": "user", "content": content})
 
             try:
-                text = self.chat(messages, thinking=thinking, timeout=call_timeout, usage_out=usage_out)
+                text = self.chat(messages, thinking=thinking, timeout=call_timeout,
+                                 usage_out=usage_out, max_tokens=max_tokens)
             except LLMError as e:
                 errors = [f"调用失败: {e}"]
                 if e.kind in ("circuit_open", "budget_exceeded"):

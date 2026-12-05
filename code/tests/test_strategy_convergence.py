@@ -68,7 +68,8 @@ def _ok_json(obj: dict, prompt_tokens: int = 180, completion_tokens: int = 24) -
 
 
 def _fresh_state(**st_overrides) -> State:
-    cfg = replace(RuntimeConfig(), model_timeout_s=8.0, model_min_interval_s=0.001)
+    cfg = replace(RuntimeConfig(), model_timeout_s=8.0, model_min_interval_s=0.001,
+                  model_objective_wait_s=0.05)
     state = State(cfg)
     base = {
         "ready": True,
@@ -288,23 +289,20 @@ class LandmarkOpportunityTriggerTests(unittest.TestCase):
             on_objective_telemetry=rows.append,
         )
 
-        # 初始化首次目标
-        planner.select(state, [])
-        _wait_worker(planner)
+        # 初始化首次目标（同步等模型并采纳）
         d_init = planner.select(state, [])
+        _wait_worker(planner)
         assert d_init.objective is not None
         self.assertEqual((d_init.objective.goal_id, d_init.objective.source), ("upgrade_tools", "llm"))
 
-        # landmark_version 递增触发 landmark_opportunity 并派发异步 LLM
-        memo = memo_for(state)
-        setattr(memo, "landmark_version", int(getattr(memo, "landmark_version", 0)) + 1)
+        # 发现真实地标：模型目标粘住，规则不抢，交给模型异步复核
+        memo_for(state).record_landmark("stronghold", state.pos)
 
         d_trig = planner.select(state, [])
         self.assertTrue(entered_landmark.wait(timeout=2.0))
-        self.assertEqual(d_trig.objective_trigger, "landmark_opportunity")
-        self.assertTrue(
-            any(r["trigger"] == "landmark_opportunity" and r["source"] == "rule" for r in rows)
-        )
+        assert d_trig.objective is not None
+        self.assertEqual((d_trig.objective.goal_id, d_trig.objective.source), ("upgrade_tools", "llm"))
+        self.assertFalse(any(r["trigger"] == "landmark_opportunity" and r["source"] == "rule" for r in rows))
 
         release_landmark.set()
         _wait_worker(planner)
@@ -347,24 +345,22 @@ class LandmarkOpportunityTriggerTests(unittest.TestCase):
         calls_before = call_idx["n"]
         self.clock.advance(max(5.0, planner._strategy.landmark_cooldown_s))
 
-        # 进入 safe_mode 期间发现地标：必须延后到 safe_mode 结束后再切目标并调用 LLM
+        # 进入 safe_mode 期间发现地标：必须延后到 safe_mode 结束后再交给模型复核
         state.safe_mode_until = time.monotonic() + 60.0
-        memo = memo_for(state)
-        setattr(memo, "landmark_version", int(getattr(memo, "landmark_version", 0)) + 1)
+        memo_for(state).record_landmark("stronghold", state.pos)
 
         d_safe = planner.select(state, [])
         self.assertIsNone(d_safe.skill)
         self.assertEqual(call_idx["n"], calls_before)
         self.assertFalse(any(r["trigger"] == "landmark_opportunity" for r in rows))
 
-        # safe_mode 结束 -> 立即补触发 deferred landmark_opportunity
+        # safe_mode 结束 -> 补触发延后的地标复核（模型目标仍粘住，不立刻改规则目标）
         state.safe_mode_until = 0.0
         d_after = planner.select(state, [])
         self.assertTrue(entered_landmark.wait(timeout=2.0))
-        self.assertEqual(d_after.objective_trigger, "landmark_opportunity")
-        self.assertTrue(
-            any(r["trigger"] == "landmark_opportunity" and r["source"] == "rule" for r in rows)
-        )
+        assert d_after.objective is not None
+        self.assertEqual((d_after.objective.goal_id, d_after.objective.source), ("upgrade_tools", "llm"))
+        self.assertFalse(any(r["trigger"] == "landmark_opportunity" and r["source"] == "rule" for r in rows))
 
         release_landmark.set()
         _wait_worker(planner)

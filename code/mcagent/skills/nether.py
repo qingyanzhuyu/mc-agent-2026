@@ -9,6 +9,7 @@ from .interaction import use_item_on
 from .iron_lava import stationary_lava_footing
 from .nether_cast import cast_supplied
 from .nether_core import ensure_gold_armor
+from .nether_landing_scout import ensure_piglin_gold_armor, record_nether_landing
 from .nether_mining import (
     _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
     _require_cast_water, _take_available, _work_standing,
@@ -17,6 +18,7 @@ from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold,
     build_pattern, build_shaped_portal, cast_scaffold,
     nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready,
+    nether_preflight_reasons,
     read_first_touch_landing, return_from_first_touch, traverse_portal, verify_portal_landing,
 )
 from .nether_portal_gallery import build_gallery_portal, gallery_exhausted
@@ -287,6 +289,7 @@ class BuildAndEnterPortal(Skill):
                        else verify_portal_landing(ex, state))
             if isinstance(landing, dict) and landing.get("pos"):
                 memo_for(state).record_active_portal(landing["pos"], dimension="the_nether")
+            record_nether_landing(ex, state, return_portal=landing.get("return_portal"))
             if first_touch:
                 yield from return_from_first_touch(ex, state, landing, before_hp=status.get("health"))
             return
@@ -304,7 +307,9 @@ class BuildAndEnterPortal(Skill):
         if not build_only and not first_touch and self.args["strict_preflight"]:
             missing = nether_preflight_missing(state)
             if missing:
-                raise Replan(f"下界远征行前检查未通过，缺少：{', '.join(missing)}")
+                reasons = nether_preflight_reasons(state)
+                detail = "；".join(f"{code}（{reasons.get(code, '')}）" for code in missing)
+                raise Replan(f"下界远征行前检查未通过，缺少：{detail}")
         start = _cell(_pos(status))
         entry = _find_activated_portal(ex, state, start)
         constructed = entry is None
@@ -319,12 +324,14 @@ class BuildAndEnterPortal(Skill):
             raise Replan("主世界活动门已登记；施工后请先补齐下界远征防爆建材，再穿门")
         if not first_touch:
             yield from ensure_gold_armor(ex, state, optional=True)
+            yield from ensure_piglin_gold_armor(ex, state)
         before_hp = state.st.get("health")
         landing = yield from traverse_portal(ex, state, entry, first_touch=first_touch)
         if isinstance(landing, dict) and landing.get("pos"):
             memo.record_active_portal(landing["pos"], dimension="the_nether")
         yield rec("portal_landing", landing, source_dimension="overworld", source_portal=list(entry.foot),
                   advancement_confirmed="story/enter_the_nether" in completed_advancements(ex, require_ready=False))
+        record_nether_landing(ex, state, source_portal=entry.foot, return_portal=landing.get("return_portal"))
         if first_touch:
             yield from return_from_first_touch(ex, state, landing, before_hp=before_hp)
             return

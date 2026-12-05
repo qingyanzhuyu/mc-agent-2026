@@ -59,6 +59,9 @@ OBJECTIVE_SYSTEM_PROMPT = """你是 Minecraft 8 小时生存赛的战略目标�
 - route_branch：可选，路线偏好标签（如 "iron_chain"、"surface_quick"、"diamond_nether"），可省略
 - 前置自动展开：选定目标后，底层战术规则器会自动按依赖链补齐未完成的前置目标与原料，无需手排步骤；不要只选 0 分前置或当前正在自动推进的中间前置目标（异步返回时极易刚好完成而作废），优先直接选高分主目标
 - 食物与主线节奏：有效食物底仓低于 14 点才考虑专程补粮；底仓够用时继续推进主线，但已经到达安全、富集的食源旁可以顺手多收，不必卡在 32 点
+- 已拿过的成就不要再为它重造装备：本局已完成或已计入成就的目标不要重复选，也不要在缺装备时回头补做同一件已记分装备；从「最近目标结果」和「可选目标」里挑还没拿到的分
+- 手上已有全部前置就直接做高分目标：例如已有 10 块黑曜石和打火石/火焰弹，就直接选 enter_the_nether；已有全部原料的其它高分目标同理，不要绕去先补前置
+- 候选行的「物资=」「本号成功率」「最近失败」是当前实测证据：成功率低或最近失败的目标要谨慎，手里物资已够的目标优先
 - 决策原则：综合剩余比赛时间、昼夜、当前背包物资、目标分值与预计剩余成本权衡性价比；避开近期连续失败或刚超时的目标"""
 
 
@@ -125,6 +128,8 @@ class ObjectiveCandidate:
     core_step_roi: Optional[float] = None
     side_trip_core_floor: float = 0.0
     success_rate: float = 1.0  # C-1537：历史成功率折算系数，1.0 表示没有历史证据。
+    last_failure: str = ""  # C-1565：本号该目标最近一次失败原因（脱敏后进模型菜单）。
+    stock_note: str = ""  # C-1565：当前关键物资摘要（黑曜石/打火石/食物/方块/镐）。
 
 
 @dataclass(frozen=True)
@@ -479,6 +484,7 @@ def collect_objective_candidates(
     side_trip_timeouts: Collection[str] = (),
     core_only: bool = False,
     goal_success: Optional[Mapping[str, float]] = None,
+    model_menu: bool = False,
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
@@ -534,6 +540,7 @@ def collect_objective_candidates(
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
+    dropped_done = dropped_unexpandable = 0
     restore_pick = iron_pick_restore_needed(state, active_pool, completed_advs, target_ids=focused, memo=memo)
     for g in active_pool:
         restoring = restore_pick and g.id == "iron_tools"
@@ -546,6 +553,7 @@ def collect_objective_candidates(
                      else "已拿成就，跳过重造钻石镐")
             continue
         if goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
+            dropped_done += 1
             continue
         if g.id == "iron_tools" and iron_tools_redundant(state):
             card_hit("C-1530", "已有铁镐或钻石镐，iron_tools 不进入候选")
@@ -610,6 +618,8 @@ def collect_objective_candidates(
         if (info := _objective_suspension(probe, state, g, chain, memo, status, susp_hub_map,
                                          focused=bool(focus_goals), gear_prereq=gear)) is not None:
             card_hit("C-291", g.id)
+            if info.missing_predicate in ("no_tactical_skill", _PORTAL_SKILL_COOLDOWN):
+                dropped_unexpandable += 1
             suspended.append(info)
             continue
 
@@ -668,6 +678,8 @@ def collect_objective_candidates(
             side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
             success_rate=success_rate,
         ))
+    if model_menu and (dropped_done or dropped_unexpandable):
+        card_hit("C-1565", f"模型候选排除：已达成 {dropped_done}，战术展不开 {dropped_unexpandable}")
     if focus_ids is None and state.world_scope()[0] == "overworld" and goals_mod.obsidian_pick_ready(state):
         cooling = any(info.missing_predicate == _PORTAL_SKILL_COOLDOWN for info in suspended)
         portal_ready = any(c.step_id in goals_mod.PORTAL_CHAIN_GOALS for c in eligible)
@@ -757,7 +769,9 @@ def collect_objective_candidates(
 
 
 def format_objective_candidate_line(item: ObjectiveCandidate) -> str:
-    """将单个可选目标格式化为单行菜单文本。"""
+    """将单个可选目标格式化为单行菜单文本（含 C-1565 成功率、最近失败与关键物资）。"""
+    from ..loop.context import scrub_sensitive_text
+
     if item.prereqs_met:
         prereq_tag = "前置=已满足"
     elif item.missing_prereqs:
@@ -767,9 +781,12 @@ def format_objective_candidate_line(item: ObjectiveCandidate) -> str:
     else:
         prereq_tag = "前置=缺原料"
     retry_tag = " | 环境退避后末位复查" if item.env_retry else ""
+    rate_tag = f" | 本号成功率{item.success_rate:.2f}" if item.success_rate < 0.999 else ""
+    stock_tag = f" | 物资={item.stock_note}" if item.stock_note else ""
+    fail_tag = f" | 最近失败={scrub_sensitive_text(item.last_failure)[:48]}" if item.last_failure else ""
     return (
         f"- {item.goal_id}: {item.title} | {item.score}分 | 预计剩余{item.est_remaining_cost_s:.0f}s "
-        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}{retry_tag}"
+        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}{retry_tag}{rate_tag}{stock_tag}{fail_tag}"
     )
 
 
@@ -1015,6 +1032,7 @@ def choose_objective(
     total_timeout: Optional[float] = None, usage_out: Optional[dict[str, int]] = None,
     fallback: Optional[Callable[[], Optional[Objective]]] = None, now: Optional[float] = None,
     offered_budgets: Optional[Mapping[str, float]] = None,
+    max_tokens: int = 900,
     **check_kwargs: Any,
 ) -> tuple[Optional[Objective], list[str], int]:
     """让模型根据决策上下文选一个战略 `Objective`（非法时回喂错误重问一次，仍非法回退 `fallback`）。"""
@@ -1050,6 +1068,7 @@ def choose_objective(
         raw_obj, errors, used = llm.ask_json(
             OBJECTIVE_SYSTEM_PROMPT, user, validate,
             attempts=attempts, thinking=thinking, total_timeout=total_timeout, usage_out=usage_out,
+            max_tokens=max_tokens,
         )
     except LLMError as exc:
         errors, used = [f"LLMError: {exc}"], max(1, used)

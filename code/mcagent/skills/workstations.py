@@ -29,7 +29,7 @@ from .fixture_sites import extended_fixture_paths, move_to_fixture_stance, raise
 from .furnace_lease import lease_book_for
 from .items import (
     AIR, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, best_axe,
-    best_pickaxe, stack_remaining_durability,
+    best_pickaxe, is_safe_solid_floor, stack_remaining_durability,
 )
 from .sightline import (
     DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
@@ -692,7 +692,8 @@ def temp_station_site(ex, state, st, *, excavate=True, available=None):
 
 
 def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-                   *, on_carve=None, slots=None, recess=None, check_recess=None, carved=None):
+                   *, on_carve=None, slots=None, recess=None, check_recess=None, carved=None,
+                   attempted=None, foot_level_furnace=False):
     from .field import _fresh_block, _support_cells
     from .nav import overlaps_player_aabb
 
@@ -707,6 +708,11 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                 and cell not in _support_cells(feet) and _temp_reachable(ex, now, cell))
 
     def has_anchor(cell):
+        if foot_level_furnace:
+            x, y, z = cell
+            floor = _fresh_block(ex, (x, y - 1, z))
+            return (_temp_solid(bare(floor.get("name"))) and not _temp_wet(floor)
+                    and is_safe_solid_floor(floor))
         return any(_temp_solid(bare(_fresh_block(ex, p).get("name"))) for p in _temp_faces(cell))
 
     def usable_recess(faces):
@@ -760,6 +766,8 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
         if dig or actual not in _TEMP_AIR:
             if cell == recess:
                 check_recess(cell, digging=True, tool=tool)
+            if attempted is not None:
+                attempted.add(cell)
             try:
                 receipt = ex.dig(pos, collect=False, retries=0, stop_on=("hurt", "death"), tool=tool)
             except (ApiError, Replan) as exc:
@@ -793,6 +801,10 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
 
         if cell == recess:
             check_recess(cell)
+        if attempted is not None:
+            attempted.add(cell)
+        if foot_level_furnace:
+            card_hit("C-1585", f"常规炉位不可用，尝试脚旁实底炉位 {cell}")
 
         try:
             receipt = ex.place(kind, pos=pos, retries=0, stop_on=("hurt", "death"))
@@ -864,10 +876,12 @@ def _extend_temp_table(ex, state, st, check, allowed, reuse, placed):
     raise TempStationUnavailable("8 格内未能安全放置临时 crafting_table")
 
 
-def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *, check_recess=None):
+def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *,
+                          check_recess=None, preserve_shelter_exit=False):
     from .field import _fresh_block, _support_cells
     from .furnace import _take_with_space
     from .mine_shelter import mine_plug_pick, mine_shelter_at_stance
+    from .night_shelter import shelter_at_stance
     from .windows import window_section, window_view
 
     dim = scope[0]
@@ -916,9 +930,10 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance, *
                 return
     now = check()
     state.refresh_inventory(ex.client)
-    if book is not None and (shelter := mine_shelter_at_stance(state, now)) is not None:
-        # Furnace pickup is optional; preserve enough uses to reopen the recorded plugs.
-        spare_tool = mine_plug_pick(state, shelter["exit_pick_uses"] + 1)
+    if book is not None and (shelter := (shelter_at_stance if preserve_shelter_exit
+                                        else mine_shelter_at_stance)(state, now)) is not None:
+        # Furnace pickup is optional; preserve enough uses to reopen the recorded exit.
+        spare_tool = mine_plug_pick(state, (shelter.get("exit_pick_uses") or 0) + 1)
         if spare_tool is None:
             card_hit("C-1083", "保留矿道出口耐久，不拆临时炉")
             return
@@ -1034,11 +1049,13 @@ def _fill_open_station_recess(ex, state, cell, scope, epoch):
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
-                 excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None, extend=False, use_home=True):
+                 excavation_tool=None, reserve_inputs=(), on_carve=None, slots=None, extend=False, use_home=True,
+                 shelter_furnace_fallback=False):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation.
 
     ``extend`` permits one short dry approach for an outdoor table, not longer placement reach.
     ``use_home=False`` keeps a field fallback out of reserved home fixtures.
+    ``shelter_furnace_fallback`` permits one off-route foot-level recess after a placement miss.
     """
     # An explicit slot set is for placing a carried station in a known work area.
     from .home_room import active_home, ensure_home_fixture
@@ -1047,8 +1064,8 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine, shelter_at_stance
     from .recipes import craft_table_cooling
     from .shelter_work import (
-        _RECESS_STATIONS, _make_mine_station_recess, _mine_station_slots, _room, check_shelter_station_recess,
-        low_health_station_work,
+        _RECESS_STATIONS, _can_make_mine_furnace_recess, _make_mine_station_recess, _mine_station_slots, _room,
+        _station_recess, check_shelter_station_recess, low_health_station_work,
         require_shelter_worksite,
     )
 
@@ -1090,6 +1107,7 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
             removed = yield from _reclaim_temp_station(
                 ex, state, kind, cell, scope, epoch, checked_stance,
                 check_recess=check_recess if cell == recess else None,
+                preserve_shelter_exit=shelter_furnace_fallback,
             )
         except (ApiError, Replan) as exc:
             if _reclaim_interrupted(ex, epoch, exc):
@@ -1164,11 +1182,14 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         st = checked_stance()
     placed = []
     carved: set[tuple[int, int, int]] = set()
+    attempted = set() if shelter_furnace_fallback else None
 
-    def position_station(now, candidates):
+    def position_station(now, candidates, *, permit=allowed, cut=excavate, niche=recess, verify=check_recess,
+                         foot_level_furnace=False):
         return (yield from _temp_position(
-            ex, state, now, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-            on_carve=on_carve, slots=candidates, recess=recess, check_recess=check_recess, carved=carved,
+            ex, state, now, kind, checked_stance, permit, cut, hand_stone, placed, excavation_tool,
+            on_carve=on_carve, slots=candidates, recess=niche, check_recess=verify, carved=carved,
+            attempted=attempted, foot_level_furnace=foot_level_furnace,
         ))
 
     def position_mine_table():
@@ -1194,14 +1215,68 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
         card_hit("C-1337", "封口矿道无可放台的安全侧凹，交还调度")
         raise MineTableUnavailable("矿道内没有已核验的离路工作台位")
 
+    def position_shelter_furnace(miss):
+        nonlocal recess, check_recess
+        now = checked_stance()
+        if (now.get("on_ground") is not True
+                or any(now.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))):
+            raise miss
+        if (live := shelter_at_stance(state, now)) is None or not live.get("cap"):
+            raise miss
+        _, reserved = _room(live)
+        reserved.add(tuple(live["cap"]))
+        dim = scope[0]
+        memo = memo_for(state)
+
+        def permit(cell):
+            return cell not in reserved and not memo.is_blocked(cell, dimension=dim) and allowed(cell)
+
+        x, y, z = block_cell(now["pos"])
+        candidates = {(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)}
+        candidates.difference_update(attempted)
+        try:
+            cell = yield from position_station(now, candidates, permit=permit, cut=False, niche=None,
+                                               foot_level_furnace=True)
+        except TempStationUnavailable as exc:
+            if exc.nearby_hostile or placed or carved:
+                raise
+            now = checked_stance()
+
+            def untried(cell):
+                return cell not in attempted and permit(cell)
+
+            if live.get("kind") == MINE_SHELTER:
+                if not _can_make_mine_furnace_recess(state, now, live):
+                    raise miss
+                opened = yield from _make_mine_station_recess(ex, state, now, live, kind=kind, available=untried)
+                now = checked_stance()
+                candidates = _mine_station_slots(state, now, opened) - set(live["work_air"])
+                cell = yield from position_station(now, candidates, permit=untried, cut=False, niche=None,
+                                                   foot_level_furnace=True)
+            else:
+                niche = _station_recess(ex, state, now, live, expected_air=False, foot_only=True, available=untried)
+                if niche is None:
+                    raise miss
+
+                def verify(cell, **action):
+                    check_shelter_station_recess(ex, state, cell, kind=kind, fallback=True, **action)
+
+                recess, check_recess = niche, verify
+                cell = yield from position_station(now, (niche,), permit=permit, cut=True, niche=niche,
+                                                   verify=verify, foot_level_furnace=True)
+        return cell
+
     try:
         try:
             cell = yield from (position_mine_table() if mine_table else position_station(st, slots))
         except TempStationUnavailable as exc:
-            if (not extend or kind != "crafting_table" or slots is not None or not excavate
-                    or shelter_at_stance(state, st) is not None or exc.nearby_hostile or placed):
+            if shelter_furnace_fallback and not exc.nearby_hostile and not exc.missing_supplies and not placed:
+                cell = yield from position_shelter_furnace(exc)
+            elif (extend and kind == "crafting_table" and slots is None and excavate
+                    and shelter_at_stance(state, st) is None and not exc.nearby_hostile and not placed):
+                cell = yield from _extend_temp_table(ex, state, checked_stance(), checked_stance, allowed, reuse, placed)
+            else:
                 raise
-            cell = yield from _extend_temp_table(ex, state, checked_stance(), checked_stance, allowed, reuse, placed)
         now = checked_stance()
         if mine_table and placed:
             live = shelter_at_stance(state, now)

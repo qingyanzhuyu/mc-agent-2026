@@ -4948,37 +4948,37 @@ class DiamondTests(unittest.TestCase):
         world.assert_exhausted()
 
     def test_deep_prospect_keeps_cutting_after_two_branch_passes(self):
-        stance, ore, source = (4, -54, 3), (4, -53, 4), (6, -55, 3)
+        stance, ore, source = (6, -54, 3), (6, -53, 4), (8, -55, 3)
         blocks = {(x, y, z): "deepslate" for x in range(-2, 12)
                   for y in range(-55, -51) for z in range(-18, 19)}
         blocks[(0, -54, 0)] = blocks[(0, -53, 0)] = "air"
         blocks[ore], blocks[source] = "deepslate_diamond_ore", "lava"
-        blocks[6, -54, 3] = "air"  # A separate pocket exposes the lava without opening the rib wall.
+        blocks[8, -54, 3] = "air"  # A separate pocket exposes the lava without opening the rib wall.
         world = ProspectWorld(start=(0.5, -54, 0.5), blocks=blocks, exposures={stance: (ore, source)})
         ex, state = world.session()
         steps = drive(MineDiamond(count=1), ex, state, max_steps=350)
         self.assertEqual([tuple(map(floor, row["pos"])) for row in steps
                           if row["op"] == "move_to" and floor(row["pos"][2]) == 1],
-                         [(x, -54, 1) for x in (0, 2, 4)])
+                         [(x, -54, 1) for x in (0, 3, 6)])
         self.assertEqual(state.count("diamond"), 1)
         self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [source])
 
-    def test_empty_deep_rib_advances_two_blocks_to_parallel_rib_and_collects_four(self):
+    def test_empty_deep_rib_advances_three_blocks_to_parallel_rib_and_collects_four(self):
         y = -54
-        ores = [(3, y + 1, z) for z in (1, 3, 5, 7)]
+        ores = [(4, y + 1, z) for z in (1, 3, 5, 7)]
         blocks = {(x, by, z): "deepslate" for x in range(-2, 8)
-                  for by in range(y - 1, y + 3) for z in range(-17, 18)}
+                  for by in range(y - 1, y + 3) for z in range(-25, 26)}
         blocks.update({(0, y, 0): "air", (0, y + 1, 0): "air",
                        **dict.fromkeys(ores, "deepslate_diamond_ore")})
         world = ProspectWorld(start=(0.5, y, 0.5), blocks=blocks,
-                              exposures={(2, y, ore[2]): (ore,) for ore in ores})
+                              exposures={(3, y, ore[2]): (ore,) for ore in ores})
         ex, state = world.session()
 
-        steps = drive(MineDiamond(count=4), ex, state)
+        steps = drive(MineDiamond(count=4), ex, state, max_steps=350)
 
         moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
-        self.assertEqual(moves[:16], [(0, y, z) for z in range(1, 17)])
-        self.assertEqual(moves[-9:], [(x, y, 0) for x in (1, 2)] + [(2, y, z) for z in range(1, 8)])
+        self.assertEqual(moves[:24], [(0, y, z) for z in range(1, 25)])
+        self.assertEqual(moves[-10:], [(x, y, 0) for x in (1, 2, 3)] + [(3, y, z) for z in range(1, 8)])
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"
                           and tuple(row["pos"]) in ores], ores)
         self.assertEqual(state.count("diamond"), 4)
@@ -5011,8 +5011,23 @@ class DiamondTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             drive(MineDiamond(count=4), ex, state, max_steps=350)
 
-        self.assertEqual(world.blocks.get((4, y, 16), "air"), "air")
-        self.assertEqual(world.blocks[(6, y, 1)], "deepslate")
+        self.assertNotIn((6, y, 16), world.blocks)
+        self.assertEqual(world.blocks[(9, y, 1)], "deepslate")
+        self.assertGreaterEqual(ex.acts.count("dig"), 120)
+
+    def test_short_deep_ribs_continue_past_three_groups_when_under_cut_budget(self):
+        y = -54
+        blocks = {(x, by, z): "deepslate" for x in range(-2, 25)
+                  for by in range(y - 1, y + 3) for z in range(-4, 5)}
+        blocks[(0, y, 0)] = blocks[(0, y + 1, 0)] = "air"
+        world = ProspectWorld(start=(0.5, y, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=4), ex, state, max_steps=350)
+
+        self.assertNotIn((9, y, 1), world.blocks)
+        self.assertGreaterEqual(ex.acts.count("dig"), 120)
 
     def test_partial_diamond_at_minus_21_turns_after_unconfirmed_stair_cut(self):
         y = -21

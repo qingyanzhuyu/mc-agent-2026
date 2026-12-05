@@ -17,6 +17,10 @@ from mcagent.loop.starter_skills import reset_world_memo
 from mcagent.runtime import RuntimeConfig, State
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as _base
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.surface_return import ReturnToSurface, remember_underground
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 
 class _Clock:
@@ -93,6 +97,58 @@ class FocusedHubSuspensionTests(unittest.TestCase):
         self.planner.refresh_environment_blocks(self.state)
         self.assertNotIn("mine_diamond", self.planner._hub_suspensions)
         self.assertIn("mine_diamond", [step.step_goal.id for step in self.planner._rank(self.state)])
+
+    def test_underground_suspension_requires_surface_displacement_from_entrance(self):
+        bottom = (-17914.5, -9, 28139.5)
+        entrance = (-17912.5, 68, 28160.5)
+        self.planner.hub_wake_dist = 20.0  # The trip to the entrance already exceeds this.
+        self.state.set_status({**self.state.st, "pos": bottom, "health": 20, "food": 20})
+        memo_for(self.state).set_mine_shaft(entrance, lowest_y=-9, lowest_pos=bottom)
+        self._suspend()
+        self.assertIsInstance(self.planner.make_relocate_skill(self.state), ReturnToSurface)
+
+        self.state.set_status({**self.state.st, "pos": entrance})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        decision = self.planner._choose_goal_or_fallback(self.state, None)
+        self.assertIsNone(decision.skill)
+        self.assertTrue(decision.env_stalled)
+        self.assertEqual(decision.blocked_goal_id, "mine_diamond")
+        relocation = self.planner.make_relocate_skill(self.state)
+        self.assertIsNotNone(relocation)
+        self.assertIn(relocation.name, ("scout_island", "survey_island"))
+
+        self.clock.now += 601.0
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        self.assertIsNone(self.planner.recover_exhausted_goals(self.state))
+        self.assertIsNone(self.planner._try_make("mine_diamond", {}, self.state))
+
+        x, y, z = entrance
+        self.state.set_status({**self.state.st, "pos": (x + 38, 30, z)})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        self.state.set_status({**self.state.st, "pos": (x, y, z + 19.5)})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        self.state.set_status({**self.state.st, "pos": (x, y, z + 20)})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), ["mine_diamond"])
+        self.assertIn("mine_diamond", [step.step_goal.id for step in self.planner._rank(self.state)])
+        self.assertEqual(self.planner._try_make("mine_diamond", {}, self.state).name, "mine_diamond")
+
+    def test_late_planner_tick_counts_movement_from_verified_exit(self):
+        world = ScriptedWorld(pos=(0.5, 40, 0.5), blocks={
+            (0, 39, 0): "stone", (0, 43, 0): "stone", (1, 40, 0): "stone",
+        })
+        world.supports = lambda _: False
+        ex, self.state = world.session()
+        remember_underground(self.state)
+        self.planner.hub_wake_dist = 20.0
+        self._suspend()
+
+        self.clock.now += 601.0
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        self.assertEqual(drive(ReturnToSurface(), ex, self.state)[-1]["op"], "surface_confirmed")
+        self.state.set_status({**self.state.st, "pos": (20.5, 41, 0.5)})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), [])
+        self.state.set_status({**self.state.st, "pos": (21.5, 41, 0.5)})
+        self.assertEqual(self.planner.refresh_environment_blocks(self.state), ["mine_diamond"])
 
 
 if __name__ == "__main__":

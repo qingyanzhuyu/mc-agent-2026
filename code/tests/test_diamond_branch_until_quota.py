@@ -109,9 +109,9 @@ class DiamondBranchUntilQuotaTests(unittest.TestCase):
         west_treads = [(x, Y, 0) for x in range(-1, -7, -1)]
         self.assertEqual([tuple(step["pos"]) for step in steps
                           if step["op"] == "dig" and tuple(step["pos"]) in west_treads], west_treads)
-        # Two completed two-cell groups become the spine before the ore interrupts the next group.
+        # A full three-cell interval is saved before the ore interrupts the next group.
         self.assertEqual([tuple(cell) for cell in memo.get_mine_shaft()["diamond_spine"]],
-                         [*spine, *west_treads[:4]])
+                         [*spine, *west_treads[:3]])
         self.assertEqual(world.items["diamond"], 4)
 
     def test_single_unconfirmed_spine_cut_recenters_then_continues(self):
@@ -179,7 +179,7 @@ class DiamondBranchUntilQuotaTests(unittest.TestCase):
                     steps = drive(MineDiamond(count=4), ex, state, max_steps=800)
                 moves = [tuple(map(floor, step["pos"])) for step in steps if step["op"] == "move_to"]
                 if reenter:
-                    self.assertEqual(moves[:4], [BOTTOM, (0, Y, -1), (0, Y, -2), (-1, Y, -2)])
+                    self.assertEqual(moves[:5], [BOTTOM, (0, Y, -1), (0, Y, -2), (0, Y, -3), (-1, Y, -3)])
                 else:
                     x, _, z = interrupted
                     self.assertEqual(moves[0], (x + (-1 if x > 0 else 1), Y, z))

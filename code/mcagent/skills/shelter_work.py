@@ -689,15 +689,16 @@ def observe_shelter_station_recess(ex, state, st, info, kinds):
     return info
 
 
-def check_shelter_station_recess(ex, state, cell, *, kind, digging=False, tool=None, reclaim=False):
+def check_shelter_station_recess(ex, state, cell, *, kind, digging=False, tool=None, reclaim=False, fallback=False):
     st, info = require_shelter_worksite(ex, state)
     geometry = info
     if reclaim and info.get("work_stations", {}).get(kind) == cell:
         geometry = {**info, "work_stations": {k: p for k, p in info["work_stations"].items() if k != kind}}
-    if (info.get("station_recess") != cell or _station_recess(
+    if ((not fallback and info.get("station_recess") != cell) or _station_recess(
         ex, state, st, geometry, only=cell, expected_air=not digging, occupied=kind if reclaim else None,
+        foot_only=fallback,
     ) != cell):
-        if info.pop("station_recess", None) is not None:
+        if not fallback and info.pop("station_recess", None) is not None:
             state.set_sealed_shelter(info)
         raise Replan("避难所单格工位不再由干燥实壁包围")
     if not (reserve := info.get("exit_pick_uses")):
@@ -1204,12 +1205,18 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     stations = info.get("work_stations", {})
     kind = next((kind for kind in kinds if kind not in stations and state.count(kind)
                  and _can_place_station(st, info, kind, carried=True)), None)
+    fallback = consumer == SmeltShelterIron.name and (kind or "furnace") == "furnace" and (
+        info["kind"] not in ("surface_box", "spawn_shelter") and state.count("furnace")
+        and "furnace" not in stations
+    )
+    if fallback:
+        kind = "furnace"
     slots = _mine_station_slots(state, st, info) if mine else None
-    if mine and kind == "furnace" and not slots and _can_make_mine_furnace_recess(state, st, info):
+    if mine and not fallback and kind == "furnace" and not slots and _can_make_mine_furnace_recess(state, st, info):
         info = yield from _make_mine_station_recess(ex, state, st, info, kind=kind)
         slots = _mine_station_slots(state, st, info)
-    if (not _can_place_station(st, info, kind or "furnace", carried=kind is not None)
-            or (mine and (kind is None or not slots))
+    if ((not fallback and not _can_place_station(st, info, kind or "furnace", carried=kind is not None))
+            or (mine and not fallback and (kind is None or not slots))
             or (kind is None and "furnace" in stations)):
         raise EnvBlocked("避难所没有安全熔炉位", missing_predicate="covered_station:furnace",
                          searched_volume="避难站位四侧", wake_on="cell_or_inventory_changed")
@@ -1274,7 +1281,8 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     try:
         return (yield from temp_station(
             ex, state, st, kind, reuse=False, check=check_site, work=smelt_here, slots=slots,
-            available=available, excavate=not mine and shelter_mining_allowed(state, st, info),
+            available=available, excavate=not mine and not fallback and shelter_mining_allowed(state, st, info),
+            shelter_furnace_fallback=fallback,
         ))
     except TempStationUnavailable as exc:
         if not mine or exc.nearby_hostile or exc.missing_supplies:

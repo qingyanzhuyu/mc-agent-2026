@@ -69,7 +69,7 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from . import brake_ledger
-from .breakout_control import BreakoutConfig, BreakoutControl, SkillWatchdog, chunk_of, failure_cause
+from .breakout_control import HELD_LOOP_WAKE, BreakoutConfig, BreakoutControl, SkillWatchdog, chunk_of, failure_cause
 from .draft_scores import ADVANCEMENT_SCORES_V2
 from .idle_filler import (
     FILLER_BUDGET_S, FILLER_MIN_GAP_S, HEALTH_RECOVERY_WAKES, idle_filler_site, record_idle_filler_miss, safe_to_fill,
@@ -151,7 +151,7 @@ _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
 _SEALED_IDLE_SLEEP_S = 1.0
-_TIMED_IDLE_WAKES = ("cooldown", FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE, ROUTINE_EXPLORE_WAKE)
+_TIMED_IDLE_WAKES = ("cooldown", FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE, ROUTINE_EXPLORE_WAKE, HELD_LOOP_WAKE)
 _IDLE_SLEEP_WAKES = (*_TIMED_IDLE_WAKES, "day", MINE_RETURN_WAKE)
 _NIGHT_HOLD_RETRY_S = 10.0
 _TIER3_MAX_ABANDONED_GOALS = 6
@@ -2519,6 +2519,8 @@ class MainLoop:
         goal_id = (getattr(objective, "goal_id", None) or self.config.target_goal
                    or getattr(decision, "blocked_goal_id", None) or getattr(self.planner, "focus_skill", None))
         wake_on = getattr(decision, "idle_wake_on", None)
+        if wake_on == HELD_LOOP_WAKE:
+            goal_id = decision.blocked_goal_id
         deadline_mono = deadline_tod = None
         environment = None
         if self.state.in_safe_mode:
@@ -2811,7 +2813,7 @@ class MainLoop:
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
                         and not night_hold
-                        and wake not in ("day", MINE_RETURN_WAKE) and wake not in HEALTH_RECOVERY_WAKES
+                        and wake not in ("day", MINE_RETURN_WAKE, HELD_LOOP_WAKE) and wake not in HEALTH_RECOVERY_WAKES
                         and not (decision.objective_deferred and decision.objective is not None
                                  and decision.objective.side_trip_core_floor is not None)
                         and (
@@ -2917,13 +2919,16 @@ class MainLoop:
                     if decision.skill is None:
                         self._track_relog_return_idle()
                         scheduler = getattr(self.planner, "scheduler", None)
-                        reason = ("model_pending" if scheduler and scheduler.has_pending()
-                                  else decision.idle_wake_on or "no_dispatch")
+                        wake = decision.idle_wake_on
+                        reason = ("model_pending" if wake != HELD_LOOP_WAKE and scheduler and scheduler.has_pending()
+                                  else wake or "no_dispatch")
                         self._log_idle_reason(reason, detail=decision.reason)
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
                         idle_sleep_s = _sealed_idle_sleep(self.config.idle_sleep_s, self.state)
+                        if wake == HELD_LOOP_WAKE:
+                            idle_sleep_s = min(idle_sleep_s, 15.0)
                         if decision.idle_wake_on == _NIGHT_RECHECK_WAKE:
                             force_observation = True
                             now = self._clock()

@@ -25,6 +25,7 @@ from ..skills.copper_smelt import SmeltCopper
 from ..skills.iron_gear import CraftCopperGear
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.ocean_departure import DepartOceanSpawn
+from .breakout_control import chunk_of
 from .context import is_daytime
 from .goals import first_iron_can_sleep, first_iron_needs_food, is_goal_achieved
 
@@ -125,11 +126,15 @@ class SkillFallbackRetry:
 
 def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, type[Skill]]:
     copper_managed_by_rules = bool(planner.rules.copper_target_goals())
+    breakout = planner.rules.breakout
+    if breakout is not None:
+        scope, now = chunk_of(state), planner._clock()
     return {
         name: cls for name, cls in planner.registry.items()
         if (not copper_managed_by_rules or name not in (SmeltCopper.name, CraftCopperGear.name))
         and planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
         and not planner.rules.brake_blocks(name, state)
+        and (breakout is None or not breakout.skill_held(name, scope, now))
     }
 
 
@@ -241,15 +246,19 @@ def dispatch_async_objective(
     now: float,
     landmark_goals: frozenset[str] = frozenset(),
     exclude_goals: Collection[str] = (),
+    failure_hint: str = "",
 ) -> bool:
     p = orch.planner
     # A worker may finish after polling but before rule selection dispatches the next request.
     if orch.scheduler is None or p.llm is None or orch.scheduler.has_pending(kind="objective"):
         return False
+    # C-1565：每号每小时最多 60 次目标调用，超了直接回规则；地标机会不受最小间隔限制。
+    if not orch.objective_ask_allowed(state, now, ignore_interval=trigger == "landmark_opportunity"):
+        return False
     orch.scheduler.config = state.config
     ctx = orch.build_context(
         state, current_objective=prev_objective, current_objective_elapsed_s=prev_elapsed_s,
-        now=now, exclude_goals=exclude_goals,
+        now=now, exclude_goals=exclude_goals, failure_hint=failure_hint,
     )
     if len(ctx.eligible_goals) <= 1:
         return False
@@ -270,7 +279,8 @@ def dispatch_async_objective(
             llm_client,
             prompt_text,
             offered_budgets=offered_budgets,
-            attempts=2,
+            attempts=1,  # One model call per slot in the rolling hourly quota.
+            max_tokens=64,  # Allow long goal IDs while typical responses stay near 40 tokens.
             thinking=False,
             total_timeout=timeout_budget,
             usage_out=usage,
@@ -293,13 +303,16 @@ def dispatch_async_objective(
             "usage": usage,
         }
 
-    return orch.scheduler.notify(
+    dispatched = orch.scheduler.notify(
         "objective",
         rendered_ctx,
         iron_complete=orch.is_iron_complete(state),
         meta={"kind": "objective", "trigger": trigger, "goal_revision": orch.goal_revision},
         ask_override=_worker_ask,
     )
+    if dispatched:
+        orch.note_objective_ask(now)
+    return dispatched
 
 
 def dispatch_async_skill_fallback(
@@ -384,6 +397,130 @@ def dispatch_async_skill_fallback(
     return dispatched
 
 
+def _apply_objective_poll(
+    orch: "StrategyOrchestrator", state: State, polled: dict[str, Any], now: float,
+    *, record_history: bool = True,
+) -> Optional[Objective]:
+    """校验并采纳一次已完成的目标模型结果（遥测在此写），返回采纳的 Objective 或 None。"""
+    p = orch.planner
+    meta = polled.get("meta") or {}
+    trigger = str(meta.get("trigger") or "async")
+    status = polled["status"]
+    # At the first overdue boundary only already-completed work has a raw result.
+    payload = polled["raw_value"] if status == "timeout" else polled["value"]
+    if not isinstance(payload, dict):
+        err_msg = polled.get("error") or f"异步目标决策未就绪 ({status})"
+        orch.emit_objective_telemetry(
+            trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
+            ms=float(polled.get("elapsed_ms") or 0.0), errors=[str(err_msg)], adopted=False,
+        )
+        return None
+
+    usage = payload.get("usage") or {}
+    p_tok = int(usage.get("prompt_tokens", 0))
+    c_tok = int(usage.get("completion_tokens", 0))
+    dt_ms = float(payload.get("ms") or polled.get("elapsed_ms") or 0.0)
+    raw_choice = payload.get("raw_choice")
+    if raw_choice is None:
+        orch.emit_objective_telemetry(
+            trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
+            ms=dt_ms, prompt_tokens=p_tok, completion_tokens=c_tok,
+            errors=payload.get("errors") or ["模型未产出合法 Objective"], adopted=False,
+        )
+        return None
+
+    revalidated_for = []
+    if meta.get("revalidate_day_night"):
+        revalidated_for.append("day_night_changed")
+    if status == "timeout":
+        revalidated_for.append("timeout")
+
+    goal_id = raw_choice["goal_id"]
+    stale_reason = orch.stale_goal_reason(goal_id, meta["goal_revision"], state)
+    if goal_id in orch.active_expansion_holds(state, now):
+        # Rejection is not evidence of recovery; keep the current empty-objective backoff.
+        card_hit("C-193", "拒绝模型重选仍处于战术暂避的目标")
+        validated, boundary_errs = None, [f"异步目标 {goal_id} 战术暂不可展开"]
+    elif stale_reason:
+        orch.wake_after_stale_goal(goal_id)
+        validated, boundary_errs = None, [f"异步目标 {goal_id} {stale_reason}"]
+    elif goal_id.strip() in p.rules.first_iron_exclusions(state):
+        card_hit("C-372", f"首镐前拒绝异步模型支线目标 {goal_id}")
+        validated, boundary_errs = None, [f"首把铁镐前推迟 {goal_id}"]
+    else:
+        validated, boundary_errs = objective.resolve_objective(
+            raw_choice, state, ledger=p.rules.ledger, registry=p.registry,
+            min_verified=p.min_verified, include_stages=p.rules.include_stages,
+            focus_goals=p.target_goal, completed_advs=p.rules.completed_advancements,
+            ep_goal_fails=p.rules.ep_goal_fails, ep_goal_elapsed=p.rules.ep_goal_elapsed,
+            telemetry=p.rules.telemetry, environment_blocks=p.rules._environment_blocks,
+            reservation_book=p.reservations,
+            hub_suspensions=p.rules._hub_suspensions,
+            abandoned_goals=p.rules._abandoned_goals | orch.side_trip_holds(now),
+            exclude_goals=orch.side_trip_holds(now), remaining_match_s=orch.remaining_match_s(now),
+            side_trip_fails=orch.side_trip_fail_history(),
+            side_trip_timeouts=orch.side_trip_timeouts,
+            source="llm", now=now,
+            check_night_risk=bool(revalidated_for),
+        )
+    if validated is None:
+        orch.emit_objective_telemetry(
+            trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
+            ms=dt_ms, prompt_tokens=p_tok, completion_tokens=c_tok, errors=boundary_errs, adopted=False,
+            revalidated_for=revalidated_for,
+        )
+        return None
+
+    old_gid = orch.current_objective.goal_id if orch.current_objective is not None else None
+    if trigger == "landmark_opportunity" and old_gid == validated.goal_id:
+        orch.emit_objective_telemetry(
+            trigger=trigger, source="llm", obj=validated, ms=dt_ms,
+            prompt_tokens=p_tok, completion_tokens=c_tok, adopted=False,
+            revalidated_for=revalidated_for,
+        )
+        return None
+    if record_history and orch.current_objective is not None and old_gid != validated.goal_id:
+        orch.record_objective_history(
+            orch.current_objective, outcome="switched", failure_kind="none", now=now, detail="采纳模型目标"
+        )
+    orch.apply_objective(validated, now=now)
+    if revalidated_for:
+        card_hit("C-293", f"{trigger}: 复核采纳 {validated.goal_id} ({'+'.join(revalidated_for)})")
+    card_hit("C-291", f"采纳模型目标 {validated.goal_id}")
+    orch.emit_objective_telemetry(
+        trigger=trigger, source="llm", obj=validated, ms=dt_ms,
+        prompt_tokens=p_tok, completion_tokens=c_tok, adopted=True, replaced_goal_id=old_gid,
+        revalidated_for=revalidated_for,
+    )
+    return validated
+
+
+def await_objective_decision(
+    orch: "StrategyOrchestrator", state: State, *, trigger: str,
+    prev_objective: Optional[Objective], prev_elapsed_s: float, now: float,
+    exclude_goals: Collection[str] = (), failure_hint: str = "",
+) -> Optional[Objective]:
+    """C-1565：边界上先派发，再最多等 `model_objective_wait_s`；超时本拍先用规则。"""
+    p = orch.planner
+    if orch.scheduler is None or p.llm is None:
+        return None
+    if not orch.objective_ask_allowed(state, now):
+        return None
+    dispatched = dispatch_async_objective(
+        orch, state, trigger=trigger, prev_objective=prev_objective, prev_elapsed_s=prev_elapsed_s,
+        now=now, exclude_goals=exclude_goals, failure_hint=failure_hint,
+    )
+    if not dispatched:
+        return None
+    wait_s = max(0.0, min(6.0, state.config.model_objective_wait_s, state.config.model_timeout_s))
+    polled = orch.scheduler.wait_detailed(wait_s)
+    if polled is None or polled["status"] == "running":
+        # 超过等待上限：本拍先用规则；请求留在预取槽里，迟到结果仍按现场校验，不覆盖未验证选择。
+        return None
+    # 旧目标的历史已在 _switch_objective 记账，这里只采纳，避免重复记录。
+    return _apply_objective_poll(orch, state, polled, orch.clock(), record_history=False)
+
+
 def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float) -> Optional["PlanDecision"]:
     """在技能边界非阻塞检查 `DecisionScheduler` 是否已有完成的战略目标或兜底技能。"""
     from .policy import PlanDecision
@@ -397,96 +534,10 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
 
     meta = polled.get("meta") or {}
     kind = meta.get("kind")
-    trigger = str(meta.get("trigger") or "async")
     status = polled["status"]
 
     if kind == "objective":
-        # At the first overdue boundary only already-completed work has a raw result.
-        payload = polled["raw_value"] if status == "timeout" else polled["value"]
-        if not isinstance(payload, dict):
-            err_msg = polled.get("error") or f"异步目标决策未就绪 ({status})"
-            orch.emit_objective_telemetry(
-                trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
-                ms=float(polled.get("elapsed_ms") or 0.0), errors=[str(err_msg)], adopted=False,
-            )
-            return None
-
-        usage = payload.get("usage") or {}
-        p_tok = int(usage.get("prompt_tokens", 0))
-        c_tok = int(usage.get("completion_tokens", 0))
-        dt_ms = float(payload.get("ms") or polled.get("elapsed_ms") or 0.0)
-        raw_choice = payload.get("raw_choice")
-        if raw_choice is None:
-            orch.emit_objective_telemetry(
-                trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
-                ms=dt_ms, prompt_tokens=p_tok, completion_tokens=c_tok,
-                errors=payload.get("errors") or ["模型未产出合法 Objective"], adopted=False,
-            )
-            return None
-
-        revalidated_for = []
-        if meta.get("revalidate_day_night"):
-            revalidated_for.append("day_night_changed")
-        if status == "timeout":
-            revalidated_for.append("timeout")
-
-        goal_id = raw_choice["goal_id"]
-        stale_reason = orch.stale_goal_reason(goal_id, meta["goal_revision"], state)
-        if goal_id in orch.active_expansion_holds(state, now):
-            # Rejection is not evidence of recovery; keep the current empty-objective backoff.
-            card_hit("C-193", "拒绝模型重选仍处于战术暂避的目标")
-            validated, boundary_errs = None, [f"异步目标 {goal_id} 战术暂不可展开"]
-        elif stale_reason:
-            orch.wake_after_stale_goal(goal_id)
-            validated, boundary_errs = None, [f"异步目标 {goal_id} {stale_reason}"]
-        elif goal_id.strip() in p.rules.first_iron_exclusions(state):
-            card_hit("C-372", f"首镐前拒绝异步模型支线目标 {goal_id}")
-            validated, boundary_errs = None, [f"首把铁镐前推迟 {goal_id}"]
-        else:
-            validated, boundary_errs = objective.resolve_objective(
-                raw_choice, state, ledger=p.rules.ledger, registry=p.registry,
-                min_verified=p.min_verified, include_stages=p.rules.include_stages,
-                focus_goals=p.target_goal, completed_advs=p.rules.completed_advancements,
-                ep_goal_fails=p.rules.ep_goal_fails, ep_goal_elapsed=p.rules.ep_goal_elapsed,
-                telemetry=p.rules.telemetry, environment_blocks=p.rules._environment_blocks,
-                reservation_book=p.reservations,
-                hub_suspensions=p.rules._hub_suspensions,
-                abandoned_goals=p.rules._abandoned_goals | orch.side_trip_holds(now),
-                exclude_goals=orch.side_trip_holds(now), remaining_match_s=orch.remaining_match_s(now),
-                side_trip_fails=orch.side_trip_fail_history(),
-                side_trip_timeouts=orch.side_trip_timeouts,
-                source="llm", now=now,
-                check_night_risk=bool(revalidated_for),
-            )
-        if validated is None:
-            orch.emit_objective_telemetry(
-                trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
-                ms=dt_ms, prompt_tokens=p_tok, completion_tokens=c_tok, errors=boundary_errs, adopted=False,
-                revalidated_for=revalidated_for,
-            )
-            return None
-
-        old_gid = orch.current_objective.goal_id if orch.current_objective is not None else None
-        if trigger == "landmark_opportunity" and old_gid == validated.goal_id:
-            orch.emit_objective_telemetry(
-                trigger=trigger, source="llm", obj=validated, ms=dt_ms,
-                prompt_tokens=p_tok, completion_tokens=c_tok, adopted=False,
-                revalidated_for=revalidated_for,
-            )
-            return None
-        if orch.current_objective is not None and old_gid != validated.goal_id:
-            orch.record_objective_history(
-                orch.current_objective, outcome="switched", failure_kind="none", now=now, detail="采纳模型目标"
-            )
-        orch.apply_objective(validated, now=now)
-        if revalidated_for:
-            card_hit("C-293", f"{trigger}: 复核采纳 {validated.goal_id} ({'+'.join(revalidated_for)})")
-        card_hit("C-291", f"采纳模型目标 {validated.goal_id}")
-        orch.emit_objective_telemetry(
-            trigger=trigger, source="llm", obj=validated, ms=dt_ms,
-            prompt_tokens=p_tok, completion_tokens=c_tok, adopted=True, replaced_goal_id=old_gid,
-            revalidated_for=revalidated_for,
-        )
+        _apply_objective_poll(orch, state, polled, now)
         return None
 
     if kind == "skill_fallback" and status == "ready" and isinstance(polled["value"], dict):

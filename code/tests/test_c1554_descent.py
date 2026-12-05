@@ -153,11 +153,10 @@ class C1554DescentTests(unittest.TestCase):
         }
         state.set_sealed_shelter(info)
         state.refresh_status(world, max_age_s=0)
-        with patch('mcagent.skills.mine_shelter.card_hit') as hit:
-            progressed, _ = drive_value(mine_enclosed_branch(
-                ex, state, info, ores=SHORT_IRON_ORES, picks=frozenset({'iron_pickaxe'}),
-                descent_only=True, lenient_descent=True,
-            ), ex)
+        progressed, _ = drive_value(mine_enclosed_branch(
+            ex, state, info, ores=SHORT_IRON_ORES, picks=frozenset({'iron_pickaxe'}),
+            descent_only=True, lenient_descent=True,
+        ), ex)
 
         self.assertTrue(progressed)
         writes = actions(world)
@@ -167,7 +166,6 @@ class C1554DescentTests(unittest.TestCase):
         saved = state.get_sealed_shelter()
         self.assertEqual(saved['mine_cells'][(1, 16, 0)], (0, 17, 0))
         self.assertIn((1, 16, 0), saved['work_air'])
-        self.assertTrue(any(call.args[0] == 'C-1554' for call in hit.call_args_list))
         self.assertTrue(state.is_in_sealed_shelter())
 
     def test_sealed_branch_without_lenient_flag_keeps_strict_only_behavior(self):

@@ -4288,6 +4288,11 @@ class NightShelter(Skill):
             wake_deadline = deadline
             bury = info.get("kind") == BURY_MODE
             food_hold = bool(info.get("food_cover")) and not hostile_clear(st, 16.0)
+            if dawn and bury and food_hold and _bury_exit_hostiles_isolated(ex, state, st, info):
+                # Reuse the hungry-pit handoff if the surface still fails the 16 m check.
+                _hungry_pit_exits[state] = state.world_scope(), time.monotonic() + _HUNGRY_PIT_EXIT_S
+                card_hit("C-1568", "残血无粮封口：天亮且坑口近敌经复核不构成威胁，解除等待")
+                return "exit"
             if dawn and not food_hold:
                 if (mine or not _dawn_should_wait(ex, st)
                         or (bury and _bury_exit_hostiles_isolated(ex, state, st, info))):

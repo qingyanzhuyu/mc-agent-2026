@@ -26,6 +26,95 @@ class NightShelterDescentTests(unittest.TestCase):
     def room(self, **kwargs):
         return sealed_mining.NightCheckMiningPolicyTests._sealed_room(self, **kwargs)
 
+    def uncertain_stair_room(self):
+        world = MineWorld(y=17, cobble=2)
+        root = (0, 17, 0)
+        seals = ((-1, 17, 0), (-1, 18, 0))
+        for x, z in ((1, 0), (2, 0)):
+            for y in (17, 18):
+                world.blocks[x, y, z] = 'stone'
+        world.blocks.update(dict.fromkeys(seals, 'cobblestone'))
+        world.blocks[(2, 17, 0)] = 'bedrock'
+        world.items['stone_sword'] = 1
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            'kind': 'alcove', 'dim': 'overworld', 'pos': root, 'cap': seals[-1], 'entrance': (-2, 17, 0),
+            'exit_cells': ((-2, 17, 0),), 'exit_plan': {'mode': 'alcove', 'seal_cells': seals},
+            'entered_at': float('inf'),
+        })
+        get_block = world.get_block
+
+        def incomplete_read(pos):
+            if tuple(pos) in ((1, 17, 1), (0, 17, -2)):
+                return {}
+            block = get_block(pos)
+            return {**block, 'diggable': block['name'] not in ('air', 'cave_air', 'void_air', 'bedrock')}
+
+        reads = patch.object(world, 'get_block', side_effect=incomplete_read)
+        reads.start()
+        self.addCleanup(reads.stop)
+        return world, ex, state
+
+    def test_uncertain_stair_digs_rock_without_requiring_a_diggable_wall(self):
+        world, ex, state = self.uncertain_stair_room()
+        world.blocks[(1, 18, 0)] = 'deepslate'
+        world.blocks[(1, 17, 0)] = 'dirt'
+        original = state.get_sealed_shelter()
+
+        work = RulePlanner().choose(state).skill
+        self.assertIsInstance(work, NightShelterDescent)
+        drive(work, ex, state)
+
+        self.assertEqual(world.dug_with, [
+            ((1, 18, 0), 'deepslate', False, 'stone_pickaxe'),
+            ((1, 17, 0), 'dirt', False, 'stone_pickaxe'),
+            ((1, 16, 0), 'stone', False, 'stone_pickaxe'),
+        ])
+        self.assertEqual(block_cell(state.pos), (1, 16, 0))
+        self.assertEqual(state.get_sealed_shelter()['mine_cells'][(1, 16, 0)], (0, 17, 0))
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertTrue(all(world.blocks[cell] == 'cobblestone' for cell in original['exit_plan']['seal_cells']))
+
+    def test_uncertain_stair_skips_lava_and_digs_another_direction(self):
+        world, ex, state = self.uncertain_stair_room()
+        world.blocks[(1, 15, 0)] = 'lava'
+
+        drive(NightShelterDescent(), ex, state)
+
+        self.assertEqual([row[0] for row in world.dug_with], [(0, 18, 1), (0, 17, 1), (0, 16, 1)])
+        self.assertEqual(block_cell(state.pos), (0, 16, 1))
+        self.assertEqual(world.blocks[(1, 15, 0)], 'lava')
+
+    def test_uncertain_stair_reseals_newly_observed_lava_before_second_cut(self):
+        world, ex, state = self.uncertain_stair_room()
+        dig = world.dig
+        first_cut, seam = (1, 18, 0), (2, 18, 0)
+
+        def expose_lava(pos, *args, **kwargs):
+            result = dig(pos, *args, **kwargs)
+            if tuple(pos) == first_cut:
+                world.blocks[seam] = 'lava'
+            return result
+
+        with patch.object(world, 'dig', side_effect=expose_lava):
+            drive(NightShelterDescent(), ex, state)
+
+        self.assertEqual(ex.acts, ['dig', 'place'])
+        self.assertEqual(world.blocks[first_cut], 'cobblestone')
+        self.assertEqual(block_cell(state.pos), (0, 17, 0))
+        self.assertIn(first_cut, state.get_sealed_shelter()['breach_plugs'])
+
+    def test_uncertain_stair_refuses_lava_foreign_air_and_void(self):
+        world, ex, state = self.uncertain_stair_room()
+        world.blocks.update({(1, 15, 0): 'lava', (0, 18, 2): 'cave_air', (0, 15, -1): 'void_air'})
+        original = state.get_sealed_shelter()
+
+        with self.assertRaises(EnvBlocked):
+            drive(NightShelterDescent(), ex, state)
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.get_sealed_shelter(), original)
+
     def test_batches_reach_y16_and_reopen_original_exit_at_dawn(self):
         world = MineWorld(y=26, cobble=2)
         world.blocks.update({

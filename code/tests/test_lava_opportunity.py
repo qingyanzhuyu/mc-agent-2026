@@ -108,9 +108,13 @@ class CastWorld(GridWorld):
 
 
 class EmptyBucketWorld(GridWorld):
-    def __init__(self):
+    def __init__(self, *, contained=False):
         super().__init__(pos=(0.5, -10.0, 0.5), items={"water_bucket": 1})
         self.blocks = {(x, -11, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
+        self.pocket = (1, -11, 0)
+        if contained:
+            self.blocks[self.pocket] = "air"
+            self.blocks[(1, -12, 0)] = "stone"
         self.poured = []
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
@@ -121,16 +125,30 @@ class EmptyBucketWorld(GridWorld):
 
 
 class LavaOpportunityTests(unittest.TestCase):
-    def test_spare_water_bucket_is_poured_on_checked_dry_ground(self):
-        world = EmptyBucketWorld()
+    def test_spare_water_bucket_uses_the_contained_pocket_not_the_open_floor(self):
+        world = EmptyBucketWorld(contained=True)
         ex, state = world.session()
 
         drive(ensure_opportunity_bucket(ex, state), ex, state)
 
         self.assertEqual((state.count("bucket"), state.count("water_bucket")), (1, 0))
-        self.assertEqual(len(world.poured), 1)
-        cell = world.poured[0]
-        self.assertEqual(world.blocks[(cell[0], cell[1] - 1, cell[2])], "stone")
+        self.assertEqual(world.poured, [world.pocket])
+
+    def test_spare_water_bucket_never_floods_unregistered_mine_treads(self):
+        world = EmptyBucketWorld()
+        # A one-wide passage with a dry floor but no basin. No active sealed
+        # shelter is registered, so the shelter-only guard cannot protect it.
+        for x in range(-2, 3):
+            for y in (-10, -9):
+                for z in (-2, -1, 1, 2):
+                    world.blocks[(x, y, z)] = "deepslate"
+        ex, state = world.session()
+        _observe_lava(state, (4, -10, 0))
+
+        drive(run_opportunistic_lava(ex, state), ex)
+
+        self.assertEqual(world.poured, [])
+        self.assertEqual((state.count("bucket"), state.count("water_bucket")), (0, 1))
 
     def test_sealed_mine_keeps_the_water_bucket_instead_of_flooding_its_retreat(self):
         world = EmptyBucketWorld()

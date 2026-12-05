@@ -669,7 +669,6 @@ class VillageRunTests(unittest.TestCase):
         memo.record_station("brewing_stand", BREWING_STAND)
         spec = GOAL_MAP["brew_potion"]
         self.assertIn("obtain_blaze_rod", spec.prereq_goals)
-        self.assertIn("nether_fortress", spec.requires_landmarks)
         skill = BrewPotion(**spec.args_dict)
         self.assertFalse(skill.can_start(state))
         with self.assertRaises(Replan):

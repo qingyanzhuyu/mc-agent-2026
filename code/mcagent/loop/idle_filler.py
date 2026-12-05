@@ -14,6 +14,7 @@ from ..skills.idle_work import (
 from ..skills.iron import SmeltIron, carried_iron_input_count
 from ..skills.items import bare, best_pickaxe, stack_remaining_durability
 from ..skills.mine_return import mine_exit_recovery_active
+from ..skills.night_mine_branch import NightMineBranch
 from ..skills.night_shelter import (hostile_clear, is_night_shelter_window, pending_shelter_entry,
                                    shelter_at_stance, shelter_static_allowed)
 from ..skills.recipes import craft_window_backoff_reason
@@ -112,6 +113,43 @@ def _internal(rules, state, skill):
     return None
 
 
+def _stock_iron_work(rules, state):
+    if state.count("furnace") and (count := min(3, carried_iron_input_count(state))):
+        if best_fuel_for(state, count, allow_lava_bucket=False) is not None:
+            return rules._try_make(SmeltIron.name, {"count": count, "stock_only": True}, state)
+    return None
+
+
+def choose_held_loop_work(rules, state, held):
+    """Use the cheapest eligible work after strategy has no dispatchable replacement."""
+    if state.inventory_dirty or not safe_to_fill(state):
+        return None
+    st = state.st
+
+    def make(name, args):
+        if name not in held and (skill := rules._try_make(name, args, state)) is not None and skill.goal not in held:
+            return skill
+        return None
+
+    if is_night_shelter_window(st):
+        if (branch := make(NightMineBranch.name, {})) is not None:
+            return branch  # Its own preflight requires a verified, workable seal at night.
+    if (info := shelter_at_stance(state, st)) is not None:
+        return make("drop_junk", {}) if shelter_static_allowed(state, st, info) else None
+    if not hostile_clear(st, 12):
+        return None
+    if (junk := make("drop_junk", {})) is not None:
+        return junk
+    if is_night_shelter_window(st) or is_underground(state) or empty_slot_count(state) == 0:
+        return None
+    if (SmeltIron.name not in held and (smelt := _stock_iron_work(rules, state)) is not None
+            and smelt.goal not in held):
+        return smelt
+    if (stone := make("mine_stone", {"count": 1})) is not None:
+        return stone
+    return make("gather_wood", {"count": 1}) if "prep_wood" not in held and total_logs(state) < 8 else None
+
+
 def choose_idle_work(rules, state, *, night_hold, recovery_hold=False, immediate=False):
     if state.inventory_dirty or not safe_to_fill(state, recovery_hold=recovery_hold):
         return None
@@ -180,12 +218,9 @@ def choose_idle_work(rules, state, *, night_hold, recovery_hold=False, immediate
             return ore
         return None
 
-    if immediate and can_add and state.count("furnace") and (iron := carried_iron_input_count(state)):
-        count = min(3, iron)
-        if best_fuel_for(state, count, allow_lava_bucket=False) is not None:
-            if (smelt := rules._try_make(SmeltIron.name, {"count": count, "stock_only": True}, state)) is not None:
-                card_hit("C-1343", "原 C-1315：空档仅冶炼已携带的铁料，不另开采矿行程")
-                return smelt
+    if immediate and can_add and (smelt := _stock_iron_work(rules, state)) is not None:
+        card_hit("C-1343", "原 C-1315：空档仅冶炼已携带的铁料，不另开采矿行程")
+        return smelt
 
     logs = total_logs(state)
     if can_add and logs < 8:

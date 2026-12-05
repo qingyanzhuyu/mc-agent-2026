@@ -109,6 +109,7 @@ class DecisionScheduler:
             if event == "review":
                 self._last_review = now
             fn = ask_override or self.ask
+            done_event = threading.Event()
             request: dict[str, Any] = {
                 "generation": self._generation,
                 "started": now,
@@ -118,6 +119,7 @@ class DecisionScheduler:
                 "error": None,
                 "finished": float("inf"),
                 "meta": dict(meta or {}),
+                "done_event": done_event,
             }
             self._pending = request
 
@@ -130,6 +132,7 @@ class DecisionScheduler:
                     err_text = f"{type(exc).__name__}: {exc}"
                 with self._lock:
                     request.update(done=True, value=value, error=err_text, finished=self._clock())
+                done_event.set()
 
             self._worker = threading.Thread(target=run, name="mcagent-planner", daemon=True)
             self._worker.start()
@@ -172,6 +175,24 @@ class DecisionScheduler:
                 "meta": dict(request.get("meta") or {}),
                 "elapsed_ms": elapsed_ms,
             }
+
+    def wait_detailed(self, timeout: float) -> Optional[dict[str, Any]]:
+        """战略目标专用：最多等 `timeout` 真实秒，返回 `poll_detailed()` 的结果（不推进假时钟）。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        res = self.poll_detailed()
+        while res is not None and res["status"] == "running":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return res
+            with self._lock:
+                request = self._pending
+                event = request.get("done_event") if request is not None else None
+            if event is None:
+                return res
+            # 小步等待，兼容注入假时钟的离线测试与真实单调时钟。
+            event.wait(timeout=min(0.05, remaining))
+            res = self.poll_detailed()
+        return res
 
     def poll(self, fallback: Callable[[], Any]) -> Any:
         """未就绪返回 None（继续当前技能）；到期限/失败就给规则目标，不阻塞。"""

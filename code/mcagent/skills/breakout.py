@@ -61,18 +61,23 @@ _LIQUID_OR_FIRE = frozenset({
 _PLAIN_FLOOR_BANNED = _DRY_AIR | _LIQUID_OR_FIRE | {None, "", "occluded"}
 
 
+def _plain_floor(name: str) -> bool:
+    if name in _PLAIN_FLOOR_BANNED or not is_safe_solid_floor(name):
+        return False
+    info = BLOCK_TABLE.get(name)
+    return info is None or info.collision == "block"
+
+
 def _plain_stance(blocks, cell):
     """Any observed solid floor under clear feet/head; no dry-support whitelist (C-1554)."""
     feet, head, floor = (blocks.get(p, {}) for p in nav._hop_stance(cell))
-    floor_name = bare(floor.get("name"))
-    if not floor_name or floor_name in _PLAIN_FLOOR_BANNED or not is_safe_solid_floor(floor):
+    if not _plain_floor(bare(floor.get("name"))):
         return False
-    info = BLOCK_TABLE.get(floor_name)
-    if info is not None and info.collision != "block":
-        return False  # a torch/flower/rail is not a standing surface, only an unread cell is
     if not (is_clear_space(feet) and is_clear_space(head)):
         return False
-    return not any(bare(b.get("name")) in _LIQUID_OR_FIRE for b in (feet, head))
+    return not nav._wet_block(floor) and not any(
+        nav._wet_block(b) or bare(b.get("name")) in _LIQUID_OR_FIRE for b in (feet, head)
+    )
 
 
 def _escape_hazard(block) -> bool:
@@ -159,14 +164,26 @@ def _scan_ground(ex, state, origin, radius):
 def _section_stances(ex, columns):
     """Probe only sparse columns inside the observed/loaded window; missing names aren't footing."""
     if not columns or not has_terrain_view(ex.client):
-        return ()
+        return
     # Try the current height band at every bearing before spending tokens above or below it.
     candidates = tuple((x, y + dy, z) for dy in _HEIGHTS for x, y, z in columns)
     names = section_names(ex.client, standing_cells(candidates), dimension="overworld", max_age_s=15,
                           reason="突围近观测区段内选干燥目标")
-    return (cell for cell in candidates if names.get(cell) in _DRY_AIR
-            and names.get((cell[0], cell[1] + 1, cell[2])) in _DRY_AIR
-            and names.get((cell[0], cell[1] - 1, cell[2])) in _GROUND)
+    # The palette carries names only; _pick_stance rechecks snow layers and waterlogging.
+    for cell in candidates:
+        _, head_cell, floor_cell = nav._hop_stance(cell)
+        feet = bare(names.get(cell))
+        head = bare(names.get(head_cell))
+        if (feet == "void_air" or head == "void_air"
+                or feet in _LIQUID_OR_FIRE or head in _LIQUID_OR_FIRE
+                or not is_clear_space(feet) or not is_clear_space(head)):
+            continue
+        floor = bare(names.get(floor_cell))
+        if not _plain_floor(floor):
+            continue
+        if feet not in _DRY_AIR or head not in _DRY_AIR or floor not in _GROUND:
+            card_hit("C-1580", "区块段预筛保留有可通行覆层或非白名单承重的候选，交落点复核")
+        yield cell
 
 
 def _pick_stance(ex, state, candidates, *, relaxed=False):

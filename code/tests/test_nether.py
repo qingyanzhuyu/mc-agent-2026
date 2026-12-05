@@ -206,7 +206,7 @@ def _script_first_touch_return(world, *, after_stop=True):
         if (armed and world.st["dimension"] == "minecraft:the_nether"
                 and world.blocks.get(_cell(world.st["pos"])) == "nether_portal"):
             reads += 1
-            if reads >= 4:
+            if reads >= 6:  # Include the in-place C-1566 survey before the return polls.
                 world.st.update(dimension="overworld", pos=[0.5, 64.0, 0.5],
                                 in_lava=False, on_fire=False, nearest_hostile=None)
         return GridWorld.status(world)
@@ -365,6 +365,74 @@ class NetherContractTests(unittest.TestCase):
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
         self.assertTrue(build.args["first_touch"])
         self.assertFalse(build.args["strict_preflight"])
+
+    def test_focused_portal_prepares_ignition_before_mining_a_frame_for_a_known_pool(self):
+        # ep-001075 started with both filled buckets and a diamond pick, but no ignition.
+        world = NetherWorld(items={_PICK: 1, "iron_pickaxe": 1, "water_bucket": 1, "lava_bucket": 1,
+                                   "cobblestone": 64, "furnace": 1, "coal": 17, "diamond": 1})
+        world.st.update(is_day=True, health=12.48, food=13)
+        _, state = world.session()
+        memo = memo_for(state)
+        anchor = (12, 63, 0)
+        memo.record_landmark("surface_lava", anchor)
+        planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/lava_bucket",
+                                                "minecraft:story/mine_diamond"})
+
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        self.assertEqual((supply.name, supply.args["count"]), ("smelt_iron", 1))
+
+        world.items["iron_ingot"] = 1
+        state.set_inventory(world.inventory())
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(supply, GatherFlint, reason)
+
+        world.items.update(iron_ingot=0, flint_and_steel=1)
+        state.set_inventory(world.inventory())
+        build, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+        self.assertTrue(build.args["first_touch"])
+        self.assertFalse(build.args["build_only"])
+
+    def test_focused_portal_does_not_mine_obsidian_while_ignition_iron_waits_for_day(self):
+        world = NetherWorld(items={_PICK: 1, "iron_pickaxe": 1, "water_bucket": 1, "lava_bucket": 1,
+                                   "cobblestone": 64, "furnace": 1, "coal": 17})
+        world.st.update(is_day=False, health=12.48, food=13)
+        _, state = world.session()
+        memo_for(state).record_landmark("surface_lava", (12, 63, 0))
+        planner = RulePlanner(target_goal="enter_the_nether")
+
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNone(skill, reason)
+
+        decision = planner.choose_for_objective(state)
+        if decision.skill is None:
+            self.assertEqual(decision.idle_wake_on, "day", decision.reason)
+            self.assertTrue(decision.objective_deferred, decision.reason)
+        else:
+            self.assertEqual(decision.skill.name, "night_shelter", decision.reason)
+
+        world.st["is_day"] = True
+        state.set_status(world.status())
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        self.assertEqual((supply.name, supply.args["count"]), ("smelt_iron", 1))
+
+    def test_focused_portal_keeps_obsidian_route_when_ignition_has_no_usable_pool(self):
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1, "lava_bucket": 1})
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        anchor = (12, 63, 0)
+        memo.record_landmark("surface_lava", anchor)
+        memo.cool_cast_anchor(anchor, reason="unreachable")
+        memo.record_landmark("lava_source", (3, 63, 2), dimension="the_nether")
+
+        skill, reason = RulePlanner().for_objective("enter_the_nether").expand_objective_skill(state)
+        self.assertIsInstance(skill, MineObsidian, reason)
+        self.assertFalse(skill.args["fill_bucket"])
+        self.assertEqual(skill.args["count"], 10)
 
     def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
         world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1))
@@ -3292,14 +3360,61 @@ class PoolPortalTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         world.assert_exhausted()
 
+    def test_surface_pool_hurt_interrupt_resumes_and_allows_casting(self):
+        start = (0, 64, 0)
+        frame = Frame((40, 63, 1), "x")
+        sills = frame.ring[:2]
+        for build in (False, True):
+            with self.subTest(build=build):
+                ground = {(x, 63, z): "stone" for x in range(45) for z in (-2, -1, 0, 1)}
+                ground.update({(x, 64, -1): "stone" for x in (41, 42)})
+                world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
+                                    extra={**ground, **dict.fromkeys(sills, "lava"),
+                                           **dict.fromkeys(frame.ring[2:], "obsidian")},
+                                    observed=frame.ring)
+                world.st["is_day"] = True
+                world.properties.update(dict.fromkeys(sills, {"level": 0}))
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("lava_source", "lava", sills[0])
+
+                def move(x=None, z=None, *, pos, stop_on=None, **kwargs):
+                    if world.st["health"] == 20:
+                        world.st.update(health=19.14, pos=[3.5, 64, 0.5])
+                        state.last_hurt_at += 1
+                        # Client.move_to's default, per §4: stop on hurt or death.
+                        if stop_on is None or "hurt" in stop_on:
+                            raise ApiError("interrupted", extra={"cause": "hurt", "health": 19.14,
+                                                                 "pos": world.st["pos"]})
+                    return _move(world, pos=pos, **kwargs)
+
+                world.move_to = move
+                if build:
+                    self._script_sill_water(world, sills, then=(_activate(frame),))
+                    drive(BuildAndEnterPortal(build_only=True), ex, state)
+                    self.assertTrue(memo.has_active_portal(dimension="overworld"))
+                    self.assertTrue(all(world.blocks.get(p) == "obsidian" for p in frame.ring))
+                else:
+                    def approach():
+                        bank = yield from approach_lava_pool(ex, state, start)
+                        self.assertEqual(bank, _cell(state.pos))
+                        self.assertLessEqual(dist(state.pos, sills[0]), 4)
+                        self.assertTrue(_work_standing(ex, state.st, force=True))
+
+                    drive(approach(), ex)
+                self.assertEqual(state.hp, 19.14)
+                world.assert_exhausted()
+
     def test_pool_travel_rejects_water_damage_and_unsafe_final_bank(self):
-        for failure in ("water", "hurt", "bank"):
+        for failure in ("water", "hurt", "low_hp", "preempt", "bank"):
             with self.subTest(failure=failure):
                 anchor = (40, 63, 0)
                 ground = {(x, 63, z): "stone" for x in range(45) for z in (-1, 0, 1)}
                 world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
                                     extra={**ground, anchor: "lava"})
                 world.st["is_day"] = True
+                if failure == "low_hp":
+                    world.st["health"] = 12
                 world.properties[anchor] = {"level": 0}
                 ex, state = world.session()
                 memo = memo_for(state)
@@ -3309,15 +3424,18 @@ class PoolPortalTests(unittest.TestCase):
                     receipt = _move(world, x=x, z=z, pos=pos, **kwargs)
                     if failure == "water":
                         world.st["in_water"] = True
-                    elif failure == "hurt":
+                    elif failure in ("hurt", "low_hp"):
+                        world.st["health"] -= 5 if failure == "hurt" else 1
                         state.last_hurt_at += 1
+                    elif failure == "preempt":
+                        ex._preempt_epoch += 1
                     elif dist(pos, anchor) <= 4:
                         bx, by, bz = map(floor, pos)
                         world.blocks[bx, by - 1, bz] = "stone_slab"
                     return receipt
 
                 world.move_to = move
-                with self.assertRaisesRegex(Replan, "岩浆池.*(避险|实底)"):
+                with self.assertRaisesRegex(Replan, "站位不稳"):
                     drive(BuildAndEnterPortal(build_only=True), ex, state)
                 self.assertEqual(ex.acts, ["move_to"] * (2 if failure == "bank" else 1))
                 self.assertFalse(memo.is_blocked(anchor, category="landmark"))

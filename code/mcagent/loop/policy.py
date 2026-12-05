@@ -75,9 +75,9 @@ from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
-    NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
+    NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
-    nether_optional_gear_missing, nether_preflight_missing,
+    nether_block_requirement, nether_optional_gear_missing, nether_preflight_item, nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -114,7 +114,7 @@ from ..skills.shelter_work import (
     shelter_mining_safety_pause, shelter_mining_spent, shelter_mining_suspended, shelter_score_craft_candidates,
     shelter_work_candidates,
 )
-from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
+from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist, feet_pos
 from ..skills.spawn_shelter import (
     BuildSpawnShelter, near_complete_shelter_offer, near_complete_shelter_ready, nearby_spawn_refuge,
     shelter_resume_paused,
@@ -122,7 +122,7 @@ from ..skills.spawn_shelter import (
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
-    surface_confirmation,
+    confirmed_surface, surface_confirmation,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -157,7 +157,7 @@ from ..skills.canopy_escape import can_rework_canopy
 from . import subgoals as subgoals_mod
 from . import brake_ledger
 from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
-from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_idle_work
+from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_held_loop_work, choose_idle_work
 from .bed_dispatch import (
     BedWindowPause, SleepWait, choose_bed_priority, choose_home_priority, choose_sleep_priority, choose_spawn_bed_priority,
 )
@@ -166,20 +166,20 @@ from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_go
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
     POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
-    diamond_departure_supply, diamond_pick_earned, golem_opportunity_ready,
+    diamond_departure_supply, diamond_pick_available, diamond_pick_earned, golem_opportunity_ready,
     diamond_push_ready, diamond_stock_quota, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade,
     is_protection_upgrade,
     next_core_gear_upgrade,
     observe_diamond_pick,
 )
-from .breakout_control import BreakoutControl, chunk_of
+from .breakout_control import HELD_LOOP_WAKE, BreakoutControl, chunk_of
 from .breakout_dispatch import choose_breakout, choose_breakout_defense, choose_breakout_pit_work, isolated_breakout_hostile
 from .flee_retry import (
     flee_hostile_isolated, flee_stall_active, stalled_counter_mode, stalled_counter_target, stalled_flee_ready,
     take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
-from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, earned_pick_target_redundant,
+from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, diamond_pick_rebuild_needed, earned_pick_target_redundant,
                            focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
@@ -197,7 +197,7 @@ from .goals import (
     gear_preparation_view,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
-    obsidian_pick_ready, portal_frame_supplied, resolve_active_goals,
+    obsidian_pick_ready, portal_cast_needs_ignition, portal_frame_supplied, resolve_active_goals,
 )
 from .hunger_guard import choose_carried_food, choose_hunger_guard
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
@@ -1250,7 +1250,7 @@ class _EnvironmentBlock:
 
 @dataclass
 class _HubSuspension:
-    """核心枢纽目标的可恢复临时挂起记录：位移离开 >= 32 格、切换维度或冷却到期后自动唤醒。"""
+    """枢纽通常按位移、切维或冷却唤醒；同一条命的井下采钻挂起要求先返表外迁。"""
 
     goal_id: str
     dimension: str
@@ -1261,8 +1261,38 @@ class _HubSuspension:
     restart_count: int = 0
     reason: str = ""
     prospecting_iron: bool = False
+    surface_scope: tuple[str, int, int] | None = None
+    surface_anchored: bool = False
+
+    def requires_surface_relocation(self, state: State) -> bool:
+        return self.surface_scope is not None and self.surface_scope == state.world_scope()
+
+    def _surface_wake(self, state: State, move_dist: float) -> Optional[str]:
+        st = state.snapshot()
+        if not _on_ground(st) or st.get("dimension_changing") or is_underground(state):
+            return None
+        try:
+            pos = feet_pos(st)
+        except Replan:
+            return None
+        px, _, pz = pos
+        if not self.surface_anchored:
+            exit_cell = confirmed_surface(state)
+            if exit_cell is not None and block_cell(pos) != exit_cell:
+                # The first planner tick can already be past the verified exit.
+                self.x, self.z = exit_cell[0] + 0.5, exit_cell[2] + 0.5
+            else:
+                self.x, self.z = px, pz
+            self.surface_anchored = True
+            card_hit("C-1573", "采钻返表后以露天出口重置外迁锚点")
+        if math.hypot(px - self.x, pz - self.z) >= move_dist:
+            card_hit("C-1573", "离开采钻出口达到地表位移阈值，恢复目标")
+            return "moved"
+        return None
 
     def should_wake(self, state: State, *, now: float, move_dist: float = DEFAULT_HUB_WAKE_MOVE_DIST) -> Optional[str]:
+        if self.requires_surface_relocation(state):
+            return self._surface_wake(state, move_dist)
         if self.cooldown_s >= 0.0 and (now - self.suspended_at) >= self.cooldown_s:
             return "cooldown"
         st = state.snapshot()
@@ -1614,6 +1644,9 @@ class RulePlanner:
             restart_count=restarts,
             reason=reason,
             prospecting_iron=goal_id == "smelt_iron" and (state is None or not SmeltIron.has_furnace_work(state)),
+            surface_scope=state.world_scope() if (
+                goal_id == MineDiamond.name and state is not None and is_underground(state)
+            ) else None,
         )
         if not mainline:
             self._abandoned_goals.add(goal_id)
@@ -1906,6 +1939,9 @@ class RulePlanner:
                 # side-goal material and may be re-evaluated by the campaign.
                 continue
             suspension = self._hub_suspensions.get(gid)
+            if suspension is not None and suspension.requires_surface_relocation(state):
+                card_hit("C-1573", "无替代目标也不提前解冻尚未完成地表外迁的采钻")
+                continue
             if gid in _CORE_HUB_GOALS and suspension is not None:
                 remaining = max(0.0, suspension.suspended_at + suspension.cooldown_s - t_now)
                 candidates.append((0, remaining, gid))
@@ -2171,7 +2207,7 @@ class RulePlanner:
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
 
-    def _focused_lava_dawn_wait(self, state: State) -> Optional[PlanDecision]:
+    def _focused_lava_chain_dawn_wait(self, state: State) -> Optional[PlanDecision]:
         if (self.target_goal == "lava_bucket" and not self._autonomous_target
                 and (goal := self.ledger_map.get("lava_bucket")) is not None
                 and not is_goal_achieved(goal, state, self.completed_advancements)
@@ -2179,6 +2215,18 @@ class RulePlanner:
                 and surface_lava_waits_for_dawn(state)):
             card_hit("C-1398", "已知岩浆远行等天亮，保留定向目标且不派夜间盲探")
             return PlanDecision(None, "idle", "等待天亮后赴已知岩浆点",
+                                objective_deferred=True, idle_wake_on="day")
+        if (self.target_goal == "enter_the_nether"
+                and (goal := self.ledger_map.get("enter_the_nether")) is not None
+                and not is_goal_achieved(goal, state, self.completed_advancements)
+                and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                and not state.count("iron_ingot") and is_night_shelter_window(state.st)
+                and _exposed_mine_stance(state) and portal_cast_needs_ignition(state)
+                and not memo_for(state).has_active_portal(dimension="overworld")):
+            card_hit("C-1579", "夜间露天缺点火铁锭，保留铸门目标，不改派采黑曜石")
+            if (reason := _night_shelter_reason(state)) and (shelter := self._try_make("night_shelter", {}, state)):
+                return PlanDecision(shelter, "rule", reason, objective_deferred=True)
+            return PlanDecision(None, "idle", "等待天亮后补铸门点火用铁锭",
                                 objective_deferred=True, idle_wake_on="day")
         return None
 
@@ -2305,6 +2353,15 @@ class RulePlanner:
             return diamond_stock_quota(state, self.completed_advancements)
         return None
 
+    def _diamond_relocation_blocks(self, name: str, state: State) -> bool:
+        if name == MineDiamond.name and (
+            (suspension := self._hub_suspensions.get(name)) is not None
+            and suspension.requires_surface_relocation(state)
+        ):
+            card_hit("C-1573", "地表外迁未完成，拦截绕过目标排序的采钻派发")
+            return True
+        return False
+
     def _hold_diamond_shaft(self, state: State) -> Optional[PlanDecision]:
         if self._post_diamond_quota(state) is not None:
             return None  # An optional diamond refill does not keep the bot at the old shaft.
@@ -2315,6 +2372,10 @@ class RulePlanner:
         if env is not None and env.wake_on == "cooldown" and env.retry_after_s <= MineDiamond.cooldown_s:
             remaining = max(remaining, self._env_cooldown_remaining(env) or 0.0)
         if remaining <= 0.0 or not nearby_deep_diamond_shaft(state):
+            return None
+        suspension = self._hub_suspensions.get(MineDiamond.name)
+        if suspension is not None and suspension.requires_surface_relocation(state):
+            card_hit("C-1573", "待地表外迁时不因旧井短冷却留守井口")
             return None
         # Scout/survey radii bound scans, not landings; they cannot promise to stay within 64 blocks.
         card_hit("C-867", "采钻短冷却且附近有深井，暂停非紧急外迁")
@@ -2958,6 +3019,10 @@ class RulePlanner:
         ignore_environment: bool = False,
         on_blocked: Callable[..., None] | None = None,
     ) -> Optional[Skill]:
+        if self._diamond_relocation_blocks(name, state):
+            if on_blocked is not None:
+                on_blocked("blocked", "采钻挂起，先完成地表外迁")
+            return None
         if (self.breakout is not None and name != "emergency_escape"
                 and self.breakout.skill_held(name, chunk_of(state), self._clock())):
             if on_blocked is not None:
@@ -3115,6 +3180,8 @@ class RulePlanner:
                         rebuild_armor: bool = False,
                         safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
+        if self._diamond_relocation_blocks(name, state):
+            return None, "采钻挂起，先完成地表外迁", None
         if self._requires_surface_skill(name, state, args) and self._surface_dispatch_deferred(state):
             return None, "当前矿道返表暂缓，此技能需要地表", None
         cls = self.registry.get(name)
@@ -3291,6 +3358,8 @@ class RulePlanner:
                 card_hit("C-1227", "射箭缺真箭，背包虽有烟花仍派发补箭")
         if goal.id == "sleep_in_bed" and name == CraftIronGear.name and args.get("item") == "shears":
             card_hit("C-1272", "备床目标缺羊毛，以余铁先派发剪刀")
+        if goal.id == "brew_potion" and name in ("gather_redstone", "gather_sand", "smelt_glass"):
+            card_hit("C-1415", f"为制水瓶与酿造派发缺料步骤 {name}")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(
@@ -3402,7 +3471,21 @@ class RulePlanner:
             eff_args["strict_preflight"] = True
 
         missing = nether_preflight_missing(state)
+        food_item = nether_preflight_item(state, "nether_food>=")
+        block_item = nether_preflight_item(state, "cobblestone>=")
+        weapon_item = nether_preflight_item(state, "weapon>=")
+        needed_blocks = nether_block_requirement(state)
+        if missing and not probe:
+            if block_item is not None and not block_item.ok and needed_blocks > NETHER_BLAST_BLOCK_MIN:
+                card_hit("C-1566", f"按侦察结果加严清单：方块要 {needed_blocks}")
+            elif weapon_item is not None and weapon_item.code in missing:
+                card_hit("C-1566", "按侦察结果加严清单：先补石剑以上的武器")
+            elif "health>=16" in missing:
+                card_hit("C-1566", "按侦察结果加严清单：血不满 16 不进")
         if not missing:
+            if (not probe and block_item is not None and needed_blocks <= NETHER_BLAST_BLOCK_MIN
+                    and not block_item.reason.startswith("没有落点侦察记录")):
+                card_hit("C-1566", "按侦察结果放宽清单：落点安全，16 块方块即可")
             if nether_optional_gear_missing(state):
                 scope = state.world_scope()
                 if self._nether_optional_gear_attempt != scope:
@@ -3445,16 +3528,24 @@ class RulePlanner:
                 if cand is not None:
                     if not probe:
                         card_hit("C-592", "按熟食份数派发下界补粮")
-                    return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份食物", eff_args
+                    reason_text = food_item.reason if food_item is not None else f"行前 {NETHER_FOOD_MIN} 份食物"
+                    return cand, f"下界行前检查：{reason_text}", eff_args
 
-        if NETHER_BLOCK_REQUIREMENT in missing:
+        if block_item is not None and not block_item.ok:
             if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
                 shortfall = nether_blast_block_shortfall(state)
-                cand, _, _ = self._diagnose_skill("mine_stone", {"count": shortfall}, state)
+                cand, _, _ = self._diagnose_skill("mine_stone", {"count": min(32, shortfall)}, state)
                 if cand is not None:
                     if not probe:
                         card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
-                    return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
+                    return cand, f"下界行前检查：{block_item.reason}，补挖 {shortfall} 块圆石", eff_args
+
+        if weapon_item is not None and not weapon_item.ok:
+            cand, _, _ = self._diagnose_skill("craft_gear", {"item": "stone_sword"}, state)
+            if cand is not None:
+                if not probe:
+                    card_hit("C-1566", "按侦察结果加严清单：先合石剑再进下界")
+                return cand, f"下界行前检查：{weapon_item.reason}，先补一把石剑", eff_args
 
         sheltered_gate = _nether_gate_sheltered(state)
         if ("build_only" in cls_params and "flint_and_steel" not in missing
@@ -3925,6 +4016,9 @@ class RulePlanner:
         if not urgent and not self.target_goal and (home := choose_home_priority(self, state, st)) is not None:
             return home
         if not self.target_goal and is_night_shelter_window(st):
+            if (food < 14 and best_food(state) is None
+                    and (fish := self._ready_restricted_work(GatherFood.for_covered_fishing(), state)) is not None):
+                return PlanDecision(fish, "rule", "夜间缺粮，去已观察到的有顶干岸钓鱼")
             if (craft := self._choose_night_mine_pick(state, st)) is not None:
                 return craft
             if not safe_for_night_work(state, st, clear_dist=12.0):
@@ -4118,11 +4212,22 @@ class RulePlanner:
             break
         return None
 
+    def _sealed_diamond_quota(self, state: State, count: int) -> int:
+        if (count > 3 and not state.inventory_dirty
+                and (not self.target_goal or self._autonomous_target or self.target_goal == "prep_diamond_pickaxe")
+                and "minecraft:story/shiny_gear" in self.completed_advancements and not diamond_pick_available(state)
+                and diamond_pick_rebuild_needed(state, self.completed_advancements, memo_for(state))):
+            return 3
+        return count
+
     def _choose_diamond_resume(self, state: State, *, sealed: bool = False) -> Optional[PlanDecision]:
         if state.in_safe_mode or return_pending(state) or (state.safety_intent and not sealed):
             return None
         night_count = pending_night_diamond(state) if sealed else None
         count = night_count if night_count is not None else pending_diamond_retry(state)
+        resumed_count = count
+        if sealed and count is not None:
+            count = self._sealed_diamond_quota(state, count)
         if count is None or state.count("diamond") >= count:
             return None
         if sealed:
@@ -4132,6 +4237,8 @@ class RulePlanner:
         else:
             mine = self._try_make(MineDiamond.name, {"count": count}, state)
         if mine is not None:
+            if count != resumed_count:
+                card_hit("C-1584", "恢复旧井封口采钻，以三颗钻石镐配额接替原配额")
             self._last_selected_goal_id = MineDiamond.name
             if night_count is not None:
                 card_hit("C-1343", "并入 C-1275：确认已在旧井封口内，按原配额继续采钻")
@@ -4622,6 +4729,9 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
+        if day is True and not night and safe_12:
+            if (wheat := self._ready_restricted_work(GatherFood.for_wheat_revisit(), state)) is not None:
+                return PlanDecision(wheat, "rule", "营地麦田已到复查时间，收成熟麦做面包")
         if dim == "overworld" and in_dusk_food_window(st):
             if (prep := choose_food_prep(self, state, st, dusk=True)) is not None:
                 return prep
@@ -4897,7 +5007,7 @@ class RulePlanner:
             return wait
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
-        if (wait := self._focused_lava_dawn_wait(state)) is not None:
+        if (wait := self._focused_lava_chain_dawn_wait(state)) is not None:
             return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
             return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
@@ -5638,6 +5748,8 @@ class RulePlanner:
         return None if underground else self._choose_night_pickaxe(state, st)
 
     def _ready_restricted_work(self, skill: Skill, state: State) -> Optional[Skill]:
+        if self._diamond_relocation_blocks(skill.name, state):
+            return None
         if (self.registry.get(skill.name) is type(skill)
                 and skill_choice.meets_verification(type(skill), self.min_verified)
                 and not self.environment_block(skill.cooldown_key(state)) and not skill.is_cooling(state)
@@ -5721,7 +5833,8 @@ class RulePlanner:
                 return recovery
             diamond_goal = self.ledger_map.get("mine_diamond", GOAL_MAP["mine_diamond"])
             needs_gear, shield_iron = self._night_iron_need(state)
-            diamond_count = diamond_goal.args_dict["count"] if quota is None else quota
+            requested_diamonds = diamond_goal.args_dict["count"]
+            diamond_count = self._sealed_diamond_quota(state, requested_diamonds) if quota is None else quota
             if quota is not None and state.count("diamond") >= quota:
                 card_hit("C-1021", "封口矿道内钻石够用，停止采钻并尝试计分准备")
             for name, args in mine_work_candidates(
@@ -5732,6 +5845,8 @@ class RulePlanner:
                 client=self.station_client,
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
+                    if name == MineDiamond.name and quota is None and diamond_count < requested_diamonds:
+                        card_hit("C-1584", "封口采钻按钻石镐配额，够三颗不再追加开挖")
                     if name == CraftIronGear.name and args["item"] == "iron_pickaxe":
                         card_hit("C-1229", "炉后留在原矿道用已核验工位合成首把铁镐")
                     if armor_iron == 0 and name == CraftIronGear.name and args.get("item") == armor_item:
@@ -6584,7 +6699,7 @@ class RulePlanner:
             if shelter_fallback is not None:
                 return shelter_fallback
 
-            if (wait := self._focused_lava_dawn_wait(state)) is not None:
+            if (wait := self._focused_lava_chain_dawn_wait(state)) is not None:
                 return wait
 
             post_diamond_surface = (
@@ -6769,12 +6884,14 @@ class RulePlanner:
             focus_ids = set() if self._autonomous_target else set(normalize_goal_ids(self.target_goal))
             suspended = sorted(focus_ids & set(self._hub_suspensions))
             if not exhausted and suspended:
-                # 主线聚焦目标只会被枢纽机制临时挂起，不记 EnvBlocked；挂起只在冷却到期或
-                # 水平位移 >= hub_wake_dist 时解除。原地无唤醒死等两个条件都满足不了，
-                # 会一直等到冷却到期（ep-001032 el=674..1217 共 333.6s / 18.5% 在 0 分上）。
-                # 补 15 秒复核并把空转标成环境停滞，交执行层定时外迁解锁。
+                # 仅被枢纽挂起时不记 EnvBlocked，沿用停滞恢复派发返表或外迁。
+                reason = (
+                    "返表后离开井口再恢复"
+                    if self._hub_suspensions[suspended[0]].requires_surface_relocation(state)
+                    else "复核位移或冷却解锁"
+                )
                 card_hit("C-1552", f"聚焦目标 {suspended[0]} 仅被枢纽挂起，补 15 秒复核与环境停滞信号")
-                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，复核位移或冷却解锁",
+                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，{reason}",
                                     blocked_goal_id=suspended[0], env_stalled=True,
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             return PlanDecision(
@@ -6914,6 +7031,7 @@ class CampaignPlanner:
         self.subgoal_provider = self._subgoal_snapshot if subgoal_provider is None else subgoal_provider
         self.reserve_provider = self._reservation_snapshot if reserve_provider is None else reserve_provider
         self._last_selected_goal_id: Optional[str] = None
+        self._held_idle: tuple[str | None, int] = (None, 0)
         self._strategy: StrategyOrchestrator = StrategyOrchestrator(self, clock=self._clock)
         self.rules._campaign_copper_targets = lambda: (obj.goal_id,) if (obj := self.current_objective) else ()
         self._configure_campaign_goal_gates()
@@ -7395,9 +7513,11 @@ class CampaignPlanner:
         recovery_hold = wake in HEALTH_RECOVERY_WAKES
         if (self.mode != "campaign" or self.target_goal or idle.skill is not None or idle.safety_escape
                 or idle.stop_episode or not (recovery_hold or wake in
-                (None, "day", "cooldown", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
+                (None, "day", "cooldown", HELD_LOOP_WAKE, MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
             return None
-        if immediate and wake is not None and wake != "cooldown":
+        if wake == HELD_LOOP_WAKE and not immediate:
+            return None  # Held-loop planning already tried the filler against its exclusion set.
+        if immediate and wake not in (None, "cooldown", HELD_LOOP_WAKE):
             # 有明确冷却期限的等待可以派安全短工；避险/天光/矿道等待保留各自的唤醒逻辑。
             return None
         remaining = idle.cooldown_remaining_s
@@ -7414,6 +7534,73 @@ class CampaignPlanner:
             return None
         return PlanDecision(skill, "idle_filler", idle.reason, objective_deferred=True, filler=True, idle_wake_on=wake,
                             cooldown_remaining_s=idle.cooldown_remaining_s)
+
+    def _gate_dispatch(self, state: State, choice: PlanDecision) -> PlanDecision:
+        choice = self.rules._gate_surface_dispatch(state, choice)
+        return self._apply_pre_mine_wood_gate(state, self._apply_pre_mine_food_gate(state, choice))
+
+    def _resolve_held_loop(self, state: State, choice: PlanDecision, recent_failures: list[str]) -> PlanDecision:
+        def blocked_goal(decision: PlanDecision) -> str | None:
+            if decision.skill is None or decision.safety_escape or decision.objective_deferred:
+                return None
+            for gid in (getattr(decision.objective, "goal_id", None), decision.goal_work_for,
+                        self._last_selected_goal_id, decision.skill.goal):
+                if gid in held:
+                    return gid
+            return None
+
+        control = self.rules.breakout
+        now = self._clock()
+        held = control.held_goals(now) if control is not None and choice.skill is not None else ()
+        if not held or (gid := blocked_goal(choice)) is None:
+            self._held_idle = None, 0
+            return choice
+
+        self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+        card_hit("C-1352", "回环目标解绑，短冷却期间允许安全填充")
+        if self._strategy.drop_held_objective(state, now=now):
+            choice = self._gate_dispatch(state, self._select_skill(state, recent_failures))
+            now = self._clock()
+            held = control.held_goals(now)
+            if (gid := blocked_goal(choice)) is None:
+                self._held_idle = None, 0
+                return choice
+
+        idle = PlanDecision(None, "idle", "同因回环目标暂挂起", objective_deferred=True,
+                            idle_wake_on=HELD_LOOP_WAKE, blocked_goal_id=gid,
+                            cooldown_remaining_s=control.goal_hold_remaining(gid, now))
+        if (filler := self._choose_idle_filler(state, idle, immediate=True)) is not None:
+            if filler.skill.goal not in held and filler.skill.name not in held:
+                self._held_idle = None, 0
+                card_hit("C-1534", "同因回环目标暂挂起，改派安全填充短工")
+                return filler
+
+        last_gid, count = self._held_idle
+        count = count + 1 if last_gid == gid else 1
+        self._held_idle = gid, count
+        if count >= 3 and self.mode == "campaign" and not self.target_goal:
+            # An empty menu may gain a viable goal before the hold expires.
+            if count % 3 == 0:
+                card_hit("C-1578", "回环挂起超过 45 秒，强制换目标")
+                blocked_obj = choice.objective or self.current_objective
+                excluded = held | {blocked_obj.goal_id} if blocked_obj is not None else held
+                if (alternate := self._strategy.reselect_held_loop(state, excluded, now=now)) is not None:
+                    alternate = self._gate_dispatch(state, alternate)
+                    if blocked_goal(alternate) is None and (
+                        alternate.skill is not None or alternate.safety_escape or alternate.stop_episode
+                    ):
+                        self._held_idle = None, 0
+                        return alternate
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+            if (work := choose_held_loop_work(self.rules, state, held)) is not None:
+                self._held_idle = None, 0
+                card_hit("C-1578", "回环挂起时派生产短工")
+                return replace(idle, skill=work, source="idle_filler", filler=True,
+                               reason=f"回环挂起时派生产短工：{work.name}")
+            idle.reason = "同因回环重选后暂无安全作业"
+
+        idle.reason += f"：{gid}（剩余冷却 {idle.cooldown_remaining_s:.1f}s）"
+        return idle
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
         self._food_prep = None
@@ -7435,37 +7622,10 @@ class CampaignPlanner:
                 self.reservations.trim_background_shelter_stock()
         _camp_plan.observe_camp_advancements(state, self.rules.completed_advancements)
         self._latch_mine_failure(state, recent_failures)
-        choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
-        choice = self._apply_pre_mine_food_gate(state, choice)
-        choice = self._apply_pre_mine_wood_gate(state, choice)
-        if (choice.skill is not None and not (choice.safety_escape or choice.objective_deferred)
-                and self.rules.breakout is not None):
-            held = self.rules.breakout.held_goals(self._clock())
-            objective = choice.objective
-            hit = held.intersection((choice.goal_work_for, self._last_selected_goal_id,
-                                     getattr(objective, "goal_id", None), choice.skill.goal))
-            if hit:
-                self._last_selected_goal_id = self.rules._last_selected_goal_id = None
-                card_hit("C-1352", "回环目标解绑，短冷却期间允许安全填充")
-                # 挂起的是当前战略目标时先换目标重选；只命中战术步骤时直接让位给填充短工，
-                # 不能让目标占着战略位每个复核周期都重新派同一个被挂起的任务。
-                if self._strategy.drop_held_objective(state, now=self._clock()):
-                    choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
-                    choice = self._apply_pre_mine_food_gate(state, choice)
-                    choice = self._apply_pre_mine_wood_gate(state, choice)
-                    objective = choice.objective
-                    held = self.rules.breakout.held_goals(self._clock())
-                    hit = set() if (choice.skill is None or not held) else held.intersection(
-                        (choice.goal_work_for, self._last_selected_goal_id,
-                         getattr(objective, "goal_id", None), choice.skill.goal))
-                if hit:
-                    idle = PlanDecision(None, "idle", "同因回环目标暂挂起", objective_deferred=True,
-                                        idle_wake_on="cooldown", cooldown_remaining_s=10.0)
-                    choice = self._choose_idle_filler(state, idle, immediate=True) or idle
-                    if choice.skill is not None:
-                        card_hit("C-1534", "同因回环目标暂挂起，改派安全填充短工")
-        if choice.skill is None and (choice.objective or choice.objective_trigger
-                                     or (self.scheduler and self.scheduler.has_pending())):
+        choice = self._gate_dispatch(state, self._select_skill(state, recent_failures))
+        choice = self._resolve_held_loop(state, choice, recent_failures)
+        if (choice.skill is None and choice.idle_wake_on != HELD_LOOP_WAKE
+                and (choice.objective or choice.objective_trigger or (self.scheduler and self.scheduler.has_pending()))):
             if (filler := self._choose_idle_filler(state, choice, immediate=True)) is not None:
                 card_hit("C-1343", "原 C-1315：目标无战术技能或模型仍在后台，立即派生产性短工")
                 choice = replace(

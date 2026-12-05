@@ -1044,15 +1044,29 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         orch = planner._strategy
         excluded = {just_failed.id}
         self.assertEqual(planner.rule_objective(self.state, exclude_goals=excluded).goal_id, ready.id)
+        now = time.monotonic()
         self.assertTrue(dispatch_async_objective(
-            orch, self.state, trigger="initial", prev_objective=None, prev_elapsed_s=0, now=time.monotonic(),
+            orch, self.state, trigger="initial", prev_objective=None, prev_elapsed_s=0, now=now,
             exclude_goals=excluded,
         ))
         planner.scheduler._worker.join(timeout=3)
         self.assertFalse(planner.scheduler._worker.is_alive())
         poll_async_scheduler(orch, self.state, time.monotonic())
+        self.assertEqual(len(prompts), 1)
+        self.assertIsNone(orch.current_objective)
+        self.assertEqual(rows[0]["source"], "llm_fallback_rule")
+        self.assertIn("不在本次可选列表", rows[0]["errors"][0])
+
+        # A later eligible boundary can still pick an offered alternative.
+        later = now + self.state.config.model_min_interval_s + 1
+        self.assertTrue(dispatch_async_objective(
+            orch, self.state, trigger="periodic_review", prev_objective=None, prev_elapsed_s=0, now=later,
+            exclude_goals=excluded,
+        ))
+        planner.scheduler._worker.join(timeout=3)
+        self.assertFalse(planner.scheduler._worker.is_alive())
+        poll_async_scheduler(orch, self.state, later)
         self.assertEqual([row["goal_id"] for row in rows if row["adopted"]], [other.id])
-        self.assertIn("不在本次可选列表", prompts[1])
         choices, suspended = prompts[0].split("被挂起目标（", 1)
         self.assertNotIn("- dormant:", choices)
         self.assertNotIn("- just_failed:", choices)

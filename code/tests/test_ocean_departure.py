@@ -365,8 +365,10 @@ class OceanDepartureTests(unittest.TestCase):
         world.st.update(time_of_day=18000)
         choice, ex, state, planner = self.choose(world)
         self.assertEqual(choice.skill.name, "gather_wood")
-        with self.assertRaisesRegex(Replan, "短程补木未找到"):
+        with self.assertRaises(EnvBlocked) as caught:
             drive(choice.skill, ex, state)
+        self.assertEqual(caught.exception.wake_on, "day")
+        planner.record_environment_block(choice.skill, caught.exception, state)
         self.assertFalse(world.calls)
         departure = planner.choose(state).skill
         self.assertEqual(departure.name, DepartOceanSpawn.name)

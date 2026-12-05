@@ -10,6 +10,8 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
+from .brewing_water import fill_brewing_bottle, water_available
+from .combat_control import entity_dead
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
     LocalMoveMiss, _cell, _grounded, _observed_block, _standable_cell,
@@ -40,6 +42,7 @@ from .village_run import (
 )
 from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
 from .world_memo import memo_for
+from .windows import is_storage_window, take_container_item, window_section, window_view
 from .workstations import TempStationUnavailable, reclaim_field_station, verify_or_prune_station
 
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -322,24 +325,107 @@ def _trim_craft_candidate(state, *, crafting_ready: bool, smithing_ready: bool) 
     return None
 
 
+def _potion_rows(rows, item):
+    return (row for row in rows if isinstance(row, dict) and bare(row.get("name")) == item
+            and row.get("count", 0) >= 1)
+
+
+def _weakness(row):
+    return "weakness" in bare(row.get("potion")).lower()
+
+
 def _has_weakness_splash(inventory) -> bool:
-    return any(
-        isinstance(r, dict) and int(r.get("count", 0)) >= 1 and bare(r.get("name")) == "splash_potion"
-        and (not r.get("potion") or "weakness" in bare(r["potion"]).lower())
-        for r in (inventory or {}).get("items") or ()
-    )
+    return any(_weakness(row) for row in _potion_rows((inventory or {}).get("items") or (), "splash_potion"))
 
 
-def _has_weakness_potion(inventory) -> bool:
-    return any(
-        isinstance(r, dict) and int(r.get("count", 0)) >= 1 and bare(r.get("name")) == "potion"
-        and bool(r.get("potion")) and "weakness" in bare(r["potion"]).lower()
-        for r in (inventory or {}).get("items") or ()
+def _drinkable_base(state, kind):
+    rows = (state.inventory or {}).get("items") or ()
+    unspecified = False
+    for row in _potion_rows(rows, "potion"):
+        potion = bare(row.get("potion"))
+        if potion == kind or kind == "weakness" and _weakness(row):
+            return potion
+        unspecified |= not potion
+    return "" if unspecified and kind == "water" else None
+
+
+def brewing_bottle_supplied(state) -> bool:
+    return _drinkable_base(state, "water") is not None or state.count("glass_bottle") >= 1 or state.count("glass") >= 3
+
+
+def _fermented_eye_supplied(state):
+    return state.count("fermented_spider_eye") >= 1 or (
+        state.count("spider_eye") >= 1 and state.count("brown_mushroom") >= 1
+        and (state.count("sugar") >= 1 or state.count("sugar_cane") >= 1)
     )
 
 
 def _can_craft_golden_apple(state) -> bool:
     return state.count("gold_ingot") >= 8 and state.count("apple") >= 1
+
+
+def _golden_apple_supplied(state):
+    return state.count("golden_apple") >= 1 or _can_craft_golden_apple(state)
+
+
+def _zombie_villager_seen(state, radius=32, memo=None):
+    st = state.st
+    near = st.get("nearest_hostile") or {}
+    if (bare(near.get("name")) == "zombie_villager" and type(near.get("dist")) in (float, int)
+            and 0 <= near["dist"] <= radius):
+        return True
+    if not st.get("pos"):
+        return False
+    memo = memo_for(state) if memo is None else memo
+    return any(bare(row.get("name")) == "zombie_villager" and not entity_dead(row)
+               and math.dist(st["pos"], row["pos"]) <= radius
+               for row in memo.recent_objective_entities(state.world_scope(), max_age_s=20))
+
+
+def _loot_cure_supplies(ex, state, scope):
+    scan = scan_blocks(ex, state, ("chest", "trapped_chest", "brewing_stand"), radius=6, limit=6)
+    if not scan["ready"] or state.world_scope() != scope:
+        raise Replan("搜索治疗物资时世界未就绪或已变化")
+    for row in scan["blocks"]:
+        want_splash = not _has_weakness_splash(state.inventory)
+        want_apple = not state.count("golden_apple")
+        if not want_splash and not want_apple:
+            break
+        pos, block = row["pos"], row["name"]
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or not _on_ground(st):
+            raise Replan("取治疗物资前站位或世界已变化")
+        if math.dist(feet_pos(st), pos) > 3.5 or not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
+            continue  # A window call must not implicitly path into a room or toward a hostile.
+        target = {"pos": pos}
+        try:
+            view = yield from window_view(ex, target, retries=0)
+        except Replan as exc:
+            if failure(exc)[0] not in ("no_window", "out_of_reach", "out_of_range"):
+                raise
+            continue
+        section = "bottles" if block == "brewing_stand" else "container"
+        if section == "bottles":
+            if bare(view.get("window")) != "brewing_stand" or (view.get("info") or {}).get("brew_time_left", 0):
+                continue
+        elif not is_storage_window(view, block):
+            continue
+        rows = window_section(view, section)
+        # §4.9 take selects by item name, not potion subtype. Do not take from a mixed section.
+        splashes = tuple(_potion_rows(rows, "splash_potion")) if want_splash else ()
+        if splashes and all(_weakness(r) for r in splashes):
+            if state.world_scope() != scope:
+                raise Replan("打开治疗物资窗口后世界已变化")
+            taken = yield from take_container_item(ex, state, target, section, "splash_potion", 1, view=view, view_retries=0)
+            if _has_weakness_splash(state.inventory):
+                card_hit("C-1415", f"就地从 {block} 取出并确认虚弱喷溅药水")
+            view = taken["view"]
+            rows = window_section(view, section)
+        if want_apple and section == "container" and any(_potion_rows(rows, "golden_apple")):
+            if state.world_scope() != scope:
+                raise Replan("打开治疗物资窗口后世界已变化")
+            yield from take_container_item(ex, state, target, section, "golden_apple", 1, view=view, view_retries=0)
+            card_hit("C-1415", "就地从箱内取出并确认金苹果")
 
 
 def _is_villager(entity):
@@ -1170,19 +1256,28 @@ class BrewPotion(Skill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        if state.count("potion") < 1:
-            return "背包缺少水瓶或基础药水"
-        if state.count("redstone") >= 1 or state.count("fermented_spider_eye") >= 1 or (_has_weakness_potion(state.inventory) and state.count("gunpowder") >= 1):
+        if not ((_drinkable_base(state, "weakness") is not None and state.count("gunpowder"))
+                or cls._water_base_available(state)):
+            return "背包缺少可用水瓶，且不能用玻璃瓶在主世界就地取水"
+        if (state.count("redstone") or _fermented_eye_supplied(state)
+                or (_drinkable_base(state, "weakness") is not None and state.count("gunpowder"))):
             return ""
         return "背包缺少红石粉、发酵蛛眼或可喷溅化火药"
 
+    @staticmethod
+    def _water_base_available(state):
+        return (_drinkable_base(state, "water") is not None
+                or (brewing_bottle_supplied(state) and water_available(state)))
+
     def can_start(self, state) -> bool:
         recipe = self.args["recipe"]
-        if state.count("potion") < 1:
-            return False
         if recipe == "weakness_splash":
-            return state.count("gunpowder") >= 1 and (state.count("fermented_spider_eye") >= 1 or _has_weakness_potion(state.inventory))
-        return state.count(_BREW_INGREDIENTS[recipe]) >= 1
+            return state.count("gunpowder") >= 1 and (
+                _drinkable_base(state, "weakness") is not None
+                or (_fermented_eye_supplied(state) and self._water_base_available(state))
+            )
+        supplied = state.count("redstone") >= 1 if recipe == "mundane" else _fermented_eye_supplied(state)
+        return supplied and self._water_base_available(state)
 
     def run(self, ex, state):
         self._brew_result = self._primary_ingredient = None
@@ -1190,38 +1285,50 @@ class BrewPotion(Skill):
         ing = _BREW_INGREDIENTS[recipe]
         refresh_inventory(ex, state)
         kw = dict(max_polls=self._max_polls, poll_sleep_s=self._poll_sleep_s, sleep_fn=self._sleep_fn)
-        if recipe == "weakness_splash":
-            already_weak = _has_weakness_potion(state.inventory)
-            if state.count("potion") < 1 or state.count("gunpowder") < 1 or (not already_weak and state.count("fermented_spider_eye") < 1):
-                raise Replan("缺少酿造 weakness_splash 所需的 potion、fermented_spider_eye 或 gunpowder")
-        elif state.count("potion") < 1 or state.count(ing) < 1:
-            raise Replan(f"缺少酿造 {recipe} 所需的 potion 或 {ing}")
+        already_weak = recipe == "weakness_splash" and _drinkable_base(state, "weakness") is not None
+        supplied = state.count("redstone") >= 1 if recipe == "mundane" else _fermented_eye_supplied(state)
+        if (recipe == "weakness_splash" and not state.count("gunpowder")) or (not already_weak and not supplied):
+            raise Replan(f"缺少酿造 {recipe} 所需的原料")
+        if not already_weak and _drinkable_base(state, "water") is None:
+            if not brewing_bottle_supplied(state):
+                raise Replan("缺少水瓶、空玻璃瓶或 3 块玻璃")
+            yield from fill_brewing_bottle(ex, state)
+        water = _drinkable_base(state, "water") if not already_weak else None
         pos, newly_placed = yield from _ensure_station_tracked(
             ex, state, "brewing_stand", radius, skill_name=self.name, landmark="village",
             reserve_item="blaze_rod" if not state.count("blaze_powder") else None,
         )
+        if recipe != "mundane" and not already_weak and not state.count(ing):
+            if not state.count("sugar"):
+                yield from craft_recipe(ex, state, "sugar")
+            yield from craft_recipe(ex, state, ing)
+            card_hit("C-1415", "从背包原料合成发酵蛛眼以配制虚弱药水")
         if not state.count("blaze_powder") and state.count("blaze_rod"):
             yield from craft_recipe(ex, state, "blaze_powder", goal_qty=2)
             card_hit("C-652", "缺酿造燃料，用烈焰棒合成烈焰粉")
         if recipe == "weakness_splash":
             if not already_weak:
-                yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="fermented_spider_eye", **kw)
+                yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="fermented_spider_eye",
+                                      bottle_potion=water or None, **kw)
                 refresh_inventory(ex, state)
-            if state.count("gunpowder") < 1 or state.count("potion") < 1:
-                raise Replan("酿造虚弱喷溅药水缺少火药或虚弱药水")
-            res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="gunpowder", **kw)
+            weakness = _drinkable_base(state, "weakness")
+            if state.count("gunpowder") < 1 or weakness is None:
+                raise Replan("酿造虚弱喷溅药水缺少火药或已确认种类的虚弱药水")
+            res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="gunpowder",
+                                        bottle_potion=weakness, **kw)
             refresh_inventory(ex, state)
-            if bare(res.get("output")) != "splash_potion" and not _has_weakness_splash(state.inventory):
+            if not _has_weakness_splash(state.inventory):
                 raise Replan("酿造虚弱喷溅药水后未确认产出 splash_potion")
             self._brew_result, self._primary_ingredient = res, ("gunpowder" if already_weak else "fermented_spider_eye")
             yield rec("brew_potion_evidence", res, recipe=recipe, output=res["output"], potion=res.get("potion"))
             yield from reclaim_field_station(ex, state, "brewing_stand", pos, newly_placed=newly_placed)
             return
-        res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient=ing, **kw)
+        res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient=ing, bottle_potion=water or None, **kw)
         if recipe == "weakness":
             refresh_inventory(ex, state)
-            if state.count("gunpowder") >= 1 and res["output"] == "potion" and state.count("potion") >= 1:
-                res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="gunpowder", **kw)
+            if state.count("gunpowder") and (weakness := _drinkable_base(state, "weakness")) is not None:
+                res = yield from brew_batch(ex, state, pos, bottle_item="potion", ingredient="gunpowder",
+                                            bottle_potion=weakness, **kw)
         self._brew_result, self._primary_ingredient = res, ing
         yield rec("brew_potion_evidence", res, recipe=recipe, output=res["output"], potion=res.get("potion"))
         yield from reclaim_field_station(ex, state, "brewing_stand", pos, newly_placed=newly_placed)
@@ -1250,22 +1357,21 @@ class CureZombieVillager(Skill):
     _crafted_golden_apple: bool = False
 
     @classmethod
+    def opportunity_ready(cls, state, memo=None):
+        return not state.inventory_dirty and (
+            (_has_weakness_splash(state.inventory) and _golden_apple_supplied(state))
+            or (state.world_scope()[0] == "overworld" and _zombie_villager_seen(state, memo=memo))
+        )
+
+    @classmethod
     def blocked(cls, state) -> str:
-        if not _has_weakness_splash(state.inventory):
-            return "背包缺少虚弱喷溅药水（需先 brew_potion(recipe='weakness_splash')）"
-        return "" if (state.count("golden_apple") >= 1 or _can_craft_golden_apple(state)) else "背包缺少金苹果（或 8 个金锭与 1 个苹果）"
+        return "" if cls.opportunity_ready(state) else "缺治疗物资，且近场未实见僵尸村民"
 
     def run(self, ex, state):
         self._cured, self._crafted_golden_apple, radius = False, False, self.args["radius"]
         refresh_inventory(ex, state)
-        if reason := self.blocked(state):
-            raise Replan(reason)
-        if state.count("golden_apple") < 1:
-            table_pos, table_new = yield from _ensure_station_tracked(ex, state, "crafting_table", radius, skill_name=self.name, landmark="village")
-            if not (yield from craft_item_verified(ex, state, "golden_apple", table_pos=table_pos)):
-                raise Replan("合成 golden_apple 后背包未确认产出")
-            self._crafted_golden_apple = True
-            yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=table_new)
+        brewing = BrewPotion(recipe="weakness_splash")
+        kit = _has_weakness_splash(state.inventory) and _golden_apple_supplied(state)
         scope = state.world_scope()
         scan_radius = radius
 
@@ -1274,11 +1380,21 @@ class CureZombieVillager(Skill):
             scan_radius = distance
             st = state.snapshot()
             return sorted(rows, key=lambda row: eye_to_point_dist(st, row["pos"]))
+        local = scan_entities(ex, state, ("zombie_villager",), radius=min(radius, 32))
+        if not local["ready"] or state.world_scope() != scope:
+            raise Replan("扫描僵尸村民时世界未就绪或已变化")
+        if rows := [row for row in local["entities"] if not entity_dead(row)]:
+            ordered = select(rows, min(radius, 32))
+            if not memo_for(state).has_landmark("village", dimension=scope[0]):
+                card_hit("C-1415", "没有村庄地标，直接接近实见的近场僵尸村民")
+        elif not kit:
+            raise Replan("缺治疗物资，且近场未实见僵尸村民")
+        else:
+            ordered = yield from search_entities(
+                ex, state, ("zombie_villager",), radius, "未发现僵尸村民", "zombie_villager",
+                landmarks="village", select=select, wake_on="night",
+            )
 
-        ordered = yield from search_entities(
-            ex, state, ("zombie_villager",), radius, "未发现僵尸村民", "zombie_villager",
-            landmarks="village", select=select, wake_on="night",
-        )
         for zv in ordered:
             if (yield from _approach_entity(ex, state, zv, max_distance=scan_radius, scope=scope)):
                 if state.world_scope() != scope:
@@ -1289,6 +1405,32 @@ class CureZombieVillager(Skill):
                 f"{scan_radius} 格内没有可达的僵尸村民", missing_predicate="zombie_villager",
                 searched_volume=f"半径 {scan_radius} 格实体", wake_on="night",
             )
+        if not kit:
+            yield from _loot_cure_supplies(ex, state, scope)
+        if not _golden_apple_supplied(state):
+            raise EnvBlocked("僵尸村民近场未找到金苹果或合成原料", missing_predicate="cure_golden_apple",
+                             searched_volume="近场可触达容器", wake_on="chunk_moved")
+        if not _has_weakness_splash(state.inventory):
+            if not (brewing.can_start(state) and (state.count("blaze_rod") or state.count("blaze_powder"))):
+                raise EnvBlocked("近场未找到虚弱喷溅药水，且不能就地酿造", missing_predicate="cure_weakness_splash",
+                                 searched_volume="近场可触达容器及背包", wake_on="chunk_moved")
+            card_hit("C-1415", "治疗前以剩余烈焰粉和随身原料从水瓶酿造虚弱喷溅药水")
+            yield from brewing.run(ex, state)
+        if state.count("golden_apple") < 1:
+            table_pos, table_new = yield from _ensure_station_tracked(ex, state, "crafting_table", radius, skill_name=self.name)
+            if not (yield from craft_item_verified(ex, state, "golden_apple", table_pos=table_pos)):
+                raise Replan("合成 golden_apple 后背包未确认产出")
+            self._crafted_golden_apple = True
+            yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=table_new)
+        # Reacquire the target after opening windows, brewing, or moving to a table.
+        fresh = scan_entities(ex, state, ("zombie_villager",), radius=8)
+        if (not fresh["ready"] or state.world_scope() != scope
+                or not any(row["id"] == zv["id"] and not entity_dead(row)
+                           and eye_to_point_dist(state.st, row["pos"]) <= ENTITY_EYE_REACH
+                           for row in fresh["entities"])):
+            raise Replan("治疗交互前未确认同一僵尸村民仍在触达范围")
+        if not all(_weakness(row) for row in _potion_rows(state.inventory.get("items") or (), "splash_potion")):
+            raise Replan("背包混有其他喷溅药水，按名称使用无法确认投掷虚弱药水")
         splash_before = state.count("splash_potion")
         yield from use_item(ex, state, "splash_potion", target={"entity_id": zv["id"]}, verify=lambda _ev: state.count("splash_potion") < splash_before)
         apple_before = state.count("golden_apple")

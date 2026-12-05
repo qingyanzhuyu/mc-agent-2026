@@ -472,6 +472,8 @@ class UndergroundNightTests(unittest.TestCase):
             with self.subTest(ore=ore):
                 world = MineWorld(y=y, pick=pick)
                 world.blocks[0, y + 1, -2] = ore
+                if skill_cls is MineDiamond:
+                    world.items['diamond'] = 3  # One ore is still needed to finish the requested batch.
                 ex, state, planner = self.seal(world)
                 if skill_cls is SmeltIron:
                     world.blocks[2, y, 0] = 'furnace'
@@ -482,7 +484,7 @@ class UndergroundNightTests(unittest.TestCase):
                 skill = planner.choose(state).skill
                 self.assertIsInstance(skill, skill_cls)
                 drive(skill, ex, state)
-                self.assertGreater(state.count(drop), 0)
+                self.assertGreater(state.count(drop), 3 if skill_cls is MineDiamond else 0)
                 if skill_cls is SmeltIron:
                     self.assertEqual(state.count('iron_ingot'), 0)
                     self.assertEqual(skill.verify_done(state, {}), '')
@@ -596,15 +598,15 @@ class UndergroundNightTests(unittest.TestCase):
                 info = state.get_sealed_shelter()
                 root, seals = info['pos'], info['exit_plan']['seal_cells']
 
-                batch_steps = 8 if skill_cls is MineDiamond else 1
-                for remaining_y in range(y, target, -batch_steps):
-                    expected_y = max(target, remaining_y - batch_steps)
+                levels = (-20, target) if skill_cls is MineDiamond else range(y - 1, target - 1, -1)
+                for expected_y in levels:
                     work = planner.choose(state).skill
                     self.assertIsInstance(work, skill_cls)
                     drive(work, ex, state)
                     self.assertEqual(state.pos[1], expected_y)
                     self.assertTrue(state.is_in_sealed_shelter())
-                drive(planner.choose(state).skill, ex, state)
+                if not state.count(drop):
+                    drive(planner.choose(state).skill, ex, state)
                 self.assertEqual(state.pos[1], target)
                 self.assertGreater(state.count(drop), 0)
                 self.assertTrue(all(world.blocks[p] == 'cobblestone' for p in seals))
@@ -624,7 +626,7 @@ class UndergroundNightTests(unittest.TestCase):
                     ascent.append(parent)
                     cell = parent
                 self.assertEqual(cell, root)
-                self.assertEqual([p[1] for p in ascent if p[1] < y], list(range(target + 1, y)))
+                self.assertEqual(sorted({p[1] for p in ascent if target < p[1] < y}), list(range(target + 1, y)))
 
                 world.calls.clear()
                 world.st.update(is_day=True, time_of_day=0)
@@ -757,9 +759,14 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertTrue(state.is_in_sealed_shelter())
 
     def test_productive_sealed_diamond_batches_do_not_mask_real_dispatch_spam(self):
-        world = MineWorld(y=26, pick='iron_pickaxe')
+        world = MineWorld(y=34, pick='iron_pickaxe')
+        world.items['stone_pickaxe'] = 1
+        world.pick_uses['stone_pickaxe'] = world.PICK_MAX['stone_pickaxe']
+        world.items['diamond'] = 3
         world.blocks.update({(x, y, z): 'stone'
-                             for x in range(-2, 3) for y in range(-56, 24) for z in range(-81, 1)})
+                             for x in range(-2, 3) for y in range(-56, 32) for z in range(-100, 1)})
+        for z in range(-100, -70):
+            world.blocks[1, -54, z] = 'deepslate_diamond_ore'
         ex, state, planner = self.seal(world)
         info = state.get_sealed_shelter()
         info['descent_target_y'] = -54
@@ -767,20 +774,19 @@ class UndergroundNightTests(unittest.TestCase):
         with TemporaryDirectory() as run_dir, TemporaryDirectory() as stalled_dir:
             observer = SoakObserver(run_dir)
             stalled = SoakObserver(stalled_dir)
-            y = world.y
-            for target_y in range(y - 8, -55, -8):
+            for target_y in (26, 18, 10, 2, -6, -14, -22, -54):
                 work = planner.choose(state).skill
                 self.assertIsInstance(work, MineDiamond)
                 observer.on_skill_start(work, 'rule', 'sealed diamond stair', state)
                 stalled.on_skill_start(work, 'rule', 'sealed diamond stair', state)
                 stalled.on_skill_end(work, 'completed', state)
-                drive(work, ex, state)
+                drive(work, ex, state, max_steps=700)
                 observer.on_skill_end(work, 'completed', state)
                 self.assertEqual(state.pos[1], target_y)
             observer.on_run_end(state, stop_reason='max_steps')
             stalled.on_run_end(state, stop_reason='max_steps')
 
-            self.assertEqual(observer.skill_stats['mine_diamond']['started'], 10)
+            self.assertEqual(observer.skill_stats['mine_diamond']['started'], 8)
             self.assertFalse(list(observer.incidents_dir.glob('*-skill_spam_loop-mine_diamond.json')))
             self.assertTrue(list(stalled.incidents_dir.glob('*-P2-skill_spam_loop-mine_diamond.json')))
 
@@ -844,6 +850,7 @@ class UndergroundNightTests(unittest.TestCase):
         before = state.get_sealed_shelter()
         reserve = before['exit_pick_uses']
         world.items['stone_pickaxe'] = 1
+        world.items['diamond'] = 3
         # The second corridor cut starts at exactly exit_pick_uses + 1 on this single stone pick.
         world.pick_uses['stone_pickaxe'] = reserve + 2
         initial_iron = world.pick_uses['iron_pickaxe']
@@ -862,7 +869,7 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertIn(('move_to', (0.5, float(world.y), -0.5)), actions(world))
         self.assertEqual(state.get_sealed_shelter()['mine_cells'][landing], root)
         self.assertTrue(state.is_in_sealed_shelter())
-        self.assertEqual(state.count('diamond'), 1)
+        self.assertEqual(state.count('diamond'), 4)
 
     def test_collect_only_cannot_leave_sealed_mine_for_ready_lease(self):
         world = MineWorld()
@@ -958,6 +965,7 @@ class UndergroundNightTests(unittest.TestCase):
     def test_full_health_and_food_without_rations_dispatches_diamond_in_sealed_scope(self):
         world = MineWorld(y=-54, pick='iron_pickaxe')
         world.items.pop('bread')
+        world.items['diamond'] = 3
         world.st.update(health=20, food=20, is_day=True, time_of_day=6000)
         world.blocks[0, world.y + 1, -1] = 'deepslate_diamond_ore'
         ex, state = world.underground_session()
@@ -981,7 +989,7 @@ class UndergroundNightTests(unittest.TestCase):
         drive(work, ex, state)
 
         self.assertEqual(work.attempted_scope, site_scope)
-        self.assertEqual(state.count('diamond'), 1)
+        self.assertEqual(state.count('diamond'), 4)
         self.assertTrue(state.is_in_sealed_shelter())
         self.assertTrue(failed.is_cooling())
         self.assertIs(planner.environment_block(failed.goal), error)

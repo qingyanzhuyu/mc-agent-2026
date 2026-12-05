@@ -1216,6 +1216,7 @@ class WorldResourceMemo:
         self._state_ref = state_ref
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
         self._portals: dict[str, list[Cell]] = {}
+        self._nether_landings: list[dict[str, Any]] = []
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
         self._scout_stalls: deque[tuple[float, str, Point3, int]] = deque(maxlen=32)
         self._scout_breakout: dict[str, ScoutBreakout] = {}
@@ -1266,6 +1267,7 @@ class WorldResourceMemo:
             self._chests.clear()
             self._landmarks.clear()
             self._portals.clear()
+            self._nether_landings.clear()
             self._blocked_regions.clear()
             self._scout_stalls.clear()
             self._scout_breakout.clear()
@@ -2498,6 +2500,23 @@ class WorldResourceMemo:
         """Return the recorded coordinates for the requested dimension only."""
         with self._lock:
             return tuple(self._portals.get(_norm_dim(dimension), ()))
+
+    def record_nether_landing(self, survey: Mapping[str, Any]) -> None:
+        """Deduplicate by the Nether and Overworld portal pair; retain the last eight."""
+        row = dict(survey)
+        for key in ("portal", "source_portal"):
+            cell = _parse_cell(row.get(key))
+            row[key] = list(cell) if cell is not None else None
+        with self._lock:
+            kept = [old for old in self._nether_landings
+                    if (old.get("portal"), old.get("source_portal")) != (row["portal"], row["source_portal"])]
+            kept.append(row)
+            self._nether_landings = kept[-8:]
+
+    def nether_landings(self) -> tuple[dict[str, Any], ...]:
+        """Return surveyed landings from oldest to newest."""
+        with self._lock:
+            return tuple(dict(row) for row in self._nether_landings)
 
     def _observe_biome_locked(self, dim: str, biome: str, cell: Cell, now: float) -> bool:
         """Promote a biome once, from short same-biome sample intervals or two observed chunks."""

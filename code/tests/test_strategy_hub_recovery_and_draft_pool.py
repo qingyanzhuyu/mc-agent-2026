@@ -151,7 +151,8 @@ class DraftPoolAndContextTests(unittest.TestCase):
                                                 "minecraft:story/iron_tools"})
         cp.abandon_goal("smelt_iron", state=st)
         ctx = cp.build_context(st)
-        self.assertGreaterEqual(len(ctx.eligible_goals), 15)
+        # C-1565：环境退避中的目标不再交给模型，满台账候选数从 15 降到 14。
+        self.assertGreaterEqual(len(ctx.eligible_goals), 14)
         self.assertTrue(any(s.goal_id == "smelt_iron" for s in ctx.suspended_goals))
 
         rendered = ctx.render()

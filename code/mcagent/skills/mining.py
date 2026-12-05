@@ -15,6 +15,7 @@ from mcagent.cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import CraftSlotUnavailable, failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import empty_slot_count, is_protected_cell
 from .declutter import drop_junk_in_place
 from .items import (
@@ -51,6 +52,9 @@ _GROUND_CUT_NAMES = _GROUND_COVER | {"snow"}
 _CLEAR_WITH_GROUND_COVER = _CLEAR_AIR | _GROUND_COVER
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
+_COVERED_FLOOR = SOLID_SUPPORT | {"bedrock"}
+_COVERED_CLEARABLE = SOLID_SUPPORT | {"snow_block"}
+_UNREAD_FOOTING = frozenset(("", OCCLUDED, "unknown"))
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
 CONSERVATION_PICKS = ("stone_pickaxe", "copper_pickaxe")
 # Only name a cheaper tool when the observed block is safe to harvest at stone tier.
@@ -462,6 +466,34 @@ def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool 
     return _safe_footing(_footing(ex, cell, force=max_age_s is None if force is None else force,
                                   blocks=blocks, max_age_s=max_age_s, surface=surface),
                          solid, allow_cover=allow_cover or surface)
+
+
+def covered_work_footing(ex: Executor, cell: Cell, *, blocks: tuple[dict, dict, dict] | None = None) -> bool:
+    """Check the current grounded tread, not a prospective landing."""
+    if blocks is None:
+        blocks = _footing_blocks(ex, cell, force=True)
+    if _safe_footing(_footing_names(blocks), _COVERED_FLOOR):
+        return True
+
+    def admissible(block, floor):
+        name = _dry_name(block)
+        if name in _UNREAD_FOOTING:
+            return True
+        if floor:
+            info = BLOCK_TABLE.get(name)
+            return (info is not None and info.collision == "block" and not info.fluid and not info.danger
+                    and is_safe_solid_floor(block))
+        return name in _CLEAR_AIR or (name in _COVERED_CLEARABLE and block.get("diggable") is not False)
+
+    if not all(admissible(block, i == 0) for i, block in enumerate(blocks)):
+        return False
+    x, y, z = cell
+    for i, block in enumerate(blocks):
+        if _dry_name(block) in _UNREAD_FOOTING:
+            if not admissible(observe_block(ex, (x, y + i - 1, z), force=True), i == 0):
+                return False
+    card_hit("C-1585", "当前覆盖矿道按干燥实体或重读仍未确认的站位继续作业")
+    return True
 
 
 def _local_craft_planks(state: State, *, make_table: bool, make_sticks: bool) -> dict[str, int] | None:
@@ -1081,6 +1113,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               gravity_cuts: bool = False,
               explicit_pick: bool = False,
               allow_entry_reanchor: bool = False,
+              covered_origin: bool = False,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -1101,6 +1134,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     gravity_cuts allows dry sand and gravel in the cut column under a stable roof only.
     explicit_pick uses the prepared pick instead of gateway auto-selection for a guarded cut.
     An opted-in caller must choose a new column on MineStepUnsafe(reason="entry_reanchored").
+    covered_origin relaxes only the already grounded origin; the new landing stays strict.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -1176,6 +1210,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         blocks = _footing_blocks(ex, origin, force=force, max_age_s=None if force else MINING_PROBE_MAX_AGE_S)
         footing = _footing_names(blocks, surface=True)
         safe = _safe_footing(footing, stance_solid, allow_cover=True)
+        if not safe and covered_origin and grounded_at(state.st, origin) and not cleared_feet:
+            safe = covered_work_footing(ex, origin, blocks=blocks)
         if cleared_feet:
             safe = safe and _dry_name(blocks[1]) in _CLEAR_AIR
         if safe and recovering and not _safe_footing(_footing_names(blocks), solid):

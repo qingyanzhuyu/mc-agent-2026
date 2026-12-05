@@ -143,6 +143,8 @@ class RuntimeConfig:
     void_fall_min_hp: float = 8.0  # 低于此值记录受伤落地警告，不决定是否抢占。
     safe_cooldown_s: float = 65.0
     model_timeout_s: float = 8.0
+    # C-1565：目标选择在边界上最多同步等模型这么久（6 秒），超时回规则。
+    model_objective_wait_s: float = 6.0
     model_min_interval_s: float = 20.0
     model_review_s: float = 240.0
     model_failure_count: float = 2.0
