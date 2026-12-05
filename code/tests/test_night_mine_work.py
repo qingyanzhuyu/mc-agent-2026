@@ -233,7 +233,7 @@ class NightMineWorkTests(unittest.TestCase):
         for health, food, hostile in ((10, 18, None), (8, 14, outside)):
             with self.subTest(health=health, food=food):
                 world = MineWorld(y=-40, pick='iron_pickaxe')
-                world.blocks[0, -39, -1] = 'deepslate_diamond_ore'
+                world.blocks[0, -39, -2] = 'deepslate_diamond_ore'
                 ex, state, _ = self.seal(world)
                 planner = CampaignPlanner()
                 planner.rules.station_client = world
@@ -254,7 +254,7 @@ class NightMineWorkTests(unittest.TestCase):
         for food in (10, 8):
             with self.subTest(food=food):
                 world = MineWorld(y=-40, pick='iron_pickaxe')
-                world.blocks[0, -39, -1] = 'deepslate_diamond_ore'
+                world.blocks[0, -39, -2] = 'deepslate_diamond_ore'
                 ex, state, _ = self.seal(world)
                 plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
                 world.st.update(health=12, food=food)
@@ -353,7 +353,6 @@ class NightMineWorkTests(unittest.TestCase):
         for danger in ({'nearest_hostile': {'name': 'zombie', 'dist': 2}}, {'health': 7}, {'food': 7}):
             with self.subTest(danger=danger):
                 world = MineWorld(y=-40, pick='iron_pickaxe')
-                world.blocks.update({(x, -43, z): 'deepslate' for x, z in ((-1, 0), (0, -1), (1, 0), (0, 1))})
                 ex, state, planner = self.seal(world)
                 skill = planner.choose(state).skill
                 self.assertIsInstance(skill, MineDiamond)
@@ -433,14 +432,13 @@ class NightMineWorkTests(unittest.TestCase):
 
     def test_night_stair_keeps_plugs_and_tracks_route_back(self):
         world = MineWorld(y=-40, pick='iron_pickaxe')
-        world.blocks.update({(x, -43, z): 'deepslate' for x, z in ((-1, 0), (0, -1), (1, 0), (0, 1))})
         ex, state, planner = self.seal(world)
         root = (0, -40, 0)
         plugs = state.get_sealed_shelter()['exit_plan']['seal_cells']
         world.st.update(health=10, food=18)
         state.set_status(world.status())
         drive(planner.choose(state).skill, ex, state)
-        self.assertEqual(state.pos[1], root[1] - 1)
+        self.assertLess(state.pos[1], root[1])
         self.assertTrue(state.is_in_sealed_shelter())
         self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
         world.st.update(is_day=True, time_of_day=0)

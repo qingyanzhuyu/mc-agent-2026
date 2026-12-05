@@ -17,9 +17,8 @@ from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_cou
 from .deep_dark import diamond_opportunity
 from .declutter import DropUnconfirmed, drop_junk_in_place, pickup_backoff_remaining, select_junk
 from .diamond_branch import (
-    DEEP_DIAMOND_MIN_CUTS, DEEP_DIAMOND_RIB_LENGTH, DEEP_DIAMOND_RIB_SPACING, DEEP_DIAMOND_Y,
-    DIAMOND_RIB_SPACING, SHAFT_TREAD_JOIN_RADIUS, mark_deep_diamond_rib, nearby_shaft_tread,
-    primary_diamond_spine, spine_rejoin, walk_spine_rejoin,
+    DIAMOND_RIB_SPACING, SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine,
+    spine_rejoin, walk_spine_rejoin,
 )
 from .diamond_camp import (
     CAMP_MAX_Y, camp_cell, camp_kit_block, camp_kit_waived, camp_pick_repair_ready, camp_route,
@@ -57,7 +56,6 @@ from .mine_return import (
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DESCENT_SIDE_ORES, DIAMOND_LAYER_Y, _same_descent_context,
-    HERRINGBONE_RIB_LENGTH,
     BranchProgress,
     branch_mine_level, column_has_water, column_touches_natural_cave, cool_shaft_entry,
     find_natural_cave_breach_cells, horizontal_step, navigate_to_shaft, plug_descent_fluids,
@@ -1506,7 +1504,6 @@ class MineDiamond(Skill):
 
     def _mine_sealed(self, ex, state, shelter):
         self._mine_scope = mine_work_scope(self.goal, shelter)
-        _fresh_inventory(ex, state)
         if state.count("diamond") >= self.args["count"]:
             return
         from .night_mine_entry import follow_remembered_diamond_shaft
@@ -1536,7 +1533,7 @@ class MineDiamond(Skill):
         yield from local_pickup()
         done = yield from mine_enclosed_branch(
             ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS), deadline=deadline,
-            before_pickup=local_pickup, diamond_count=self.args["count"],
+            before_pickup=local_pickup,
         )
         if not done and state.count("diamond") < self.args["count"]:
             card_hit("C-1279", "封口采钻无进展且未达标，按矿面受阻结束")
@@ -2222,8 +2219,6 @@ class MineDiamond(Skill):
         branch_resync_stances: set[Cell] = set()
         branch_intermediate: list[Cell] = []
         branches_done = 0
-        deep_branch_cuts = 0
-        last_branch_progress = False
         branch_level = branch_heading = None
         tried_upper_fishbone = False
         blocked_diamond_tip = None
@@ -2920,14 +2915,9 @@ class MineDiamond(Skill):
             yield from try_deep_dark()
             yield from fill_prospect_lava()
 
-        def more_branch_room(y):
-            return branches_done < _MAX_BRANCH_GROUPS or (
-                y <= DEEP_DIAMOND_Y and deep_branch_cuts < DEEP_DIAMOND_MIN_CUTS and last_branch_progress
-            )
-
         def prospect_branch(origin, *, partial_recovery):
             nonlocal branch_heading, branch_hits, branch_level, branches_done, mark_extended_branch
-            nonlocal deep_prospect, deep_branch_cuts, last_branch_progress
+            nonlocal deep_prospect
             check_budget()
             _fresh_inventory(ex, state)
             _, wear = _terrain_pick_stock(state)
@@ -2937,15 +2927,12 @@ class MineDiamond(Skill):
                 raise MiningToolUnavailable("支道开凿耐久不足，请补镐以保留采钻和原出口的耐久")
             if wear <= exit_reserve + 1:
                 card_hit("C-802", "鱼骨支道按石级以上总耐久保留出口")
-            mark_extended_branch = branches_done >= 2 or origin[1] > DEEP_DIAMOND_Y
+            mark_extended_branch = branches_done >= 2 or origin[1] > -54
             if branch_level != origin[1]:
                 branch_heading = heading
                 if origin[1] > _DEEP_BRANCH_Y and partial_recovery and state.count("diamond") > initial:
                     card_hit("C-589", f"Y={origin[1]} 下阶受阻且已采到钻石，优先正交鱼骨续探")
             deep_prospect = origin[1] < _DEEP_LOCAL_ORE_Y
-            at_diamond_depth = origin[1] <= DEEP_DIAMOND_Y
-            spacing = DEEP_DIAMOND_RIB_SPACING if at_diamond_depth else DIAMOND_RIB_SPACING
-            cuts_before = branch_progress.dug_blocks
             branch_hits = yield from within_budget(branch_mine_level(
                 ex,
                 state,
@@ -2955,7 +2942,7 @@ class MineDiamond(Skill):
                 collect_bonus=True,
                 allowed_picks=frozenset(_IRON_PICKS),
                 scan_stride=1,
-                rib_spacing=spacing,
+                rib_spacing=DIAMOND_RIB_SPACING,
                 local_faces_only=True,
                 interior_air=known_work_air(),
                 rib_groups=1,
@@ -2974,15 +2961,7 @@ class MineDiamond(Skill):
                 heading_override=branch_heading,
                 progress=branch_progress,
                 dig_resync_stances=branch_resync_stances if deep_spine else None,
-                max_length=DEEP_DIAMOND_RIB_LENGTH if at_diamond_depth else HERRINGBONE_RIB_LENGTH,
-                on_rib_complete=mark_deep_diamond_rib if at_diamond_depth else None,
             ), preserve_prospect=True)
-            new_cuts = branch_progress.dug_blocks - cuts_before
-            last_branch_progress = bool(new_cuts or branch_hits)
-            if at_diamond_depth:
-                deep_branch_cuts += new_cuts
-                if new_cuts and not deep_spine and branches_done == _MAX_BRANCH_GROUPS:
-                    card_hit("C-1584", "三组深层支道后实挖不足 120 格，继续开新岩面")
             end = path[-1]
             hx, hz = branch_heading
             advance = (end[0] - origin[0]) * hx + (end[2] - origin[2]) * hz
@@ -2994,8 +2973,8 @@ class MineDiamond(Skill):
                     reported_branch_hits.update((end, tuple(ore)) for ore in branch_hits)
                     return True  # Harvest, then replay only this unfinished group from its spine node.
                 segment = path[path.index(origin) + 1:]
-                if (advance == spacing and end[1] == origin[1]
-                        and len(segment) == spacing
+                if (advance == DIAMOND_RIB_SPACING and end[1] == origin[1]
+                        and len(segment) == DIAMOND_RIB_SPACING
                         and memo.remember_diamond_spine(_cell(existing_shaft["entry"]), [*deep_spine, *segment])):
                     deep_spine.extend(segment)
                     tried_spine_headings.clear()
@@ -3004,8 +2983,7 @@ class MineDiamond(Skill):
                     return True
                 tried_spine_headings.add(branch_heading)
                 turn = branch_progress.turn
-                if (turn in tried_spine_headings and branch_progress.turn_cut_cells
-                        and branch_progress.turn_reach >= spacing):
+                if turn in tried_spine_headings and branch_progress.turn_cut_cells >= DIAMOND_RIB_SPACING:
                     tx, tz = turn
                     if (origin[0] + tx, origin[1], origin[2] + tz) not in deep_spine:
                         tried_spine_headings.remove(turn)
@@ -3024,10 +3002,10 @@ class MineDiamond(Skill):
                 if advance == 0:
                     return True  # Mining a face interrupted the current rib, not a new group.
             branches_done += 1
-            if advanced and more_branch_room(origin[1]):
+            if advanced and branches_done < _MAX_BRANCH_GROUPS:
                 if branch_progress.turn is not None:
                     branch_heading = branch_progress.turn
-                elif advance % spacing:
+                elif advance % DIAMOND_RIB_SPACING:
                     # A short spine is not a full interval: turn instead of crowding parallel ribs.
                     branch_heading = (-hz, hx)
             return bool(branch_hits or advanced)
@@ -3878,7 +3856,7 @@ class MineDiamond(Skill):
                         surveyed_bonus = True
                     partial_recovery = origin[1] <= _PARTIAL_BRANCH_Y and state.count("diamond") > initial
                     at_branch_level = branch_level == origin[1]
-                    branch_room = more_branch_room(origin[1])
+                    branch_room = branches_done < _MAX_BRANCH_GROUPS
                     deep = origin[1] <= _DEEP_BRANCH_Y
                     long_middle_descent = (
                         _DEEP_BRANCH_Y < origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= DEEP_SHAFT_MIN_DROP
@@ -4243,12 +4221,8 @@ class MineDiamond(Skill):
         elif wait_for_retry:
             next_step = "浅层下探受阻，保留现有井道待续挖"
         else:
-            if lowest_y <= DEEP_DIAMOND_Y and deep_branch_cuts < DEEP_DIAMOND_MIN_CUTS:
-                next_step = (f"深层安全矿面受阻，本趟仅实挖 {deep_branch_cuts}/"
-                             f"{DEEP_DIAMOND_MIN_CUTS} 格，保留断点")
-            else:
-                next_step = ("主井鱼骨各向均无可核验的安全延伸，保留支道断点"
-                             if deep_spine else "未找到可核验的安全下阶或近场钻矿")
+            next_step = ("主井鱼骨各向均无可核验的安全延伸，保留支道断点"
+                         if deep_spine else "未找到可核验的安全下阶或近场钻矿")
         raise EnvBlocked(
             f"钻石现持 {collected}/{goal_qty}，{next_step}",
             missing_predicate="dig_stance_sync" if dig_sync_stall else "reachable_diamond",

@@ -166,7 +166,7 @@ from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_go
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
     POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
-    diamond_departure_supply, diamond_pick_available, diamond_pick_earned, golem_opportunity_ready,
+    diamond_departure_supply, diamond_pick_earned, golem_opportunity_ready,
     diamond_push_ready, diamond_stock_quota, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade,
     is_protection_upgrade,
     next_core_gear_upgrade,
@@ -179,7 +179,7 @@ from .flee_retry import (
     take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
-from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, diamond_pick_rebuild_needed, earned_pick_target_redundant,
+from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, earned_pick_target_redundant,
                            focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
@@ -4212,22 +4212,11 @@ class RulePlanner:
             break
         return None
 
-    def _sealed_diamond_quota(self, state: State, count: int) -> int:
-        if (count > 3 and not state.inventory_dirty
-                and (not self.target_goal or self._autonomous_target or self.target_goal == "prep_diamond_pickaxe")
-                and "minecraft:story/shiny_gear" in self.completed_advancements and not diamond_pick_available(state)
-                and diamond_pick_rebuild_needed(state, self.completed_advancements, memo_for(state))):
-            return 3
-        return count
-
     def _choose_diamond_resume(self, state: State, *, sealed: bool = False) -> Optional[PlanDecision]:
         if state.in_safe_mode or return_pending(state) or (state.safety_intent and not sealed):
             return None
         night_count = pending_night_diamond(state) if sealed else None
         count = night_count if night_count is not None else pending_diamond_retry(state)
-        resumed_count = count
-        if sealed and count is not None:
-            count = self._sealed_diamond_quota(state, count)
         if count is None or state.count("diamond") >= count:
             return None
         if sealed:
@@ -4237,8 +4226,6 @@ class RulePlanner:
         else:
             mine = self._try_make(MineDiamond.name, {"count": count}, state)
         if mine is not None:
-            if count != resumed_count:
-                card_hit("C-1584", "恢复旧井封口采钻，以三颗钻石镐配额接替原配额")
             self._last_selected_goal_id = MineDiamond.name
             if night_count is not None:
                 card_hit("C-1343", "并入 C-1275：确认已在旧井封口内，按原配额继续采钻")
@@ -5833,8 +5820,7 @@ class RulePlanner:
                 return recovery
             diamond_goal = self.ledger_map.get("mine_diamond", GOAL_MAP["mine_diamond"])
             needs_gear, shield_iron = self._night_iron_need(state)
-            requested_diamonds = diamond_goal.args_dict["count"]
-            diamond_count = self._sealed_diamond_quota(state, requested_diamonds) if quota is None else quota
+            diamond_count = diamond_goal.args_dict["count"] if quota is None else quota
             if quota is not None and state.count("diamond") >= quota:
                 card_hit("C-1021", "封口矿道内钻石够用，停止采钻并尝试计分准备")
             for name, args in mine_work_candidates(
@@ -5845,8 +5831,6 @@ class RulePlanner:
                 client=self.station_client,
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
-                    if name == MineDiamond.name and quota is None and diamond_count < requested_diamonds:
-                        card_hit("C-1584", "封口采钻按钻石镐配额，够三颗不再追加开挖")
                     if name == CraftIronGear.name and args["item"] == "iron_pickaxe":
                         card_hit("C-1229", "炉后留在原矿道用已核验工位合成首把铁镐")
                     if armor_iron == 0 and name == CraftIronGear.name and args.get("item") == armor_item:

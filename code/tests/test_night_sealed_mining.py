@@ -711,8 +711,6 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         for z in (-1, 1):
             for y in range(57, 60):
                 world.blocks[0, y, z] = "bedrock"
-        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            world.blocks[x, 56, z] = "lava"
         info["descent_target_y"] = -54
         state.set_sealed_shelter(info)
         world.calls.clear()
