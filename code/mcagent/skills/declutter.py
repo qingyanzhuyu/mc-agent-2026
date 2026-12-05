@@ -33,8 +33,6 @@ _DROP_ALL = frozenset({
     "calcite", "dripstone_block",
 })
 _KEEP_FOUR = frozenset({
-    "oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling", "acacia_sapling",
-    "dark_oak_sapling", "cherry_sapling", "pale_oak_sapling", "mangrove_propagule",
     "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip",
     "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower",
     "lily_of_the_valley", "wither_rose", "torchflower", "sunflower", "lilac", "rose_bush",
