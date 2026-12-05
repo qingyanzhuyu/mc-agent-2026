@@ -5130,7 +5130,8 @@ class RulePlanner:
         for name, args in self._copper_candidates(state, st):
             if (skill := self._try_make(name, args, state)) is not None:
                 return skill, None
-        if (descent := self._try_make(NightShelterDescent.name, {}, state)) is not None:
+        if (NightShelterDescent._ready(state, st, info, client=self.station_client)
+                and (descent := self._try_make(NightShelterDescent.name, {}, state)) is not None):
             return descent, None
         return self._shelter_declutter(state, st, info)
 
@@ -5256,6 +5257,10 @@ class RulePlanner:
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
                 return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",
                                     idle_wake_on="day")
+            if (NightShelterDescent._ready(state, st, info, client=self.station_client)
+                    and (descent := self._try_make(NightShelterDescent.name, {}, state)) is not None):
+                card_hit("C-1522", "封口洞无其他作业且满足满血石镐圆石，派向洞底开封闭阶梯继续挖钻/炼铁")
+                return PlanDecision(descent, "rule", "地面封口洞就地转矿道，继续下挖")
             if (wait := self._try_make(NightShelter.name, {}, state)) is not None:
                 if pause := shelter_mining_safety_pause(state, info):
                     card_hit("C-249", "派发封口等待，采石须重新确认安全")

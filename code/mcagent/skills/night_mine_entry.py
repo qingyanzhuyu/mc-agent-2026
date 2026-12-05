@@ -11,7 +11,7 @@ from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .diamond_camp import camp_route, diamond_camp, route_ready
 from .field import settle_local_status
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, is_open_air_block
+from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_open_air_block
 from .mine_return import (
     _blocks_open_ceiling, _ceiling_cells, _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
     record_mine_trail, recorded_mine_waypoints,
@@ -19,8 +19,8 @@ from .mine_return import (
 from .mine_shaft import saved_shaft_route, shaft_entry_cooling
 from .mine_shelter import (
     BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, SHELTER_DESCENT_Y, MineSealUnavailable,
-    _picks, _read as _seal_blocks, _seal_plan, _solid_side, can_seal_mine, check_mine_seals, mine_enclosed_branch,
-    mine_shelter_retreat, mine_work_ready, mine_work_safe, seal_mine,
+    _boundary_open, _picks, _read as _seal_blocks, _seal_plan, _solid_side, can_seal_mine, check_mine_seals,
+    mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, mine_work_safe, seal_mine,
 )
 from .mining import (
     CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
@@ -30,9 +30,11 @@ from .ore_tunnel import SHORT_IRON_ORES
 from .mining_terrain import mining_blocks
 from .nav import move_segmented
 from .night_shelter import (
-    BURY_MODE, _is_solid_stable, _night_mine_hostile_blocker, safe_for_night_work, shelter_at_stance, shelter_hazard,
+    BURY_MODE, DEEP_MINE_NO_FOOD_MINE_FLOOR, _NIGHT_MINE_FULL_BLOCKS, _is_solid_stable,
+    _night_mine_hostile_blocker, hostile_clear, safe_for_night_work, shelter_at_stance, shelter_hazard,
     shelter_static_allowed,
 )
+from .night_mine_threat import isolated_night_mine_hostiles
 from .ore_ledger import required_picks_for_ore
 from .registry import register
 from .shelter_site import camp_refuge_apron_footings
@@ -57,6 +59,15 @@ _NO_SEAL_COOLDOWN_S = 120.0
 _DIAMOND_ENTRY_MISS = 'night_mine_entry:diamond:no_seal'
 _DESCENT_PAUSE_COOLDOWN_S = 45.0
 _DESCENT_PAUSE_SEARCHED = '封口避难所下阶作业条件'
+# C-1522: a ground box is only converted when the bot can pay for a sealed two-high
+# stair head (six wall/roof blocks) and still keep a pick reserve for the descent.
+_SURFACE_PIT_KIND = 'surface_box'
+_SURFACE_PIT_MIN_HP = 18.0
+_SURFACE_PIT_MIN_COBBLE = 64
+_SURFACE_PIT_PICK_USES = 4
+_SURFACE_PIT_RETRY_S = 20.0
+_SURFACE_PIT_SEARCHED = '围盒四向墙、下阶与两格高封闭阶梯口'
+_SIDE_POCKET_STEPS = 3
 # Per-state (shelter world scope, shelter root cell) -> monotonic deadline. A refusal raised
 # after one or two cuts must not be retried as soon as the shelter wake loop polls, whichever
 # tread the bot currently stands on in that shelter.
@@ -442,6 +453,262 @@ class _Descent:
         return route
 
 
+def _pit_needs_underground_work(state, info):
+    """A ground box is worth converting only when the mine goals still need depth."""
+    if state.inventory_dirty:
+        return False
+    from ..loop.diamond_push import diamond_milestone_reached
+    from ..loop.goals import PORTAL_OBSIDIAN_COUNT, obsidian_pick_ready
+
+    if not diamond_milestone_reached(state, state.completed_advancements):
+        return True
+    if obsidian_pick_ready(state) and state.count('obsidian') < PORTAL_OBSIDIAN_COUNT:
+        return True
+    stations = (info or {}).get('work_stations') or {}
+    return bool((state.count('raw_iron') or state.count('iron_ore')) and 'furnace' not in stations)
+
+
+def surface_pit_mine_ready(state, st, info, *, client=None):
+    """C-1522: full-health, stone-pick, cobble-rich ground box may become a mine stair.
+
+    The physical seal, the two-high stair head and hostile isolation are re-proved in
+    ``run`` before any cut; ``client=None`` is the state-only selection used by ``blocked``.
+    """
+    if not info or info.get('kind') != _SURFACE_PIT_KIND or state.inventory_dirty:
+        return False
+    if (not st.get('pos') or st.get('ready') is not True or st.get('alive') is not True
+            or st.get('on_ground') is not True or not info.get('cap') or not info.get('exit_plan')
+            or any(info.get(key) for key in ('opening', 'pending_cut', 'building', 'retreat'))):
+        return False
+    if not shelter_static_allowed(state, st, info) or shelter_hazard(state, st):
+        return False
+    hp, food = st.get('health'), st.get('food')
+    if not (isinstance(hp, (int, float)) and isfinite(hp) and hp >= _SURFACE_PIT_MIN_HP):
+        return False
+    if not (isinstance(food, (int, float)) and isfinite(food) and food >= DEEP_MINE_NO_FOOD_MINE_FLOOR):
+        return False
+    if state.get_recent_hurt(max_age_s=5.0) or not state.is_in_sealed_shelter():
+        return False
+    if state.count('cobblestone') < _SURFACE_PIT_MIN_COBBLE:
+        return False
+    if not _picks(state, _SURFACE_PIT_PICK_USES + (info.get('exit_pick_uses') or 0), STONE_OR_BETTER_PICKS):
+        return False
+    if not _pit_needs_underground_work(state, info):
+        return False
+    if client is None:
+        return True
+    if hostile_clear(st, 12.0):
+        return True
+    # The same closed-component evidence C-1510 uses for a sealed mine: a box wall is
+    # only trusted after the open component and the head/body sightlines are proved.
+    return isolated_night_mine_hostiles(
+        client, state, st, radius=12.0, min_dist=0.0, full_blocks=_NIGHT_MINE_FULL_BLOCKS,
+    )
+
+
+def _block_is_solid(block):
+    return _solid(block) or bare(block.get('name')) == 'occluded'
+
+
+def _porch_cells(root, direction):
+    """Return the two-high doorway, the stair-head cell, the first tread, its lintel and seals."""
+    x, y, z = root
+    dx, dz = direction
+    px, pz = -dz, dx
+    door = (x + dx, y, z + dz)
+    head = (x + 2 * dx, y, z + 2 * dz)
+    outer = (x + 3 * dx, y, z + 3 * dz)
+    landing = (door[0], y - 1, door[2])
+    placements = (
+        (door[0], y, door[2] - pz), (door[0], y, door[2] + pz),
+        (head[0], y, head[2] - pz), (head[0], y, head[2] + pz),
+        outer, (head[0], y + 1, head[2]),
+    )
+    return door, head, landing, (door[0], y + 1, door[2]), placements
+
+
+def _surface_box_porch_plan(ex, state, root):
+    """Pick one box wall that can become a sealed two-high stair without opening the sky."""
+    probes = {root}
+    for dx, dz in CARDINALS:
+        door, head, landing, lintel, placements = _porch_cells(root, (dx, dz))
+        probes.update((door, lintel, landing, head, (landing[0], landing[1] - 1, landing[2])))
+        probes.update(placements)
+        probes.update((cell[0], cell[1] - 1, cell[2]) for cell in placements[:5])
+        probes.add((head[0], head[1] - 1, head[2]))
+        probes.update((landing[0] + sx, landing[1], landing[2] + sz) for sx, sz in CARDINALS)
+    blocks = mining_blocks(ex, tuple(sorted(probes)), state=state, force=True)
+    for direction in CARDINALS:
+        door, head, landing, lintel, placements = _porch_cells(root, direction)
+        support = (landing[0], landing[1] - 1, landing[2])
+        sides = ((landing[0] + sx, landing[1], landing[2] + sz) for sx, sz in CARDINALS)
+        if (not _block_is_solid(blocks.get(door, {})) or not _block_is_solid(blocks.get(lintel, {}))
+                or not _block_is_solid(blocks.get(landing, {})) or not _block_is_solid(blocks.get(support, {}))
+                or any(not _block_is_solid(blocks.get(cell, {})) for cell in sides)
+                or any(matches_fluid(blocks.get(cell, {})) for cell in (door, lintel, landing, head, support, *sides))):
+            continue
+        head_block = blocks.get(head, {})
+        if not is_open_air_block(head_block) and head_block.get('diggable') is False:
+            continue
+        if (is_protected_cell(door) or is_protected_cell(landing)
+                or blocks.get(door, {}).get('diggable') is False
+                or blocks.get(landing, {}).get('diggable') is False):
+            continue
+        needed = []
+        for cell in placements:
+            block = blocks.get(cell, {})
+            if matches_fluid(block):
+                needed = None
+                break
+            if _block_is_solid(block):
+                continue
+            if not is_open_air_block(block) and bare(block.get('name')) not in ('air', 'cave_air', 'grass'):
+                needed = None
+                break
+            if is_protected_cell(cell):
+                needed = None
+                break
+            below = (cell[0], cell[1] - 1, cell[2])
+            if cell != placements[-1] and not _block_is_solid(blocks.get(below, {})):
+                needed = None
+                break
+            needed.append(cell)
+        if needed is not None:
+            return direction, needed
+    return None
+
+
+def _open_surface_box_stair(ex, state, info):
+    """Cut one two-high doorway and seal its head, then step onto the first stair tread."""
+    st = state.refresh_status(ex.client, max_age_s=0)
+    root = block_cell(st['pos'])
+    plan = _surface_box_porch_plan(ex, state, root)
+    if plan is None:
+        return False
+    direction, placements = plan
+    door, head, landing, lintel, seal_cells = _porch_cells(root, direction)
+    pick = next((item for item in PICKAXE_ORDER
+                 if item in _picks(state, _SURFACE_PIT_PICK_USES + 2, STONE_OR_BETTER_PICKS)), None)
+    if pick is None:
+        return False
+    hp, hurt_at = st.get('health', 0), state.last_hurt_at
+
+    def live():
+        now = state.refresh_status(ex.client, max_age_s=0)
+        if (now.get('alive') is False or now.get('pos') is None
+                or state.last_hurt_at > hurt_at or now.get('health', 0) < hp
+                or (state.safety_intent or {}).get('severity') == 'urgent'):
+            raise Replan('地面围盒开阶梯期间安全状态已变化')
+        return now
+
+    def reseal():
+        try:
+            here = block_cell(state.st.get('pos') or state.pos)
+            if here != root:
+                ex.move_to(pos=[root[0] + 0.5, float(root[1]), root[2] + 0.5], rng=0, timeout=3.0,
+                           retries=0, stop_on=('death',))
+            block = mining_blocks(ex, (door,), state=state, force=True).get(door, {})
+            if not _block_is_solid(block) and state.count('cobblestone') > 0:
+                ex.place('cobblestone', pos=list(door), stop_on=('death',), retries=0)
+        except (Replan, ApiError):
+            pass
+
+    try:
+        result = ex.dig(list(door), collect=False, tool=pick, stop_on=('hurt', 'death'), retries=0)
+        yield rec('dig', result, pos=door, reason='surface_box_stair_door')
+        live()
+        for cell in placements:
+            if state.count('cobblestone') <= 0:
+                raise Replan('地面围盒阶梯缺乏封口圆石')
+            result = ex.place('cobblestone', pos=list(cell), stop_on=('death',), retries=0)
+            yield rec('place', result, pos=cell, reason='surface_box_stair_seal')
+        blocks = mining_blocks(ex, (*seal_cells, door, landing, lintel), state=state, force=True)
+        if not all(_block_is_solid(blocks.get(cell, {})) for cell in (*seal_cells, lintel)):
+            raise Replan('地面围盒阶梯口封口块未确认实心')
+        live()
+        result = ex.dig(list(landing), collect=False, tool=pick, stop_on=('hurt', 'death'), retries=0)
+        yield rec('dig', result, pos=landing, reason='surface_box_stair_tread')
+        live()
+        dest = foot_center(landing)
+        result = ex.move_to(pos=list(dest), rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
+        yield rec('move_to', result, pos=dest, reason='surface_box_stair_first_tread')
+        now = live()
+        if (result.get('interrupted_by') or result.get('dimension_changed')
+                or block_cell(now['pos']) != landing or now.get('on_ground') is not True):
+            raise Replan('未确认站上地面围盒开出的第一阶')
+    except BaseException:
+        reseal()
+        raise
+    seals = set(info['exit_plan'].get('seal_cells') or ())
+    seals.discard(door)
+    seals.update(seal_cells)
+    seals.add(lintel)
+    info['exit_plan'] = {**info['exit_plan'], 'seal_cells': tuple(sorted(seals))}
+    info['mine_cells'] = {root: None, landing: root}
+    info['work_air'] = tuple(dict.fromkeys((*info.get('work_air', ()), door, landing, head)))
+    info['exit_pick_uses'] = (info.get('exit_pick_uses') or 0) + 2
+    info['surface_pit_stair'] = True
+    info['heading'] = direction
+    state.set_sealed_shelter(info)
+    card_hit('C-1522', f'地面围盒 {direction} 向开出两格高封闭下阶，转成矿道洞继续夜工')
+    return True
+
+
+def _side_pocket(ex, state, info):
+    """C-1522: every stair direction blocked at this tread -> cut a sealed two-high side pocket.
+
+    The pocket stays on the same level, so the return path to the previous tread is unchanged;
+    the next stair search starts from a new stance with three fresh diagonal directions.
+    """
+    st = state.refresh_status(ex.client, max_age_s=0)
+    origin = block_cell(st.get('pos') or state.pos)
+    x, y, z = origin
+    hp, hurt_at = st.get('health', 0), state.last_hurt_at
+    pick = next((item for item in PICKAXE_ORDER
+                 if item in _picks(state, _SIDE_POCKET_STEPS + (info.get('exit_pick_uses') or 0) + 1,
+                                   STONE_OR_BETTER_PICKS)), None)
+    if pick is None or state.count('cobblestone') < 1:
+        return False
+    known = set(info.get('work_air', ()))
+    stations = set((info.get('work_stations') or {}).values())
+    for direction in CARDINALS:
+        dx, dz = direction
+        foot, head = (x + dx, y, z + dz), (x + dx, y + 1, z + dz)
+        floor, roof = (x + dx, y - 1, z + dz), (x + dx, y + 2, z + dz)
+        if any(cell in info['exit_plan'].get('seal_cells', ()) or cell in info.get('mine_cells', ())
+               or cell in info.get('exit_cells', ()) or cell in info.get('breach_plugs', ()) or cell in stations
+               or is_protected_cell(cell)
+               for cell in (foot, head, floor, roof)):
+            continue
+        blocks = mining_blocks(ex, (foot, head, floor, roof), state=state, force=True)
+        if any(matches_fluid(block) for block in blocks.values()):
+            continue
+        if not all(_block_is_solid(blocks.get(cell, {})) for cell in (foot, head, floor, roof)):
+            continue
+        if (blocks.get(foot, {}).get('diggable') is False or blocks.get(head, {}).get('diggable') is False
+                or _boundary_open(ex, foot, known)[1] or _boundary_open(ex, head, known)[1]):
+            continue
+        result = ex.dig(list(head), collect=False, tool=pick, stop_on=('hurt', 'death'), retries=0)
+        yield rec('dig', result, pos=head, reason='mine_side_pocket_head')
+        result = ex.dig(list(foot), collect=False, tool=pick, stop_on=('hurt', 'death'), retries=0)
+        yield rec('dig', result, pos=foot, reason='mine_side_pocket_foot')
+        dest = foot_center(foot)
+        result = ex.move_to(pos=list(dest), rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
+        yield rec('move_to', result, pos=dest, reason='mine_side_pocket_step')
+        now = state.refresh_status(ex.client, max_age_s=0)
+        if (not now.get('pos') or block_cell(now['pos']) != foot or not now.get('on_ground')
+                or result.get('interrupted_by') or result.get('dimension_changed')
+                or now.get('health', 0) < hp or state.last_hurt_at > hurt_at):
+            raise Replan('侧向分叉后未确认干燥落脚或安全状态')
+        info['mine_cells'] = {**info.get('mine_cells', {}), foot: origin}
+        info['work_air'] = tuple(dict.fromkeys((*info.get('work_air', ()), foot, head)))
+        info['heading'] = direction
+        state.set_sealed_shelter(info)
+        card_hit('C-1522', f'下阶四向受阻，回退同级侧向开凿封闭分叉 {direction} 并改从新站位下探')
+        return True
+    return False
+
+
 @register
 class NightMineEntry(Skill):
     name = 'night_mine_entry'
@@ -619,6 +886,8 @@ class NightShelterDescent(Skill):
         if info['kind'] == MINE_SHELTER:
             return bool(info.get('surface_shelter')
                         and mine_work_ready(state, st, info, client=client, branch=True, descent=True))
+        if info['kind'] == _SURFACE_PIT_KIND:
+            return surface_pit_mine_ready(state, st, info, client=client)
         return (info.get('entrance') is not None and info['kind'] not in (BURY_MODE, 'surface_box', 'spawn_shelter')
                 and shelter_static_allowed(state, st, info) and not shelter_mining_safety_pause(state, info)
                 and state.count('cobblestone') >= BRANCH_PLUG_RESERVE
@@ -659,6 +928,20 @@ class NightShelterDescent(Skill):
                 'work_stations': original.get('work_stations', {}),
             }
             original_air = info['work_air']
+            if original.get('kind') == _SURFACE_PIT_KIND:
+                try:
+                    opened = yield from _open_surface_box_stair(ex, state, info)
+                except Replan as err:
+                    raise EnvBlocked(
+                        str(err), missing_predicate='surface_box_stair', searched_volume=_SURFACE_PIT_SEARCHED,
+                        wake_on='cooldown', retry_after_s=_SURFACE_PIT_RETRY_S,
+                    ) from err
+                if not opened:
+                    raise EnvBlocked(
+                        '地面围盒四向均未找到可两格高封闭的下阶口', missing_predicate='surface_box_stair',
+                        searched_volume=_SURFACE_PIT_SEARCHED, wake_on='cooldown',
+                        retry_after_s=_SURFACE_PIT_RETRY_S,
+                    )
             state.set_sealed_shelter(info)
         paused = None
         try:
@@ -695,5 +978,13 @@ class NightShelterDescent(Skill):
                 ) from paused
             raise paused
         if not progressed:
+            if (yield from _side_pocket(ex, state, info)):
+                progressed = yield from mine_enclosed_branch(
+                    ex, state, info, ores=SHORT_IRON_ORES, picks=STONE_OR_BETTER_PICKS,
+                    deadline=monotonic() + 90.0, descent_only=True,
+                )
+        if not progressed:
+            card_hit('C-1522', '四向与侧向分叉均未找到下阶，20 秒后复核而不是原地干等 60 秒')
             raise EnvBlocked('洞底四向未找到可安全下探的封闭阶梯', missing_predicate=self.name,
-                             searched_volume='当前脚格的四向下阶', wake_on='cooldown', retry_after_s=60)
+                             searched_volume='当前脚格的四向下阶与同级侧向分叉', wake_on='cooldown',
+                             retry_after_s=_SURFACE_PIT_RETRY_S)
