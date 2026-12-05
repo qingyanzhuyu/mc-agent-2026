@@ -801,6 +801,12 @@ def _environment_position(status: dict) -> Optional[_ChunkPosition]:
     return (dim, math.floor(x / 16), math.floor(z / 16)), x, z
 
 
+def _uses_stance_wake(error: EnvBlocked) -> bool:
+    return error.missing_predicate in _STANCE_ENV_PREDICATES or (
+        error.wake_on == "cell_or_inventory_changed" and error.retry_after_s > 0
+    )
+
+
 def _local_environment_observation(error: EnvBlocked, state: State, status: dict) -> Any:
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
@@ -838,7 +844,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     if error.missing_predicate == "wood_across_water":
         return (state.world_scope(), state.connection_epoch, cell,
                 _inv_fingerprint(state.inventory), water_entry_locked(state))
-    if error.missing_predicate in _STANCE_ENV_PREDICATES:
+    if _uses_stance_wake(error):
         return dim, cell, _inv_fingerprint(state.inventory)
     return str(dim or "overworld"), cell
 
@@ -873,7 +879,7 @@ class _EnvironmentFailure:
             # A fallback that already hit the same blocker during handoff must not loop on the same cell.
             site = (state.world_scope(), block_cell(state.pos)) if mine_exit_pick_recovery_cooling(state) else None
             return cls(error, False, None, site)
-        combined = error.wake_on == "cell_or_inventory_changed" and predicate not in _STANCE_ENV_PREDICATES
+        combined = error.wake_on == "cell_or_inventory_changed" and not _uses_stance_wake(error)
         regional = error.wake_on == "chunk_moved" or (combined and predicate not in _LOCAL_ENV_PREDICATES)
         pos = _environment_position(status) if regional or combined else None
         observation = None if regional else _local_environment_observation(error, state, status)
@@ -883,7 +889,7 @@ class _EnvironmentFailure:
     @property
     def combined_wake(self) -> bool:
         return (self.error.wake_on == "cell_or_inventory_changed"
-                and self.error.missing_predicate not in _STANCE_ENV_PREDICATES)
+                and not _uses_stance_wake(self.error))
 
     def left_combined_site(self, current: _ChunkPosition, *, read_only: bool) -> bool:
         origin = self.position
@@ -1056,6 +1062,8 @@ class _EnvironmentBlock:
             return None
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
+        if error.retry_after_s and self.clock() >= self.pending_since + error.retry_after_s:
+            return None  # A timed stance hold can also wake earlier on a change below.
         if wake_on == "dry_ground":
             if not _on_ground(status):
                 return failure

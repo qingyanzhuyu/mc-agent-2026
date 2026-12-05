@@ -128,6 +128,33 @@ class FallSupportTests(unittest.TestCase):
         self.assertIsNone(self.observe(64))
         self.assertEqual(self.client.stops, 0)
 
+    def test_guarded_fall_into_powder_snow_is_cushioned_even_with_boots_in_bag(self):
+        self.state.set_risk_context(void_guard=True)
+        self.state.set_inventory({"items": [{"name": "leather_boots", "count": 1}]})
+        self.floor(57, "powder_snow")
+        hazard = self.observe(64, health=5)
+        self.assertEqual(hazard["kind"], "heal")
+        landing = self.state.support["fall_landing"]
+        self.assertEqual((landing["name"], landing["drop"], landing["damage"], landing["health_after"]),
+                         ("powder_snow", 6, 0, 5))
+        self.assertEqual(self.client.stops, 0)
+
+    def test_equipped_leather_boots_allow_shallow_powder_snow_landing(self):
+        self.state.set_inventory({"armor": {"feet": {"name": "leather_boots", "count": 1}}})
+        self.floor(61, "powder_snow")
+        hazard = self.observe(64.5, health=5)
+        self.assertEqual(hazard["kind"], "heal")
+        landing = self.state.support["fall_landing"]
+        self.assertEqual((landing["drop"], landing["damage"]), (2.5, 0))
+        self.assertEqual(self.client.stops, 0)
+
+    def test_powder_snow_does_not_mask_lava_in_adjacent_footprint(self):
+        self.floor(63, "powder_snow")
+        self.client.blocks[1, 63, 0] = {"name": "lava"}
+        self.client.st.update(pos=[0.95, 64, 0.5], on_ground=False, velocity=[0, -1, 0])
+        self.assert_risk(self.monitor.tick(force_status=True))
+        self.assertIn("岩浆", self.state.support["risk"])
+
     def test_water_below_solid_ceiling_does_not_count_as_safe_landing(self):
         self.floor(63, "water")
         self.floor(65)
