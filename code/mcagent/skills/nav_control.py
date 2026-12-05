@@ -179,7 +179,8 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
            landing: Cell | None = None, swim: bool = False, jump: bool = False,
            unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
            leaving_fire: frozenset[Cell] = frozenset(), dry_runout: bool = False,
-           snapshot: dict[Cell, str] | None = None, descent_from: Cell | None = None) -> bool:
+           snapshot: dict[Cell, str] | None = None, descent_from: Cell | None = None,
+           shallow_shore: bool = False) -> bool:
     ix, y, iz = block_cell(pos)
     tx, ty, tz = landing if landing is not None else (ix, y, iz)
     sx, sz = (tx - descent_from[0], tz - descent_from[2]) if descent_from is not None else (tx - ix, tz - iz)
@@ -226,7 +227,7 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
         backstop = past and ty != y and _full(floor) and _full(feet)
         if jump:
             upper, roof = names[x, y + 2, z], names[x, y + 3, z]
-            clear = _SWIM_CLEAR if swim and not lip else _OPEN
+            clear = _SWIM_CLEAR if swim and not lip else (_WALK_CLEAR if shallow_shore and tread else _OPEN)
             if upper not in clear and not ((backstop or unstick) and _full(upper)):
                 return False
             if roof not in clear and (dry_runout or not _full(roof)):
@@ -242,10 +243,12 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
             shallow = (unstick or (ty < y and not lip) or (past and ty == y + 1 and not swim)) and (
                 floor in _OPEN and _full(names[x, fy - 2, z])
             )
-            feet_clear = feet in (_OPEN if jump else _WALK_CLEAR) or (
+            feet_clear = feet in (_WALK_CLEAR if not jump or (shallow_shore and tread) else _OPEN) or (
                 feet in CONTACT_FIRE_BLOCKS and (x, fy, z) in leaving_fire
             )
-            head_clear = head in _OPEN or (head in CONTACT_FIRE_BLOCKS and (x, fy + 1, z) in leaving_fire)
+            head_clear = head in (_WALK_CLEAR if shallow_shore and tread else _OPEN) or (
+                head in CONTACT_FIRE_BLOCKS and (x, fy + 1, z) in leaving_fire
+            )
             if (flat_walk and not unstick and leaving_side and floor in _OPEN
                     and feet_clear and head_clear):
                 # Check the lower supports in one batch after the rest of the sweep passes.
@@ -687,6 +690,10 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
     scope = state.world_scope()
     seen: dict[Cell, str] = {}
     needs_float = pos[1] < shore_cell[1] - 0.35
+    if needs_float and shore_cell[1] == math.floor(pos[1]) + 1 and shallow_water_cell(ex, st) is not None:
+        # A grounded swimmer can push into the bank during the jump. Waiting
+        # for the float receipt first can miss the entire window above the lip.
+        return (yield from _jump_to_shallow_bank(ex, state, pos, shore_cell, protected_fn=protected_fn))
     runouts = (7.5, 4.5) if inland else (4.5,)
     approach = _shore_approach(ex, pos, shore_cell, protected_fn, seen,
                               runouts=() if needs_float else runouts, dimension=st.get("dimension"))
@@ -1120,13 +1127,101 @@ def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: 
     return True
 
 
+def _shallow_floor(name: str) -> bool:
+    return name != OCCLUDED and _full(name) and is_safe_solid_floor(name)
+
+
+def shallow_water_cell(ex: Executor, st: dict) -> Cell | None:
+    """A grounded, breathing swimmer on a verified one-block-deep bottom."""
+    pos = st.get("pos")
+    if (not isinstance(pos, (list, tuple)) or len(pos) != 3
+            or not all(isinstance(v, (float, int)) and math.isfinite(v) for v in pos)
+            or st.get("in_water") is not True or st.get("on_ground") is not True
+            or any(st.get(flag) for flag in ("submerged", "in_lava", "in_vehicle", "dimension_changing"))
+            or st.get("ready") is False or st.get("alive") is False):
+        return None
+    x, y, z = cell = block_cell(pos)
+    if pos[1] > y + 0.05:
+        return None
+    names: dict[Cell, str] = {}
+    _read_names(ex, [(x, h, z) for h in range(y - 1, y + 3)], names,
+                dimension=st.get("dimension"), opaque=False)
+    if (_shallow_floor(names[x, y - 1, z]) and names[cell] in _SURFACE_WATER
+            and all(names[x, h, z] in _WALK_CLEAR for h in (y + 1, y + 2))):
+        return cell
+    return None
+
+
+def shallow_banks(ex: Executor, st: dict, water: Cell) -> dict[Cell, int]:
+    """Dry feet cells on the four neighboring banks, with their height above the pool."""
+    x, y, z = water
+    columns = [(x + dx, z + dz) for dx, dz in _CARDINAL]
+    names: dict[Cell, str] = {}
+    _read_names(ex, [(a, h, b) for a, b in columns for h in range(y, y + 4)], names,
+                dimension=st.get("dimension"), opaque=False)
+    banks = {}
+    for a, b in columns:
+        if not _shallow_floor(names[a, y, b]):
+            continue
+        rise = 2 if _shallow_floor(names[a, y + 1, b]) else 1
+        if all(names[a, y + rise + dh, b] in _WALK_CLEAR for dh in (0, 1)):
+            banks[a, y + rise, b] = rise
+    return banks
+
+
+def _jump_to_shallow_bank(ex: Executor, state: State, pos: Pos, shore: Cell, *,
+                          protected_fn: Protect = None) -> Generator[dict, None, bool | None]:
+    from .reach import settle_dry_landing
+
+    heading = _rise_heading(pos, shore, swim=True)
+    if heading is None:
+        return None
+    x, y, z = shore
+    seen: dict[Cell, str] = {}
+    _read_names(ex, [(x, y - 1, z)], seen, dimension=state.st.get("dimension"), opaque=False)
+    if not _shallow_floor(seen[x, y - 1, z]):
+        return None
+    dx, dz = heading
+    distance = math.hypot(x + 0.5 - pos[0], z + 0.5 - pos[2])
+    scope = state.world_scope(), state.connection_epoch
+    if not _guard(ex, pos, dx, dz, distance, landing=shore, swim=True, jump=True,
+                  protected_fn=protected_fn, seen=seen, shallow_shore=True):
+        return None
+    if (state.world_scope(), state.connection_epoch) != scope:
+        return None
+    card_hit("C-1598", "浅水朝岸边跳上岸")
+    if not (yield from _pulse(ex, "shallow_shore_jump", forward=True, jump=True, yaw=math.atan2(-dx, -dz),
+                              ms=450, stop_on=("death",))):
+        return False
+    st = settle_dry_landing(ex, state)
+    return ((state.world_scope(), state.connection_epoch) == scope and on_dry_ground(ex, st)
+            and st["pos"][1] >= y and _unit(pos, st["pos"])[2] >= 0.05)
+
+
+def control_shallow_bank(
+    ex: Executor, state: State, pos: Pos, banks: dict[Cell, int],
+) -> Generator[dict, None, bool | None]:
+    if not available(ex):
+        return None
+    shores = sorted((cell for cell, rise in banks.items() if rise == 1),
+                    key=lambda c: math.hypot(c[0] + 0.5 - pos[0], c[2] + 0.5 - pos[2]))
+    for shore in shores:
+        result = yield from _jump_to_shallow_bank(ex, state, pos, shore)
+        if result is not None:
+            return result
+    return None
+
+
 def control_surface_jump(ex: Executor, state: State) -> Generator[dict, None, bool | None]:
-    """None: no pulse requested; False: pulse attempted without a verified rise."""
+    """None: no pulse; False: no confirmed shallow landing or vertical rise."""
     if not available(ex):
         return None
     st, pos = _observe(ex, state)
     if pos is None or _dry(st):
         return None
+    if (water := shallow_water_cell(ex, st)) is not None:
+        # This swimmer needs a horizontal exit or a step, not air.
+        return (yield from control_shallow_bank(ex, state, pos, shallow_banks(ex, st, water)))
     in_lava = st.get("in_lava")
     allowed = _LAVA_CLEAR if in_lava else _SWIM_CLEAR
     if not _can_surface_jump(ex, pos, allowed, allow_bank=not in_lava, dimension=st.get("dimension")):

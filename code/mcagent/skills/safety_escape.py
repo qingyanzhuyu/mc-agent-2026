@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import STALLED_COUNTER_ESCAPE, Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
+from . import shallow_water
 from .base import Param, Skill, failure, rec
 from .items import SkillTerrain, bare, is_clear_space, is_safe_solid_floor
 from .mining import WATER_BLOCKS, matches_fluid
@@ -284,6 +285,10 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
         return False
 
     if intent == "surface":
+        st = _state_dict(state)
+        shallow = shallow_water.shallow_attempt(ex, state, st) if isinstance(state, State) else None
+        if shallow is not None:
+            return bool((yield from shallow_water.recover_shallow_shore(ex, state, st, shallow, fallback=True)))
         if (yield from control_surface_jump(ex, state)):
             return True
         st = _state_dict(state)
@@ -461,7 +466,7 @@ class EmergencyEscape(Skill):
         st = _state_dict(state)
         if intent == "surface":
             if st.get("in_water") or st.get("submerged"):
-                return True
+                return not (isinstance(state, State) and shallow_water.shallow_recheck_pending(state, st))
             if self._has_active_hazard(state, st):
                 card_hit("C-887", "干地上的其他险情不再放行上浮意图")
             return False
@@ -522,6 +527,7 @@ class EmergencyEscape(Skill):
                         and open_water_surface_cooling(state, st, read_block=self._read_surface_block)):
                     self._surface_from_below = False  # A wave is not a rescue; this attempt needs a dry landing.
                 self._night_open_water = False
+                shallow = shallow_water.shallow_attempt(ex, state, st) if isinstance(state, State) else None
             hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent in ("flee", "fight") else None
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
@@ -563,7 +569,12 @@ class EmergencyEscape(Skill):
                 if self.counter_target is not None and callable(setter):
                     setter(intent)
             cooling_resurfaces = 0
-            if escape_step is not None:
+            local_shore = None
+            if intent == "surface" and shallow is not None and escape_step is not None:
+                local_shore = yield from shallow_water.recover_shallow_shore(ex, state, st, shallow)
+            if local_shore is not None:
+                ok = local_shore
+            elif escape_step is not None:
                 if intent == "surface":
                     gen = escape_step(ex, state, intent, night_surface=night_surface)
                 else:
@@ -637,6 +648,8 @@ class EmergencyEscape(Skill):
                 if not ok:
                     self._surface_boat_id = None
                 reason = self.verify_done(state)
+                if local_shore is False and not reason:
+                    reason = "登岸未完成：未确认干地落脚"
                 if isinstance(state, State) and repeated_shore_failure(
                     state, shore_site, st,
                     failed=bool(reason and (self._night_open_water or not self._surface_from_below)),
@@ -645,6 +658,8 @@ class EmergencyEscape(Skill):
                     self._cooling_resurface_stalled = False
                     ok = True
                     reason = self.verify_done(state)
+                if shallow is not None:
+                    shallow_water.note_shallow_outcome(state, st, shallow, failed=bool(reason))
                 if reason:
                     if self._cooling_resurface_stalled:
                         card_hit("C-913", "冷却期再次露头但未脱离原位，不记为上浮完成")

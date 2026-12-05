@@ -423,6 +423,82 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.calls, [])
 
+    def test_shallow_surface_jumps_toward_the_north_bank_before_rising(self) -> None:
+        for run in (control_surface_jump, escape_water_to_shore,
+                    lambda ex, state: EmergencyEscape(intent="surface").run(ex, state)):
+            with self.subTest(run=run):
+                world = EscapeWorld(blocks={
+                    (0, 63, 0): "stone", (0, 64, 0): "water",
+                    (0, 64, -1): "grass_block", (0, 65, -1): "short_grass",
+                }, in_water=True)
+
+                def land(req):
+                    if req.get("forward") and req.get("jump") and math.isclose(req["yaw"], 0.0):
+                        world.st.update(pos=[0.5, 65.0, -0.5], in_water=False, on_ground=True)
+
+                world.on_control = land
+                ex, state = world.session()
+                self.assertTrue(_drive_result(run(ex, state), ex)[0])
+                presses = [req for req in world.control_requests if req.get("jump")]
+                self.assertEqual(len(presses), 1)
+                self.assertTrue(presses[0]["forward"])
+                self.assertAlmostEqual(presses[0]["yaw"], 0.0)
+                self.assertTrue(400 <= presses[0]["ms"] <= 600)
+                self.assertEqual(world.move_requests, [])
+
+    def test_shallow_two_block_walls_use_one_placed_step(self) -> None:
+        blocks = {(0, 63, 0): "stone", (0, 64, 0): "water"}
+        blocks.update({(x, y, z): "stone" for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                       for y in (64, 65)})
+        blocks.update({(x, 65, 0): "stone" for x in (2, 3)})
+        world = EscapeWorld(blocks=blocks, items={"cobblestone": 1}, in_water=True)
+
+        def control(req):
+            if req.get("jump") and not req.get("forward"):
+                # As in the tape, the vertical takeoff clears the top of the water cell.
+                world.st.update(pos=[0.5, 65.39, 0.5], in_water=False, on_ground=False)
+            elif req.get("jump"):
+                self.assertEqual(world.blocks[(0, 64, 0)], "cobblestone")
+                x, z = round(-math.sin(req["yaw"])), round(-math.cos(req["yaw"]))
+                self.assertEqual(world.blocks[x, 65, z], "stone")
+                world.st.update(pos=[x + 0.5, 66.0, z + 0.5], on_ground=True)
+
+        world.on_control = control
+        world.on_place = lambda *_: world.st.update(pos=[0.5, 65.0, 0.5], on_ground=True)
+        ex, state = world.session()
+        self.assertTrue(_drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)[0])
+        self.assertIn(("place", {"item": "cobblestone", "pos": [0, 64, 0]}), world.calls)
+        self.assertEqual(state.pos[1], 66.0)
+
+    def test_same_shallow_cell_switches_to_nearest_dry_move_after_two_misses(self) -> None:
+        world = EscapeWorld(blocks={
+            (0, 63, 0): "stone", (0, 64, 0): "water",
+            (0, 64, -1): "grass_block", (3, 63, 0): "stone",
+        }, in_water=True)
+
+        def bounce(req):
+            if req.get("jump"):
+                world.st.update(pos=[0.5, 65.39, 0.5], in_water=False, on_ground=False)
+
+        world.on_control = bounce
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        for _ in range(2):
+            with self.assertRaisesRegex(Replan, "登岸未完成：未确认干地落脚"):
+                _drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)
+            world.st.update(pos=[0.5, 64.0, 0.5], in_water=True, on_ground=True)
+            state.set_status(world.status())
+        self.assertEqual(len([req for req in world.control_requests if req.get("jump")]), 2)
+        self.assertEqual(world.move_requests, [])
+        with self.assertRaisesRegex(Replan, "登岸未完成：仍处于水中"):
+            _drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)
+        self.assertEqual([(req["pos"], req["rng"]) for req in world.move_requests], [([0.5, 65.0, -0.5], 1)])
+
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        self.assertTrue(_drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)[0])
+        self.assertEqual(len([req for req in world.control_requests if req.get("jump")]), 2)
+        self.assertEqual(world.move_requests[-1]["pos"], [3.5, 64.0, 0.5])
+
     def test_surface_jump_at_full_bank_tangent_sends_pure_jump(self) -> None:
         world = _river_bank_world()
 
@@ -1768,17 +1844,24 @@ class TestEscapeWater(unittest.TestCase):
             in_water=True,
             submerged=False,
         )
-        world.on_move = lambda dest: world.st.update({"in_water": False, "submerged": False})
+
+        def climb_step(req):
+            if req.get("forward") and req.get("jump"):
+                x, z = round(-math.sin(req["yaw"])), round(-math.cos(req["yaw"]))
+                self.assertEqual(world.blocks[x, 64, z], "cobblestone")
+                world.st.update(pos=[x + 0.5, 65.0, z + 0.5], in_water=False, on_ground=True)
+
+        world.on_control = climb_step
         ex, state = world.session()
 
         ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=4), ex)
 
         self.assertTrue(ok)
-        self.assertEqual(ex.acts, ["place", "move_to"])
+        self.assertEqual(ex.acts, ["place", "control"])
         self.assertEqual(steps[0]["op"], "place")
         self.assertEqual(steps[0]["item"], "cobblestone")
-        self.assertEqual(steps[1]["op"], "move_to")
-        self.assertEqual(steps[1]["pos"][1], 65.0)
+        x, y, z = steps[0]["pos"]
+        self.assertEqual(state.pos, [x + 0.5, y + 1.0, z + 0.5])
 
     def test_night_water_pillar_continues_after_place_submerges_player(self) -> None:
         for landing in ("pillar", "midair", "other_block"):
