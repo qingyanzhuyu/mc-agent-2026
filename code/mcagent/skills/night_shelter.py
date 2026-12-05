@@ -1025,6 +1025,38 @@ def shelter_hazard(state: "State", st: Mapping[str, Any]) -> bool:
     return source in ("inwall", "suffocation", "fallingblock", "fallinganvil")
 
 
+_WAIT_HURT_WINDOW_S = 20.0
+_WAIT_HP_DROP = 0.5
+_WAIT_MELEE_REACH = 2.5
+
+
+def wait_damage_reason(
+    state: "State", st: Mapping[str, Any], hurt_at_entry: float, hp_ref: Optional[float],
+) -> str:
+    """Per-beat damage check for a sealed shelter wait.
+
+    A surface pit (dig2_anchor_fill1 / dig3_fill1 / bury) has neither a work loop nor a seal
+    recheck, so nothing noticed a mob at the pit mouth: ep-001019 waited through 25 spider hits
+    (18.3 -> 0.69 hp) and died. Starvation ticks are excluded because the hungry pit has its own
+    timed exit (C-969); an unexplained hp drop is only damage evidence together with an adjacent
+    attacker, since the mining-safety sample uses bare hp drops for its own purpose.
+    """
+    from .mine_exit_steps import is_starvation_hurt
+
+    hurt = state.get_recent_hurt(max_age_s=_WAIT_HURT_WINDOW_S)
+    if hurt and state.last_hurt_at > hurt_at_entry and not is_starvation_hurt(hurt):
+        return f"避难等待期间新受伤（{bare(hurt.get('source')) or '未知来源'}）"
+    hp = st.get("health")
+    if not (_is_finite_num(hp) and hp_ref is not None and hp < hp_ref - _WAIT_HP_DROP
+            and float(st.get("food", 20)) > 0):
+        return ""
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) and hostile else None
+    if dist is not None and dist <= _WAIT_MELEE_REACH:
+        return f"避难等待期间血量下降且 {dist:.1f}m 内有敌怪"
+    return ""
+
+
 def _dawn_reached(st: Mapping[str, Any]) -> bool:
     tod = st.get("time_of_day")
     if not _is_finite_num(tod):
@@ -4142,6 +4174,11 @@ class NightShelter(Skill):
         cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         self._mining_safe_sample = None
         hp_guard: Optional[float] = None
+        # C-1542: surface pits had no damage guard, so a spider inside the mouth chewed through the
+        # wait. Baseline the hurt time at entry so a hit taken on the way in cannot abort, and take
+        # the hp baseline from the first fresh beat so a stale snapshot cannot fake a drop.
+        hurt_at_entry = state.last_hurt_at
+        hp_ref: Optional[float] = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
@@ -4199,6 +4236,10 @@ class NightShelter(Skill):
                     if now >= wake_deadline:
                         return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
+            if (damage := wait_damage_reason(state, st, hurt_at_entry, hp_ref)):
+                card_hit("C-1542", f"封口坑内被打：{damage}")
+                return "emergency"
+            hp_ref = hp if hp_ref is None else max(hp_ref, hp)
             hungry = shelter_hunger_critical(st)
             if (not (hungry or recovering) and self.work_ready is not None and shelter_static_allowed(state, st, info)
                     and shelter_meal_ready(state, st) and self.work_ready(state, info, time.monotonic()) == "eat_food"):
