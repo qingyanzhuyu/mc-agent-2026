@@ -253,6 +253,7 @@ _FIRST_IRON_RELOCATE_BACKOFF_S = 30.0
 _NIGHT_DIAMOND_IRON_WAIT_S = 12.0
 _NIGHT_RECHECK_WAKE = "night_safety_recheck"
 _NIGHT_RECHECK_S = 4.0
+_IDLE_RECHECK_S = 15.0  # Short wake so a bare idle re-enters selection within one 15s observation beat.
 _SURFACE_IRON_WAIT_S = 25.0
 _IRON_LEASE_WAKE = "iron_lease_ready"
 _IRON_RESERVE_COSTS = {
@@ -3847,6 +3848,11 @@ class RulePlanner:
         ]
         return min(cooling, key=lambda entry: entry[1], default=None)
 
+    def _first_iron_owns_idle(self, state: State, cooldown: Optional[float]) -> bool:
+        """choose() attaches the first-iron deadline to wake-less idles; keep that signal exact."""
+        return (cooldown is None and self._first_iron_phase(state)
+                and self._first_iron_cooldown(state) is not None)
+
     def first_iron_rush(self, state: State) -> bool:
         if not self._first_iron_phase(state):
             return False
@@ -6047,10 +6053,12 @@ class RulePlanner:
             gid = ranked_goal_id
             reason = f"目标 {gid} 无可启动技能，且探索受环境挂起"
             card_hit("C-411", "白天目标无法启动且探索挂起，进入同位空转止损")
+        card_hit("C-1501", "环境停滞空转补 15 秒唤醒期限，交给空转填充或下一拍复核")
         return PlanDecision(
             None, "idle", reason,
             blocked_goal_id=gid, env_stalled=True,
             routine_goal_explore_exhausted=goal_explore_exhausted,
+            idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S,
         )
 
     def _record_explore_fallback_dispatch(self, preference: str) -> None:
@@ -6386,7 +6394,9 @@ class RulePlanner:
                 return wait
             if env_goal_id is None and not iron_cooling:
                 if not post_diamond_day and SmeltIron.waiting_for_pick_replacement(state):
-                    return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
+                    card_hit("C-1501", "补镐等待改为 15 秒唤醒，允许填充接管周期性复核")
+                    return PlanDecision(None, "idle", "等待补齐石镐或更好的镐",
+                                        idle_wake_on="cooldown", cooldown_remaining_s=_IDLE_RECHECK_S)
                 if cooling_goal_id is not None:
                     if is_underground(state) and (wait := self._wait_for_underground_cooldown(state)) is not None:
                         return wait
@@ -6435,6 +6445,8 @@ class RulePlanner:
                 stall := self._environment_stall(state, env_target, ranked_goal_id=top_goal_id)
             ) is not None:
                 return post_diamond_daytime_recheck(stall) if post_diamond_day else stall
+            first_iron_wait = self._first_iron_owns_idle(state, shortest_cooldown)
+            card_hit("C-1501", "无可用技能兜底补 15 秒唤醒期限，交给空转填充")
             idle = PlanDecision(
                 None,
                 "idle",
@@ -6442,7 +6454,9 @@ class RulePlanner:
                 if top_goal_id and not (top_goal_id == "iron_tools" and iron_pick_rejection) else explore_reason,
                 cooldown_blocked=shortest_cooldown is not None,
                 blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
-                cooldown_remaining_s=shortest_cooldown,
+                cooldown_remaining_s=(shortest_cooldown if shortest_cooldown is not None
+                                      else None if first_iron_wait else _IDLE_RECHECK_S),
+                idle_wake_on=None if first_iron_wait else "cooldown",
             )
             return post_diamond_daytime_recheck(idle) if post_diamond_day else idle
 
@@ -6503,7 +6517,9 @@ class RulePlanner:
                     card_hit("C-1178", "聚焦目标夜间无可派避险，交执行层确认能否等天亮")
                     return PlanDecision(None, "idle", f"{reason}，等候天亮或安全作业",
                                         objective_deferred=True, idle_wake_on="day")
-                return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
+                card_hit("C-1501", "聚焦目标环境阻塞补 15 秒复核唤醒")
+                return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化",
+                                    idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             exhausted = self.targets_exhausted(state)
             return PlanDecision(
                 None,
@@ -6549,12 +6565,16 @@ class RulePlanner:
             stall := self._environment_stall(state, env_target)
         ) is not None:
             return stall
+        first_iron_wait = self._first_iron_owns_idle(state, fb_cooling)
+        card_hit("C-1501", "无符合验证等级兜底技能时补 15 秒唤醒期限，交给空转填充")
         return PlanDecision(
             None,
             "idle",
             sleep_wait_reason or f"无符合 verified={self.min_verified} 且可启动的兜底技能",
             cooldown_blocked=fb_cooling is not None,
-            cooldown_remaining_s=fb_cooling,
+            cooldown_remaining_s=(fb_cooling if fb_cooling is not None
+                                  else None if first_iron_wait else _IDLE_RECHECK_S),
+            idle_wake_on=None if first_iron_wait else "cooldown",
         )
 
 
