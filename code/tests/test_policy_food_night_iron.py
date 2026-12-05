@@ -1049,6 +1049,67 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assert_dispatch(critical, "return_to_surface")
         self.assertTrue(critical.brake_safety_return)
 
+    def test_night_fishing_yields_to_diamonds_in_rules_and_campaign(self):
+        for strategy in ("legacy", "rule", "llm"):
+            with self.subTest(strategy=strategy):
+                planner, state = self.night_fishing_planner(strategy, "mine_diamond")
+                ranked = planner.rules._rank(state)
+                self.assertEqual([step.step_goal.id for step in ranked], ["tactical_fishing", "mine_diamond"])
+                if strategy != "legacy":
+                    planner.set_objective(Objective("tactical_fishing", 240, source=strategy, started_at=self.now))
+                # Exercise the goal order rather than the already higher-priority proactive mining path.
+                with patch.object(RulePlanner, "_choose_night_mining_skill", return_value=None):
+                    choice = planner.rules.choose(state) if strategy == "legacy" else planner.select(state, [])
+                self.assert_dispatch(choice, "mine_diamond")
+                if strategy != "legacy":
+                    self.assertEqual(choice.objective.goal_id, "mine_diamond")
+
+    def test_night_fishing_uses_local_supply_without_another_objective(self):
+        for strategy in ("legacy", "llm"):
+            with self.subTest(strategy=strategy):
+                planner, state = self.night_fishing_planner(strategy)
+                if strategy == "llm":
+                    planner.set_objective(Objective("tactical_fishing", 240, source=strategy, started_at=self.now))
+                # Represent a branch already cleared by the local work planner, not a strategic goal.
+                branch = PlanDecision(make("night_mine_branch"), "rule", "安全同层支道")
+                with patch.object(planner.rules, "_choose_mine_supply", return_value=branch):
+                    choice = planner.rules.choose(state) if strategy == "legacy" else planner.select(state, [])
+                self.assert_dispatch(choice, "night_mine_branch")
+
+    def test_night_fishing_waits_for_dawn_without_local_work(self):
+        for strategy in ("legacy", "rule", "llm"):
+            with self.subTest(strategy=strategy):
+                planner, state = self.night_fishing_planner(strategy)
+                if strategy != "legacy":
+                    objective = Objective("tactical_fishing", 240, source=strategy, started_at=self.now)
+                    planner.set_objective(objective)
+                choice = planner.rules.choose(state) if strategy == "legacy" else planner.select(state, [])
+                self.assertIsNone(choice.skill, choice.reason)
+                self.assertEqual(choice.idle_wake_on, "day")
+                self.assertIn("catch_aquatic_mob", choice.reason)
+                if strategy != "legacy":
+                    self.assertIs(choice.objective, objective)
+
+    def night_fishing_planner(self, strategy, *underground_goals):
+        world = GridWorld(pos=(0.5, 26, 0.5), items={
+            "iron_pickaxe": 1, "bucket": 1, "bread": 8, "oak_log": 25, "cobblestone": 16,
+        })
+        world.st.update(dimension="overworld", is_day=False, time_of_day=15485)
+        _, state = world.session()
+        self.update_durable_iron_pick_inventory(world, state)
+        memo = memo_for(state)
+        memo.set_mine_shaft((-5, 31, 0), lowest_y=26, lowest_pos=(0, 26, 0))
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 7, "name": "cod", "pos": [8.5, 26, 0.5], "health": 3},
+        ])
+        goals = tuple(GOAL_MAP[gid] for gid in ("tactical_fishing", *underground_goals))
+        # No seal skill in this registry: exercise an established but not formally sealed mine.
+        skills = ("return_to_surface", *(goal.skill for goal in goals))
+        planner = CampaignPlanner(strategy=strategy, ledger=goals, clock=lambda: self.now,
+                                  registry={name: REGISTRY[name] for name in skills})
+        planner.rules.completed_advancements.update(("minecraft:story/smelt_iron", "minecraft:story/iron_tools"))
+        return planner, state
+
     def test_strategic_surface_goal_waits_without_spending_budget_but_focus_returns(self):
         goal = "breed_an_animal"
         ledger = (GOAL_MAP["prep_wood"], GOAL_MAP[goal])

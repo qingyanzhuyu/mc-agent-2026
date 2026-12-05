@@ -378,6 +378,7 @@ class PlanDecision:
     work_budget_s: Optional[float] = None
     focused_env_relocation: bool = False
     low_food_local_work: bool = False
+    night_mine_surface_hold: bool = False  # Elective surface trip deferred; not a shelter/safety hold.
 
     @property
     def mine_recovery(self) -> bool:
@@ -2207,6 +2208,18 @@ class RulePlanner:
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
 
+    def _mine_departure_skill(self, state: State, skill: Skill) -> bool:
+        return skill.name == ReturnToSurface.name or self._requires_surface_skill(skill.name, state, skill.args)
+
+    def _night_hold_local_step(self, state: State, skill: Skill, root_id: str) -> bool:
+        # Don't start a new mining trip solely to fund zero-score armor.
+        return (not self._mine_departure_skill(state, skill)
+                and not (root_id == FULL_DIAMOND_ARMOR and skill.name == MineDiamond.name))
+
+    def _elective_mine_departure(self, state: State, choice: PlanDecision) -> bool:
+        return (choice.skill is not None and not (choice.brake_safety_return or choice.safety_escape)
+                and self._mine_departure_skill(state, choice.skill))
+
     def _focused_lava_chain_dawn_wait(self, state: State) -> Optional[PlanDecision]:
         if (self.target_goal == "lava_bucket" and not self._autonomous_target
                 and (goal := self.ledger_map.get("lava_bucket")) is not None
@@ -2258,7 +2271,7 @@ class RulePlanner:
                     card_hit("C-1508", "夜间把已核验钻石层营地视作已知矿道，不派返表")
                 card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
                 return PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill_name} 冒夜返表",
-                                    objective_deferred=True, idle_wake_on="day")
+                                    objective_deferred=True, idle_wake_on="day", night_mine_surface_hold=True)
         return None
 
     def _gate_surface_dispatch(self, state: State, choice: PlanDecision) -> PlanDecision:
@@ -2347,6 +2360,7 @@ class RulePlanner:
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
             cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
             goal_work_for=gated.goal_work_for, brake_safety_return=gated.brake_safety_return,
+            night_mine_surface_hold=gated.night_mine_surface_hold,
         )
 
     def _post_diamond_quota(self, state: State) -> int | None:
@@ -6082,6 +6096,7 @@ class RulePlanner:
         iron_rush: bool = False,
         chunk_wake: bool = False,
         defer_expedition: bool = False,
+        night_surface_hold: Optional[PlanDecision] = None,
     ) -> PlanDecision:
         """常规交替探图；首镐前仅为活动的区域挂起选择跨区外迁。"""
         self._routine_explore_candidate = None
@@ -6105,15 +6120,19 @@ class RulePlanner:
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
             wait = self._wait_for_underground_cooldown(state)
-            if wait is not None and not self._surface_dispatch_deferred(state):
+            if wait is not None and night_surface_hold is None and not self._surface_dispatch_deferred(state):
                 return wait
             if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
                 if (work := self._choose_mine_supply(state, None)) is not None:
                     if wait is not None:
                         card_hit("C-1340", "返表暂缓且主矿务冷却，先派可用的矿内补料")
                     card_hit("C-986", "地下无事时先地下活再返表")
+                    if night_surface_hold is not None:
+                        card_hit("C-1604", "夜间矿道暂缓返表，改派井下补料或支道")
                     return work
-            return wait or self._choose_surface_return(state, "地下不能用地表探索兜底", recheck_mine_work=True)
+            return wait or night_surface_hold or self._choose_surface_return(
+                state, "地下不能用地表探索兜底", recheck_mine_work=True,
+            )
 
         st_snap = state.snapshot()
         if nearby_land_only:
@@ -6551,7 +6570,10 @@ class RulePlanner:
                 card_hit("C-610", f"{target[1].missing_predicate} 区域挂起，派发 {skill.name} {skill.args['radius']} 格")
         return self._mark_focused_relocation(PlanDecision(skill, "rule", reason, environment_recovery=True))
 
-    def choose(self, state: State, *, shelter_fallback: Optional[PlanDecision] = None) -> PlanDecision:
+    def choose(
+        self, state: State, *, shelter_fallback: Optional[PlanDecision] = None,
+        night_surface_hold: Optional[PlanDecision] = None,
+    ) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
         self._last_selected_goal_id = None
         self._wood_stock_pending = None
@@ -6570,7 +6592,9 @@ class RulePlanner:
                 return proactive
             shelter_fallback = postponed[0] if postponed else None
         choice = self._gate_surface_dispatch(
-            state, self._choose_goal_or_fallback(state, idle_since, shelter_fallback=shelter_fallback),
+            state, self._choose_goal_or_fallback(
+                state, idle_since, shelter_fallback=shelter_fallback, night_surface_hold=night_surface_hold,
+            ),
         )
         if (choice.skill is None and not (choice.idle_wake_on or choice.safety_escape
                                          or choice.routine_goal_explore_exhausted)
@@ -6596,6 +6620,7 @@ class RulePlanner:
     def _choose_goal_or_fallback(
         self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
         *, shelter_fallback: Optional[PlanDecision] = None,
+        night_surface_hold: Optional[PlanDecision] = None,
     ) -> PlanDecision:
         # 3) 目标台账解析与按性价比顺序派发
         iron_rush = self.first_iron_rush(state)
@@ -6631,11 +6656,28 @@ class RulePlanner:
                 if not iron_rush and any(gid == "deflect_arrow" for gid, _ in opportunity_reasons):
                     card_hit("C-721", "挡箭机会挂起，不以此触发外迁")
         quota = self._post_diamond_quota(state)
-        if ranked or explore_reason or (iron_rush and not self.target_goal) or quota is not None:
+        if (ranked or night_surface_hold is not None or explore_reason
+                or (iron_rush and not self.target_goal) or quota is not None):
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
             mine_retry = None
             iron_pick_rejection = ""
+            autonomous = not self.target_goal or self._autonomous_target
+
+            def defer_step(skill: Skill, root_id: str) -> bool:
+                nonlocal night_surface_hold
+                if night_surface_hold is not None:
+                    return not self._night_hold_local_step(state, skill, root_id)
+                if (autonomous and is_night_shelter_window(state.st)
+                        and self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state)
+                        and (hold := self._night_mine_surface_wait(
+                            state, skill.name, food_return=self._mine_food_return_needed(state, state.st),
+                        )) is not None and hold.night_mine_surface_hold):
+                    night_surface_hold = hold
+                    card_hit("C-1604", "规则队列暂缓夜间返表目标，继续寻找地下目标或补矿")
+                    return True
+                return False
+
             for step in ranked:
                 g = step.step_goal
                 if stored := self._rebuild_stock(step, state):
@@ -6661,6 +6703,8 @@ class RulePlanner:
                         return ocean
                     inst, why_not, remaining = self._diagnose_goal_skill(g, g.args_dict, state)
                     if inst is not None:
+                        if defer_step(inst, step.root_goal.id):
+                            continue
                         self._last_selected_goal_id = g.id
                         if inst.name == ReturnToOverworld.name:
                             card_hit("C-609", "规则队列的主世界目标先执行返门")
@@ -6685,6 +6729,8 @@ class RulePlanner:
                     for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:
+                            if defer_step(inst, step.root_goal.id):
+                                continue
                             self._last_selected_goal_id = owner
                             if iron_cooling and owner not in FIRST_IRON_GOALS:
                                 card_hit("C-372", f"首镐环境冷却，为支线 {owner} 补料")
@@ -6698,8 +6744,18 @@ class RulePlanner:
                                 mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining, state=state)
 
             prep = choose_post_diamond_preparation(self, state, quota) if quota is not None else None
-            if prep is not None and prep.skill is not None:
+            if prep is not None and prep.skill is not None and (
+                night_surface_hold is None or not self._elective_mine_departure(state, prep)
+            ):
                 return prep
+
+            if night_surface_hold is not None:
+                if shelter_fallback is not None:
+                    return shelter_fallback
+                return self._choose_explore_fallback(
+                    state, scout_radius=36, scout_reason=night_surface_hold.reason,
+                    night_surface_hold=night_surface_hold,
+                )
 
             if (wait := self._choose_night_mine_wait(state)) is not None:
                 return wait

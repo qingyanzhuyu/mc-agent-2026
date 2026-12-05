@@ -90,6 +90,7 @@ _SYNC_OBJECTIVE_TRIGGERS = _SIDE_TRIP_EXITS | {
 }
 _LLM_HOLD_RELEASE_TRIGGERS = frozenset({"goal_achieved", "respawn"})
 _LLM_HOLD_ASK_TRIGGERS = frozenset({"no_tactical_skill", "day_night_changed"})
+_NIGHT_MINE_SURFACE_DEFERRED = "night_mine_surface_deferred"
 _LLM_OBJECTIVE_HOLD_S = 180.0
 _OBJECTIVE_ASK_LIMIT = 60
 _OBJECTIVE_ASK_WINDOW_S = 3600.0
@@ -679,6 +680,7 @@ class StrategyOrchestrator:
     def rule_objective(
         self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
         prefer_near_term: bool = False, direct_goal: Optional[str] = None, prefer_core: bool = False,
+        underground_only: bool = False,
     ) -> Optional[Objective]:
         """独立比较可展开的根目标，避免共用首个战术步的短链被长链挤掉。"""
         p = self.planner
@@ -762,7 +764,15 @@ class StrategyOrchestrator:
                 (c.marginal_roi or 0.0) * mult,
             )
 
-        if direct_goal is None:
+        if underground_only:
+            # Probe in rank order; a merely eligible objective can still have no local tactical step.
+            for best in sorted(candidates, key=rank_key, reverse=True):
+                skill, _ = rules.for_objective(best.goal_id).expand_objective_skill(state)
+                if skill is not None and rules._night_hold_local_step(state, skill, best.goal_id):
+                    break
+            else:
+                return None
+        elif direct_goal is None:
             best = max(candidates, key=rank_key)
         else:
             best = next((c for c in candidates if c.goal_id == direct_goal and c.prereqs_met), None)
@@ -1131,6 +1141,7 @@ class StrategyOrchestrator:
         exclude_goals: Collection[str] = (), landmark: Optional[_LandmarkChange] = None, deferred: bool = False,
     ) -> bool:
         p = self.planner
+        night_surface_deferred = trigger == _NIGHT_MINE_SURFACE_DEFERRED
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
         leaving_trip = self._side_trip() is not None
@@ -1162,7 +1173,7 @@ class StrategyOrchestrator:
                     self._last_landmark_trigger_at = now
                 return False
 
-        if prev_obj is not None:
+        if prev_obj is not None and not night_surface_deferred:
             if trigger == "goal_achieved" and self.scheduler is not None:
                 self._note_goal_change(prev_obj.goal_id, "已达成")
             detail = self._last_failure_detail.get(prev_obj.goal_id, "") if failure_kind != "none" else ""
@@ -1207,7 +1218,8 @@ class StrategyOrchestrator:
 
         # C-1565：模型目标粘性。规则不能在这 3 分钟内把它换掉；只有达成、连续两次环境阻塞、
         # 死亡重生或安全抢占（安全分支在 select 里先返回）才释放。
-        llm_held = self.llm_objective_held(state, now)
+        # 夜间暂缓纯地表目标不是失败，也不需要再问模型。
+        llm_held = not night_surface_deferred and self.llm_objective_held(state, now)
         if llm_held:
             if trigger == "env_blocked":
                 self._llm_env_block_streak += 1
@@ -1255,12 +1267,15 @@ class StrategyOrchestrator:
         if landmark is None and rule_obj is None:
             rule_obj = self.rule_objective(
                 state, exclude_goals=excluded, now=now, prefer_near_term=timed_out, prefer_core=prefer_core,
+                underground_only=night_surface_deferred,
             )
             if rule_obj is None and excluded and timed_out and replaced_gid in CORE_MAINLINE_GOALS:
                 rule_obj = self.rule_objective(state, now=now, prefer_near_term=True)
                 if rule_obj is not None:
                     excluded.clear()
                     card_hit("C-396", f"{replaced_gid} 核心主线超时且无替代目标，允许重选")
+        if rule_obj is None and night_surface_deferred:
+            return False  # Keep the objective and its budget when there is no replacement.
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(
                 state, now=now,
@@ -1285,7 +1300,7 @@ class StrategyOrchestrator:
         )
         if leaving_deep_dark or self._side_trip() is not None or leaving_trip:
             invalidate_pending_async(self, "landmark_side_trip")
-        elif p.strategy == "llm" and not asked_sync:
+        elif p.strategy == "llm" and not (asked_sync or night_surface_deferred):
             dispatch_async_objective(
                 self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
                 now=now, exclude_goals=excluded,
@@ -1467,12 +1482,28 @@ class StrategyOrchestrator:
 
         # Like the regular dispatch path, probe at most two objectives in one tick.
         missed_goals: set[str] = set()
+        night_surface_hold: PlanDecision | None = None
         for _ in range(2):
             if self.current_objective is None:
                 break
             expanded = self._try_expand_current(state, fired_trigger, now)
+            if not p.target_goal and expanded.night_mine_surface_hold:
+                night_surface_hold = night_surface_hold or expanded
+                missed_goals.add(self.current_objective.goal_id)
+                if self._switch_objective(
+                    state, trigger=_NIGHT_MINE_SURFACE_DEFERRED, old_outcome="switched",
+                    failure_kind="none", now=now, exclude_goals=missed_goals,
+                ):
+                    card_hit("C-1604", "战役夜间暂缓返表目标，改选地下目标")
+                    fired_trigger = _NIGHT_MINE_SURFACE_DEFERRED
+                    continue
+                break
+            if night_surface_hold is not None and p.rules._elective_mine_departure(state, expanded):
+                break
             if expanded.skill is not None or expanded.objective_deferred:
                 return record_shelter_yield(expanded) if shelter_fallback is not None else expanded
+            if night_surface_hold is not None:
+                break  # Probe the regular underground work queue before treating a miss as failure.
             failed_gid, fired_trigger = self.current_objective.goal_id, "no_tactical_skill"
             missed_goals.add(failed_gid)
             card_hit("C-1343", f"原 C-1315：{failed_gid} 无可执行步骤，同拍复核下一个目标")
@@ -1484,7 +1515,7 @@ class StrategyOrchestrator:
                 # C-1565：模型目标仍在粘性期内且模型没有改选，保留它，不再用规则连撞。
                 break
 
-        if (self.current_objective is None and shelter_fallback is None
+        if (night_surface_hold is None and self.current_objective is None and shelter_fallback is None
                 and self._nether_portal_sticky(state)):
             # C-1553: the portal objective is only suspended (short environment block);
             # idle to the re-check instead of letting the generic menu pick a side trip.
@@ -1495,10 +1526,22 @@ class StrategyOrchestrator:
             return PlanDecision(None, "idle", "黑曜石与点火物已齐，等待下界门环境复核",
                                 idle_wake_on="cooldown", cooldown_remaining_s=15.0)
 
-        base_dec = (p.rules.choose(state) if shelter_fallback is None
-                    else p.rules.choose(state, shelter_fallback=shelter_fallback))
+        if night_surface_hold is not None:
+            base_dec = p.rules.choose(state, shelter_fallback=shelter_fallback, night_surface_hold=night_surface_hold)
+        else:
+            base_dec = (p.rules.choose(state) if shelter_fallback is None
+                        else p.rules.choose(state, shelter_fallback=shelter_fallback))
         p._last_selected_goal_id = p.rules._last_selected_goal_id
         mine_wait = base_dec.idle_wake_on == MINE_RETRY_WAKE
+        if night_surface_hold is not None:
+            if p.rules._elective_mine_departure(state, base_dec) or (
+                base_dec.skill is None and not (
+                    mine_wait or base_dec.mine_recovery or base_dec.safety_escape or base_dec.brake_safety_return
+                )
+            ):
+                p._last_selected_goal_id = p.rules._last_selected_goal_id = None
+                return night_surface_hold
+            return base_dec  # Do not let an asynchronous surface proposal replace underground work.
         if mine_wait and fallback_skill_decision is not None:
             card_hit("C-318", "已有矿道恢复期限，不采纳异步兜底技能")
         explore_waiting = base_dec.idle_wake_on == ROUTINE_EXPLORE_WAKE
