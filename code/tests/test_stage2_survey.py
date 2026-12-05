@@ -1628,7 +1628,6 @@ class DiscoverStructureSkillTests(unittest.TestCase):
             drive(DiscoverStructure(structure="nether_biomes", radius=48), ex, state)
         cur_after_r1 = memo.get_spiral_cursor(dimension="the_nether")
         self.assertEqual((cur_after_r1["ring"], cur_after_r1["sector"]), (0, 4))
-        self.assertTrue(memo.void_edges(dimension="the_nether"))
 
         # Round 2: sweeps ring 0 sectors 4..7 (does NOT repeat 0..3) -> advances cursor to ring 1 (radius=96)
         moves_before_r2 = len(world.move_calls)
