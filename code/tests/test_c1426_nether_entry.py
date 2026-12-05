@@ -1,5 +1,8 @@
-"""C-1426: a directed enter_the_nether run must not starve on expedition food or the
-strict 14 HP lava-expedition floor when a fed 12 HP bot has a recorded route."""
+"""C-1426/C-1564: the first enter_the_nether touch must not starve on expedition food.
+
+C-1564 supersedes the narrow food-only waiver: any pending first touch crosses with a
+fed bar, ten HP and ignition, then returns; the expedition checklist applies afterwards.
+"""
 from __future__ import annotations
 
 import unittest
@@ -8,7 +11,7 @@ from types import SimpleNamespace
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import State
 from mcagent.skills.lava_expedition import _ready
-from mcagent.skills.nether_portal import focused_nether_entry_ready, nether_preflight_missing
+from mcagent.skills.nether_portal import first_touch_entry_ready, nether_preflight_missing
 
 _FOOD_ITEM = "nether_food>=4"
 
@@ -51,31 +54,31 @@ def _state(*, health: float = 12.712, food: int = 10, shield: bool = True) -> St
     return state
 
 
-class FocusedNetherEntryTest(unittest.TestCase):
-    def test_only_the_cooked_food_item_is_waived(self):
+class FirstTouchNetherEntryTest(unittest.TestCase):
+    def test_first_touch_needs_only_a_fed_bar_and_ignition(self):
         state = _state()
 
         self.assertEqual(nether_preflight_missing(state), [_FOOD_ITEM])
-        self.assertTrue(focused_nether_entry_ready(state))
+        self.assertTrue(first_touch_entry_ready(state))
 
     def test_low_hp_or_low_food_still_prepares(self):
         for kwargs in ({"health": 7.9}, {"food": 5}):
             with self.subTest(kwargs=kwargs):
-                self.assertFalse(focused_nether_entry_ready(_state(**kwargs)))
+                self.assertFalse(first_touch_entry_ready(_state(**kwargs)))
 
     def test_missing_shield_is_advisory_not_a_hard_gate(self):
         # C-1557: no iron ingots means no shield; the first crossing must still be allowed.
         state = _state(shield=False)
         self.assertEqual(nether_preflight_missing(state), [_FOOD_ITEM])
-        self.assertTrue(focused_nether_entry_ready(state))
+        self.assertTrue(first_touch_entry_ready(state))
 
-    def test_missing_igniter_still_blocks_the_focused_waiver(self):
+    def test_missing_igniter_still_blocks_the_first_touch(self):
         state = _state()
         state.inventory["items"] = [
             item for item in state.inventory["items"] if item["name"] != "flint_and_steel"
         ]
         self.assertIn("flint_and_steel", nether_preflight_missing(state))
-        self.assertFalse(focused_nether_entry_ready(state))
+        self.assertFalse(first_touch_entry_ready(state))
 
     def test_planner_dispatches_the_real_portal_for_a_directed_goal(self):
         planner = RulePlanner(target_goal="enter_the_nether")
@@ -88,13 +91,16 @@ class FocusedNetherEntryTest(unittest.TestCase):
         self.assertEqual(reason, "")
         self.assertFalse(args["strict_preflight"])
         self.assertFalse(args["build_only"])
-        self.assertTrue(args["auto_bunker"])
+        self.assertFalse(args["auto_bunker"])
+        self.assertTrue(args["first_touch"])
 
-    def test_autonomous_runs_keep_the_food_preparation_gate(self):
+    def test_after_the_first_touch_autonomous_runs_keep_the_food_gate(self):
         planner = RulePlanner()
+        state = _state()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
 
         skill, _, args = planner._apply_nether_preflight(
-            _state(), "build_and_enter_portal", {}, probe=True,
+            state, "build_and_enter_portal", {}, probe=True,
         )
 
         self.assertEqual(getattr(skill, "name", None), "gather_food")

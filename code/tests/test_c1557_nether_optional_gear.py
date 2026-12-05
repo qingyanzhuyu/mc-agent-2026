@@ -69,7 +69,8 @@ class NetherOptionalGearTest(unittest.TestCase):
         self.assertIsNone(skill, reason)
         self.assertFalse(args["build_only"])
         self.assertFalse(args["strict_preflight"])
-        self.assertTrue(args["auto_bunker"])
+        self.assertFalse(args["auto_bunker"])
+        self.assertTrue(args["first_touch"])
         self.assertTrue(BuildAndEnterPortal(**args).can_start(state))
 
     def test_one_spare_ingot_tries_a_shield_once_then_still_crosses(self):
@@ -82,6 +83,7 @@ class NetherOptionalGearTest(unittest.TestCase):
             {"slot": 11, "name": "water_bucket", "count": 1},
         ))
         planner = RulePlanner()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
 
         gear, reason, _ = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertIsNotNone(gear, reason)
@@ -94,6 +96,7 @@ class NetherOptionalGearTest(unittest.TestCase):
 
     def test_underground_night_stages_the_gate_hall_without_daylight(self):
         state = _state(pos=(28160.5, 6.0, 10240.5), is_day=False, items=_items(without=("bread",)))
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
 
         skill, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
 
@@ -102,6 +105,7 @@ class NetherOptionalGearTest(unittest.TestCase):
 
     def test_surface_night_keeps_waiting_for_dawn(self):
         state = _state(pos=(28160.5, 64.0, 10240.5), is_day=False, items=_items(without=("bread",)))
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
 
         skill, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
 
