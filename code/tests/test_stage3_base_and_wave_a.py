@@ -1129,6 +1129,99 @@ class SweepOutpostCaptainTests(_WaveATestBase):
         self.assertTrue(SweepOutpostCaptain.blocked(_state_with(health=7.5, items=[{"name": "iron_sword", "count": 1}])))
         self.assertEqual(SweepOutpostCaptain.blocked(_state_with(health=8.0, items=[{"name": "iron_sword", "count": 1}])), "")
 
+    def test_can_start_requires_health_and_combat_protection(self) -> None:
+        skill = SweepOutpostCaptain()
+        sword = [{"name": "iron_sword", "count": 1}]
+        shield = {"name": "shield", "count": 1}
+        boots = {"name": "leather_boots", "count": 1}
+        bow = {"name": "bow", "count": 1}
+        arrow = {"name": "arrow", "count": 1}
+        self.assertFalse(skill.can_start(_state_with(health=10, items=sword)))
+        self.assertFalse(skill.can_start(_state_with(health=13.9, items=[*sword, shield])))
+        self.assertFalse(skill.can_start(_state_with(health=16, items=[*sword, boots, bow])))
+        self.assertTrue(skill.can_start(_state_with(health=16, items=[*sword, shield])))
+        self.assertTrue(skill.can_start(_state_with(health=14, items=sword, armor={"feet": boots})))
+        self.assertTrue(skill.can_start(_state_with(health=14, items=[*sword, bow, arrow])))
+        # 菜单必须给出同一个止损原因，否则模型只收到“不可启动，换参数”再白问一轮。
+        self.assertTrue(SweepOutpostCaptain.menu_entry(_state_with(health=10, items=sword))[0])
+        self.assertEqual(SweepOutpostCaptain.menu_entry(_state_with(health=16, items=[*sword, shield]))[0], "")
+
+    def test_rechecks_readiness_before_leaving_for_outpost(self) -> None:
+        world = WaveAWorld(hp=16, items={"iron_sword": 1, "shield": 1})
+        ex, state = world.session()
+        skill = SweepOutpostCaptain()
+        self.assertTrue(skill.can_start(state))
+        world.st["health"] = 10
+        with self.assertRaisesRegex(Replan, "生命值"):
+            drive(skill, ex, state)
+        self.assertFalse(any(op in ("get_entities", "move_to", "attack") for op, _ in world.calls))
+
+    def test_far_approach_is_unshielded_then_guards_close_approach_and_releases_for_attack(self) -> None:
+        world = WaveAWorld(
+            blocks=_flat(-2, 20, -2, 2),
+            items={"iron_sword": 1, "shield": 1},
+            entities=[{"id": 77, "name": "pillager", "type": "hostile", "pos": [16.5, 64.0, 0.5]}],
+        )
+        move_blocking = []
+
+        def _on_move(w, **_):
+            move_blocking.append(w.st["blocking"])
+            if len(move_blocking) == 1:
+                # Leave a short final approach within shield range but outside sword reach.
+                w.st["pos"] = [11.5, 64.0, 0.5]
+                return {"pos": list(w.st["pos"])}
+
+        def _on_attack(w, entity_id, max_hits):
+            self.assertFalse(w.st["blocking"])
+            w.items["ominous_bottle"] = 1
+            return {"entity_id": entity_id, "killed": True}
+
+        world.on_move_to = _on_move
+        world.on_attack = _on_attack
+        ex, state = world.session()
+        skill = SweepOutpostCaptain()
+        drive(skill, ex, state)
+
+        self.assertEqual(move_blocking, [False, True])
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertFalse(world.st["blocking"])
+
+    def test_ranged_only_protection_does_not_charge_with_sword(self) -> None:
+        world = WaveAWorld(
+            items={"iron_sword": 1, "crossbow": 1, "arrow": 1},
+            entities=[{"id": 77, "name": "pillager", "type": "hostile", "pos": [16.5, 64.0, 0.5]}],
+        )
+
+        def _on_shoot(w, entity_id, pos, weapon):
+            self.assertEqual((entity_id, weapon), (77, "crossbow"))
+            w.items["ominous_bottle"] = 1
+            return {"fired": True}
+
+        world.on_shoot = _on_shoot
+        ex, state = world.session()
+        skill = SweepOutpostCaptain()
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertFalse(any(op in ("attack", "move_to") for op, _ in world.calls))
+
+    def test_ranged_inside_guard_range_does_not_spend_shield_posture_actions(self) -> None:
+        world = WaveAWorld(
+            items={"crossbow": 1, "arrow": 1, "shield": 1},
+            entities=[{"id": 77, "name": "pillager", "type": "hostile", "pos": [3.5, 64.0, 0.5]}],
+        )
+
+        def _on_shoot(w, entity_id, pos, weapon):
+            w.items["ominous_bottle"] = 1
+            return {"fired": True}
+
+        world.on_shoot = _on_shoot
+        ex, state = world.session()
+        skill = SweepOutpostCaptain()
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertFalse(any(op == "posture" for op, _ in world.calls))
+
+
     def test_happy_path_shield_raise_sweep_collect_ominous_bottle_and_finally_cleanup(self) -> None:
         world = WaveAWorld(
             pos=(0.5, 64.0, 0.5),
@@ -1160,12 +1253,12 @@ class SweepOutpostCaptainTests(_WaveATestBase):
             pos=(0.5, 64.0, 0.5),
             blocks=_flat(-8, 8, -8, 8, y=63),
             items={"iron_sword": 1, "shield": 1},
-            entities=[{"id": 88, "name": "pillager", "type": "hostile", "pos": [6.5, 64.0, 0.5]}],
+            entities=[{"id": 88, "name": "pillager", "type": "hostile", "pos": [5.5, 64.0, 0.5]}],
         )
         ex, state = world.session()
         skill = SweepOutpostCaptain()
 
-        # Step 1: equip iron_sword; Step 2: shield raised + move_to pillager
+        # Equip, then raise the shield before the short approach.
         self.assertFalse(skill.step(ex, state))
         self.assertFalse(skill.step(ex, state))
         self.assertTrue(world.st["blocking"])
@@ -1180,7 +1273,7 @@ class SweepOutpostCaptainTests(_WaveATestBase):
         world = WaveAWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=_flat(-4, 4, -4, 4, y=63),
-            items={"iron_sword": 1},
+            items={"iron_sword": 1, "shield": 1},
         )
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
@@ -1201,7 +1294,7 @@ class SweepOutpostCaptainTests(_WaveATestBase):
         w2 = WaveAWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=_flat(-6, 6, -6, 6, y=63),
-            items={"iron_sword": 1},
+            items={"iron_sword": 1, "shield": 1},
             entities=[{"id": 77, "name": "pillager", "type": "hostile", "pos": [2.5, 64.0, 0.5]}],
         )
         w2.on_attack = lambda w, entity_id, max_hits: (setattr(w, "entities", []), {"hits": 1})[1]
@@ -1215,7 +1308,7 @@ class SweepOutpostCaptainTests(_WaveATestBase):
         w3 = WaveAWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=_flat(-6, 6, -6, 6, y=63),
-            items={"iron_sword": 1},
+            items={"iron_sword": 1, "shield": 1},
             entities=[{"id": 77, "name": "pillager", "type": "hostile", "pos": [2.5, 64.0, 0.5]}],
         )
         def _atk_adv(w, entity_id, max_hits):
