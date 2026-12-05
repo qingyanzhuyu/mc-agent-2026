@@ -13,6 +13,13 @@ from .world_memo import is_water_bucket_source, memo_for, water_source_rank
 
 WATER_TYPES = ("water", "water_cauldron")
 WATER_SEARCH_RADIUS = 96
+# The old "same layer" band. It is only used to explain why a deep surface lead is taken.
+WATER_SAME_LAYER_DROP = 12
+# A hilltop stance routinely stands 28~46 blocks above the valley lake it can still walk
+# down to. The 12-block band rejected every visible source from such a spawn; ep-001060
+# t=0.2 dropped 8 open level-0 lakes 28~51 below and ended the bucket errand in 0.2s.
+# Mine water keeps its own route through the recorded shaft, so the floor stays at 50.
+WATER_CAST_DROP = 48
 _BANK_RADIUS = 5
 _BANK_OFFSETS = sorted(
     ((dx, dz) for dx in range(-_BANK_RADIUS, _BANK_RADIUS + 1)
@@ -70,6 +77,35 @@ def remember_scoop(ex, state, pos, block):
     card_hit("C-1219", "确认水桶入包，登记取水位置")
 
 
+def cast_water_floor(departure_y: float) -> int:
+    """Deepest water a surface bucket errand may walk down to from this stance."""
+    return max(SURFACE_LAVA_MIN_Y, int(departure_y) - WATER_CAST_DROP)
+
+
+def cast_water_ledger(state):
+    """Ledger water a surface errand can walk to, keeping the open-water floor.
+
+    Confirmed same-layer cells stay first (``remembered_water`` already orders them), then
+    a hilltop can still descend to the valley lake instead of declaring the bag undrinkable.
+    A deeper cell only counts with its own surface scan row: mine water and bare cave biome
+    hints keep the recorded-shaft route instead of a doomed surface walk.
+    """
+    memo, dim = memo_for(state), state.world_scope()[0]
+    departure_y = state.st["pos"][1]
+    floor, same_layer = cast_water_floor(departure_y), int(departure_y) - WATER_SAME_LAYER_DROP
+    entries = {entry.pos: entry for entry in memo.query("water", dimension=dim)}
+    reachable = []
+    for cell in remembered_water(state):
+        if cell[1] >= same_layer:
+            reachable.append(cell)
+        elif (cell[1] >= floor and (entry := entries.get(cell)) is not None
+              and entry.water_access != "mine"):
+            reachable.append(cell)
+    if deep := [p for p in reachable if p[1] < same_layer]:
+        card_hit("C-1569", f"备水按露天水位线放入 {len(deep)} 个低 {departure_y - min(p[1] for p in deep):g} 格的台账水岸")
+    return reachable
+
+
 def surface_water_stands(source):
     """Probe the waterline outward; landmark navigation verifies each dry stand."""
     x, y, z = source
@@ -94,8 +130,9 @@ def scan_surface_water(ex, state):
     if (not state.ready or state.world_scope() != scope or ex._preempt_epoch != epoch
             or after.get("pos") != status.get("pos") or after.get("health", 20) < status.get("health", 20)):
         raise Replan("地表找水期间站位或安全状态变化")
-    min_y = max(SURFACE_LAVA_MIN_Y, int(status["pos"][1]) - 12)
-    rows = []
+    stance_y = int(status["pos"][1])
+    min_y, same_layer = cast_water_floor(stance_y), stance_y - WATER_SAME_LAYER_DROP
+    rows, deep = [], []
     rejected = 0
     for row in found.get("blocks") or ():
         if not row.get("pos") or bare(row.get("name")) != "water" or not is_water_source(row):
@@ -105,8 +142,13 @@ def scan_surface_water(ex, state):
             rejected += 1
             continue
         rows.append((cell, row.get("properties"), row.get("dist")))
+        if cell[1] < same_layer:
+            deep.append(cell)
     if rejected:
         card_hit("C-1245", f"地表找水跳过 {rejected} 个低于 Y={min_y} 的静水格")
+    if deep:
+        # A mountain spawn sees its lakes 28+ blocks below; walking downhill is normal.
+        card_hit("C-1569", f"地表找水接受 {len(deep)} 个低于站位 {stance_y - min(p[1] for p in deep)} 格的露天静水")
     memo = memo_for(state)
     memo.record_water_scan(rows, dimension=scope[0])
     return {cell for cell, _, _ in rows if not memo.water_source_blocked(cell, dimension=scope[0])}

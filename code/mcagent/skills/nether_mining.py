@@ -45,8 +45,8 @@ from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_
 from .structure_loot import RUINED_PORTAL_LOOTED
 from .terrain_scan import OCCLUDED
 from .water_source import (
-    WATER_SEARCH_RADIUS, WATER_TYPES, is_water_source, remember_scoop, remembered_water, scan_surface_water,
-    surface_water_stands, verified_water_source,
+    WATER_SAME_LAYER_DROP, WATER_SEARCH_RADIUS, WATER_TYPES, cast_water_floor, cast_water_ledger, is_water_source,
+    remember_scoop, remembered_water, scan_surface_water, surface_water_stands, verified_water_source,
 )
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for, nearest_water_source
@@ -67,9 +67,6 @@ _LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
 _WATER_PREP_COOLDOWN_S = 90.0
 _WATER_SCOOP = "water_scoop"
-# A surface water errand walks at the current layer; deeper ledger water belongs to
-# the mining route, not to a surface walk that ends in "walkable_surface_departure".
-_CAST_WATER_DROP = 12
 
 
 def _durable_pick(state):
@@ -432,9 +429,15 @@ def _try_memo_cast_water(ex, state, *, local_only=False):
     if memo.is_blocked(cell, dimension="overworld", category=_WATER_SCOOP):
         return False
     underground = _obsidian_underground(ex, state)
-    if not underground and cell[1] < y - _CAST_WATER_DROP:
+    if not underground and cell[1] < cast_water_floor(y):
         card_hit("C-1497", f"地表备水跳过低 {y - cell[1]:g} 格的台账水源，改走同层扫描")
         return False
+    if not underground and cell[1] < y - WATER_SAME_LAYER_DROP:
+        if source.water_access == "mine":
+            card_hit("C-1497", f"地表备水跳过低 {y - cell[1]:g} 格的矿道水源，改走同层扫描")
+            return False
+        # A valley lake below a hilltop stance is a normal surface walk, not a mine trip.
+        card_hit("C-1569", f"台账静水低于站位 {y - cell[1]:g} 格，仍在露天水位线内，步行下坡取水")
     if _near(status, cell, radius=_WATER_PREP_RADIUS):
         card_hit("C-1193", "先复核近处水源台账，不发近场取水扫描")
         if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
@@ -497,9 +500,8 @@ def _require_cast_water(ex, state):
 
     if not underground:
         departure = state.st
-        # Only same-layer or higher ledger water can be reached by a surface walk.
-        surface = (p for p in remembered if p[1] >= departure["pos"][1] - _CAST_WATER_DROP)
-        filled = yield from _visit_water_anchors(ex, state, surface)
+        # Same-layer ledger water first, then the valley lake a hilltop can walk down to.
+        filled = yield from _visit_water_anchors(ex, state, cast_water_ledger(state))
         if not filled:
             sources = scan_surface_water(ex, state)
             card_hit("C-1219", "近场与台账未装水，回退到 96 格静水扫描")

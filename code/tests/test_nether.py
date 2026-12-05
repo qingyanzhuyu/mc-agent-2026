@@ -26,7 +26,7 @@ from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.structure_loot import LootStructure, RUINED_PORTAL_CHEST_LOOTED, RUINED_PORTAL_LOOTED
-from mcagent.skills.water_source import scan_surface_water
+from mcagent.skills.water_source import WATER_CAST_DROP, cast_water_floor, cast_water_ledger, scan_surface_water
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.world_memo import memo_for
 from test_terrain_view import _Gateway
@@ -1214,8 +1214,9 @@ class ObsidianTests(unittest.TestCase):
                 self.assertEqual(world.st["pos"], [0.5, 64, 0.5])
                 world.assert_exhausted()
 
-    def test_surface_water_scan_keeps_only_sources_in_the_surface_height_band(self):
-        for feet_y, too_low, boundary in ((64, 51, 52), (59, 49, 50)):
+    def test_surface_water_scan_keeps_open_water_down_to_the_surface_floor(self):
+        # C-1569: the floor is the Y=50 surface line, not a 12-block band below the stance.
+        for feet_y, too_low, boundary in ((64, 49, 50), (59, 49, 50)):
             with self.subTest(feet_y=feet_y):
                 sources = ((1, 20, 0), (2, too_low, 0), (3, boundary, 0), (6, 62, 0))
                 world = NetherWorld(extra=dict.fromkeys(sources, "water"), observed=sources)
@@ -1225,6 +1226,35 @@ class ObsidianTests(unittest.TestCase):
 
                 self.assertEqual(scan_surface_water(ex, state), set(sources[2:]))
                 self.assertEqual({entry.pos for entry in memo_for(state).query("water")}, set(sources[2:]))
+
+    def test_c1569_surface_water_scan_keeps_a_valley_lake_below_the_old_band(self):
+        # ep-001060 t=0.19: 8 level-0 lakes 28~51 below a Y=96 mountain spawn, all dropped.
+        sources = ((5134, 68, -25569), (5158, 67, -25585), (5167, 65, -25612), (5173, 64, -25624),
+                   (5181, 50, -25561), (5126, 45, -25617), (5160, 26, -25576))
+        world = NetherWorld(extra=dict.fromkeys(sources, "water"), observed=sources)
+        world.properties.update({p: {"level": 0} for p in sources})
+        world.st["pos"] = [5120.5, 96, -25599.5]
+        ex, state = world.session()
+
+        self.assertEqual(scan_surface_water(ex, state), set(sources[:5]))
+        self.assertEqual({entry.pos for entry in memo_for(state).query("water")}, set(sources[:5]))
+
+    def test_c1569_cast_water_floor_stays_at_the_surface_line(self):
+        self.assertEqual(cast_water_floor(96), 50)
+        self.assertEqual(cast_water_floor(59), 50)
+        self.assertEqual(cast_water_floor(120), 120 - WATER_CAST_DROP)
+
+    def test_c1569_cast_water_ledger_keeps_a_valley_lake_below_the_old_band(self):
+        world = NetherWorld(items={"bucket": 1})
+        world.st["pos"] = [5120.5, 96, -25599.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        lake, mine_water = (5134, 68, -25569), (5126, 60, -25617)
+        memo.confirm_water_source(lake, dimension="overworld", access="surface")
+        memo.confirm_water_source(mine_water, dimension="overworld", access="mine")
+
+        # Old contract dropped everything below Y=84; the lake is a surface walk, mine water is not.
+        self.assertEqual(cast_water_ledger(state), [lake])
 
     def test_cast_water_waits_for_an_empty_bucket_without_scanning(self):
         world = NetherWorld(items={"lava_bucket": 1})
