@@ -162,8 +162,11 @@ class PortalRecoveryTests(unittest.TestCase):
         sources = {(x, 63, 6) for x in range(-10, 13, 2)}
         stone = {(x, y, 0): "stone" for x in range(-4, 5) for y in range(64, 69)}
         gap = (0, 63, 1)
-        world, ex, state = self._world(items={"lava_bucket": 1, "water_bucket": 1},
-                                      extra={**stone, (0, 62, 1): "stone"}, sources=sources)
+        # Keep excavation available without enabling the durable-pick shortcut to an alternate site.
+        world, ex, state = self._world(
+            items={"diamond_pickaxe": 0, "stone_pickaxe": 1, "lava_bucket": 1, "water_bucket": 1},
+            extra={**stone, (0, 62, 1): "stone"}, sources=sorted(sources),
+        )
         del world.blocks[gap]
         memo = memo_for(state)
         actions = _BucketActions(self, sources)
