@@ -867,7 +867,7 @@ class TestOpportunisticRabbitHunting(unittest.TestCase):
             drive(GatherFood(target_restore=4, cook=False), ex, state)
         self.assertNotIn("move_to", ex.acts)
 
-    def test_wait_wakes_when_a_far_rabbit_comes_within_eight_blocks(self):
+    def test_food_wait_wakes_for_new_observation_of_a_nearby_rabbit(self):
         rabbit = _animal("rabbit", 1, (20.5, 64, 0.5))
         world = FoodWorld(entities=[rabbit])
         ex, state = world.session()
@@ -1371,9 +1371,12 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertEqual(state.count("cooked_mutton"), 2)
 
     def landmark_miss(self, ex, state, anchor, retry_s):
+        # These attempts are separated by both the site and the relevant landmark backoff.
+        self._food_retry_clock = getattr(self, "_food_retry_clock", 0.0) + 600
         cache = voxel_cache_for(state)
         now = 100.0
-        with patch.object(cache, "_clock", new=lambda: now):
+        with (patch.object(cache, "_clock", new=lambda: now),
+              patch("mcagent.skills.food_forage.monotonic", return_value=self._food_retry_clock)):
             with self.assertRaisesRegex(FoodSourceBlocked, "方向复扫仍未获食") as raised:
                 drive(make("gather_food", {"cook": False}), ex, state)
             now += retry_s - 0.5
