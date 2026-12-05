@@ -25,6 +25,12 @@ _STOP = ("hurt", "death")
 _COVER_MATERIALS = ("cobblestone", "netherrack")
 _WALL = SOLID | SOLID_SUPPORT
 _PEEK_PAUSE_S = 0.65
+# 刷怪笼同框的第 2~3 只烈焰人只有贴身才必须撤退；4m 外或已被掩体挡住时继续卡位。
+_SIBLING_BLAZE_M = 4.0
+# 没有侧掩体时的定点射击要求 6m 内没有别的威胁，且任意敌怪贴身 3.5m 一律先撤。
+_HOSTILE_CLEAR_M = 6.0
+_MELEE_PANIC_M = 3.5
+_OPEN_FIRE_ROUNDS = 4
 
 
 def _aim(target, height=0.5):
@@ -134,7 +140,7 @@ class BlazeEncounter:
             raise Replan("未到达烈焰人卡位的指定格")
         return self.status(st, recovering=recovering)
 
-    def observe(self, target_id=None):
+    def observe(self, target_id=None, cover=None, *, clear_radius=None):
         ex, state = self.ex, self.state
         scan = scan_entities(ex, state, ("blaze", "hostile"), radius=max(12, self.radius))
         if not scan["ready"]:
@@ -148,12 +154,72 @@ class BlazeEncounter:
             if name == "blaze" and entity["id"] == target_id:
                 target = entity
                 continue
+            dist = math.dist(st["pos"], entity["pos"])
+            screened = cover is not None and cover.screens(entity)
+            if name == "blaze":
+                if dist <= _MELEE_PANIC_M:
+                    raise Replan("其他烈焰人已贴身，停止烈焰人卡位")
+                if dist <= _SIBLING_BLAZE_M and not screened:
+                    raise Replan("近场其他烈焰人贴身，停止烈焰人卡位")
+                if clear_radius is not None and dist <= clear_radius:
+                    raise Replan("近场其他烈焰人挡住无掩体点射，停止烈焰人卡位")
+                if dist <= 8.0:  # 旧逻辑 8m 内一律中止；标记只落在这段被新容忍规则放行的窗口。
+                    card_hit("C-1414", "刷怪笼同框的第 2~3 只烈焰人不打断卡位交战")
+                continue
             if (entity.get("type") != "hostile" or name in ("enderman", "zombified_piglin")
                     or (name == "piglin" and wearing_gold_armor(state))):
                 continue
-            if math.dist(st["pos"], entity["pos"]) <= 8:
-                raise Replan("近场有其他敌怪，停止烈焰人卡位")
+            if dist <= _MELEE_PANIC_M:
+                raise Replan("近战敌怪已贴身，停止烈焰人卡位")
+            if dist <= _HOSTILE_CLEAR_M:
+                if not screened:
+                    raise Replan("近场有其他敌怪，停止烈焰人卡位")
+                card_hit("C-1414", "被已核验掩体遮挡的 6m 内敌怪不打断卡位交战")
         return st, target
+
+    def open_fire_retreat(self, st, target):
+        """窄桥/没有侧掩体材料时，只有同层退路和到烈焰人的直线都成立才允许原地举盾点射。"""
+        ex, state = self.ex, self.state
+        x, y, z = block_cell(st["pos"])
+        tx, _, tz = target["pos"]
+        bx, bz = max(CARDINAL, key=lambda d: d[0] * (x + .5 - tx) + d[1] * (z + .5 - tz))
+        retreat = _center((x + bx, y, z + bz))
+        if not _retreat_clear(ex, st["pos"], retreat, max_distance=2):
+            return None
+        lane = verify_shot_lane(ex, state, _aim(target), retreat_pos=retreat,
+                                max_distance=min(self.radius, 32))
+        return retreat if lane["status"] == "clear" else None
+
+    def open_fire(self, retreat, target_id):
+        """没有侧掩体时的定点对射：举盾、露头一箭、立刻重新举盾并复核血量/着火，最多 4 轮。"""
+        ex, state = self.ex, self.state
+        shot_range = min(self.radius, 32)
+        for _ in range(_OPEN_FIRE_ROUNDS):
+            _, fresh = self.observe(target_id, clear_radius=_HOSTILE_CLEAR_M)
+            if fresh is None:
+                return
+            weapon = self.weapon()
+            if not weapon:
+                raise Replan("无掩体点射时已无可用弓弩或弹药")
+            if verify_shot_lane(ex, state, _aim(fresh), retreat_pos=retreat,
+                                max_distance=shot_range)["status"] != "clear":
+                raise Replan("无掩体点射的射界或同层退路已失效")
+            self.guard(fresh)
+            self.lower_shield()  # 弓弩和盾牌不能共用同一个物品使用动作。
+            card_hit("C-1414", "窄桥缺侧掩体时举盾后定点远程点射烈焰人")
+            receipt = ex.shoot(entity_id=target_id, weapon=weapon, stop_on=_STOP)
+            yield rec("shoot", receipt, entity_id=target_id, weapon=weapon, tactic="blaze_open_fire")
+            check_interrupted(receipt)
+            if receipt.get("fired") is not True:
+                raise Replan("烈焰人无掩体点射未确认发射")
+            self.guard(fresh)  # 射击落地立刻重新举盾，再复核血量/着火。
+            self.status()
+            _, fresh = self.observe(target_id, clear_radius=_HOSTILE_CLEAR_M)
+            if fresh is None:
+                return
+            state.refresh_inventory(ex.client)
+            time.sleep(_PEEK_PAUSE_S)
+        raise Replan("烈焰人无掩体点射轮次用尽，停止追击")
 
     def recover(self, cover, target, st):
         ex, state = self.ex, self.state
@@ -222,6 +288,17 @@ class BlazeEncounter:
                         return
                     target = fresh
                     site = _cover_site(ex, state, st, target)
+            if site is None and self.weapon():
+                # 窄桥或没有侧墙材料：按「6m 内无其他敌怪」重新观测一次，能确认射界时改走定点对射。
+                st, fresh = self.observe(target_id, clear_radius=_HOSTILE_CLEAR_M)
+                if fresh is None:
+                    return
+                target = fresh
+                retreat = self.open_fire_retreat(st, target)
+                if retreat is not None:
+                    card_hit("C-1414", "窄桥缺侧掩体时举盾定点远程点射兜底，不再直接放弃交战")
+                    yield from self.open_fire(retreat, target_id)
+                    return
             if site is None:
                 raise EnvBlocked("没有可屏蔽烈焰人火球的侧掩体和干燥退路", missing_predicate="blaze_cover",
                                  searched_volume="当前射击格的两侧和前角", wake_on="cell_or_inventory_changed")
@@ -238,7 +315,7 @@ class BlazeEncounter:
 
             shot_range = min(self.radius, 32)
             for _ in range(8):
-                st, fresh = self.observe(target_id)
+                st, fresh = self.observe(target_id, cover=cover)
                 if fresh is None:
                     return
                 target = fresh
@@ -254,7 +331,7 @@ class BlazeEncounter:
                                  and ray_clear_to_point(ex, peek_eye, aim))
                     if can_shoot or (melee_ready and self.melee_aim(peek_eye, target)):
                         st = yield from self.move(_center(cover.peek))
-                        st, fresh = self.observe(target_id)
+                        st, fresh = self.observe(target_id, cover=cover)
                         if fresh is None:
                             return
                         target = fresh
@@ -275,7 +352,7 @@ class BlazeEncounter:
                     check_interrupted(receipt)
                     if receipt.get("fired") is not True:
                         raise Replan("烈焰人远程射击未确认发射")
-                    _, fresh = self.observe(target_id)
+                    _, fresh = self.observe(target_id, cover=cover)
                     if fresh is None:
                         return
                     target = fresh
