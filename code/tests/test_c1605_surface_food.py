@@ -36,9 +36,9 @@ class OldMineTreadTests(unittest.TestCase):
 
 
 class EmergencyHuntTests(unittest.TestCase):
-    def hunt(self, animals, *, health, food, supplies=None, fallback_herd=False):
+    def hunt(self, animals, *, health, food, supplies=None, fallback_herd=False, bred=False):
         world = FoodWorld(pos=(0.5, 84, 0.5), items={"stone_sword": 1, **(supplies or {})},
-                          blocks=pasture_support(animals), entities=animals, health=health, food=food, bred=False)
+                          blocks=pasture_support(animals), entities=animals, health=health, food=food, bred=bred)
         ex, state = world.session()
         hunt = make("gather_food", {})
         drive(hunt._hunt_animals(ex, state, set(), 0, monotonic() + 5, before_forage=state.snapshot(),
@@ -66,13 +66,21 @@ class EmergencyHuntTests(unittest.TestCase):
         attacked, _ = self.hunt(animals, health=5.2, food=13)
         self.assertEqual(attacked, [2])
 
+    def test_normal_hunt_accepts_24_block_rise_but_not_25(self):
+        animals = [
+            _animal("cow", 1, (1.5, 109, 0.5)),  # Closer in 3D, but too high.
+            _animal("cow", 2, (10.5, 108, 0.5)),
+        ]
+        attacked, _ = self.hunt(animals, health=20, food=16, bred=True)
+        self.assertEqual(attacked, [2])
+
     def test_emergency_slope_limit_still_excludes_juveniles_and_threats(self):
         animals = [
             _animal("sheep", 1, (1.5, 84, 0.5), baby=True),
             _animal("cow", 2, (14.5, 84, 0.5)),
             _hostile("zombie", 10, (15.5, 84, 0.5)),
-            _animal("sheep", 3, (1.5, 103, 0.5)),  # Too high, but nearer than the legal slope target.
-            _animal("cow", 4, (10.5, 102, 0.5)),
+            _animal("sheep", 3, (1.5, 117, 0.5)),  # Too high, but nearer than the legal slope target.
+            _animal("cow", 4, (10.5, 116, 0.5)),
         ]
         attacked, state = self.hunt(animals, health=5.2, food=13)
         self.assertEqual(attacked, [4])

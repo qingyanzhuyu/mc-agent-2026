@@ -1,5 +1,6 @@
 """Food before long work, with bounded, safety-checked alternatives."""
 import unittest
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import Client
@@ -7,13 +8,14 @@ from mcagent.loop import LoopConfig, MainLoop
 from mcagent.loop.night_prep import choose_day_food
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.skills import make
-from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.base import _COOLDOWN, rec
 from mcagent.skills.food_forage import food_source_cooling
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.reach_check import move_or_fallback
 from mcagent.skills.survival_food import (
     _FOOD_LANDMARK_KEY, _FOOD_WINDOW_KEY, FoodSourceBlocked, GatherFood, effective_food_restore,
+    remembered_food_herd,
 )
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -75,6 +77,37 @@ class WideFoodTests(unittest.TestCase):
         self.assertTrue(any(op == "move_to" and args["pos"][0] < 0 for op, args in world.calls))
         self.assertEqual([args["radius"] for op, args in world.calls
                           if op == "get_entities" and args["radius"] > 48], [64, 96])
+
+    def test_wide_food_handoff_respects_hunt_height_for_memo_and_live_rings(self):
+        def walk(ex, state, target, **_):
+            yield rec("move_to", ex.move_to(pos=target, rng=0.4), pos=target)
+            return {"ok": True}
+
+        for health, supplies, rise, allowed in (
+            (20, {}, 24, True), (20, {}, 25, False),
+            (5.2, {}, 32, True), (5.2, {}, 33, False),
+            (5.2, {"bread": 1}, 25, False),
+        ):
+            for rings in (False, True):
+                with self.subTest(health=health, supplies=supplies, rise=rise, rings=rings):
+                    anchor = (50, 72 + rise, 0)
+                    target = (50.5, anchor[1], 0.5)
+                    origin = (0.5, 72, 0.5)
+                    world = FoodWorld(
+                        pos=origin, health=health, food=16, items=supplies,
+                        blocks={(0, 71, 0): "stone", (50, anchor[1] - 1, 0): "stone"},
+                        entities=[_animal("sheep", 1, target)],
+                    )
+                    ex, state = world.session()
+                    if not rings:
+                        memo_for(state).record_landmark("sheep_flock", anchor)
+                        self.assertEqual(remembered_food_herd(state, state.st), allowed)
+                    skill = GatherFood.for_wide_search()
+                    with patch("mcagent.skills.survival_food.move_or_fallback", side_effect=walk):
+                        drive(skill._follow_food_landmark(
+                            ex, state, state.st, monotonic() + 60, epoch=ex._preempt_epoch, rings=rings,
+                        ), ex)
+                    self.assertEqual(tuple(state.pos), target if allowed else origin)
 
     def test_first_search_expands_for_food_even_below_six_hp(self):
         bush = (100, 64, 0)

@@ -106,6 +106,39 @@ class PursuitTests(unittest.TestCase):
         self.assertTrue(result.killed)
         self.assertEqual([s["op"] for s in steps], ["move_to", "control", "control"])
 
+    def test_last_cow_is_protected_unless_passive_chase_waives_it(self):
+        w = PursuitWorld(1.58, name="cow")
+        ex, state = w.session()
+        state.completed_advancements.clear()
+        w.queue("control", self.kill)
+
+        result, _ = run(control_chase_and_strike(ex, state, TARGET, abort_on_hostile=True), ex)
+        self.assertEqual(result.reason, "protected_breeding_parent")
+        self.assertEqual(ex.acts, [])
+
+        result, _ = run(control_chase_and_strike(
+            ex, state, TARGET, abort_on_hostile=True, waive_parent_protection=True,
+        ), ex)
+        self.assertTrue(result.killed)
+        self.assertEqual(result.hits, 1)
+
+    def test_emergency_gather_food_swings_at_last_cow_or_sheep(self):
+        for name, x in (("cow", 1.58), ("sheep", 1.80)):
+            with self.subTest(name=name):
+                w = PursuitWorld(x, name=name)
+                w.st.update(health=5.2, food=13)
+                ex, state = w.session()
+                state.completed_advancements.clear()
+                w.queue("control", self.kill)
+                hunt = make("gather_food", {"cook": False})
+                result, steps = run(hunt._hunt_animals(
+                    ex, state, set(), 0, monotonic() + 5, before_forage=state.snapshot(),
+                    epoch=ex._preempt_epoch, seen_prey=set(),
+                ), ex)
+
+                self.assertEqual(result[0], 1)
+                self.assertEqual([s["reason"] for s in steps if s["op"] == "control"], ["combat_strike"])
+
     def test_winter_footing_allows_chase_and_strike(self):
         for base, layers, offset in (
             ("snow_block", None, 0), ("packed_ice", None, 0), ("blue_ice", None, 0),

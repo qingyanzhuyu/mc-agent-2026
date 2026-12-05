@@ -39,8 +39,8 @@ class TestCliffHunting(unittest.TestCase):
         self.assertEqual(state.count("porkchop"), 2)
 
     def test_all_prey_beyond_height_limit_block_food_source_without_chasing(self):
-        world = FoodWorld(pos=(0.5, 66, 0.5), entities=[
-            _animal("sheep", 1, (25.5, 100, 0.5)), _animal("pig", 2, (15.5, 53, 0.5)),
+        world = FoodWorld(pos=(0.5, 66, 0.5), food=16, entities=[
+            _animal("sheep", 1, (25.5, 100, 0.5)), _animal("pig", 2, (15.5, 41, 0.5)),
         ])
         ex, state = world.session()
 
@@ -54,8 +54,8 @@ class TestCliffHunting(unittest.TestCase):
         self.assertNotIn("attack", ex.acts)
 
     def test_prey_at_exact_height_limit_is_still_eligible(self):
-        world = FoodWorld(pos=(0.5, 66, 0.5), entities=[_animal("pig", 1, (15.5, 78, 0.5))],
-                          blocks={(0, 65, 0): "stone", (15, 77, 0): "grass_block"})
+        world = FoodWorld(pos=(0.5, 66, 0.5), food=16, entities=[_animal("pig", 1, (15.5, 90, 0.5))],
+                          blocks={(0, 65, 0): "stone", (15, 89, 0): "grass_block"})
         ex, state = world.session()
 
         drive(GatherFood(target_restore=4, cook=False), ex, state)

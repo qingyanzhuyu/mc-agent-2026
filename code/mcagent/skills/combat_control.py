@@ -355,17 +355,20 @@ def _move(ex, pos, rng, timeout, reason, **fields):
 def control_chase_and_strike(ex, state, entity_id, *, max_steps=16, stop_dist=2.7, allow_crit=False,
                              abort_on_hostile=False, max_chase_dist=10.0, target_name=None, radius=32,
                              max_swings=None, deadline=math.inf, fallback=True, allow_snapshot=True,
-                             allow_sidestep=False, strike_feet_dist=math.inf, guard=None):
+                             allow_sidestep=False, strike_feet_dist=math.inf, guard=None,
+                             waive_parent_protection: bool = False):
     """按最新坐标追砍；control 挥砍可另外限制脚底距，不替代眼距和遮挡检查。"""
     result = ChaseResult()
     result.reason = yield from _chase(ex, state, entity_id, result, max_steps, min(stop_dist, 3.0), allow_crit,
                                       abort_on_hostile, max_chase_dist, target_name, radius, max_swings,
-                                      deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard)
+                                      deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard,
+                                      waive_parent_protection=waive_parent_protection)
     return result
 
 
 def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_dist, target_name,
-           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard):
+           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard, *,
+           waive_parent_protection: bool = False):
     legacy = not control_available(ex)
     types = ["hostile"] if guard is not None else (
         ([target_name, "hostile"] if passive else [target_name]) if target_name else None
@@ -410,7 +413,7 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             return "dead"
         if not dead and pos is None:
             return "lost" if grounded else "unsafe_stance"
-        if passive and not dead and protects_parent(state, target, entities):
+        if passive and not dead and not waive_parent_protection and protects_parent(state, target, entities):
             return "protected_breeding_parent"
         if last_strike is not None and not dead:
             strike_feet, strike_pos, strike_hp = last_strike

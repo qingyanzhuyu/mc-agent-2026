@@ -143,8 +143,9 @@ _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MIN_HOP_GAIN = 3.0
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
-_HUNT_MAX_HEIGHT_DELTA = 12.0
-_EMERGENCY_HUNT_MAX_HEIGHT_DELTA = 18.0
+_HUNT_MAX_HEIGHT_DELTA = 24.0
+_EMERGENCY_HUNT_MAX_HEIGHT_DELTA = 32.0
+_WIDE_NON_ANIMAL_MAX_HEIGHT_DELTA = 12.0
 _HUNT_UNSAFE_RETRY_S = 12.0
 _HUNT_PREY_RETRY_S = 60.0
 _HUNT_PREY_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
@@ -573,15 +574,36 @@ def _daylight_clear(st) -> bool:
     return st.get("is_day") is True and not is_night_shelter_window(st) and hostile_clear(st, 12)
 
 
+def _hunt_crisis_vitals(st) -> bool:
+    return float(st.get("health", 20)) <= 10 or float(st.get("food", 20)) < 16
+
+
+def _hunt_in_crisis(state, st) -> bool:
+    return _hunt_crisis_vitals(st) and not any(state.count(item) for item in EDIBLE_FOODS)
+
+
+def _hunt_height_limit(in_crisis: bool) -> float:
+    return _EMERGENCY_HUNT_MAX_HEIGHT_DELTA if in_crisis else _HUNT_MAX_HEIGHT_DELTA
+
+
+def _within_hunt_height(height: float, limit: float, *, old_limit: float = 12.0) -> bool:
+    if height > limit:
+        return False
+    if height > old_limit:
+        card_hit("C-1606", "狩猎高差放宽至24/32格")
+    return True
+
+
 def remembered_food_herd(state, st) -> bool:
     """Read-only dispatch lead; the hunt must reacquire real animals."""
     if _state_dim(st) != "overworld" or not _daylight_clear(st) or not st.get("pos"):
         return False
     origin, memo, cache = feet_pos(st), memo_for(state), voxel_cache_for(state)
+    max_height = _hunt_height_limit(_hunt_in_crisis(state, st))
     return any(
-        abs(cell[1] - origin[1]) <= _HUNT_MAX_HEIGHT_DELTA
-        and math.dist(origin, (cell[0] + 0.5, cell[1], cell[2] + 0.5)) <= _FOOD_LANDMARK_RADIUS
+        math.dist(origin, (cell[0] + 0.5, cell[1], cell[2] + 0.5)) <= _FOOD_LANDMARK_RADIUS
         and not cache.is_unreachable(_FOOD_LANDMARK_KEY, cell, dimension="overworld")
+        and _within_hunt_height(abs(cell[1] - origin[1]), max_height)
         for kind in (*_FOOD_HERD_TAGS, "cow", "sheep", "pig", "chicken")
         for cell in memo.landmarks(kind, dimension="overworld")
     )
@@ -1849,7 +1871,10 @@ class GatherFood(Skill):
                         max_swings=remaining_swings,
                         fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
                         strike_feet_dist=_HUNT_MELEE_RANGE,
+                        waive_parent_protection=(bred_parent or waive_parent_protection),
                     )
+                    if waive_parent_protection and chase.swings > 0:
+                        card_hit("C-1606", "残血近身挥刀同步豁免护种")
                     remaining_swings -= chase.swings
                     sidestep_used |= chase.sidestep_used
                     ever_hit |= chase.hits > 0
@@ -2023,13 +2048,12 @@ class GatherFood(Skill):
         nearby_prey = {}
         herd_prey = {}
 
-        in_crisis = state.hp <= 10 or float(st.get("food", 20)) < 16
-        if in_crisis and state.inventory_dirty:
+        if state.inventory_dirty and _hunt_crisis_vitals(st):
             state.refresh_inventory(ex.client)
-        in_crisis = in_crisis and not any(state.count(item) for item in EDIBLE_FOODS)
+        in_crisis = _hunt_in_crisis(state, st)
+        max_height = _hunt_height_limit(in_crisis)
 
         def scan_prey(*, emergency=False):
-            max_height = _EMERGENCY_HUNT_MAX_HEIGHT_DELTA if emergency else _HUNT_MAX_HEIGHT_DELTA
             for ent in entities:
                 if not _is_food_prey(ent):
                     continue
@@ -2054,11 +2078,11 @@ class GatherFood(Skill):
                     if ent["id"] in cooldowns:
                         card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
                         continue
-                    if height > max_height:
-                        if not emergency:
-                            card_hit("C-447", "跳过与站位高差超过 12 格的猎物")
-                        continue
                     if not any(math.dist(pos, point3(h["pos"])) <= 8.0 for h in hostiles):
+                        if not _within_hunt_height(height, max_height, old_limit=18.0 if emergency else 12.0):
+                            if not emergency:
+                                card_hit("C-447", f"跳过与站位高差超过 {max_height:g} 格的猎物")
+                            continue
                         far = dist > _HUNT_NEAR_RADIUS
                         wool_prey = not emergency and need_wool and dist <= WOOL_RADIUS and wool_sheep(ent)
                         color_rank = sheep_priority(state, ent) if wool_prey else (0, 0)
@@ -2563,11 +2587,12 @@ class GatherFood(Skill):
             if is_night_shelter_window(latest):
                 raise Replan("宽域补粮期间进入夜间避险窗口")
             card_hit("C-969", f"近场无可用食物，完成 {radius} 格环带扫描")
+            max_height = _hunt_height_limit(_hunt_in_crisis(state, latest))
             targets = [
                 (row["pos"], bare(row["name"])) for row in entities
                 if _is_food_prey(row) and bare(row["name"]) != "rabbit" and row["id"] not in cooled
                 and inner < math.dist(origin, row["pos"]) <= radius
-                and abs(row["pos"][1] - origin[1]) <= _HUNT_MAX_HEIGHT_DELTA
+                and _within_hunt_height(abs(row["pos"][1] - origin[1]), max_height)
             ]
             targets.extend(
                 (row["pos"], bare(row["name"])) for row in blocks
@@ -2605,6 +2630,7 @@ class GatherFood(Skill):
         last_radius = None
         for last_radius, sources in groups:
             origin = feet_pos(st)
+            max_height = _hunt_height_limit(_hunt_in_crisis(state, st)) if wide else None
             candidates = {}
             for pos, kind in sources:
                 cell = block_cell(pos)
@@ -2616,9 +2642,17 @@ class GatherFood(Skill):
                 x, y, z = cell
                 target = (x + 0.5, y, z + 0.5)
                 distance = math.dist(origin, target)
-                limit = _WIDE_ANIMAL_RADIUS if kind in _FOOD_ANIMAL_LANDMARKS else _FOOD_LANDMARK_RADIUS
-                if distance <= limit and (not wide or abs(y - origin[1]) <= _HUNT_MAX_HEIGHT_DELTA):
-                    candidates[cell] = distance, target, kind
+                animal = kind in _FOOD_ANIMAL_LANDMARKS
+                limit = _WIDE_ANIMAL_RADIUS if animal else _FOOD_LANDMARK_RADIUS
+                if distance > limit:
+                    continue
+                if max_height is not None:
+                    if animal:
+                        if not _within_hunt_height(abs(pos[1] - origin[1]), max_height):
+                            continue
+                    elif abs(y - origin[1]) > _WIDE_NON_ANIMAL_MAX_HEIGHT_DELTA:
+                        continue
+                candidates[cell] = distance, target, kind
             nearest = sorted(candidates, key=lambda cell: (wide and candidates[cell][2] == "village", candidates[cell][0]))
             max_tries = 1 if wide and not rings else _FOOD_LANDMARK_MAX_TRIES
             for anchor in nearest[:max_tries]:
