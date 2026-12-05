@@ -16,7 +16,7 @@ from .interaction import use_item_on
 from .items import AIR, SOLID_SUPPORT, bare
 from .lava_tunnel import lava_tunnel_range
 from .mining_terrain import mining_blocks
-from .sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, block_cell, eye_pos, eye_to_block_dist, ray_clear_to_point
 from .world_memo import memo_for
 
 # The diamond layer is the natural piggyback window; a surface lake or the Nether is not.
@@ -97,7 +97,7 @@ def opportunistic_lava_blocker(state, status) -> str:
 
 
 def _empty_water_bucket(ex, state):
-    """Pour the spare water onto checked dry ground so its bucket can hold lava."""
+    """Empty the bucket only into a verified basin that cannot flood nearby treads."""
     status = state.refresh_status(ex.client, max_age_s=0)
     if not status.get("pos") or state.count("water_bucket") < 1:
         return False
@@ -117,17 +117,25 @@ def _empty_water_bucket(ex, state):
     probes = [cell for pos in nearby
               for cell in (pos, (pos[0], pos[1] - 1, pos[2]), (pos[0], pos[1] + 1, pos[2]), *sides(pos))]
     snapshot = mining_blocks(ex, probes, force=True)
-    known = set(lava_columns)
+    eye = eye_pos(status)
+    rejected_spill = False
 
-    def skip(cell):
-        return (cell in (stance, (sx, sy + 1, sz)) or cell[::2] in known
-                or bare(snapshot.get(cell, {}).get("name")) not in AIR
-                or bare(snapshot.get((cell[0], cell[1] - 1, cell[2]), {}).get("name")) not in SOLID_SUPPORT
-                or bare(snapshot.get((cell[0], cell[1] + 1, cell[2]), {}).get("name")) not in AIR
-                or any(bare(snapshot.get(near, {}).get("name")) in _LAVA_NAMES for near in sides(cell)))
+    def name(cell):
+        return bare(snapshot.get(cell, {}).get("name"))
 
     for pos in nearby:
-        if skip(pos):
+        x, y, z = pos
+        if (pos[::2] in lava_columns or name(pos) not in AIR
+                or name((x, y - 1, z)) not in SOLID_SUPPORT or name((x, y + 1, z)) not in AIR):
+            continue
+        walls = tuple(map(name, sides(pos)))
+        if not all(wall in SOLID_SUPPORT for wall in walls):
+            if not rejected_spill and _LAVA_NAMES.isdisjoint(walls):
+                card_hit("C-1577", "倒水位虽有干燥实底，但侧向不封闭，拒绝淹湿矿道")
+                rejected_spill = True
+            continue
+        if (eye_to_block_dist(status, pos) > DIG_EYE_REACH
+                or not ray_clear_to_point(ex, eye, (x + 0.5, y + 0.01, z + 0.5))):
             continue
         empty, full = state.count("bucket"), state.count("water_bucket")
         yield from use_item_on(ex, state, list(pos), "water_bucket", stop_on=("hurt", "death"))
