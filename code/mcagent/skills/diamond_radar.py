@@ -6,7 +6,7 @@ walkable cells, proof of a natural cave, or permission to dig toward it.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from math import dist, hypot, isfinite
 from time import monotonic
 
@@ -42,6 +42,21 @@ _NO_GEOMETRY = {None, "", "unknown", "void_air"}
 _ANCHOR_LANDMARKS = ("cave", "ravine", "lush_caves", "dripstone_caves", "lava_source", "lava")
 _Section = list[str | None]
 _Hit = tuple[Cell, str, float]
+
+
+def nearest_layer_ore(origin: Cell, ores: Iterable[Cell], *, dy: int = 4, radius: float = 64.0) -> Cell | None:
+    """Pick the closest recorded diamond level enough for a 1x2 tunnel; no new probes."""
+    best = None
+    for ore in ores:
+        if abs(ore[1] - origin[1]) > dy:
+            continue
+        distance = dist(origin, block_center(ore))
+        if distance > radius:
+            continue
+        rank = (distance, ore)
+        if best is None or rank < best[0]:
+            best = (rank, ore)
+    return best[1] if best is not None else None
 
 
 def _stance(status: Mapping) -> Point3 | None:

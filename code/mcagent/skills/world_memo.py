@@ -678,6 +678,82 @@ def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+_DIAMOND_CAMP_STATIONS = ("crafting_table", "furnace")
+_DIAMOND_CAMP_MIN_Y, _DIAMOND_CAMP_MAX_Y = -64, 0
+
+
+def _camp_cells(
+    value: Any, *, level: int | None = None, stair: bool = False,
+) -> tuple[Cell, ...] | None:
+    """Parse a unique cell chain; consecutive cells step once horizontally (optionally one down)."""
+    if not isinstance(value, (list, tuple)):
+        return None
+    cells: list[Cell] = []
+    for item in value:
+        cell = _parse_cell(item)
+        if cell is None:
+            return None
+        cells.append(cell)
+    if len(set(cells)) != len(cells):
+        return None
+    if level is not None and any(cell[1] != level for cell in cells):
+        return None
+    for (x, y, z), (bx, by, bz) in zip(cells, cells[1:]):
+        if abs(x - bx) + abs(z - bz) != 1 or y != by and not (stair and y - by == 1):
+            return None
+    return tuple(cells)
+
+
+def _copy_diamond_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
+    entry = camp.get("shaft_entry")
+    stations = camp.get("stations") if isinstance(camp.get("stations"), Mapping) else {}
+    return {
+        "pos": list(camp["pos"]),
+        "depth": int(camp["depth"]),
+        "shaft_entry": list(entry) if entry is not None else None,
+        "heading": [int(v) for v in camp["heading"]],
+        "route": [list(cell) for cell in camp.get("route") or ()],
+        "tunnel": [list(cell) for cell in camp.get("tunnel") or ()],
+        "stations": {
+            str(kind): list(cell) for kind, cell in stations.items() if kind in _DIAMOND_CAMP_STATIONS
+        },
+        "sealed": bool(camp.get("sealed", True)),
+        "created_at": float(camp.get("created_at", 0.0)),
+        "updated_at": float(camp.get("updated_at", 0.0)),
+    }
+
+
+def _camp_station_cells(stations: Optional[Mapping[str, Any]]) -> dict[str, Cell]:
+    if not isinstance(stations, Mapping):
+        return {}
+    cells: dict[str, Cell] = {}
+    for raw_kind, raw_cell in stations.items():
+        kind = str(raw_kind).strip().lower()
+        cell = _parse_cell(raw_cell)
+        if kind in _DIAMOND_CAMP_STATIONS and cell is not None:
+            cells[kind] = cell
+    return cells
+
+
+def _build_diamond_camp(
+    pos: Cell, *, depth: int, heading: list[int], shaft_entry: Cell | None, route: tuple[Cell, ...],
+    tunnel: tuple[Cell, ...], stations: Mapping[str, Cell], sealed: bool,
+    created_at: float, updated_at: float,
+) -> dict[str, Any]:
+    return {
+        "pos": list(pos),
+        "depth": int(depth),
+        "shaft_entry": list(shaft_entry) if shaft_entry is not None else None,
+        "heading": list(heading),
+        "route": [list(cell) for cell in route],
+        "tunnel": [list(cell) for cell in tunnel],
+        "stations": {str(kind): list(cell) for kind, cell in stations.items()},
+        "sealed": bool(sealed),
+        "created_at": float(created_at),
+        "updated_at": float(updated_at),
+    }
+
+
 def _is_recovery_kit_item(name: str) -> bool:
     b = bare(name).strip().lower()
     if not b:
@@ -951,6 +1027,41 @@ def _parse_checkpoint_shaft(raw: Any) -> dict[str, Any] | None:
     return shaft
 
 
+def _parse_checkpoint_diamond_camp(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    pos, depth, heading = _parse_cell(raw.get("pos")), raw.get("depth"), _parse_heading(raw.get("heading"))
+    if (pos is None or type(depth) is not int or depth != pos[1] or heading is None
+            or not _DIAMOND_CAMP_MIN_Y <= depth <= _DIAMOND_CAMP_MAX_Y):
+        return None
+    entry = None
+    if raw.get("shaft_entry") is not None:
+        if (entry := _parse_cell(raw["shaft_entry"])) is None:
+            return None
+    route: tuple[Cell, ...] = ()
+    if raw.get("route") is not None:
+        if (route := _camp_cells(raw["route"], stair=True) or ()) and route[-1] != pos:
+            return None
+        if route and entry is not None and route[0] != entry:
+            return None
+        if route:
+            entry = route[0]
+    tunnel: tuple[Cell, ...] = ()
+    if raw.get("tunnel") is not None:
+        if (tunnel := _camp_cells(raw["tunnel"], level=pos[1]) or ()) and tunnel[0] != pos:
+            return None
+    stations = _camp_station_cells(raw.get("stations"))
+    sealed = raw.get("sealed", True)
+    created = _finite_float(raw.get("created_at", 0.0))
+    updated = _finite_float(raw.get("updated_at", 0.0))
+    if type(sealed) is not bool or created is None or updated is None:
+        return None
+    return _build_diamond_camp(
+        pos, depth=depth, heading=heading, shaft_entry=entry, route=route, tunnel=tunnel,
+        stations=stations, sealed=sealed, created_at=created, updated_at=updated,
+    )
+
+
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
@@ -985,6 +1096,7 @@ class WorldResourceMemo:
         self.startup_wood_plan: tuple[Point3, Cell] | None = None
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
+        self._diamond_camps: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
         self._death_ledger: dict[str, list[dict[str, Any]]] = {}
         self._diamond_pick_seen = False
@@ -1032,6 +1144,7 @@ class WorldResourceMemo:
             self.startup_wood_plan = None
             self._shelter_work.clear()
             self._mine_shafts.clear()
+            self._diamond_camps.clear()
             self._mine_shelter_exit = None
             self._death_ledger.clear()
             self._diamond_pick_seen = False
@@ -3078,6 +3191,97 @@ class WorldResourceMemo:
             shaft = self._mine_shafts.get(dim)
             return _copy_shaft(shaft) if shaft is not None else None
 
+    def get_diamond_camp(self, *, dimension: str = "overworld") -> Optional[dict[str, Any]]:
+        """返回已核验的钻石层营地（位置、井道、来路、横巷），未登记时 `None`。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            camp = self._diamond_camps.get(dim)
+            return _copy_diamond_camp(camp) if camp is not None else None
+
+    def set_diamond_camp(
+        self, pos: Any, *, dimension: str = "overworld", shaft_entry: Any = None,
+        depth: Optional[int] = None, heading: Sequence[int] = (1, 0),
+        route: Sequence[Sequence[int]] = (), tunnel: Sequence[Sequence[int]] = (),
+        stations: Optional[Mapping[str, Any]] = None, sealed: bool = True,
+    ) -> dict[str, Any]:
+        """创建/覆盖钻石层营地；路线必须把井口连到营地，横巷必须在同一层连通。"""
+        dim = _norm_dim(dimension)
+        cell = block_cell(pos)
+        depth_y = _require_int(depth, "营地深度") if depth is not None else int(cell[1])
+        if not _DIAMOND_CAMP_MIN_Y <= depth_y <= _DIAMOND_CAMP_MAX_Y:
+            raise ValueError(f"钻石层营地深度须在 {_DIAMOND_CAMP_MIN_Y}..{_DIAMOND_CAMP_MAX_Y}；收到 {depth_y!r}")
+        if depth_y != cell[1]:
+            raise ValueError(f"营地深度 {depth_y!r} 与位置 Y={cell[1]!r} 不符")
+        head = _parse_heading(heading)
+        if head is None:
+            raise ValueError(f"非法营地朝向: {heading!r}")
+        entry = block_cell(shaft_entry) if shaft_entry is not None else None
+        route_cells = _camp_cells(list(route), stair=True)
+        if route:
+            if route_cells is None or len(route_cells) < 2 or route_cells[-1] != cell:
+                raise ValueError("营地来路必须是一条连到营地落脚格的唯一格链")
+            if entry is not None and route_cells[0] != entry:
+                raise ValueError("营地来路须从登记的井口开始")
+            entry = route_cells[0] if entry is None else entry
+            if len(set(route_cells)) != len(route_cells):
+                raise ValueError("营地来路存在重复格")
+        tunnel_cells = _camp_cells(list(tunnel), level=cell[1])
+        if tunnel and (tunnel_cells is None or tunnel_cells[0] != cell):
+            raise ValueError("营地横巷须从营地落脚格开始，且保持同层连通")
+        station_cells = _camp_station_cells(stations)
+        now = time.time()
+        record = _build_diamond_camp(
+            cell, depth=depth_y, heading=head, shaft_entry=entry, route=route_cells or (),
+            tunnel=tunnel_cells or (), stations=station_cells, sealed=bool(sealed),
+            created_at=now, updated_at=now,
+        )
+        with self._lock:
+            existing = self._diamond_camps.get(dim)
+            if existing is not None:
+                record["created_at"] = float(existing.get("created_at", now))
+            self._diamond_camps[dim] = record
+            self.checkpoint_revision += 1
+            return _copy_diamond_camp(record)
+
+    def update_diamond_camp(
+        self, *, dimension: str = "overworld", pos: Any = None, depth: Optional[int] = None,
+        heading: Optional[Sequence[int]] = None, route: Optional[Sequence[Sequence[int]]] = None,
+        tunnel: Optional[Sequence[Sequence[int]]] = None, stations: Optional[Mapping[str, Any]] = None,
+        sealed: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        """增量更新营地落脚、来路或横巷；未登记时返回 `None`。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            existing = self._diamond_camps.get(dim)
+            if existing is None:
+                return None
+            cell = block_cell(pos) if pos is not None else block_cell(existing["pos"])
+            depth_y = _require_int(depth, "营地深度") if depth is not None else int(existing["depth"])
+            if depth_y != cell[1] or not _DIAMOND_CAMP_MIN_Y <= depth_y <= _DIAMOND_CAMP_MAX_Y:
+                raise ValueError("营地深度须等于落脚格 Y 且在允许的钻石层范围")
+            head = _parse_heading(heading) if heading is not None else list(existing["heading"])
+            if head is None:
+                raise ValueError(f"非法营地朝向: {heading!r}")
+            route_cells = (_camp_cells(list(route), stair=True) if route is not None
+                           else tuple(map(tuple, existing["route"])))
+            if route_cells is None or (route_cells and (len(route_cells) < 2 or route_cells[-1] != cell)):
+                raise ValueError("营地来路必须是一条连到营地落脚格的唯一格链")
+            tunnel_cells = (_camp_cells(list(tunnel), level=cell[1]) if tunnel is not None
+                            else tuple(map(tuple, existing["tunnel"])))
+            if tunnel is not None and (not tunnel_cells or tunnel_cells[0] != cell):
+                raise ValueError("营地横巷须从营地落脚格开始，且保持同层连通")
+            stations_cells = (_camp_station_cells(stations) if stations is not None
+                              else {str(k): tuple(v) for k, v in (existing.get("stations") or {}).items()})
+            record = _build_diamond_camp(
+                cell, depth=depth_y, heading=head, shaft_entry=existing.get("shaft_entry"),
+                route=route_cells or (), tunnel=tunnel_cells or (), stations=stations_cells,
+                sealed=existing.get("sealed", True) if sealed is None else bool(sealed),
+                created_at=float(existing.get("created_at", 0.0)), updated_at=time.time(),
+            )
+            self._diamond_camps[dim] = record
+            self.checkpoint_revision += 1
+            return _copy_diamond_camp(record)
+
     @property
     def primary_mine_shaft(self) -> Optional[dict[str, Any]]:
         """主世界主矿井档案的防御性副本，未记录时返回 `None`。"""
@@ -3641,6 +3845,7 @@ class WorldResourceMemo:
                 "survey_sectors_done": {dim: sorted(ss) for dim, ss in self.survey_sectors_done.items() if ss},
                 "camps": {dim: _copy_camp(camp) for dim, camp in self._camps.items()},
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
+                "diamond_camps": {dim: _copy_diamond_camp(c) for dim, c in self._diamond_camps.items()},
                 "death_ledger": {dim: [_copy_death(death) for death in entries]
                                  for dim, entries in self._death_ledger.items()},
                 "spawn_positions": {dim: list(cell) for dim, cell in self._spawn_pos.items()},
@@ -4007,6 +4212,13 @@ class WorldResourceMemo:
                 continue
             new_mine_shafts[_norm_dim(raw_dim)] = shaft
 
+        new_diamond_camps = {}
+        for raw_dim, raw_camp in mapping("diamond_camps").items():
+            if (camp := _parse_checkpoint_diamond_camp(raw_camp)) is None:
+                skipped["diamond_camps 营地或来路非法"] += 1
+                continue
+            new_diamond_camps[_norm_dim(raw_dim)] = camp
+
         new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
         for row in rows("station_meta"):
             if not isinstance(row, dict):
@@ -4181,6 +4393,7 @@ class WorldResourceMemo:
                 self._seed_camp_chests_locked(dim, camp)
             self._shelter_work.clear()
             self._mine_shafts = new_mine_shafts
+            self._diamond_camps = new_diamond_camps
             self._mine_shelter_exit = None
             self._death_ledger = new_death_ledger
             self._diamond_pick_seen = diamond_pick_seen

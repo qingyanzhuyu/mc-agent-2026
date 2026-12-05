@@ -9,6 +9,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, is_mine_night_window
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
+from .diamond_camp import camp_route, diamond_camp, route_ready
 from .field import settle_local_status
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, is_open_air_block
 from .mine_return import (
@@ -146,6 +147,9 @@ def _observed_unsafe_surface(state, cell):
 def _known_routes(state, st):
     shaft = saved_shaft_route(memo_for(state).get_mine_shaft())
     routes = {tuple(shaft)} if shaft else set()
+    camp = diamond_camp(state)
+    if camp is not None and route_ready(camp):
+        routes.add(tuple(camp_route(camp)))
     for waypoints in recorded_mine_waypoints(state):
         route = tuple(map(block_cell, waypoints))
         if len(route) > 1 and len(set(route)) == len(route) and all(_stair_edge(a, b) for a, b in pairwise(route)):

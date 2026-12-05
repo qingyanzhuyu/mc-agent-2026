@@ -36,6 +36,7 @@ from ..skills.corpse_recovery import defer_corpse_for_safety
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
+from ..skills.diamond_camp import at_camp, camp_kit_block, diamond_camp
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, MineDiamond, _already_has_gear, diamond_craft_hold_released,
     diamond_stance_retry_remaining, nearby_deep_diamond_shaft,
@@ -2146,14 +2147,23 @@ class RulePlanner:
                                 objective_deferred=True, idle_wake_on="day")
         return None
 
+    @staticmethod
+    def _at_diamond_camp(state: State) -> bool:
+        camp = diamond_camp(state)
+        return camp is not None and at_camp(state.st, camp) and not camp_kit_block(state)
+
     def _night_mine_surface_wait(
         self, state: State, skill_name: str, *, food_return: bool,
     ) -> Optional[PlanDecision]:
         st = state.st
+        pos = st.get("pos")
+        known_mine = pos is not None and is_in_known_mine(state, pos)
+        camp_hold = pos is not None and not known_mine and self._at_diamond_camp(state)
         if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
                 and is_mine_night_window(st) and not food_return
                 and best_pickaxe(state) in STONE_OR_BETTER_PICKS
-                and (pos := st.get("pos")) and is_in_known_mine(state, pos)
+                and pos
+                and (known_mine or camp_hold)
                 and safe_for_night_work(state, st, clear_dist=12.0)):
             self._last_selected_goal_id = None
             if (shelter := shelter_at_stance(state, st)) is not None:
@@ -2161,6 +2171,8 @@ class RulePlanner:
             if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
                 return seal
             if is_night_shelter_window(st):
+                if camp_hold:
+                    card_hit("C-1508", "夜间把已核验钻石层营地视作已知矿道，不派返表")
                 card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
                 return PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill_name} 冒夜返表",
                                     objective_deferred=True, idle_wake_on="day")
