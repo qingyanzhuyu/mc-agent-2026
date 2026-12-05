@@ -74,7 +74,7 @@ class TerrainViewMiningTests(unittest.TestCase):
             if name != "stone":
                 self.assertNotIn("properties", blocks[cell])
 
-    def test_mining_snapshot_keeps_fluid_collision_and_occluded_point_reads(self):
+    def test_mining_snapshot_trusts_explicit_occluded_cell_as_solid_without_point_read(self):
         gateway = _MiningGateway()
         layout = {
             (5, 65, 5): ("water", {"level": 7}),
@@ -95,9 +95,14 @@ class TerrainViewMiningTests(unittest.TestCase):
 
         blocks = mining_blocks(section, layout, need_props=True, opaque={hidden})
 
-        self.assertEqual({cell: (block["name"], block["properties"]) for cell, block in blocks.items()}, layout)
+        # A caller that marks a cell as geometry-only gets the anonymous solid marker;
+        # safety-state cells outside that opt-in still take the single-cell read.
+        self.assertEqual(blocks[hidden], {"name": "occluded"})
+        for cell, (name, properties) in layout.items():
+            if cell != hidden:
+                self.assertEqual((blocks[cell]["name"], blocks[cell]["properties"]), (name, properties))
         self.assertEqual(gateway.sections, {(0, 4, 0): 1})
-        self.assertEqual(gateway.reads, Counter(layout.keys()))
+        self.assertEqual(gateway.reads, Counter(layout.keys() - {hidden}))
 
     def test_mining_snapshot_respects_explicit_property_predicate(self):
         gateway = _MiningGateway()

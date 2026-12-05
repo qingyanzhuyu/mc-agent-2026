@@ -20,7 +20,9 @@ from .terrain_view import _decode, _index, _section
 from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
 
 _RADIUS = 128
-_SCAN_SPACING = 12
+_SCAN_SPACING = 24.0
+_SHALLOW_ORES_ABOVE_Y = 18  # C-1504: shallow descent only needs diamond guidance.
+_LAVA_SCAN_SPACING = 32.0
 GUIDANCE_RADIUS = 64
 ORE_LAVA_RADIUS = 16
 LAVA_TYPES = ("lava",)  # The block ID is lava even when its level is nonzero (§3.3).
@@ -139,19 +141,27 @@ class OreRadar:
         return names
 
     def scan(self, ex, state, status: Mapping) -> None:
-        """Scan at the first mine stance, first y≤16 stance, and every 12 blocks thereafter."""
+        """Scan at the first mine stance, first y≤16 stance, and every 24 blocks thereafter."""
         if (origin := _stance(status)) is None or ledger_dimension(state, status.get("dimension")) != "overworld":
             return
         deep = origin[1] <= 16
         if (self._last_scan is not None and (self._scanned_deep or not deep)
                 and dist(origin, self._last_scan) < _SCAN_SPACING):
+            card_hit("C-1504", "探钻 128m 扫描步进放大到 24m，位移不足不再重复双扫")
             return
         self._last_scan = origin
         self._scanned_deep |= deep
         card_hit("C-1259", "矿道分层触发 128 格暴露矿扫描，钻石单扫")
         client = ex.client
         hits: dict[Cell, tuple[str, float]] = {}
-        for types in (_DIAMONDS, tuple(_OTHER_ORES)):
+        if origin[1] > _SHALLOW_ORES_ABOVE_Y:
+            # Companion ores can sit far below the descent; their 128 m scan is deferred
+            # until the diamond-layer stance already performs a fresh scan (C-1504).
+            card_hit("C-1504", "Y>18 浅层下阶只扫 128m 钻石，跳过伴生矿 128m 扫描")
+            scans = (_DIAMONDS,)
+        else:
+            scans = (_DIAMONDS, tuple(_OTHER_ORES))
+        for types in scans:
             result = client.find_blocks(types=list(types), radius=_RADIUS, limit=_FIND_LIMIT)
             for cell, name, distance in _find_hits(result, types, origin):
                 hits.setdefault(cell, (name, distance))
@@ -183,17 +193,18 @@ class OreRadar:
                                         dist=distance)
 
     def lava_clear(self, ex, status: Mapping, ore: Cell) -> bool:
-        """Filter guidance by observed lava; the opening must still be checked afresh."""
+        """Filter guidance by observed lava; refresh on demand no more than once per 32 blocks."""
         origin = feet_pos(status)
         center = block_center(ore)
-        if self._lava_scan is None or dist(origin, self._lava_scan[0]) >= _SCAN_SPACING:
-            radius = GUIDANCE_RADIUS + ORE_LAVA_RADIUS + _SCAN_SPACING + 1
+        if self._lava_scan is None or dist(origin, self._lava_scan[0]) >= _LAVA_SCAN_SPACING:
+            radius = GUIDANCE_RADIUS + ORE_LAVA_RADIUS + int(_LAVA_SCAN_SPACING) + 1
             limit = 500  # The bundled local bridge caps /find_blocks at 500 results.
             result = ex.client.find_blocks(types=LAVA_TYPES, radius=radius, limit=limit)
             rows = result.get("blocks")
             hits = tuple(_find_hits(result, LAVA_TYPES, origin, limit=limit))
             if not isinstance(rows, list) or len(hits) != len(rows):
                 return False
+            card_hit("C-1504", "露钻候选按需按 32m 步进刷新岩浆覆盖，不再每 12m 白扫")
             card_hit("C-1336", "露钻雷达已用 lava 完成岩浆扫描")
             card_hit("C-1332", "露钻雷达完成不超过网关 500 条上限的岩浆扫描")
             # A capped result only covers the ball inside its last (furthest) hit.

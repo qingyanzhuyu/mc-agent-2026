@@ -74,18 +74,22 @@ class DiamondRadarTests(unittest.TestCase):
         self.radar.scan_wall(self.ex, self.state, _status(y=41), (3, 12, 4))
         self.assertFalse(self.gateway.find_calls)
         self.assertFalse(self.gateway.section_calls)
-        for status, passes in (
-            (_status(y=40), 1), (_status(y=39), 1), (_status(y=26), 2),
-            (_status(y=16.1), 2), (_status(y=16), 3), (_status(x=12.4, y=16), 3),
-            (_status(x=12.5, y=16), 4),
+        for status, calls in (
+            (_status(y=40), 1),            # 首次矿层站位：浅层下阶只扫钻石
+            (_status(y=39), 1),
+            (_status(y=19), 1),
+            (_status(y=16), 3),            # 首入钻石层立即补扫伴生矿
+            (_status(x=12.4, y=16), 3),
+            (_status(x=24.5, y=16), 5),    # 位移满 24 m 才再次扫描
         ):
             self.scan(status)
-            self.assertEqual(len(self.gateway.find_calls), 2 * passes)
-        diamond, other = self.gateway.find_calls[:2]
-        self.assertEqual(diamond[:2], (["diamond_ore", "deepslate_diamond_ore"], 128))
+            self.assertEqual(len(self.gateway.find_calls), calls)
+        diamond, other = self.gateway.find_calls[0], self.gateway.find_calls[2]
+        self.assertEqual(diamond, (["diamond_ore", "deepslate_diamond_ore"], 128, 128))
         self.assertEqual(other[1], 128)
         self.assertTrue({"iron_ore", "gold_ore", "redstone_ore", "lapis_ore"} <= set(other[0]))
         self.assertNotIn("nether_gold_ore", other[0])
+        self.assertEqual(self.gateway.find_calls[3:5], [diamond, other])
 
     def test_genuine_find_hits_and_tri_state_neighbor_evidence(self):
         exposed, glass, remote = (4, 7, 4), (8, 7, 4), (49, 7, 4)
