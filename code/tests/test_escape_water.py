@@ -17,8 +17,9 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _escape_covered_water, _flee_hostile, _observed_roof, _solid_overhead, escape_hazard_step,
-    escape_water_to_shore, open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _memo_land_bearing, _observed_roof, _open_water_heading,
+    _open_water_search, _solid_overhead, escape_hazard_step, escape_water_to_shore,
+    open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -1958,6 +1959,120 @@ class TestEscapeWater(unittest.TestCase):
             self.assertFalse(ok)
             self.assertGreater(world.st["pos"][2], before + 0.9)
         self.assertEqual(world.move_requests, [])
+
+    def test_memo_camp_guides_open_water_swim_before_blind_or_spawn(self) -> None:
+        # Both when the spawn platform was just bypassed and when the near spawn
+        # cell is otherwise admissible, the recorded camp bearing wins.
+        for bypassed in ((1, 64, 0), None):
+            with self.subTest(bypassed=bypassed):
+                world = EscapeWorld(pos=(3.5, 62.3, 0.5), blocks=_floating_ocean_blocks(), in_water=True)
+                world.st["on_ground"] = False
+                world.find_blocks_reply = {"blocks": []}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_spawn([0, 64, 0])
+                memo.set_camp([40, 63, 0])
+                search = _open_water_search(state)
+                search.bypassed_shore = bypassed
+                search.scan_origin = state.pos
+                search.rescan_at = time.monotonic() + 60
+
+                yaw, search, mode, swim_shore = _open_water_heading(
+                    ex, state, voxel_cache_for(state), "overworld", tuple(state.pos), None, set(),
+                    submerged=False,
+                )
+
+                self.assertEqual(mode, "shore")
+                self.assertIsNone(swim_shore)  # A recorded bearing, not a pathfinder destination.
+                self.assertEqual(search.memo_guide, (40, 63, 0))
+                dx, dz = 40.5 - state.pos[0], 0.5 - state.pos[2]
+                self.assertAlmostEqual(
+                    math.remainder(yaw, math.tau), math.remainder(math.atan2(-dx, -dz), math.tau), places=3,
+                )
+
+    def test_memo_landmark_guides_but_same_platform_or_far_records_do_not(self) -> None:
+        def bearing(landmark, *, start=(3.5, 62.3, 0.5), bypassed=(1, 64, 0)):
+            world = EscapeWorld(pos=start, blocks=_floating_ocean_blocks(), in_water=True)
+            world.st["on_ground"] = False
+            ex, state = world.session()
+            memo_for(state).record_landmark("savanna", list(landmark))
+            search = _open_water_search(state)
+            search.bypassed_shore = bypassed
+            return _memo_land_bearing(
+                state, "overworld", tuple(state.pos), search, set(), bypassed=bypassed,
+            )
+
+        # ep-001017: the savanna records were 70-83 m away while the 16 m radar saw only water.
+        self.assertEqual(bearing((40, 69, 0)), (40, 69, 0))
+        # A record sharing the bypassed floating platform is not mainland; 6 m is its footprint.
+        self.assertIsNone(bearing((12, 68, 0), start=(30.5, 62.3, 0.5), bypassed=(6, 64, 0)))
+        self.assertEqual(bearing((13, 69, 0), start=(30.5, 62.3, 0.5), bypassed=(6, 64, 0)), (13, 69, 0))
+        # A cave record and a 96 m-plus mainland record cannot be swum to from the surface.
+        self.assertIsNone(bearing((40, 30, 0)))
+        self.assertIsNone(bearing((103, 69, 0)))
+
+    def test_memo_camp_heading_survives_radar_rescans_inside_the_window(self) -> None:
+        world = EscapeWorld(pos=(3.5, 62.3, 0.5), in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        world.on_control = lambda req: _swim_one_block(world, req)
+        ex, state = world.session()
+        memo_for(state).set_camp([40, 63, 0])
+        search = _open_water_search(state)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() - 1  # Rescan the 16 m radar on every dispatch.
+
+        for _ in range(6):
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+            self.assertFalse(ok)
+
+        self.assertGreater(world.st["pos"][0], 8.0)
+        self.assertEqual(world.move_requests, [])
+        # Every dispatch keeps the memo bearing instead of blind-turning off it.
+        self.assertTrue(world.control_requests)
+        self.assertTrue(all(req["yaw"] < -1.5 for req in world.control_requests))
+
+    def test_memo_land_guide_swims_to_the_real_island_shore(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-9, 41) for z in range(-9, 10) for y in (61, 62)}
+        blocks.update({(x, 60, z): "stone" for x in range(-9, 41) for z in range(-9, 10)})
+        blocks.update({(x, y, z): "sand" for x in range(40, 45) for z in range(-9, 10) for y in (62, 63)})
+        blocks.update({(x, y, z): "air" for x in range(40, 45) for z in range(-9, 10) for y in (64, 65)})
+        world = EscapeWorld(pos=(0.5, 62.0, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn([0, 64, 0])
+        memo.set_camp([40, 63, 0])
+        search = _open_water_search(state)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+
+        def radar(types=None, radius=16, limit=32, properties=None, mature=None):
+            x, _, z = world.st["pos"]
+            if math.hypot(40.5 - x, 0.5 - z) > 16:
+                return {"blocks": []}
+            return {"blocks": [{"name": "sand", "pos": [40, 63, 0]}]}
+
+        def move(dest):
+            world.st.update(pos=[float(dest[0]), 64.0, float(dest[2])], in_water=False,
+                            submerged=False, on_ground=True)
+
+        world.find_blocks = radar
+        world.on_control = lambda req: _swim_one_block(world, req)
+        world.on_move = move
+
+        ok = False
+        for _ in range(6):
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=10), ex)
+            if ok:
+                break
+
+        self.assertTrue(ok)
+        self.assertFalse(state.st["in_water"])
+        self.assertGreaterEqual(state.pos[0], 39.0)
+        self.assertGreaterEqual(len(world.control_requests), 20)
+        self.assertTrue(all(req["yaw"] < -1.5 for req in world.control_requests))
+        self.assertGreaterEqual(world.move_requests[-1]["pos"][0], 40.0)
 
     def test_near_spawn_swims_out_from_under_reef_before_trying_to_surface(self) -> None:
         start = (-0.5, 61.2, -0.5)

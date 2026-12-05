@@ -39,7 +39,9 @@ from .sightline import (
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
 from .tunnel_seal import TunnelSeal, protected_tunnel_seal, tunnel_hostile_isolated
 from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
-from .world_memo import is_water_bucket_source, memo_for, nearest_water_source
+from .world_memo import (
+    BIOME_BLOCK_FINGERPRINTS, is_water_bucket_source, memo_for, nearest_water_source,
+)
 
 if TYPE_CHECKING:
     from ..runtime import Executor, InWallHurt, State
@@ -85,6 +87,21 @@ _SHORELESS_COOLDOWN_S = 60.0
 _SHORELESS_MAX_COOLDOWN_S = 300.0
 _RESURFACE_RADIUS = 2.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
+# The offshore radar only sees 16 m of water.  Beyond it the memo already knows
+# where the explored land is; a camp/bed/table or a land-biome landmark is a
+# verified-observation bearing, not a guessed coordinate (see `_memo_land_bearing`).
+_MEMO_LAND_MIN_DIST = 16.0
+_MEMO_LAND_MAX_DIST = 96.0
+_MEMO_LAND_MAX_RISE = 24  # A land record inside a deep cave is not a swim target.
+_MEMO_LAND_MAX_DROP = 6
+_MEMO_LAND_RECHECK_S = 5.0
+_MEMO_LAND_ARRIVE_DIST = 3.0
+_MEMO_LAND_SWITCH_RATIO = 1.5  # Keep the current bearing unless another lead is much closer.
+_MEMO_LAND_PLATFORM_RADIUS = 6  # Same-platform records share the floating slab's footprint.
+_MEMO_LAND_LANDMARK_KINDS: tuple[str, ...] = tuple(sorted(
+    (set(BIOME_BLOCK_FINGERPRINTS) - {"warm_ocean_ruins"})
+    | {"village", "pillager_outpost", "bee_nest"},
+))
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
 _NIGHT_OPEN_WATER_RADIUS = 5
 _NIGHT_SWIM_EXTRA_PULSES = 30
@@ -162,6 +179,8 @@ class _OpenWaterSearch:
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
     bypassed_shore: Cell | None = None
+    memo_guide: Cell | None = None
+    memo_recheck_at: float = 0.0
     shoreless_origin: tuple[float, float, float] | None = None
     shoreless_until: float = 0.0
     shoreless_delay_s: float = 0.0
@@ -1048,6 +1067,65 @@ def _above_water(state: "State", pos: tuple[float, float, float]) -> bool:
     )
 
 
+def _memo_land_bearing(
+    state: "State", dim: str, pos: tuple[float, float, float], search: _OpenWaterSearch,
+    tried: set[Cell], *, bypassed: Cell | None,
+) -> Cell | None:
+    """Nearest recorded surface land from the memo, used as a swim bearing.
+
+    The 16 m offshore radar cannot see a real beach across open water, so without
+    this the swim falls back to a golden-angle blind leg or the isolated respawn
+    platform.  Mid-game the memo already holds the camp and land-biome landmarks
+    (ep-001017: 262 s around a 3x3 slab while savanna records sat 70-83 m away).
+    Candidates are surface records only: camp/bed/table, the confirmed respawn
+    bed, and land-biome landmarks.  Nothing on the platform just bypassed, and
+    nothing further than 96 m, because that is no longer a swim destination.
+    """
+    now = time.monotonic()
+    guide = search.memo_guide
+    gap: float | None = None
+    if guide is not None:
+        gap = math.hypot(guide[0] + 0.5 - pos[0], guide[2] + 0.5 - pos[2])
+        if not _MEMO_LAND_ARRIVE_DIST <= gap <= _MEMO_LAND_MAX_DIST:
+            search.memo_guide = guide = None
+            gap = None
+        elif now < search.memo_recheck_at:
+            return guide
+    fx, fy, fz = block_cell(pos)
+    memo = memo_for(state)
+    raw: list[Any] = []
+    if (camp := memo.get_camp(dimension=dim)) is not None:
+        raw.extend(camp.get(key) for key in ("pos", "bed", "crafting_table"))
+    if (bed := memo.get_respawn_bed(dimension=dim)) is not None:
+        raw.extend((bed.get("pos"), bed.get("foot")))
+    for kind in _MEMO_LAND_LANDMARK_KINDS:
+        raw.extend(memo.landmarks(kind, dimension=dim))
+    best, best_sq = None, _MEMO_LAND_MAX_DIST ** 2
+    seen: set[Cell] = set()
+    for value in raw:
+        vec = _valid_vec3(value)
+        if vec is None:
+            continue
+        x, y, z = block_cell(vec)
+        if (x, z) == (fx, fz) or (x, y, z) in tried:
+            continue
+        if not fy - _MEMO_LAND_MAX_DROP <= y <= fy + _MEMO_LAND_MAX_RISE:
+            continue
+        if (bypassed is not None
+                and (x - bypassed[0]) ** 2 + (z - bypassed[2]) ** 2 <= _MEMO_LAND_PLATFORM_RADIUS ** 2):
+            continue  # A record sharing the bypassed platform is not new land.
+        seen.add((x, y, z))
+        dsq = (x - fx) ** 2 + (z - fz) ** 2
+        if _MEMO_LAND_MIN_DIST ** 2 <= dsq < best_sq:
+            best, best_sq = (x, y, z), dsq
+    if guide is not None and gap is not None and guide in seen and (
+        best is None or best_sq * _MEMO_LAND_SWITCH_RATIO ** 2 >= gap ** 2
+    ):
+        best = guide  # Keep the current bearing unless the new lead is much closer.
+    search.memo_guide, search.memo_recheck_at = best, now + _MEMO_LAND_RECHECK_S
+    return best
+
+
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
@@ -1089,6 +1167,13 @@ def _open_water_heading(
         if submerged and footing is not None and footing[1] > fy + 2:
             footing = None
         spawn = memo_for(state).get_spawn(dimension=dim) if shore is None and footing is None else None
+        guide = None
+        if shore is None and footing is None:
+            guide = _memo_land_bearing(state, dim, pos, search, tried_shores, bypassed=bypassed)
+            if guide is not None:
+                # A recorded camp or land landmark outranks the isolated respawn
+                # platform: it is real explored land, not a guessed coordinate.
+                spawn = None
         if bypassed is not None and spawn is not None and (
             spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
         ):
@@ -1122,6 +1207,18 @@ def _open_water_heading(
                 return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, (
                     "spawn" if spawn is not None else "shore"
                 ), (target if spawn is None else None)
+
+        if guide is not None:
+            # No radar stance, no recent footing and no admissible respawn cell:
+            # swim the recorded land bearing instead of a blind golden-angle leg.
+            dx, dz = guide[0] + 0.5 - pos[0], guide[2] + 0.5 - pos[2]
+            if math.hypot(dx, dz) >= 1.0:
+                if search.detour_idx:
+                    card_hit("C-1535", "朝记忆陆地直游未推进，侧向绕开水面障碍")
+                else:
+                    card_hit("C-1535", "16m 雷达无岸，按记忆中的营地/陆地地标游向真实岛岸")
+                return (math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search,
+                        "shore", None)
 
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
         search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
