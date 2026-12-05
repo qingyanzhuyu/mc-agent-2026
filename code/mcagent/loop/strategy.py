@@ -38,7 +38,7 @@ from .goal_success import (
     GoalSuccessLedger, is_side_goal, stalled_side_ready,
 )
 from .goals import (
-    CORE_MAINLINE_GOALS,
+    CORE_MAINLINE_GOALS, PORTAL_OBSIDIAN_COUNT,
     GoalSpec, _locality_bonus_multiplier, end_entry_priority, eval_item_expr, goal_landmarks_satisfied,
     has_taming_items, is_goal_achieved, is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
     portal_frame_supplied,
@@ -759,6 +759,12 @@ class StrategyOrchestrator:
             # 空手开局时，木石底座可复用于后续铁器路线。
             if bootstrap and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
                 mult *= 1.6
+            prio = c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0)
+            if (core_active and root.id == "lava_bucket"
+                    and state.world_scope()[0] == "overworld"
+                    and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                    and not memo.has_active_portal(dimension="overworld")):
+                prio = max(prio, post_iron_core_priority("enter_the_nether"))
             return (
                 side_rank,
                 not c.env_retry,
@@ -766,7 +772,7 @@ class StrategyOrchestrator:
                 c.sleep_now,
                 c.progression_priority == PICK_RESTORE_PRIORITY,
                 False,
-                c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0),
+                prio,
                 prefer_near_term and c.score > 0 and len(c.missing_prereqs) <= 1,
                 (c.marginal_roi or 0.0) * mult,
             )

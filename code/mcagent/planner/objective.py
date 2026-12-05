@@ -675,13 +675,6 @@ def collect_objective_candidates(
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
         progression_priority = (PICK_RESTORE_PRIORITY if restoring else
                                 diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
-        if (focus_ids is None and g.id == "lava_bucket"
-                and not state.inventory_dirty and state.world_scope()[0] == "overworld"
-                and state.count("obsidian") < goals_mod.PORTAL_OBSIDIAN_COUNT
-                and not memo.has_active_portal(dimension="overworld")
-                and "minecraft:story/lava_bucket" not in completed_advs
-                and "minecraft:story/lava_bucket" not in state.completed_advancements):
-            progression_priority = max(progression_priority, post_iron_core_priority("form_obsidian"))
         if restoring and focused == {"lava_bucket"}:
             card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
         if mining_detour or (prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
@@ -725,7 +718,6 @@ def collect_objective_candidates(
             and (
                 memo.goal_env_rank(scope, "form_obsidian") == GoalEnvRank.RETRY_LAST
                 or memo.goal_env_rank(scope, "enter_the_nether") == GoalEnvRank.RETRY_LAST
-                or (not memo.lava_candidates(origin=status) and not memo.query("obsidian", dimension="overworld"))
             )
         )
         eligible.append(ObjectiveCandidate(
