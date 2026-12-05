@@ -23,6 +23,7 @@ _DAYTIME_RECHECK_MAX_S = 15.0
 _SURVEY_RETRY_S = 240.0
 _SURVEY_BUDGET_S = 120.0
 _SURVEY_ARGS = {"sectors": 4, "radius": 64}
+ENCHANT_TABLE_OBSIDIAN_COUNT = 4
 
 
 def known_lava(memo):
@@ -48,6 +49,10 @@ def _pending(rules, state, gid):
     return None
 
 
+def needs_enchanting_table(state):
+    return state.count("enchanting_table") == 0 and not known_enchanting_table(state)
+
+
 def _preparation(rules, state, *, lava_survey_ready):
     """Yield skill, args, score owner, reason; use normal policy checks before dispatch."""
     memo = memo_for(state)
@@ -57,12 +62,17 @@ def _preparation(rules, state, *, lava_survey_ready):
     portal = _pending(rules, state, "enter_the_nether")
     portal_stock = portal and not memo.has_active_portal(dimension="overworld")
     enchant_ready = enchant is not None and enchant_preparation_ready(state, state.st)
-    needs_table = enchant_ready and not (state.count("enchanting_table") or known_enchanting_table(state))
+    table_missing = enchant is not None and needs_enchanting_table(state)
+    needs_table = enchant_ready and table_missing
     stock = state.count("obsidian")
-    count = 4 if needs_table and stock < 4 else 1 if obsidian and not stock else 0
+    count = ENCHANT_TABLE_OBSIDIAN_COUNT if needs_table and stock < ENCHANT_TABLE_OBSIDIAN_COUNT else (
+        1 if obsidian and not stock else 0
+    )
     target = memo.portal_obsidian_target()
     partial = target < PORTAL_OBSIDIAN_COUNT
     needs_portal_stock = portal_stock and stock < target
+    batch_for_table = needs_portal_stock and not partial and table_missing
+    portal_count = target + ENCHANT_TABLE_OBSIDIAN_COUNT if batch_for_table else target
     water, empty = state.count("water_bucket"), state.count("bucket")
     known = known_lava(memo)
     owner = next((goal for goal in (lava, obsidian, enchant if needs_table else None, portal) if goal), None)
@@ -81,7 +91,10 @@ def _preparation(rules, state, *, lava_survey_ready):
             if lava or not obsidian_work_evidence(state):
                 yield "survey_island", _SURVEY_ARGS, owner, "b: 四扇区搜索未知岩浆"
         if count and obsidian_pick_ready(state) and obsidian_work_evidence(state):
-            yield "mine_obsidian", {"count": count}, obsidian or enchant, "c: 补齐首次黑曜石或附魔台材料"
+            trip_count = portal_count if batch_for_table else count
+            if batch_for_table:
+                card_hit("C-1620", f"首趟采集目标提高到 {trip_count} 块，同时备门框和附魔台")
+            yield "mine_obsidian", {"count": trip_count}, obsidian or enchant, "c: 补齐首次黑曜石或附魔台材料"
     if enchant:
         if not state.count("lapis_lazuli") and is_underground(state):
             yield "night_mine_branch", {"item": "lapis_lazuli"}, enchant, "d: 矿道内补青金石"
@@ -91,7 +104,9 @@ def _preparation(rules, state, *, lava_survey_ready):
             yield enchant.skill, enchant.args_dict, enchant, "d: 备齐附魔台并附魔一次"
     if portal:
         if not partial and needs_portal_stock and not count and obsidian_pick_ready(state) and obsidian_work_evidence(state):
-            yield "mine_obsidian", {"count": target}, portal, "c: 补齐下界门框黑曜石"
+            if batch_for_table:
+                card_hit("C-1620", f"补门框采集目标提高到 {portal_count} 块，同时备附魔台")
+            yield "mine_obsidian", {"count": portal_count}, portal, "c: 补齐下界门框黑曜石"
         if portal_frame_supplied(state) or (partial and obsidian_pick_ready(state)):
             yield portal.skill, portal.args_dict, portal, "e: 门框和点火物齐备，推进下界门"
 

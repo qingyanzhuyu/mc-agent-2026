@@ -218,7 +218,8 @@ from .opportunity import (
 )
 from .pick_restore import iron_pick_restore_needed
 from .post_diamond import (
-    choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_daytime_recheck, post_diamond_field_ready,
+    ENCHANT_TABLE_OBSIDIAN_COUNT, choose_post_diamond_preparation, needs_enchanting_table,
+    obsidian_work_evidence, post_diamond_daytime_recheck, post_diamond_field_ready,
 )
 from .surface_stock import SurfaceWoodRefill
 from .side_goal_prep import DYNAMIC_SUPPLY_SKILLS
@@ -3183,11 +3184,14 @@ class RulePlanner:
             supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:
                 return supply, reason, None
-        if (goal.id == "form_obsidian" and args.get("count", 1) == 1
+        if (goal.id == "form_obsidian" and args.get("count", 1) == 1 and not args.get("fill_bucket")
                 and self._portal_stock_pending(state) and obsidian_pick_ready(state)):
-            args = {**args, "count": PORTAL_OBSIDIAN_COUNT}
+            count = self._portal_obsidian_gather_count(state)
+            args = {**args, "count": count}
             if not probe:
                 card_hit("C-1077", f"黑曜石首趟直取 {PORTAL_OBSIDIAN_COUNT} 块门框用料")
+                if count > PORTAL_OBSIDIAN_COUNT:
+                    card_hit("C-1620", f"首次黑曜石采集目标提高到 {count} 块，同时备门框和附魔台")
         if (goal.id == "enchant_item" and self._post_diamond_quota(state) is not None
                 and is_daytime(state) is True and not is_night_shelter_window(state.st)):
             supply, _, _ = self._diagnose_skill("gather_enchant_book_material", {}, state)
@@ -3289,6 +3293,15 @@ class RulePlanner:
             return 0
         return max(0, obsidian_cast_missing_buckets(state) * _BUCKET_INGOTS - state.count("iron_ingot"))
 
+    def _portal_obsidian_gather_count(self, state: State) -> int:
+        enchant = self.ledger_map.get("enchant_item")
+        if (enchant is not None and enchant.id not in self._abandoned_goals
+                and not is_goal_stopped_out(enchant, self.ep_goal_fails, self.ep_goal_elapsed)
+                and not is_goal_achieved(enchant, state, self.completed_advancements)
+                and needs_enchanting_table(state)):
+            return PORTAL_OBSIDIAN_COUNT + ENCHANT_TABLE_OBSIDIAN_COUNT
+        return PORTAL_OBSIDIAN_COUNT
+
     def _goal_supplies(self, goal: GoalSpec, state: State):
         waiting_at_gate = (
             goal.id == "enter_the_nether" and memo_for(state).has_active_portal(dimension="overworld")
@@ -3297,11 +3310,17 @@ class RulePlanner:
         if not waiting_at_gate and goal.id in PORTAL_CHAIN_GOALS and (count := self._obsidian_cast_iron_need(state)) > 0:
             card_hit("C-1077", f"观测到浇铸缺桶，为补桶冶炼 {count} 块缺少的铁锭")
             yield f"iron_ingot>={state.count('iron_ingot') + count}", SmeltIron.name, {"count": count}
-        for supply in _supplies(goal, state, completed_advs=self.completed_advancements):
-            if waiting_at_gate and supply[1] == MineObsidian.name:
-                card_hit("C-1117", "主世界已有活动门，等待远征物资时不再补采门框")
-                continue
-            yield supply
+        for requirement, name, args in _supplies(goal, state, completed_advs=self.completed_advancements):
+            if name == MineObsidian.name:
+                if waiting_at_gate:
+                    card_hit("C-1117", "主世界已有活动门，等待远征物资时不再补采门框")
+                    continue
+                if (goal.id == "enter_the_nether" and args.get("count") == PORTAL_OBSIDIAN_COUNT
+                        and not args.get("fill_bucket")
+                        and (count := self._portal_obsidian_gather_count(state)) > PORTAL_OBSIDIAN_COUNT):
+                    args = {**args, "count": count}
+                    card_hit("C-1620", f"下界门补料采集目标提高到 {count} 块，同时备附魔台")
+            yield requirement, name, args
 
     def _chest_supply(self, state: State, requests: Mapping[str, int]) -> Optional[Skill]:
         if not state.inventory_dirty:
