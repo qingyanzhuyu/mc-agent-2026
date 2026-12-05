@@ -36,6 +36,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "gather_glow_ink": "C-1374 仅离线验证；待确认真机干岸触达、站桩击杀及拾取荧光墨囊。",
     "hunt_blaze": "C-1362 卡位路径重做，仅离线验证；需验收真机挡火、掩体与撤退。",
     "prepare_nether_armor": "C-1362 仅离线验证；待确认下界补金、合靴和穿戴。",
+    "nether_opening": "C-1520 仅离线验证；进下界门边大范围扫描与台账排序待真机验收。",
 }
 
 
