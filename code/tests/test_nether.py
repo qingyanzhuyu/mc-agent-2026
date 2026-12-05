@@ -208,7 +208,7 @@ class NetherContractTests(unittest.TestCase):
         }
         for items in ({}, {"stone_pickaxe": 1}):
             _, state = NetherWorld(items=items).session()
-            ready, _, held = menu(state, include_held=True).partition("暂不可启动（原因）：")
+            ready, _, held = menu(state).partition("暂不可启动（原因）：")
             for skill, args in choices.items():
                 with self.subTest(items=items, skill=skill.name):
                     self.assertTrue(skill.blocked(state))

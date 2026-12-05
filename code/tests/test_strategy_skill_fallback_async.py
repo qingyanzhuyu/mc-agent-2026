@@ -184,7 +184,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertIsInstance(skill_choice.resolve_choice(choice, self.state, registry, "live")[0], UnlockTrialVault)
 
         self.state.completed_advancements.add("minecraft:adventure/under_lock_and_key")
-        ready, _, held = skill_choice.menu(self.state, registry, include_held=True).partition("\n暂不可启动")
+        ready, _, held = skill_choice.menu(self.state, registry).partition("\n暂不可启动")
         self.assertNotIn(f"- {name}(", ready)
         self.assertIn(f"- {name}：", held)
         self.assertFalse(skill_choice.has_ready_skill(self.state, registry))
@@ -309,7 +309,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         _wait_worker(planner)
         self.assertEqual(self.prompts, [])
 
-    def test_saturated_menu_has_goal_hint_and_rejected_choice_retries_once_with_reason(self) -> None:
+    def test_saturated_menu_has_goal_hint_and_rejected_choice_is_not_retried(self) -> None:
         self._inventory(oak_log=10, birch_planks=24, cobblestone=30, cobbled_deepslate=18, wooden_pickaxe=1)
         goal = GoalSpec("reach_target", "目标", "T1", 5, "missing_skill", stage="graduated")
         planner = self._planner(GatherWood, MineStone, ledger=(goal,), reply="gather_wood")
@@ -317,15 +317,13 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         _wait_worker(planner)
         self.assertIsNone(planner.select(self.state, []).skill)
 
-        # 同一次决策内被拒后带原因重选一次；第二次仍被拒才退回规则，不再周期重试。
-        self.assertEqual(len(self.prompts), 2)
-        self.assertIn("上次输出被校验拒绝", self.prompts[1])
+        self.assertEqual(len(self.prompts), 1)
         prompt = self.prompts[0]
         self.assertIn("当前目标指引：优先推进 reach_target", prompt)
         self.assertIn("- side_route(", prompt)
         self.assertNotIn("- gather_wood(", prompt)
         self.assertNotIn("- mine_stone(", prompt)
-        self.assertEqual([(row["ok"], row["attempts"]) for row in self.calls], [(False, 2)])
+        self.assertEqual([(row["ok"], row["attempts"]) for row in self.calls], [(False, 1)])
 
     def test_two_capability_rejections_pause_without_periodic_retry_and_pickup_wakes(self):
         self._inventory(stick=2, cobblestone=16, crafting_table=1)
@@ -345,8 +343,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertIsNone(self._select(planner, 240).skill)
         self._inventory(stick=2, cobblestone=16, crafting_table=1)
         self.assertIsNone(self._select(planner, 240).skill)
-        # 两次派发各自被拒后带原因重选一次（每次 2 次调用），派发之间仍不周期重试。
-        self.assertEqual(len(self.prompts), 4)
+        self.assertEqual(len(self.prompts), 2)
 
         self._inventory(stick=2, cobblestone=16, crafting_table=1, oak_log=1)
         self._expect_immediate_choice(planner)
@@ -413,7 +410,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertIsNone(self._select(planner, 4).skill)
         self.reply = {"skill": "other_route", "args": {}}
         self.assertIsNone(self._select(planner, 1).skill)
-        self.assertEqual(len(self.prompts), 5)
+        self.assertEqual(len(self.prompts), 3)
         self.assertEqual(self._select(planner).skill.name, "other_route")
 
     def test_rejected_parameterized_candidate_can_wake_when_its_cooldown_ends(self):
@@ -424,7 +421,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self._two_rejections(planner)
         self.assertIsNone(self._select(planner, 4).skill)
         self.assertIsNone(self._select(planner, 1).skill)
-        self.assertEqual(len(self.prompts), 5)
+        self.assertEqual(len(self.prompts), 3)
         self.assertEqual(self._select(planner).skill.args, {"item": "stick"})
 
     def test_incomplete_observation_does_not_contribute_to_pause(self):
@@ -436,7 +433,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertIsNone(self._select(planner, 80).skill)
         self.assertIsNone(self._select(planner, 160).skill)
         self.assertIsNone(self._select(planner, 240).skill)
-        self.assertEqual(len(self.prompts), 8)
+        self.assertEqual(len(self.prompts), 4)
 
     def test_in_flight_rejection_does_not_delay_recovery_in_new_cell(self):
         planner = self._planner(reply="crafting_table")
@@ -450,12 +447,11 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.reply = LLMError("simulated timeout", kind="timeout")
         self.assertIsNone(self._select(planner, 40).skill)
         self.assertIsNone(self._select(planner, 79).skill)
-        # 校验拒绝会补问一次（2 次调用）；超时只记一次传输失败，不额外补问。
-        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(len(self.prompts), 2)
         self.assertIn("simulated timeout", self.calls[1]["errors"][0])
 
         self.reply = {"skill": "workbench", "args": {}}
         self.assertIsNone(self._select(planner, 1).skill)
         self.assertIsNone(self._select(planner, 160).skill)
         self.assertIsNone(self._select(planner, 240).skill)
-        self.assertEqual(len(self.prompts), 7)
+        self.assertEqual(len(self.prompts), 4)

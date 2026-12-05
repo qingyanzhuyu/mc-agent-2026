@@ -41,7 +41,7 @@ class CraftGearBlockedTests(unittest.TestCase):
     def test_insufficient_wood_points_to_gather_wood_until_recipe_is_affordable(self):
         inventory = {"cobblestone": 83, "stick": 1, "stone_sword": 1, "furnace": 1}
         registry = {CraftGear.name: CraftGear}
-        menu = skill_choice.menu(_state(**inventory), registry, include_held=True)
+        menu = skill_choice.menu(_state(**inventory), registry)
         ready, _, held = menu.partition("\n暂不可启动")
         self.assertNotIn("- craft_gear(", ready)
         self.assertIn("- craft_gear：", held)
@@ -88,7 +88,7 @@ class CraftGearBlockedTests(unittest.TestCase):
         registry = {CraftGear.name: CraftGear}
         with patch.dict(_COOLDOWN, {"craft:wooden_pickaxe": 1020.0}, clear=True), \
                 patch("time.time", return_value=1000.0) as now:
-            ready, _, held = skill_choice.menu(state, registry, include_held=True).partition("\n暂不可启动")
+            ready, _, held = skill_choice.menu(state, registry).partition("\n暂不可启动")
             self.assertNotIn("- craft_gear(", ready)
             self.assertRegex(held, r"- craft_gear：.*冷却.*20s")
             self.assertFalse(skill_choice.has_ready_skill(state, registry))
