@@ -784,8 +784,24 @@ def _clear_wet_retreat(ex, state, dest):
     return dry_footing(ex, dest, SOLID_SUPPORT)
 
 
+def _wade_or_dry_stance(ex, cell):
+    """C-1577: 自家浇铸漏下的水源也能涉水通过干燥封口矿道的原路。
+
+    只有脚下恰好一格水、头顶仍是空气且脚下支撑实心时才算可走；岩浆与整格浸没仍按原规则拒绝。
+    """
+    if dry_footing(ex, cell, SOLID_SUPPORT):
+        return True
+    floor, head = _up(cell, -1), _up(cell)
+    blocks = mining_blocks(ex, (floor, cell, head), force=True)
+    names = [bare((blocks.get(p) or {}).get('name')) for p in (floor, cell, head)]
+    if names[0] in SOLID_SUPPORT and names[1] == 'water' and names[2] in OPEN_AIR:
+        card_hit('C-1577', f'回程 {cell} 只有一脚浅水，涉水通过封口矿道')
+        return True
+    return False
+
+
 def _move_inside(ex, state, info, dest):
-    if not dry_footing(ex, dest, SOLID_SUPPORT):
+    if not _wade_or_dry_stance(ex, dest):
         yield from _clear_wet_retreat(ex, state, dest)
         if not dry_footing(ex, dest, SOLID_SUPPORT):
             raise Replan('回封口矿道的原路不再干燥可站')

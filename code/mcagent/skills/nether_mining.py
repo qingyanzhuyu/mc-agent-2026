@@ -980,7 +980,7 @@ def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75, mine_deep=Fa
         card_hit("C-591", "已确认岩浆凝固为黑曜石且水桶收回")
     return mined if mine_deep else converted
 
-def _mine_pour_cell(ex, status, pos):
+def _mine_pour_cell(ex, status, pos, *, protected=()):
     rim = _neighbors(pos)
     # §4.4: the air target must have a solid support. The air directly above a lava
     # source doesn't, so use a supported side/upper lip and let water reach the source.
@@ -989,6 +989,12 @@ def _mine_pour_cell(ex, status, pos):
     options.sort(key=lambda water: -sum(
         _stable_block(mining_block(ex, p, force=True, snapshot=walls)) for p in _neighbors(water)
     ))
+    # C-1577: 自家封口矿道的回程格一旦被水淹，出口复核会拒绝整条原路，先避开这些格。
+    if protected:
+        skipped = [water for water in options if water in protected]
+        if skipped:
+            card_hit('C-1577', f'弃置会淹回程矿道的倒水格 {skipped[0]}，改选其它支撑格')
+        options = [water for water in options if water not in protected]
     return next((water for water in options if _can_pour(ex, status, pos, water, reach=DIG_EYE_REACH)), None)
 
 
@@ -1039,7 +1045,7 @@ def _cast_mine_source(ex, state, status, pos, water, *, return_to_stance=False):
         card_hit("C-982", "矿道里浇水成黑曜石并挖走")
 
 
-def try_cast_mine_obsidian(ex, state, status, goal_qty, *, sources=None):
+def try_cast_mine_obsidian(ex, state, status, goal_qty, *, sources=None, protected=()):
     """Use an already prepared kit without moving the calling miner away from its stance."""
     if (state.count(OBSIDIAN) >= goal_qty or not state.count("water_bucket")
             or obsidian_cast_missing_buckets(state) or not _durable_pick(state)
@@ -1047,9 +1053,11 @@ def try_cast_mine_obsidian(ex, state, status, goal_qty, *, sources=None):
         return
     if sources is None:
         sources = mine_lava_sources(ex, state, status)
+    protected = frozenset(protected or ())
     for pos in sources:
         status = state.refresh_status(ex.client, max_age_s=0)
-        if _near(status, pos, radius=DIG_EYE_REACH) and (water := _mine_pour_cell(ex, status, pos)) is not None:
+        if (_near(status, pos, radius=DIG_EYE_REACH)
+                and (water := _mine_pour_cell(ex, status, pos, protected=protected)) is not None):
             yield from _cast_mine_source(ex, state, status, pos, water, return_to_stance=True)
         if state.count(OBSIDIAN) >= goal_qty or not _durable_pick(state):
             return
