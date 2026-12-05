@@ -275,6 +275,8 @@ class State:
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
         self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
         self.night_deaths_streak = 0
+        self._night_bury_failures: dict[tuple[int, int, int], int] = {}
+        self._night_bury_miss: tuple[tuple[str, int, int], tuple[int, int, int], int, float] | None = None
         self.connection_epoch = 0  # Observed disconnects and backend/character changes, not respawns.
         self._dimension_epoch = 0
         self._world_dimension = ""
@@ -535,22 +537,29 @@ class State:
             self.st.get("server"), self.st.get("username"))
         if session_changed:
             self.night_deaths_streak = 0
+            self._night_bury_failures.clear()
+            self._night_bury_miss = None
             self.connection_epoch += 1
             self._night_water_escape = None
             self.bump_action_epoch()
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
-        if self.night_deaths_streak:
+        if self.night_deaths_streak or self._night_bury_failures or self._night_bury_miss:
             previous, tick = self.st.get("time_of_day"), st.get("time_of_day")
             skipped_daylight = _move_coordinate(previous) and _move_coordinate(tick) and (
                 tick % 24000 < previous % 24000 or tick - previous >= 24000
             )
-            if skipped_daylight or (
+            past_night = (
                 (_move_coordinate(tick) or st.get("is_day") is True or self._world_dimension not in ("", "overworld"))
                 and not is_night_shelter_window(st)
-            ):
+            )
+            if skipped_daylight or past_night:
                 self.night_deaths_streak = 0
+            if (self._world_dimension in ("", "overworld") and (
+                    skipped_daylight or past_night or (_move_coordinate(tick) and tick % 24000 == SHELTER_DAWN_TICK))):
+                self._night_bury_failures.clear()
+                self._night_bury_miss = None
         prev_pos, pos = self.st.get("pos"), st.get("pos")
         if (pos != prev_pos and _move_position(pos) and _move_position(prev_pos)
                 and math.dist(pos, prev_pos) > 0.05):
