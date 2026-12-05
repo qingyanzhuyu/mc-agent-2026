@@ -135,6 +135,43 @@ class LavaMineRouteTests(unittest.TestCase):
         self.assertEqual(starts, [(6.5, -45, 6.5), (7.5, -45, 7.5), (7.5, -45, 6.5)])
         self.assertEqual(state.pos, [8.5, -45, 6.5])
 
+    def test_wall_contact_at_player_box_edge_keeps_a_dry_stair_landing(self):
+        # ep-000919: the 0.6-wide box centred 0.2 short of a stair riser only
+        # touches the riser face; the step itself is a dry stance.
+        gateway = _Gateway()
+        pos = [7.5, -45.0, 6.7]
+        gateway.position = pos
+        gateway.blocks[7, -46, 6] = "stone"
+        gateway.blocks[7, -44, 7] = "stone"
+        ex, state = self.session(gateway)
+        self.assertIsNotNone(ore_ledger._dry_edge(ex, tuple(pos), tuple(pos), {}))
+
+    def test_deep_start_surface_departure_miss_is_only_a_route_miss(self):
+        # ep-000943: a stair well deep under the surface has no "surface pocket" to
+        # leave; a failed departure must not abort the whole bucket goal.
+        gateway = _Gateway()
+        gateway.position = [6.5, 64, 6.5]
+        entry, end = (32, 64, 6), (33, 64, 6)
+        gateway.blocks[32, 63, 6] = gateway.blocks[33, 63, 6] = "stone"
+        ex, state = self.session(gateway)
+        memo_for(state).set_mine_shaft(entry, lowest_pos=end, route=(entry, end))
+
+        def depart(*_args, **_kwargs):
+            raise EnvBlocked("当前起脚地形受困，未确认安全的近场出坑路线",
+                             missing_predicate="walkable_surface_departure",
+                             searched_volume="当前脚格周围八步干地、顶空与承重",
+                             wake_on="cell_or_inventory_changed")
+            yield  # pragma: no cover
+
+        def visit():
+            self.assertFalse((yield from lava_mine_route.walk_recorded_lava_route(ex, state, (32, 64, 8))))
+
+        with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
+              patch.object(lava_mine_route, "_join_path", return_value=None),
+              patch.object(lava_mine_route, "walk_to_landmark_anchor", depart)):
+            drive(visit(), ex)
+        self.assertEqual(ex.acts, [])
+
     def test_guarded_second_press_finishes_a_one_block_descent_from_the_lip(self):
         gateway = _Gateway()
         gateway.position = [6.5, -44, 6.5]
