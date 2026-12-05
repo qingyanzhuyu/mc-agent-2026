@@ -135,6 +135,89 @@ class LavaMineRouteTests(unittest.TestCase):
         self.assertEqual(starts, [(6.5, -45, 6.5), (7.5, -45, 7.5), (7.5, -45, 6.5)])
         self.assertEqual(state.pos, [8.5, -45, 6.5])
 
+    def test_sweep_step_off_tread_walks_back_before_replanning(self):
+        # ep-001025: gravel pickup pulled the bot one cell off the recorded tread.
+        # The route must walk back once instead of discarding the whole descent.
+        gateway = _Gateway()
+        gateway.position = [5.5, -45, 6.5]
+        for x in range(4, 11):
+            for z in (5, 6, 7):
+                gateway.blocks[x, -46, z] = "stone"
+        ex, state = self.session(gateway)
+        entry, mid, end = (6, -45, 6), (7, -45, 6), (8, -45, 6)
+        memo_for(state).set_mine_shaft(entry, lowest_pos=end, route=(entry, mid, end))
+        waypoints, back_steps = [], []
+
+        def sweep(pose):
+            waypoints.append(tuple(pose["pos"]))
+            if len(waypoints) == 2:
+                gateway.position = [7.5, -45, 7.5]
+            if False:
+                yield {}
+
+        def call(path, body=None, method="POST", timeout=30):
+            if path.lstrip("/") == "control":
+                return {"pos": list(gateway.position), "on_ground": True}
+            return gateway(path, body, method, timeout)
+
+        def step(ex, state, pos, **_):
+            back_steps.append((tuple(state.pos), tuple(pos)))
+            gateway.position = [pos[0], float(pos[1]), pos[2]]
+            yield {"op": "control", "result": ex.control(forward=True, ms=200)}
+
+        ex.client._call = call
+
+        def visit():
+            self.assertTrue((yield from lava_mine_route.walk_recorded_lava_route(
+                ex, state, (12, -46, 6), on_waypoint=sweep)))
+
+        with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
+              patch.object(lava_mine_route.nav_control, "control_step_to", step),
+              patch.object(lava_mine_route, "sleep")):
+            drive(visit(), ex)
+        self.assertEqual(state.pos, [8.5, -45, 6.5])
+        self.assertIn(((7.5, -45.0, 7.5), (7.5, -45.0, 6.5)), back_steps)
+
+    def test_sweep_landing_on_another_verified_tread_replans_from_it(self):
+        gateway = _Gateway()
+        gateway.position = [5.5, -45, 6.5]
+        for x in range(4, 11):
+            for z in (5, 6, 7):
+                gateway.blocks[x, -46, z] = "stone"
+        ex, state = self.session(gateway)
+        entry, mid, end = (6, -45, 6), (7, -45, 6), (8, -45, 6)
+        memo_for(state).set_mine_shaft(entry, lowest_pos=end, route=(entry, mid, end))
+        waypoints = []
+
+        def sweep(pose):
+            waypoints.append(tuple(pose["pos"]))
+            if len(waypoints) == 2:
+                gateway.position = [6.5, -45, 6.5]
+            if False:
+                yield {}
+
+        def call(path, body=None, method="POST", timeout=30):
+            if path.lstrip("/") == "control":
+                return {"pos": list(gateway.position), "on_ground": True}
+            return gateway(path, body, method, timeout)
+
+        def step(ex, state, pos, **_):
+            gateway.position = [pos[0], float(pos[1]), pos[2]]
+            yield {"op": "control", "result": ex.control(forward=True, ms=200)}
+
+        ex.client._call = call
+
+        def visit():
+            self.assertTrue((yield from lava_mine_route.walk_recorded_lava_route(
+                ex, state, (12, -46, 6), on_waypoint=sweep)))
+
+        with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
+              patch.object(lava_mine_route.nav_control, "control_step_to", step),
+              patch.object(lava_mine_route, "sleep")):
+            drive(visit(), ex)
+        self.assertEqual(state.pos, [8.5, -45, 6.5])
+        self.assertGreaterEqual(len(waypoints), 3)
+
     def test_wall_contact_at_player_box_edge_keeps_a_dry_stair_landing(self):
         # ep-000919: the 0.6-wide box centred 0.2 short of a stair riser only
         # touches the riser face; the step itself is a dry stance.

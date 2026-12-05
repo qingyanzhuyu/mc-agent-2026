@@ -530,12 +530,29 @@ def walk_recorded_lava_route(
         return None
 
     def waypoint(status, cell):
-        if on_waypoint is not None:
-            yield from checked_actions(on_waypoint(status))
-            status, actual = standing()
-            if actual != cell or _dry_edge(ex, _center(cell), _center(cell), {}, force=True) is None:
+        # C-1550: an on-route sweep can step off the tread while chasing a drop.
+        # Re-anchor on any verified tread it reached; otherwise walk back once.
+        if on_waypoint is None:
+            return status, cell
+        yield from checked_actions(on_waypoint(status))
+        status, actual = standing()
+        if actual == cell:
+            if _dry_edge(ex, _center(cell), _center(cell), {}, force=True) is None:
                 raise Replan("矿道顺手采集后未确认原踏格安全")
             check_context()
+            return status, cell
+        known = actual in graph or (traversed is not None and actual in traversed)
+        if known and _dry_edge(ex, _center(actual), _center(actual), {}, force=True) is not None:
+            card_hit("C-1550", f"顺手采集偏到已登记踏格 {actual}，改从实测格续走")
+            check_context()
+            return status, actual
+        yield from move(cell)
+        status, actual = standing(settle=True)
+        if actual == cell and _dry_edge(ex, _center(cell), _center(cell), {}, force=True) is not None:
+            card_hit("C-1550", f"顺手采集偏离原踏格，退回 {cell} 后继续复走")
+            check_context()
+            return status, cell
+        raise Replan("矿道顺手采集后未确认原踏格安全")
 
     remaining = _ROUTE_STEPS
 
@@ -597,7 +614,14 @@ def walk_recorded_lava_route(
         status, here = landing
         if len(join) > 6:
             card_hit("C-1077", f"复核并走过 {len(join)} 个干燥踏格后接回主井")
-        yield from waypoint(status, here)
+        status, here = yield from waypoint(status, here)
+        if here not in graph:
+            # C-1550: the sweep left us on a verified off-graph tread; rejoin first.
+            join = _join_path(ex, feet_pos(status), component, check_context)
+            landing = yield from walk_join(status, here, join, component)
+            if landing is None:
+                return False
+            status, here = landing
 
     hit = False
     while True:
@@ -631,7 +655,17 @@ def walk_recorded_lava_route(
                 if approach_y is not None:
                     card_hit("C-1140", f"接上已登记矿道，先复走到较接近岩浆层的 {end}")
                 hit = True
-            yield from waypoint(status, here)
+            status, here = yield from waypoint(status, here)
+            if here != step:
+                # C-1550: the sweep moved onto another verified tread; the planned
+                # edge started from `step`, so replan the remaining path from here.
+                if here not in graph:
+                    join = _join_path(ex, feet_pos(status), parents, check_context)
+                    landing = yield from walk_join(status, here, join, parents)
+                    if landing is None:
+                        return False
+                    status, here = landing
+                break
         else:
             _, actual = standing()
             usable = actual == here and _dry_edge(ex, _center(here), _center(here), {}, force=True) is not None
