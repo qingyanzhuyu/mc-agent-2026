@@ -90,11 +90,12 @@ from .gear_rebuild import (
 )
 from .goal_environment import goal_env_scope
 from .objective_opportunities import (
-    LAVA_OPPORTUNITY_GOALS, bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready,
-    first_diamond_precedes_lava, has_ominous_bottle_source,
+    DIAMOND_BEFORE_LAVA_GOALS, LAVA_OPPORTUNITY_GOALS, bullseye_opportunity_ready, enchant_goal_blocker,
+    enchant_inputs_ready, first_diamond_precedes_lava, has_ominous_bottle_source,
     has_surface_lava_lead, immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready,
     nearby_hostile_observed,
     opening_score_ready, sniper_opportunity_ready,
+    shiny_gear_completed,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .side_goal_prep import (
@@ -279,7 +280,16 @@ class GoalSpec:
             if portal_frame_supplied(state):
                 card_hit("C-1077", "门框黑曜石和点火物已齐，不再查前置进度")
                 return ()
-            if memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state):
+            memo = memo_for(state)
+            if memo.has_active_portal(dimension="overworld"):
+                card_hit("C-908", "已知活动门，跳过黑曜石和钻石镐前置")
+                return ()
+            if first_diamond_precedes_lava(state, memo, completed_advs):
+                if cast_supplied(state) or portal_cast_needs_ignition(state) or _portal_cast_prep_iron(state) is not None:
+                    card_hit("C-1608", "跳过浇筑捷径，先完成钻石护体和钻石镐")
+                # Even an already-scored form_obsidian must not hide the missing gear.
+                return ("shiny_gear", "prep_diamond_pickaxe", *self.prereq_goals)
+            if cast_supplied(state):
                 card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
                 return ()
             if (memo_for(state).portal_obsidian_target() < PORTAL_OBSIDIAN_COUNT
@@ -304,7 +314,7 @@ class GoalSpec:
                 return ()  # C-705: a short underground detour may still use a stone pick.
         return self.prereq_goals
 
-    def for_state(self, state: State) -> GoalSpec:
+    def for_state(self, state: State, completed_advs: Collection[str] = ()) -> GoalSpec:
         if self.id in _NETHER_FORTRESS_GOALS:
             if not in_nether(state.st):
                 return replace(self, prereq_items=(), gather_fallbacks=())
@@ -367,11 +377,16 @@ class GoalSpec:
             if water_inputs:
                 return replace(self, prereq_items=(water_inputs[-1][0],),
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
-        if (self.id == "enter_the_nether" and not self.prereq_items
-                and not memo_for(state).has_active_portal(dimension="overworld")):
-            if memo_for(state).portal_obsidian_target() < PORTAL_OBSIDIAN_COUNT:
-                if portal_frame_supplied(state) or obsidian_pick_ready(state) or cast_supplied(state):
-                    return self  # Reverify the remembered frame before spending on a supply trip.
+        if self.id == "enter_the_nether" and not self.prereq_items:
+            memo = memo_for(state)
+            if memo.has_active_portal(dimension="overworld"):
+                return self
+            if first_diamond_precedes_lava(state, memo, completed_advs):
+                return self  # The diamond prerequisites come before any dynamic portal-supply step.
+            if memo.portal_obsidian_target() < PORTAL_OBSIDIAN_COUNT and (
+                portal_frame_supplied(state) or obsidian_pick_ready(state) or cast_supplied(state)
+            ):
+                return self  # Reverify the remembered frame before spending on a supply trip.
             if portal_cast_needs_ignition(state):
                 card_hit("C-1579", "有水桶和可用岩浆线索，优先补点火物，不先采十块黑曜石")
                 return replace(self, prereq_items=(_PORTAL_IGNITER_INPUT,),
@@ -394,17 +409,14 @@ class GoalSpec:
                 card_hit("C-1258", "铸门桶铁料齐备，不等钻石镐")
                 return replace(self, prereq_items=(_OBSIDIAN_BUCKET_SUPPLY[0],),
                                gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,))
-        if (self.id == "enter_the_nether" and not self.prereq_items
-                and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
-                and bare(state.st.get("dimension") or "overworld") == "overworld"
-                and not memo_for(state).has_active_portal(dimension="overworld") and not cast_supplied(state)
-                and (obsidian_pick_ready(state) or ruined_portal_site(state) is not None)):
-            # Only a diamond-tier pick, or a lootable chest, can honestly produce frame stock.
-            # Without one the goal stays on its normal prep chain instead of retrying this supply.
-            obsidian_fallback = (_PORTAL_OBSIDIAN_STOCK, "mine_obsidian", (("count", PORTAL_OBSIDIAN_COUNT),))
-            water_prep = _obsidian_water_inputs(state)
-            return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
-                           gather_fallbacks=(*water_prep, obsidian_fallback, *self.gather_fallbacks))
+            if (state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                    and state.world_scope()[0] == "overworld" and not cast_supplied(state)
+                    and (obsidian_pick_ready(state) or ruined_portal_site(state) is not None)):
+                # Only a diamond-tier pick, or a lootable chest, can honestly produce frame stock.
+                obsidian_fallback = (_PORTAL_OBSIDIAN_STOCK, "mine_obsidian", (("count", PORTAL_OBSIDIAN_COUNT),))
+                water_prep = _obsidian_water_inputs(state)
+                return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
+                               gather_fallbacks=(*water_prep, obsidian_fallback, *self.gather_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
             if not state.count("lapis_lazuli"):
                 # Confirm lapis before spending the time and diamonds on a new station.
@@ -3074,6 +3086,8 @@ def is_goal_achieved(
     """检查某目标在本局是否已达成（服务端确认 advancement、背包代理判据或复合谓词任一成立）。"""
     if goal.done_advancements and any(a in completed_advs for a in goal.done_advancements):
         return True
+    if goal.id == "shiny_gear" and shiny_gear_completed(state, completed_advs):
+        return True
     if goal.done_items and all(check_item_expr(state, expr) for expr in goal.done_items):
         return True
     if goal.done_predicates:
@@ -3602,7 +3616,7 @@ def compute_goal_marginal_rois(
 ) -> dict[str, float]:
     """计算每个可执行根目标在共享子图分摊后的边际 ROI，供战略菜单超长时做 Top-K 截断。"""
     resolved_memo = memo if memo is not None else memo_for(state)
-    goals_tuple = tuple(g.for_state(state) for g in active_goals)
+    goals_tuple = tuple(g.for_state(state, completed_advs) for g in active_goals)
     by_id = {g.id: g for g in goals_tuple}
     target_ids = set(normalize_goal_ids(target_goal))
 
@@ -4027,7 +4041,7 @@ def rank_actionable_goals(
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
-    active_goals = tuple(g.for_state(state) for g in active_goals)
+    active_goals = tuple(g.for_state(state, completed_advs) for g in active_goals)
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
@@ -4304,11 +4318,20 @@ def rank_actionable_goals(
     def defer_armor(step: GoalPlanStep) -> bool:
         return portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR
 
+    if not target_ids and first_diamond_precedes_lava(state, resolved_memo, completed_advs) and any(
+        prio[0] and step.step_goal.id in DIAMOND_BEFORE_LAVA_GOALS for prio, step in raw_candidates
+    ):
+        remaining = [
+            item for item in raw_candidates if item[1].step_goal.id not in LAVA_OPPORTUNITY_GOALS
+            and (item[1].root_goal.id not in LAVA_OPPORTUNITY_GOALS
+                 or item[1].step_goal.id in DIAMOND_BEFORE_LAVA_GOALS)
+        ]
+        if len(remaining) < len(raw_candidates):
+            raw_candidates = remaining
+            card_hit("C-1608", "战术暂缓岩浆与铸门，先完成钻石护体和钻石镐")
+
     if core_active or diamond_ready or detour:
         has_iron_pick = bool(iron_pick_count(state))
-        first_diamond = first_diamond_precedes_lava(state, resolved_memo, completed_advs) and any(
-            prio[0] and step.step_goal.id in ("mine_diamond", "shiny_gear") for prio, step in raw_candidates
-        )
         golem_ready = core_active and any(
             prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"
             and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
@@ -4329,11 +4352,9 @@ def rank_actionable_goals(
                     and cast_scaffold(state)):
                 if golem_ready:
                     card_hit("C-644", "钻后铁傀儡可立即开工，铸门沿用常规铁后顺序")
-                elif not first_diamond:
+                else:
                     diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                     card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
-                else:
-                    card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
             quick_ready = (
                 root_id == step_id and quick_opportunity_goal(root_id, state)
                 and not (root_id == "enter_the_nether" and golem_ready)
@@ -4343,9 +4364,7 @@ def rank_actionable_goals(
                     completed_advs=completed_advs,
                 )
             )
-            if quick_ready and first_diamond and root_id in LAVA_OPPORTUNITY_GOALS:
-                card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
-            elif quick_ready:
+            if quick_ready:
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                 if root_id == "breed_an_animal":
                     card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")
@@ -4414,7 +4433,7 @@ def diagnose_goal_gap(
     memo: Any = None,
 ) -> dict[str, Any]:
     """诊断目标当前尚未达成的精确卡点（已完成前置、缺失前置、瓶颈目标与物资缺口）。"""
-    goal = goal.for_state(state)
+    goal = goal.for_state(state, completed_advs)
     resolved_memo = memo if memo is not None else memo_for(state)
     by_id = {g.id: g for g in ledger}
     ordered_prereqs: list[GoalSpec] = []
@@ -4433,7 +4452,7 @@ def diagnose_goal_gap(
     completed_prereqs = [p.id for p in ordered_prereqs if is_prereq_satisfied(p, state, completed_advs, memo=resolved_memo)]
     missing_prereqs = [p.id for p in ordered_prereqs if not is_prereq_satisfied(p, state, completed_advs, memo=resolved_memo)]
 
-    bottleneck = by_id[missing_prereqs[0]].for_state(state) if missing_prereqs else goal
+    bottleneck = by_id[missing_prereqs[0]].for_state(state, completed_advs) if missing_prereqs else goal
     missing_items: list[str] = []
     expected_items = bottleneck.done_items
     if bottleneck.id != goal.id and bottleneck.must_hold_for_children:

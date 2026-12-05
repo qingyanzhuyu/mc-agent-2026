@@ -37,6 +37,7 @@ def objective_ids(state, completed=EARNED):
 class MinimumRebuildTests(unittest.TestCase):
     def test_earned_pick_milestones_leave_the_target_menu(self):
         state = setup_state(iron_pickaxe=1, diamond=3)
+        memo_for(state).record_active_portal((4, 64, 1), dimension="overworld")
         self.assertTrue(earned_pick_target_redundant("iron_tools", state, EARNED))
         self.assertTrue(earned_pick_target_redundant("prep_diamond_pickaxe", state, EARNED))
         ids = objective_ids(state)

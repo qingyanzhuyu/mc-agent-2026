@@ -10,6 +10,7 @@ from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_re
 from ..skills.recipes import RECIPES
 from ..skills.world_memo import memo_for
 from .diamond_push import REINFORCE_IRON_ARMOR, diamond_milestone_reached, diamond_pick_available, diamond_pick_earned
+from .objective_opportunities import first_diamond_precedes_lava, shiny_gear_completed
 from .pick_restore import IRON_TOOLS_ADVANCEMENT
 from .subgoals import effective_armor_points
 
@@ -43,7 +44,9 @@ def diamond_pick_rebuild_needed(state, completed, memo) -> bool:
     nether_done = is_goal_achieved(GOAL_MAP["enter_the_nether"], state, completed, memo=memo)
     if not nether_done and not memo.has_active_portal(dimension="overworld"):
         # mine_obsidian still needs a diamond-tier pick unless a witnessed cast route is stocked.
-        return state.count("obsidian") < PORTAL_OBSIDIAN_COUNT and not cast_supplied(state)
+        return state.count("obsidian") < PORTAL_OBSIDIAN_COUNT and (
+            first_diamond_precedes_lava(state, memo, completed) or not cast_supplied(state)
+        )
     for gid in ("obtain_ancient_debris", "netherite_armor"):
         goal = GOAL_MAP[gid]
         if (not is_goal_achieved(goal, state, completed, memo=memo)
@@ -61,7 +64,12 @@ def earned_pick_target_redundant(goal_id, state, completed, memo=None) -> bool:
     if goal_id == "prep_diamond_pickaxe":
         world = memo if memo is not None else memo_for(state)
         earned = ("minecraft:story/mine_diamond" in completed or diamond_pick_earned(completed, world))
-        return earned and iron_pick_count(state) > 0
+        if not earned or not iron_pick_count(state):
+            return False
+        if not diamond_pick_available(state) and first_diamond_precedes_lava(state, world, completed):
+            card_hit("C-1608", "铁镐不能替代下界门前的钻石镐阶段")
+            return False
+        return True
     return False
 
 
@@ -91,6 +99,9 @@ def campaign_rebuild_goal(state, memo, completed, is_day):
                 and any(available == 3 - state.count("diamond")
                         for _, _, _, available in withdraw_requests(state, {"diamond": 3})))))
         if (had_diamond_pick or craft_now) and diamond_pick_rebuild_needed(state, completed, memo):
+            if first_diamond_precedes_lava(state, memo, completed) and not shiny_gear_completed(state, completed):
+                card_hit("C-1608", "铁镐仍可用，保留钻石先做护体而不是先补钻石镐")
+                return None
             return "prep_diamond_pickaxe"
         if had_diamond_pick:
             card_hit("C-1562", "已拿成就，跳过重造钻石镐")
@@ -101,6 +112,9 @@ def focus_gear_prerequisite(goal, state, memo, completed):
     if state.inventory_dirty:
         return None
     from .goals import GOAL_MAP, PORTAL_OBSIDIAN_COUNT, _trial_tunnel_opportunity, goal_landmarks_satisfied
+
+    if goal.id == "enter_the_nether" and first_diamond_precedes_lava(state, memo, completed):
+        return None  # Expand the normal armor-then-pick chain, not the standalone recovery view.
 
     if trial_gear_gated(goal):
         if goal.id == TRIAL_ENTRY and _trial_tunnel_opportunity(state, memo):

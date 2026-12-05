@@ -182,7 +182,7 @@ def _remaining_chain(
         for pid in node.active_prereqs(state, completed_advs):
             if (parent := ledger_map.get(pid)) is not None:
                 _walk(parent)
-        chain.append(node.for_state(state))
+        chain.append(node.for_state(state, completed_advs))
 
     _walk(goal, is_root=True)
     return chain
@@ -281,7 +281,7 @@ def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs)
 
 def _defer_until_core_stage(
     candidate, state, status, memo, priority, core_priority, diamond_active, *, core_roi: float,
-    first_diamond: bool,
+    diamond_before_lava: bool,
 ) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
         LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
@@ -289,9 +289,9 @@ def _defer_until_core_stage(
     )
     from ..loop.objective_opportunities import LAVA_OPPORTUNITY_GOALS, immediate_opportunity_ready
 
-    if first_diamond and candidate.goal_id in LAVA_OPPORTUNITY_GOALS:
-        card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
-        return "diamond_stage_blocked_or_done", "有可推进的首钻步骤，暂缓岩浆与铸门"
+    if diamond_before_lava and candidate.goal_id in LAVA_OPPORTUNITY_GOALS:
+        card_hit("C-1608", "战略暂缓岩浆与铸门，先完成钻石护体和钻石镐")
+        return "diamond_stage_blocked_or_done", "钻石护体或钻石镐仍可推进，暂缓岩浆与铸门"
 
     if candidate.side_trip:
         if candidate.marginal_roi >= core_roi * 0.8:
@@ -502,7 +502,9 @@ def collect_objective_candidates(
     from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
-    from ..loop.objective_opportunities import first_diamond_precedes_lava, immediate_opportunity_ready, opening_score_ready
+    from ..loop.objective_opportunities import (
+        DIAMOND_BEFORE_LAVA_GOALS, first_diamond_precedes_lava, immediate_opportunity_ready, opening_score_ready,
+    )
     from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
@@ -662,7 +664,7 @@ def collect_objective_candidates(
             card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
         budget_s = g.budget_s
         if side_trip:
-            step = ledger_map[probe._last_selected_goal_id].for_state(state)
+            step = ledger_map[probe._last_selected_goal_id].for_state(state, completed_advs)
             if (state.is_in_sealed_shelter() and is_daytime(state) is False
                     and not underground_side_work(g, step, state, status, memo)):
                 suspended.append(SuspendedGoalInfo(
@@ -675,7 +677,7 @@ def collect_objective_candidates(
                 continue
         core_step_roi = None
         if post_diamond and g.id in POST_IRON_CORE_GOALS:
-            step = ledger_map[probe._last_selected_goal_id].for_state(state)
+            step = ledger_map[probe._last_selected_goal_id].for_state(state, completed_advs)
             score = 0 if goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo) else step.score
             # 支线让位的阈值仍用核心步原始 ROI：成功率只决定「选谁」，不改已有承诺语义。
             core_step_roi = score / goals_mod.effective_goal_cost(step, telemetry, state=state)
@@ -717,11 +719,11 @@ def collect_objective_candidates(
     core_roi = current_core_roi(core_candidates) if post_diamond else 0.0
     diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
-    first_diamond = focus_ids is None and first_diamond_precedes_lava(state, memo, completed_advs) and any(
-        c.goal_id in ("mine_diamond", "shiny_gear") and c.step_id in ("mine_diamond", "shiny_gear")
+    diamond_before_lava = focus_ids is None and first_diamond_precedes_lava(state, memo, completed_advs) and any(
+        c.goal_id in DIAMOND_BEFORE_LAVA_GOALS and c.step_id in DIAMOND_BEFORE_LAVA_GOALS
         and not c.env_retry for c in eligible
     )
-    if diamond_active or core_active or restore_pick or post_diamond or first_diamond:
+    if diamond_active or core_active or restore_pick or post_diamond or diamond_before_lava:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
@@ -730,7 +732,7 @@ def collect_objective_candidates(
         if core_active and golem_ready:
             # Its quick-score promotion must not reopen later core stages in the same menu.
             core_priority = max(core_priority, post_iron_core_priority("summon_iron_golem"))
-        if core_priority or core_roi or first_diamond:
+        if core_priority or core_roi or diamond_before_lava:
             allowed = []
             for c in eligible:
                 if c.progression_priority == PICK_RESTORE_PRIORITY:
@@ -738,7 +740,7 @@ def collect_objective_candidates(
                     continue
                 if hold := _defer_until_core_stage(
                     c, state, status, memo, priority(c), core_priority, diamond_active, core_roi=core_roi,
-                    first_diamond=first_diamond,
+                    diamond_before_lava=diamond_before_lava,
                 ):
                     if diamond_active and (c.goal_id == "obtain_armor" or not post_iron_core_priority(c.goal_id)):
                         card_hit("C-475", f"钻石阶段可推进，战略菜单暂缓 {c.goal_id}")
@@ -925,7 +927,7 @@ def resolve_objective(
             and hungry_without_food(state, status)):
         card_hit("C-1537", f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且无存粮，拒绝模型选择支线 {goal_id}")
         return None, [f"目标 {goal_id} 是支线，但饱食 <{HUNGRY_SIDE_MIN_FOOD:g} 且背包没有食物，请先补粮再选"]
-    goal = goal.for_state(state)
+    goal = goal.for_state(state, completed_advs)
     focused = goal_id in goals_mod.normalize_goal_ids(focus_goals)
     if focused and goal_id == "prep_diamond_pickaxe":
         goal = goals_mod.gear_preparation_view(goal, state, completed_advs)

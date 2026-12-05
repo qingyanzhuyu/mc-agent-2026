@@ -589,7 +589,7 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
             (0, 3, False, "shiny_gear"),
         ):
             with self.subTest(bucket=bucket, source_x=source_x, cooled=cooled):
-                state = state_with(("iron_pickaxe", 220), bucket=bucket, oak_log=10, cobblestone=32)
+                state = state_with(("iron_pickaxe", 220), bucket=bucket, oak_log=10, cobblestone=32, obsidian=10)
                 pos = (source_x, 64, 0)
                 memo = memo_for(state)
                 memo.ingest_find_blocks({"blocks": [{"name": "lava", "pos": pos, "properties": {"level": 0}}]})
@@ -648,13 +648,13 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         from mcagent.loop.goals import rank_actionable_goals
         from tests.test_diamond_push import IRON_TOOLS, SMELTED, state_with
 
-        for goal, extra, lava_done, cooled, buried, expected in (
-            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, False, False, False, "enter_the_nether"),
-            ("enter_the_nether", {"flint": 1, "iron_ingot": 1}, True, False, False, "enter_the_nether"),
-            ("enter_the_nether", {"flint_and_steel": 1}, True, True, False, "shiny_gear"),
-            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, True, False, True, "shiny_gear"),
-            ("form_obsidian", {"diamond_pickaxe": 1}, True, False, False, "form_obsidian"),
-            ("form_obsidian", {"diamond_pickaxe": 1}, False, False, False, "shiny_gear"),
+        for goal, extra, lava_done, cooled, buried, gear_done, expected in (
+            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, False, False, False, True, "enter_the_nether"),
+            ("enter_the_nether", {"flint": 1, "iron_ingot": 1}, True, False, False, True, "enter_the_nether"),
+            ("enter_the_nether", {"flint_and_steel": 1}, True, True, False, False, "shiny_gear"),
+            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, True, False, True, False, "shiny_gear"),
+            ("form_obsidian", {"diamond_pickaxe": 1}, True, False, False, True, "form_obsidian"),
+            ("form_obsidian", {"diamond_pickaxe": 1}, False, False, False, False, "shiny_gear"),
         ):
             with self.subTest(goal=goal, extra=extra, lava_done=lava_done, cooled=cooled, buried=buried):
                 ledger = tuple(GOAL_MAP[gid] for gid in (
@@ -663,7 +663,7 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                 items = dict(extra)
                 diamond_pick = items.pop("diamond_pickaxe", 0)
                 picks = [("iron_pickaxe", 220)]
-                if diamond_pick:
+                if diamond_pick or gear_done:
                     picks.append(("diamond_pickaxe", 500))
                 state = state_with(*picks, diamond=1, water_bucket=1, shield=1, iron_helmet=1, oak_log=10,
                                    cobblestone=16 if buried else 64, **items)
@@ -675,6 +675,10 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                 if cooled:
                     memo.cool_lava_source(pos, cooldown_s=300)
                 completed = {SMELTED, IRON_TOOLS}
+                if gear_done:
+                    completed.add("minecraft:story/shiny_gear")
+                    if goal == "enter_the_nether":
+                        completed.add("minecraft:story/form_obsidian")
                 if lava_done:
                     completed.add("minecraft:story/lava_bucket")
                 planner = CampaignPlanner(ledger=ledger, strategy="rule")

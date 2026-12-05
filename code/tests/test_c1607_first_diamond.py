@@ -53,13 +53,15 @@ class FirstDiamondTests(unittest.TestCase):
                 self.assertEqual(tactical[0], "mine_diamond")
                 self.assertEqual(strategic[0], "mine_diamond")
 
-    def test_lava_shortcut_still_applies_with_diamond_or_ready_frame(self):
-        for diamond, obsidian, portal, completed in (
-            (1, 0, False, ()), (0, 10, False, ()), (0, 0, True, ()),
-            (0, 0, False, ("minecraft:story/mine_diamond",)),
+    def test_lava_shortcut_still_applies_with_diamond_gear_or_ready_frame(self):
+        for pick, obsidian, portal, completed in (
+            ("iron_pickaxe", 10, False, ()), ("iron_pickaxe", 0, True, ()),
+            ("diamond_pickaxe", 0, False, (
+                "minecraft:story/mine_diamond", "minecraft:story/shiny_gear", "minecraft:story/form_obsidian",
+            )),
         ):
-            with self.subTest(diamond=diamond, obsidian=obsidian, portal=portal, completed=completed):
-                state = state_with(("iron_pickaxe", 230), diamond=diamond, obsidian=obsidian,
+            with self.subTest(pick=pick, obsidian=obsidian, portal=portal):
+                state = state_with((pick, 230), obsidian=obsidian,
                                    water_bucket=1, lava_bucket=1, flint_and_steel=1,
                                    cobblestone=48, shield=1, iron_helmet=1)
                 if portal:

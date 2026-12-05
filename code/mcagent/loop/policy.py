@@ -209,8 +209,8 @@ from .night_prep import (
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
-    BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready, lodestone_chest_supply, lodestone_inputs_ready,
-    opening_iron_nearby,
+    BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready, first_diamond_precedes_lava,
+    lodestone_chest_supply, lodestone_inputs_ready, opening_iron_nearby,
 )
 from .opportunity import (
     OBSERVATION_WAKES, OpportunityWait, choose_guarded_hunt, choose_open_hunt_priority, guarded_hunt_skill,
@@ -2235,6 +2235,7 @@ class RulePlanner:
                 and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
                 and not state.count("iron_ingot") and is_night_shelter_window(state.st)
                 and _exposed_mine_stance(state) and portal_cast_needs_ignition(state)
+                and not first_diamond_precedes_lava(state, memo_for(state), self.completed_advancements)
                 and not memo_for(state).has_active_portal(dimension="overworld")):
             card_hit("C-1579", "夜间露天缺点火铁锭，保留铸门目标，不改派采黑曜石")
             if (reason := _night_shelter_reason(state)) and (shelter := self._try_make("night_shelter", {}, state)):
@@ -2842,7 +2843,7 @@ class RulePlanner:
         if hold is not None and (error := hold.error) is not None:
             card_hit("C-330", f"{goal.id} 被连续秒退的 300 秒目标冷却挡住")
             return error
-        goal = goal.for_state(state)
+        goal = goal.for_state(state, self.completed_advancements)
         name, args = goal.skill, goal.args_dict
         pickaxe_prep, stone_plus = goal.id == PICKAXE_PREP_GOAL, goal.id == "upgrade_tools"
         local_prep = (pickaxe_prep or stone_plus) and mine_pick_prep_item(state, stone_plus=stone_plus) is not None
@@ -3161,6 +3162,10 @@ class RulePlanner:
                 return table, "craft_iron_gear 缺可达工作台，先合成工作台", None
             return None, f"craft_iron_gear 缺可达工作台；补台受阻：{reason}", remaining
         if goal.skill == "build_and_enter_portal":
+            if (first_diamond_precedes_lava(state, memo_for(state), self.completed_advancements)
+                    and not portal_frame_supplied(state)):
+                card_hit("C-1608", "跳过浇筑捷径，等待钻石护体进度与钻石镐")
+                return None, "先完成钻石护体和钻石镐，再准备下界门", None
             supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:
                 return supply, reason, None
@@ -3419,7 +3424,7 @@ class RulePlanner:
                 continue
             if goal_env_hold(parent.id, state):
                 continue
-            parent = parent.for_state(state)
+            parent = parent.for_state(state, self.completed_advancements)
             seen.add(parent.id)
             inst, why = self._expand_unmet_prereq_chain(parent, state, seen)
             if inst is not None:
@@ -4197,7 +4202,8 @@ class RulePlanner:
                 or memo.has_active_portal(dimension="overworld")
                 or any(e.pos[1] < SURFACE_LAVA_MIN_Y and e.block == "lava" for e in memo.query("lava_source"))
                 or bool(memo.query("obsidian"))
-                or any(self._portal_step_cooling(goal.for_state(state), state) for goal in pending))
+                or any(self._portal_step_cooling(goal.for_state(state, self.completed_advancements), state)
+                       for goal in pending))
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
         st = state.st
@@ -6467,7 +6473,7 @@ class RulePlanner:
             streak = self._goal_env_recovery_streak[key] = _GoalEnvRecovery()
         if not state.inventory_dirty and state.inventory is not None:
             materials = dict(_EnvironmentFailure.observe_inventory(error, state))
-            goal = self.ledger_map[goal_id].for_state(state)
+            goal = self.ledger_map[goal_id].for_state(state, self.completed_advancements)
             for expr in (*goal.prereq_items, *goal.done_items):
                 _, count, need, _ = eval_item_expr(state, expr)
                 materials[expr] = min(count, need)

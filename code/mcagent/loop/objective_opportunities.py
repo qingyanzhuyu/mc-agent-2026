@@ -31,6 +31,7 @@ from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
+from ..skills.portal_frame import PORTAL_FRAME_SIZE
 from ..skills.pick_budget import iron_pick_count, iron_pick_reserve
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
@@ -69,6 +70,8 @@ OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "frog", "tadpole", "glow_squid",
                           *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
 LAVA_OPPORTUNITY_GOALS = LAVA_FOLLOWUP_GOALS | {"lava_bucket"}
+DIAMOND_BEFORE_LAVA_GOALS = frozenset({"mine_diamond", "shiny_gear", "prep_diamond_pickaxe"})
+SHINY_GEAR_ADVANCEMENT = "minecraft:story/shiny_gear"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -388,11 +391,15 @@ def _surface_lava_distance(memo: WorldResourceMemo, status: Mapping[str, Any], o
 
 
 def first_diamond_precedes_lava(state: State, memo: WorldResourceMemo, completed_advs: Collection[str]) -> bool:
-    """A buildable frame or active Overworld portal does not compete for prospecting time."""
+    """Reserve portal prep until both the armor score and a usable diamond pick are secured."""
     return (state.world_scope()[0] == "overworld"
-            and not diamond_milestone_reached(state, completed_advs)
-            and not memo.has_active_portal(dimension="overworld")
-            and state.count("obsidian") < memo.portal_obsidian_target())
+            and state.count("obsidian") < PORTAL_FRAME_SIZE
+            and not (shiny_gear_completed(state, completed_advs) and diamond_pick_available(state))
+            and not memo.has_active_portal(dimension="overworld"))
+
+
+def shiny_gear_completed(state: State, completed_advs: Collection[str]) -> bool:
+    return SHINY_GEAR_ADVANCEMENT in completed_advs or SHINY_GEAR_ADVANCEMENT in state.completed_advancements
 
 
 def _lava_opportunity_ready(

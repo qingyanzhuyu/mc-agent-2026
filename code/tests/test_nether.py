@@ -34,6 +34,7 @@ from mcagent.skills.world_memo import memo_for, nearest_water_source
 from test_terrain_view import _Gateway
 
 _PICK = "diamond_pickaxe"
+_SHINY_GEAR = "minecraft:story/shiny_gear"
 _FRAME = Frame((-1, 64, 1), "x")
 _ACTIVE = Frame((-1, 63, 1), "x")
 
@@ -321,52 +322,27 @@ class NetherContractTests(unittest.TestCase):
 
         world.items[_PICK] = 1
         state.set_inventory(world.inventory())
-        picked = GOAL_MAP["enter_the_nether"].for_state(state)
+        picked = GOAL_MAP["enter_the_nether"].for_state(state, {_SHINY_GEAR})
         self.assertIn("mine_obsidian", [fallback for _, fallback, _ in picked.gather_fallbacks])
         self.assertIn("obsidian>=10", picked.prereq_items)
 
-    def test_focused_portal_prepares_casting_bucket_before_mining_diamonds(self):
+    def test_focused_portal_keeps_diamond_prereqs_when_a_lava_lead_could_fund_casting(self):
         world = NetherWorld(items=_departure_supplies(
             obsidian=0, flint_and_steel=0, flint=1, iron_ingot=2, iron_pickaxe=1, furnace=1,
         ))
         world.st["is_day"] = True
         _, state = world.session()
-        planner = RulePlanner().for_objective("enter_the_nether")
-        planner.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/iron_tools"})
-        # Without a same-world lava lead the existing diamond/obsidian chain stays in place.
-        memo = memo_for(state)
-        memo.record_landmark("lava_source", (12, 63, 0), dimension="the_nether")
-        self.assertIn("form_obsidian", diagnose_goal_gap(GOAL_MAP["enter_the_nether"], state)["missing_prereqs"])
-        memo.record_landmark("lava_source", (12, 63, 0), dimension="overworld")
-
-        smelt, reason = planner.expand_objective_skill(state)
-        self.assertIsNotNone(smelt, reason)
-        self.assertEqual((smelt.name, smelt.args["count"]), ("smelt_iron", 2))
-
-        world.items["iron_ingot"] = 4
-        state.set_inventory(world.inventory())
-        bucket, reason = planner.expand_objective_skill(state)
-        self.assertIsNotNone(bucket, reason)
-        self.assertEqual((bucket.name, bucket.args["item"]), ("craft_iron_gear", "bucket"))
-
-        world.items.update(iron_ingot=1, bucket=1)
-        state.set_inventory(world.inventory())
-        fill, reason = planner.expand_objective_skill(state)
-        self.assertIsInstance(fill, MineObsidian, reason)
-        self.assertTrue(fill.args["fill_bucket"])
-
-        world.items.update(bucket=0, water_bucket=1)
-        state.set_inventory(world.inventory())
-        igniter, reason = planner.expand_objective_skill(state)
-        self.assertIsNotNone(igniter, reason)
-        self.assertEqual((igniter.name, igniter.args["item"]), ("craft_iron_gear", "flint_and_steel"))
-
-        world.items.update(iron_ingot=0, flint=0, flint_and_steel=1)
-        state.set_inventory(world.inventory())
-        build, reason = planner.expand_objective_skill(state)
-        self.assertIsInstance(build, BuildAndEnterPortal, reason)
-        self.assertTrue(build.args["first_touch"])
-        self.assertFalse(build.args["strict_preflight"])
+        goal = GOAL_MAP["enter_the_nether"]
+        memo_for(state).record_landmark("lava_source", (12, 63, 0), dimension="overworld")
+        for iron, bucket in ((2, 0), (4, 0), (1, 1)):
+            with self.subTest(iron=iron, bucket=bucket):
+                world.items.update(iron_ingot=iron, bucket=bucket)
+                state.set_inventory(world.inventory())
+                missing = diagnose_goal_gap(goal, state)["missing_prereqs"]
+                self.assertIn("shiny_gear", missing)
+                self.assertIn("prep_diamond_pickaxe", missing)
+                self.assertNotIn("iron_ingot>=4", goal.for_state(state).prereq_items)
+                self.assertNotIn("water_bucket>=1", goal.for_state(state).prereq_items)
 
     def test_focused_portal_prepares_ignition_before_mining_a_frame_for_a_known_pool(self):
         # ep-001075 started with both filled buckets and a diamond pick, but no ignition.
@@ -379,7 +355,7 @@ class NetherContractTests(unittest.TestCase):
         memo.record_landmark("surface_lava", anchor)
         planner = RulePlanner().for_objective("enter_the_nether")
         planner.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/lava_bucket",
-                                                "minecraft:story/mine_diamond"})
+                                                "minecraft:story/mine_diamond", _SHINY_GEAR})
 
         supply, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(supply, reason)
@@ -404,6 +380,7 @@ class NetherContractTests(unittest.TestCase):
         _, state = world.session()
         memo_for(state).record_landmark("surface_lava", (12, 63, 0))
         planner = RulePlanner(target_goal="enter_the_nether")
+        planner.completed_advancements.add(_SHINY_GEAR)
 
         skill, reason = planner.expand_objective_skill(state)
         self.assertIsNone(skill, reason)
@@ -431,17 +408,20 @@ class NetherContractTests(unittest.TestCase):
         memo.cool_cast_anchor(anchor, reason="unreachable")
         memo.record_landmark("lava_source", (3, 63, 2), dimension="the_nether")
 
-        skill, reason = RulePlanner().for_objective("enter_the_nether").expand_objective_skill(state)
+        planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.add(_SHINY_GEAR)
+        skill, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(skill, MineObsidian, reason)
         self.assertFalse(skill.args["fill_bucket"])
         self.assertEqual(skill.args["count"], 10)
 
     def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
-        world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1))
+        world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1, **{_PICK: 1}))
         world.st["is_day"] = True
         _, state = world.session()
         memo_for(state).record_landmark("lava_source", (12, 63, 0))
         planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.add(_SHINY_GEAR)
 
         fill, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(fill, MineObsidian, reason)
@@ -453,7 +433,7 @@ class NetherContractTests(unittest.TestCase):
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
 
     def test_focused_portal_only_adds_water_prep_underground_with_same_world_water_hint(self):
-        world = NetherWorld(items=_departure_supplies(obsidian=9, lava_bucket=9, bucket=1))
+        world = NetherWorld(items=_departure_supplies(obsidian=9, lava_bucket=9, bucket=1, **{_PICK: 1}))
         world.st.update(is_day=True, pos=[0.5, 40, 0.5])
         _, state = world.session()
         remember_underground(state)
@@ -461,6 +441,7 @@ class NetherContractTests(unittest.TestCase):
         memo.record_landmark("lava_source", (12, 40, 0))
         memo.record_landmark("water_source", (8, 40, 0), dimension="the_nether")
         planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.add(_SHINY_GEAR)
 
         build, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
@@ -473,7 +454,7 @@ class NetherContractTests(unittest.TestCase):
     def test_focused_portal_skips_water_prep_with_complete_stock_or_active_portal(self):
         for supplies, active in (({"obsidian": 10}, False), ({"lava_bucket": 10}, False), ({}, True)):
             with self.subTest(supplies=supplies, active=active):
-                world = NetherWorld(items={**_departure_supplies(obsidian=0, bucket=1), **supplies})
+                world = NetherWorld(items={**_departure_supplies(obsidian=0, bucket=1, **{_PICK: 1}), **supplies})
                 world.st["is_day"] = True
                 _, state = world.session()
                 memo = memo_for(state)
@@ -481,18 +462,21 @@ class NetherContractTests(unittest.TestCase):
                 if active:
                     memo.record_active_portal(_ACTIVE.inside[0], dimension="overworld")
                 planner = RulePlanner().for_objective("enter_the_nether")
+                if "lava_bucket" in supplies:
+                    planner.completed_advancements.add(_SHINY_GEAR)
 
                 build, reason = planner.expand_objective_skill(state)
                 self.assertIsInstance(build, BuildAndEnterPortal, reason)
 
-    def test_supplied_cast_ranks_before_more_diamonds_after_first_diamond(self):
+    def test_supplied_cast_ranks_first_after_armor_and_pick(self):
         _, state = NetherWorld(items=_departure_supplies(
-            obsidian=0, water_bucket=1, iron_pickaxe=1, diamond=1,
+            obsidian=0, water_bucket=1, iron_pickaxe=1, diamond=1, **{_PICK: 1},
         )).session()
         memo_for(state).record_landmark("lava_source", (3, 63, 1))
         goals = tuple(GOAL_MAP[g] for g in ("mine_diamond", "enter_the_nether", "form_obsidian",
                                              "prep_diamond_pickaxe"))
-        ranked = rank_actionable_goals(state, goals, completed_advs={"minecraft:story/smelt_iron"})
+        completed = {"minecraft:story/smelt_iron", "minecraft:story/form_obsidian", _SHINY_GEAR}
+        ranked = rank_actionable_goals(state, goals, completed_advs=completed)
         self.assertEqual(ranked[0].step_goal.id, "enter_the_nether")
 
     def test_materials_are_observed_route_candidates(self):
