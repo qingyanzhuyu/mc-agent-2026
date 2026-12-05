@@ -6239,6 +6239,7 @@ class RulePlanner:
                     return work
             if retain_shaft:
                 if wait is not None or night_surface_hold is not None:
+                    card_hit("C-1621", "首镐缺钻，留井等待矿务恢复而非地表兜底")
                     return wait or night_surface_hold
                 if not released_diamond_hold and (mine := self._try_make(MineDiamond.name, {"count": 3}, state)) is not None:
                     card_hit("C-1621", "地表探索兜底改为原井补齐首镐钻石")

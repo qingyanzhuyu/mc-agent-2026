@@ -3495,11 +3495,18 @@ class MineDiamond(Skill):
                             ores.remove(cell)
                         ores.insert(0, cell)
                         break
+                def close_lower_ore(ore):
+                    return (not local_only and not night_work and origin == path[-1]
+                            and ore[1] < origin[1] <= _DIAMOND_MAX_GEN_Y
+                            and eye_to_block_dist(status, ore) <= 4.0)
+
                 if (radar_target is None and retry_ore is None and origin == path[-1]
                         and memo is not None and guided_ore is None
                         and not (local_only or shelter or night_work or deep_spine)):
                     def radar_eligible(entry):
                         ore = entry.pos
+                        if ore in ores and close_lower_ore(ore):
+                            return False  # Try a local dry stance before routing a tunnel to this face.
                         if origin in blocked_descent_origins and ore[1] < origin[1]:
                             card_hit("C-1373", "四向下阶受阻，不再从当前站位选择低层定向目标")
                             return False
@@ -3617,9 +3624,7 @@ class MineDiamond(Skill):
                         stand = yield from clear_reachable_ore(status, origin, ore)
                         if stand is not None and night_work:
                             card_hit("C-654", "夜间封闭干燥矿道内清出钻矿视线")
-                        if (stand is None and not night_work and origin == path[-1]
-                                and origin[1] <= _DIAMOND_MAX_GEN_Y and ore[1] < origin[1]
-                                and eye_to_block_dist(status, ore) <= 4.0):
+                        if stand is None and close_lower_ore(ore):
                             def check_detour(st, cell):
                                 check_ore_action(st, cell)
                                 if night_work:
@@ -4273,6 +4278,8 @@ class MineDiamond(Skill):
             next_step = "正 Y 钻石层下阶、绕洞与鱼骨均受阻，井口已冷却，请换区块另开干燥井道"
         elif shallow_entry_cooled:
             next_step = "浅层下探受阻，井口已冷却，请换区块另开干燥井道"
+        elif deep_retry:
+            next_step = "钻石层下探受阻，保留井道和断点，短冷却后换向续探"
         elif wait_for_retry:
             next_step = "浅层下探受阻，保留现有井道待续挖"
         else:

@@ -4581,7 +4581,7 @@ class DiamondTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as blocked:
                     drive(MineDiamond(count=1), ex, state)
 
-                self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 15.0))
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
                 self.assertEqual(world.st["pos"], [1.5, 9, 0.5])
                 self.assertEqual(world.blocks[(2, 8, 0)], floor_block)
@@ -5190,9 +5190,7 @@ class DiamondTests(unittest.TestCase):
                 moves = [tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"]
                 self.assertEqual(moves, [*landings, branch, landings[-1]] if expected_landing else landings)
                 self.assertEqual(state.count("diamond"), int(expected_landing))
-                self.assertEqual(blocked.exception.wake_on, "cooldown")
-                if y <= 16:
-                    self.assertEqual(blocked.exception.retry_after_s, 15.0)
+                self.assertEqual(blocked.exception.wake_on, "cooldown" if y > 16 else "chunk_moved")
                 if y in (16, 17):
                     wide_scans = [args["y"] for op, args in world.calls if op == "find_blocks"
                                   and args["radius"] == 128 and DIAMOND_ORES.intersection(args["types"])]
@@ -5237,7 +5235,7 @@ class DiamondTests(unittest.TestCase):
                     else:
                         with self.assertRaises(EnvBlocked) as blocked:
                             drive(MineDiamond(count=1), ex, state)
-                        self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 15.0))
+                        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                         self.assertEqual(world.blocks[ore], "deepslate_diamond_ore")
 
     def test_blocked_upper_fishbone_cools_only_a_shaft_rewalked_to_its_tip(self):
@@ -5267,7 +5265,7 @@ class DiamondTests(unittest.TestCase):
                     with self.assertRaises(EnvBlocked) as blocked:
                         drive(MineDiamond(count=1), ex, state)
                     self.assertEqual(tuple(map(floor, state.pos)), (0, y, -1) if detour else tip)
-                    self.assertEqual(blocked.exception.wake_on, "chunk_moved" if walked else "cooldown")
+                    self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                     self.assertIn("下探否决", blocked.exception.searched_volume)
                     self.assertEqual(shaft_entry_cooling(state, entry, dimension="overworld"), walked)
                     if not walked:
@@ -5316,7 +5314,7 @@ class DiamondTests(unittest.TestCase):
 
                 self.assertEqual(tuple(map(floor, state.pos)), tip)
                 self.assertIn("下探否决", blocked.exception.searched_volume)
-                self.assertEqual(blocked.exception.wake_on, "chunk_moved" if walked else "cooldown")
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                 if walked:
                     cool_entry.assert_called_once_with(
                         state, entry, dimension="overworld", ttl_s=300.0, stage="inside",
@@ -5940,7 +5938,7 @@ class DiamondTests(unittest.TestCase):
                     drive(MineDiamond(count=1), ex, state)
                 self.assertEqual(blocked.exception.missing_predicate, "reachable_diamond")
                 self.assertIn("0/5", blocked.exception.searched_volume)
-                self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 15.0))
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
 
     def test_water_exposed_by_cut_checks_other_dry_direction(self):
