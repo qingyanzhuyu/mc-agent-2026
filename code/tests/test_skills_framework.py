@@ -289,7 +289,7 @@ class SkillChoiceTests(unittest.TestCase):
         text = skill_choice.menu(self.state, self.registry)
         self.assertIn("- dig_column(block: stone|dirt, count: int 1..3 = 2) — 挖面前一列方块", text)
         self.assertNotIn("暂不可启动", text)
-        text = skill_choice.menu(State(), self.registry)
+        text = skill_choice.menu(State(), self.registry, include_held=True)
         self.assertIn("- （无）", text)
         self.assertIn("- dig_column：背包没有镐", text)
 

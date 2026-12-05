@@ -367,7 +367,7 @@ class LLMTokenCollectionTests(unittest.TestCase):
         world = GridWorld()
         _, state = world.session()
         make("gather_wood").mark_failed()
-        m = skill_choice.menu(state, min_verified="offline")
+        m = skill_choice.menu(state, min_verified="offline", include_held=True)
         # gather_wood 处于冷却，不应继续出现在可启动列表诱骗 LLM 盲选被拒
         ready_block = m.split("暂不可启动")[0]
         self.assertNotIn("gather_wood(", ready_block)
