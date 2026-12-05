@@ -4016,9 +4016,6 @@ class RulePlanner:
         if not urgent and not self.target_goal and (home := choose_home_priority(self, state, st)) is not None:
             return home
         if not self.target_goal and is_night_shelter_window(st):
-            if (food < 14 and best_food(state) is None
-                    and (fish := self._ready_restricted_work(GatherFood.for_covered_fishing(), state)) is not None):
-                return PlanDecision(fish, "rule", "夜间缺粮，去已观察到的有顶干岸钓鱼")
             if (craft := self._choose_night_mine_pick(state, st)) is not None:
                 return craft
             if not safe_for_night_work(state, st, clear_dist=12.0):
@@ -4716,9 +4713,6 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
-        if day is True and not night and safe_12:
-            if (wheat := self._ready_restricted_work(GatherFood.for_wheat_revisit(), state)) is not None:
-                return PlanDecision(wheat, "rule", "营地麦田已到复查时间，收成熟麦做面包")
         if dim == "overworld" and in_dusk_food_window(st):
             if (prep := choose_food_prep(self, state, st, dusk=True)) is not None:
                 return prep

@@ -754,16 +754,13 @@ def best_food(state: "State", *, exclude: Optional[str] = None) -> Optional[str]
         if item != exclude and state.count(item) > 0:
             return item
     food = state.st.get("food")
-    if type(food) in (int, float) and food <= 6:
-        return next((item for item in (*EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS, "spider_eye")
-                     if item != exclude and state.count(item) > 0), None)
     hungry_health = type(hp) in (int, float) and hp <= 12
     hungry_day = state.st.get("is_day") is True and not is_night_shelter_window(state.st)
     if (hungry_health or hungry_day) and type(food) in (int, float) and food < 18:
         if (exclude != "rotten_flesh" and state.count("rotten_flesh")
                 and not (hungry_health and any(state.count(item) for item in EMERGENCY_HEAL_FOODS))):
             return "rotten_flesh"
-    if type(hp) in (int, float) and hp <= 8:
+    if (type(hp) in (int, float) and hp <= 8) or (type(food) in (int, float) and food <= 6):
         return next((item for item in LAST_RESORT_FOODS if item != exclude and state.count(item) > 0), None)
     return None
 
@@ -1361,7 +1358,7 @@ def _craft_field_gear_here(
             return False
     return True
 
-_ALL_EAT_FOODS = (*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS, "spider_eye")
+_ALL_EAT_FOODS = (*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS)
 
 
 
@@ -1459,11 +1456,6 @@ class EatFood(Skill):
 
             self._ate_confirmed = True
             bites += 1
-            if before_food <= 6 and item in (*LAST_RESORT_FOODS, "spider_eye"):
-                card_hit("C-1586", f"饱食至多六点且没有安全食物，确认应急吃下一份 {item}")
-                if after_count >= before_count:
-                    state.invalidate_inventory()  # A food receipt can precede the inventory packet.
-                break  # Replan after a single toxic bite, even if still below the normal meal target.
             if item in EMERGENCY_HEAL_FOODS:
                 card_hit("C-628", "低血优先进食金苹果")
             elif item in LAST_RESORT_FOODS:

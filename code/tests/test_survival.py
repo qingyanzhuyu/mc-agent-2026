@@ -1291,10 +1291,7 @@ class GatherFoodTests(unittest.TestCase):
                     drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
                 world.block_props[bush] = {"age": 3}
             self.assertNotIn("interact", ex.acts)
+            self.assertEqual([op for op, _ in world.calls].count("blocked_move"), 1)
             elapsed = 120
-            with self.assertRaises(EnvBlocked):
-                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
-            self.assertNotIn("interact", ex.acts)
-            elapsed = 180
             drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
         self.assertEqual(state.count("sweet_berries"), 3)

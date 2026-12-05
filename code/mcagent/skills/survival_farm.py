@@ -5,7 +5,7 @@ import math
 from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from itertools import combinations
-from time import monotonic, sleep, time
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Replan
@@ -37,8 +37,8 @@ from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, cardinal_neighbors,
-    eye_pos, eye_to_block_dist, feet_pos, foot_center, ray_clear_to_point,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
+    feet_pos, foot_center, ray_clear_to_point,
 )
 from .survival import (
     _PASSABLE, _PLANKS, _PLANT_PROGRESS, _above, _approach, _block,
@@ -63,11 +63,6 @@ _TILLABLE = ("dirt", "grass_block")
 _GRASS = ("short_grass", "tall_grass", "fern", "large_fern")
 _BLOCK_RADIUS, _BLOCK_LIMIT = 12, 10
 _FOOD_WHEAT_BATCH = 3
-_FOOD_WHEAT_FIELD = "food_wheat_field"
-_FOOD_WHEAT_FIELD_MAX = 9
-_FOOD_WHEAT_CAMP_RADIUS = 16
-_FOOD_WHEAT_REVISIT_S = 20 * 60
-_FOOD_WHEAT_RETURN_RADIUS = 96
 _BREED_WHEAT_RADIUS, _BREED_WHEAT_LIMIT = 24, 16
 _BREED_WHEAT_READS = 8
 _BREED_RETRY_S = 30.0
@@ -535,15 +530,14 @@ def planting_opportunity_seen(terrain, state, status, missing, after):
     return any(_planting_stand(terrain, status, pos) is not None for pos in observed(names, _BLOCK_RADIUS))
 
 
-def _planting_stand(ex, status, pos, *, for_food=False, clear=None):
+def _planting_stand(ex, status, pos, *, for_food=False):
     if _block(ex, _above(pos)) in AIR:
-        if (for_food and _on_ground(status) and (clear is None or clear(status["pos"]))
-                and can_reach_block(ex, status, pos, reach=4, passable=_PASSABLE)):
+        if for_food and _on_ground(status) and can_reach_block(ex, status, pos, reach=4, passable=_PASSABLE):
             return tuple(status["pos"])
-        return _stand_for(ex, status, block_pos=pos, clear=clear)
+        return _stand_for(ex, status, block_pos=pos)
 
 
-def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False, camp=None, exclude=()):
+def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False, camp=None):
     base = "soul_sand" if seed == "nether_wart" else "farmland"
     types = (base,) if seed == "nether_wart" else (base, *_TILLABLE)
     scan = scan_blocks(ex, state, types, radius=_BLOCK_RADIUS, limit=48 if camp is not None else _BLOCK_LIMIT)
@@ -557,7 +551,7 @@ def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False, camp=N
         if monotonic() >= deadline:
             return None
         pos = tuple(row["pos"])
-        if _above(pos) in exclude or (camp is not None and not _camp_wheat_cell(camp, _above(pos))):
+        if camp is not None and not _camp_wheat_cell(camp, _above(pos)):
             continue
         if for_food and overlaps_player_aabb(status["pos"], _above(pos)):
             continue  # Don't till the current footing into a shorter farmland block.
@@ -577,14 +571,12 @@ def _require_planting_ground(status):
                          searched_volume="当前角色站位", wake_on="dry_ground")
 
 
-def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=None, camp=None,
-                irrigated=False, exclude=()):
+def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=None, camp=None):
     """Select/till a site and verify one seed debit and a new crop."""
     if monotonic() >= deadline:
         return False
     if site is None:
-        site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None,
-                              camp=camp, exclude=exclude)
+        site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None, camp=camp)
         if site is None:
             return False
     base, pos, stand, status = site
@@ -594,7 +586,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
     if base == "farmland" and _block(ex, pos) in _TILLABLE:
         hoe = _held_hoe(state)
         if hoe is None:
-            if irrigated or monotonic() >= deadline or (check_stance is not None and not _has_farm_tools(state)):
+            if monotonic() >= deadline or (check_stance is not None and not _has_farm_tools(state)):
                 return False
             yield from _craft_wooden_hoe(ex, state)
             if check_stance is not None:
@@ -602,8 +594,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
             if monotonic() >= deadline:
                 return False
             hoe = "wooden_hoe"
-            site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None,
-                                  camp=camp, exclude=exclude)
+            site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None, camp=camp)
             if site is None:
                 return False
             base, pos, stand, status = site
@@ -642,10 +633,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
     crop_pos = _above(pos)
     if check_stance is not None and overlaps_player_aabb(status["pos"], crop_pos):
         return False
-    water_cells = cardinal_neighbors(pos) if irrigated else ()
-    terrain = SkillTerrain(ex, (pos, crop_pos, *water_cells), fresh=check_stance is not None)
-    if irrigated and not any(terrain.name(cell) == "water" for cell in water_cells):
-        return False
+    terrain = SkillTerrain(ex, (pos, crop_pos), fresh=check_stance is not None)
     if terrain.name(crop_pos) not in AIR:
         raise Replan("播种前目标上方净空已变化，请换地块")
     current = terrain.name(pos)
@@ -657,11 +645,9 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
         tilled = yield from use_item_on(ex, state, pos, hoe)
         if check_stance is not None:
             _check_food_crop_interaction(tilled, check_stance)
-        terrain = SkillTerrain(ex, (pos, crop_pos, *water_cells), fresh=check_stance is not None)
+        terrain = SkillTerrain(ex, (pos, crop_pos), fresh=check_stance is not None)
         if terrain.name(pos) != base or terrain.name(crop_pos) not in AIR:
             raise Replan(f"耕作回执后未观察到可播种的 {base}")
-        if irrigated and not any(terrain.name(cell) == "water" for cell in water_cells):
-            return False
     _fresh_inventory(ex, state)
     if monotonic() >= deadline:
         return False
@@ -715,21 +701,20 @@ def _wheat_work_guard(ex, state, status):
 
 
 def _harvest_wheat_crops(ex, state, candidates, status, check_stance, *, deadline=math.inf,
-                         need=None, max_distance=16, limit=_FOOD_WHEAT_BATCH, clear=None):
+                         need=None, max_distance=16):
     """Recheck the crop at the action boundary, not just in the scan."""
     epoch = ex._preempt_epoch
     harvested = []
     attempts = 0
     for pos in candidates:
-        if attempts >= limit or monotonic() >= deadline:
+        if attempts >= _FOOD_WHEAT_BATCH or monotonic() >= deadline:
             break
         if need is not None and state.count("wheat") >= need:
             break
         if not _ripe_food_wheat(observe_block(ex, pos, force=True)):
             continue
         if not _can_fast_dig(ex, status, pos):
-            stand = _stand_for(ex, status, reach=FAST_DIG_REACH, block_pos=pos,
-                               max_distance=max_distance, clear=clear)
+            stand = _stand_for(ex, status, reach=FAST_DIG_REACH, block_pos=pos, max_distance=max_distance)
             if stand is None or monotonic() >= deadline:
                 continue
             try:
@@ -767,18 +752,16 @@ def _harvest_wheat_crops(ex, state, candidates, status, check_stance, *, deadlin
     return harvested, attempts
 
 
-def _replant_harvested_wheat(ex, state, soils, check_stance, *, deadline=math.inf, clear=None):
+def _replant_harvested_wheat(ex, state, soils, check_stance, *, deadline=math.inf):
     planted = False
     for soil in soils:
         if monotonic() >= deadline or not state.count(_WHEAT):
             break
         status = check_stance(state.refresh_status(ex.client, max_age_s=0))
-        if _block(ex, soil) != "farmland" or (stand := _planting_stand(
-                ex, status, soil, for_food=True, clear=clear)) is None:
+        if _block(ex, soil) != "farmland" or (stand := _planting_stand(ex, status, soil, for_food=True)) is None:
             continue
         planted |= (yield from _plant_crop(ex, state, _WHEAT, site=("farmland", soil, stand, status),
-                                           deadline=deadline, check_stance=check_stance,
-                                           irrigated=clear is not None))
+                                           deadline=deadline, check_stance=check_stance))
     return planted
 
 
@@ -787,216 +770,38 @@ def _camp_wheat_cell(camp, cell):
     return 3 <= distance <= 10 and abs(camp[1] - cell[1]) <= 2
 
 
-def _food_wheat_near(camp, pos):
-    return abs(camp[1] - pos[1]) <= 4 and math.dist(camp, pos) <= _FOOD_WHEAT_CAMP_RADIUS
-
-
-def _food_wheat_cell(camp, cell):
-    return (math.hypot(camp[0] - cell[0], camp[2] - cell[2]) >= 3
-            and abs(camp[1] - cell[1]) <= 2 and math.dist(camp, cell) <= _FOOD_WHEAT_CAMP_RADIUS)
-
-
-def food_wheat_camp(state, status):
-    """Return the actual nearby Overworld camp anchor, without observations or mutations."""
-    if bare(status.get("dimension") or "overworld") != "overworld" or not _on_ground(status):
-        return None
-    camp = memo_for(state).get_camp(dimension="overworld")
-    try:
-        pos = feet_pos(status)
-    except Replan:
-        return None
-    if camp is not None and _food_wheat_near(camp["pos"], pos):
-        return tuple(camp["pos"])
-    return None
-
-
-def _wheat_field_cells(meta):
-    # JSON restores tuples as lists. Do not act on malformed checkpoint metadata.
-    cells = meta.get("cells")
-    if not isinstance(cells, (list, tuple)):
-        return ()
-    return tuple(tuple(cell) for cell in cells[:_FOOD_WHEAT_FIELD_MAX]
-                 if isinstance(cell, (list, tuple)) and len(cell) == 3 and all(type(v) is int for v in cell))
-
-
-def _wheat_field(memo, camp):
-    for anchor, meta in memo.landmark_entries(_FOOD_WHEAT_FIELD):
-        if meta.get("camp") in (camp, list(camp)):
-            cells = tuple(cell for cell in _wheat_field_cells(meta) if _food_wheat_cell(camp, cell))
-            return anchor, cells, meta.get("revisit_at")
-    return None, (), None
-
-
-def _wheat_revisit_due(revisit_at):
-    return type(revisit_at) in (int, float) and 0 < revisit_at <= time()
-
-
-def food_wheat_due(state, status) -> bool:
-    """Read-only dispatch evidence for a due field in the current safe camp area."""
-    camp = food_wheat_camp(state, status)
-    if camp is None or hostile_near(status) or (state.safety_intent or {}).get("severity") == "urgent":
-        return False
-    _, cells, revisit_at = _wheat_field(memo_for(state), camp)
-    return _wheat_revisit_due(revisit_at) and any(
-        math.dist(status["pos"], cell) <= _FOOD_WHEAT_CAMP_RADIUS for cell in cells
-    )
-
-
-def food_wheat_return_anchor(state, status):
-    """Offer a due field's camp as a bounded return trip, using memo only."""
-    if (bare(status.get("dimension") or "overworld") != "overworld" or not _on_ground(status)
-            or not status.get("pos") or hostile_near(status)):
-        return None
-    memo = memo_for(state)
-    if (camp := memo.get_camp(dimension="overworld")) is None:
-        return None
-    anchor = tuple(camp["pos"])
-    if math.dist(status["pos"], anchor) > _FOOD_WHEAT_RETURN_RADIUS:
-        return None
-    _, cells, revisit_at = _wheat_field(memo, anchor)
-    return anchor if cells and _wheat_revisit_due(revisit_at) else None
-
-
-def _record_wheat_field(memo, anchor, camp, cells, revisit_at):
-    # One landmark retains the exact crop cells despite the memo's 8-block merge.
-    # A wall-clock deadline survives a process restart via the usual memo checkpoint.
-    memo.record_landmark(_FOOD_WHEAT_FIELD, anchor, meta={
-        "camp": camp, "cells": tuple(cells), "revisit_at": revisit_at,
-    })
-    memo.checkpoint_revision += 1  # A metadata-only update also needs a checkpoint.
-
-
-def _record_food_wheat_gain(ex, state, attempts, before):
-    if attempts:
-        _fresh_inventory(ex, state)
-        if (gained := state.count("wheat") - before) > 0:
-            yield rec("verify_harvest", item="wheat", gained=gained)
-
-
-def _camp_wheat_soils(ex, state, status, camp):
-    # Start from observed water instead of burning the scan limit on ordinary dry soil.
-    scan = scan_blocks(ex, state, "water", radius=_FOOD_WHEAT_CAMP_RADIUS, limit=32, verify=False)
-    if not scan["ready"]:
-        raise Replan("世界区块加载尚未就绪（not_ready），暂无法查找营地麦田水源")
-    soils = {soil for row in scan["blocks"] if row["name"] == "water"
-             for soil in cardinal_neighbors(row["pos"]) if _food_wheat_cell(camp, _above(soil))}
-    return sorted(soils, key=lambda soil: (math.dist(status["pos"], soil), soil))
-
-
-def _farm_camp_wheat(ex, state, status, check_stance, camp, deadline):
-    if (bare(status.get("dimension") or "overworld") != "overworld" or not status.get("pos")
-            or not _food_wheat_near(camp, status["pos"])):
-        return False, False
-    memo = memo_for(state)
-    anchor, cells, revisit_at = _wheat_field(memo, camp)
-    within_camp = lambda pos: _food_wheat_near(camp, pos)
-    wheat_guard = check_stance
-
-    def check_stance(current):
-        current = wheat_guard(current)
-        if not within_camp(current["pos"]):
-            raise SeedWorkInterrupted("营地麦田作业已离开营地范围")
-        return current
-
-    planted = False
-    field_seen = bool(cells)
-    if _wheat_revisit_due(revisit_at):
-        near = [cell for cell in cells
-                if math.dist(status["pos"], cell) <= _FOOD_WHEAT_CAMP_RADIUS]
-        if near:
-            status = check_stance(status)
-            field_seen = False
-            ripe = []
-            for cell in near:
-                if monotonic() >= deadline:
-                    return False, field_seen
-                block = observe_block(ex, cell, force=True)
-                field_seen |= bare(block.get("name")) == "wheat"
-                if _ripe_food_wheat(block):
-                    ripe.append(cell)
-            before = state.count("wheat")
-            harvested, attempts = yield from _harvest_wheat_crops(
-                ex, state, ripe, status, check_stance, deadline=deadline, limit=_FOOD_WHEAT_FIELD_MAX,
-                clear=within_camp,
-            )
-            yield from _record_food_wheat_gain(ex, state, attempts, before)
-            planted = yield from _replant_harvested_wheat(
-                ex, state, harvested, check_stance, deadline=deadline, clear=within_camp,
-            )
-            if harvested:
-                card_hit("C-1586", "复访已记营地麦田并收割确认成熟的小麦")
-            if monotonic() < deadline:
-                revisit_at = time() + _FOOD_WHEAT_REVISIT_S
-                _record_wheat_field(memo, anchor, camp, cells, revisit_at)
-
-    if (len(cells) >= _FOOD_WHEAT_FIELD_MAX or not state.count(_WHEAT) or not _has_farm_tools(state)
-            or monotonic() >= deadline):
-        return planted, field_seen
-
-    soils = _camp_wheat_soils(ex, state, state.snapshot(), camp)
-    status = check_stance(state.snapshot())
-    terrain = SkillTerrain(ex, soils)
-    occupied = set(cells)
-    other_fields = [pos for pos in memo.landmarks(_FOOD_WHEAT_FIELD) if pos != anchor]
-    for soil in soils:
-        if len(occupied) >= _FOOD_WHEAT_FIELD_MAX or not state.count(_WHEAT) or monotonic() >= deadline:
-            break
-        crop = _above(soil)
-        if (crop in occupied or (anchor is None and any(math.dist(crop, p) <= 8 for p in other_fields))
-                or terrain.name(soil) not in ("farmland", *_TILLABLE)):
-            continue
-        clear = lambda pos: within_camp(pos) and not overlaps_player_aabb(pos, crop)
-        if (stand := _planting_stand(ex, status, soil, for_food=True, clear=clear)) is None:
-            continue
-        if not _held_hoe(state):
-            yield from _craft_wooden_hoe(ex, state)
-            status = check_stance(state.refresh_status(ex.client, max_age_s=0))
-            if (stand := _planting_stand(ex, status, soil, for_food=True, clear=clear)) is None:
-                continue
-        if (yield from _plant_crop(ex, state, _WHEAT, site=("farmland", soil, stand, status),
-                                   deadline=deadline, check_stance=check_stance, irrigated=True)):
-            planted = True
-            if anchor is None:
-                anchor, revisit_at = crop, time() + _FOOD_WHEAT_REVISIT_S
-            cells += (crop,)
-            occupied.add(crop)
-            _record_wheat_field(memo, anchor, camp, cells, revisit_at)
-            card_hit("C-1343", "原 C-1316：确认营地外缘一格新麦芽和种子扣减")
-            card_hit("C-1586", "确认水边耕地的麦芽及种子扣减，记录田块和复访时间")
-        status = check_stance(state.snapshot())
-    return planted, field_seen
-
-
 def farm_food_wheat(ex, state, *, deadline: float, camp=None) -> Generator[dict, None, tuple[bool, bool]]:
-    """Tend an irrigated camp plot or forage local wheat; return (planted_seed, observed_field)."""
+    """Harvest local wheat; return (planted_seed, observed_field)."""
     if monotonic() >= deadline:
         return False, False
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
     check_stance = _wheat_work_guard(ex, state, status)
     state.refresh_inventory(ex.client)
+    before = state.count("wheat")
     if monotonic() >= deadline:
         return False, False
-    if camp is not None:
-        return (yield from _farm_camp_wheat(ex, state, status, check_stance, block_cell(camp), deadline))
-    before = state.count("wheat")
-    fields = memo_for(state).landmark_entries(_FOOD_WHEAT_FIELD, dimension=state_dim(state))
-    marked = {cell for _, meta in fields for cell in _wheat_field_cells(meta)}
-    # Once reserved, these crops are revisited by coordinate, never by the generic wheat search.
-    scan = scan_blocks(ex, state, ("wheat",), radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT,
-                       mature=True if marked else None, verify=False)
+    # Keep immature rows as evidence to revisit this field after its cooldown.
+    scan = scan_blocks(ex, state, ("wheat",), radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT, verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描成熟小麦")
     if not scan["blocks"] and not state.count(_WHEAT):
         return False, False
     status = check_stance(state.snapshot())
-    candidates = {tuple(row["pos"]): None for row in scan["blocks"]
-                  if row["name"] == "wheat" and tuple(row["pos"]) not in marked}
+    candidates = {}
+    for row in scan["blocks"]:
+        if row["name"] == "wheat":
+            cell = tuple(row["pos"])
+            if camp is None or _camp_wheat_cell(camp, cell):
+                candidates[cell] = None
     harvested, attempts = yield from _harvest_wheat_crops(
         ex, state, candidates, status, check_stance, deadline=deadline,
     )
 
-    yield from _record_food_wheat_gain(ex, state, attempts, before)
+    if attempts:
+        _fresh_inventory(ex, state)
+        if (gained := state.count("wheat") - before) > 0:
+            yield rec("verify_harvest", item="wheat", gained=gained)
 
     planted = yield from _replant_harvested_wheat(ex, state, harvested, check_stance, deadline=deadline)
     if planted or not state.count(_WHEAT) or monotonic() >= deadline:
@@ -1005,8 +810,7 @@ def farm_food_wheat(ex, state, *, deadline: float, camp=None) -> Generator[dict,
         if not state.count(_WHEAT) or monotonic() >= deadline:
             break
         try:
-            if not (yield from _plant_crop(ex, state, _WHEAT, deadline=deadline,
-                                           check_stance=check_stance, exclude=marked)):
+            if not (yield from _plant_crop(ex, state, _WHEAT, deadline=deadline, check_stance=check_stance, camp=camp)):
                 break
         except EnvBlocked as exc:
             if exc.missing_predicate != "reachable_planting_site:farmland" or exc.wake_on != "site_seen":
@@ -1014,6 +818,8 @@ def farm_food_wheat(ex, state, *, deadline: float, camp=None) -> Generator[dict,
             check_stance(state.snapshot())
             break  # Includes an occupied/immature field with no suitable free soil.
         planted = True
+        if camp is not None:
+            card_hit("C-1343", "原 C-1316：确认营地外缘一格新麦芽和种子扣减")
     return planted, bool(candidates)
 
 
@@ -1604,14 +1410,14 @@ def _visible_parent(ex, status, point):
     return ray_clear_to_point(ex, eye_pos(status), aim, passable=_PASSABLE, reject_waterlogged=True)
 
 
-def _lure_pair(ex, state, species, ids, food, check, *, radius=_ANIMAL_RADIUS, deadline=math.inf):
+def _lure_pair(ex, state, species, ids, food, check, *, radius=_ANIMAL_RADIUS):
     status = state.refresh_status(ex.client, max_age_s=0)
     check(status)
     card_hit("C-1251", f"两只 {species} 仍相隔超过三格，装备 {food} 引第二只靠拢")
     equipped = ex.equip(food, "hand", stop_on=_SEED_STOP_ON)
     yield rec("equip", equipped, item=food)
     check_interrupted(equipped)
-    deadline = min(deadline, monotonic() + 30)
+    deadline = monotonic() + 30
     polls = 0
     engaged = False
     for _ in range(_LURE_STEPS):
@@ -1667,105 +1473,6 @@ def _lure_pair(ex, state, species, ids, food, check, *, radius=_ANIMAL_RADIUS, d
             except LocalMoveMiss:
                 break
     raise _lure_missing(species)
-
-
-def _feed_pair(ex, state, species, parents, food, check, *, radius, deadline=math.inf,
-               verify_advancement=False):
-    ids = tuple(parent["id"] for parent in parents)
-    if not _parents_together(parents):
-        yield from _lure_pair(ex, state, species, ids, food, check, radius=radius, deadline=deadline)
-    baseline = set(ids)
-    for remaining, parent_id in zip((2, 1), ids):
-        if monotonic() >= deadline:
-            return False
-        pair, seen = _recheck_pair(ex, state, species, ids, radius=radius)
-        baseline.update(row["id"] for row in seen)
-        status = state.snapshot()
-        check(status)
-        target = pair[parent_id]["pos"]
-        here = feet_pos(status)
-        stand = _stand_for(ex, status, target, reach=ENTITY_EYE_REACH, max_distance=radius + 2,
-                           clear=lambda pos: _visible_parent(ex, {**status, "pos": pos}, target))
-        if stand is None:
-            raise _lure_missing(species)
-        if stand != here:
-            if math.dist(stand, here) > 16:
-                card_hit("C-1251", "已在同处的双亲距玩家超过十六格，走到安全喂食位置")
-            try:
-                yield from move_local(ex, state, stand, max_distance=radius + 2, rng=0.5,
-                                      stop_on=_SEED_STOP_ON, check_start=check, retries=0,
-                                      avoid_recent_stalls=True)
-            except LocalMoveMiss as exc:
-                raise _lure_missing(species) from exc
-        pair, seen = _recheck_pair(ex, state, species, ids, radius=radius)
-        baseline.update(row["id"] for row in seen)
-        status = state.snapshot()
-        check(status)
-        target = pair[parent_id]["pos"]
-        if (not _grounded(ex, status) or not _parents_together(pair.values())
-                or not _can_reach(status, target, ENTITY_EYE_REACH) or not _visible_parent(ex, status, target)):
-            raise _lure_missing(species)
-        _fresh_inventory(ex, state)
-        if monotonic() >= deadline:
-            return False
-        before = state.count(food)
-        if before < remaining:
-            raise _feed_missing(species, food)
-        evidence = yield from use_item_on(ex, state, parent_id, food, stop_on=_SEED_STOP_ON)
-        check_interrupted(evidence["receipt"])
-        check(evidence["after"]["status"])
-        if before - state.count(food) != 1:
-            raise Replan(f"喂食后未确认本次仅消耗一份 {food}")
-    for poll in range(3):
-        if poll:
-            # Vanilla can take about 60 ticks after feeding to spawn the offspring.
-            if monotonic() + 1.6 >= deadline:
-                return False
-            sleep(1.6)
-            check(state.refresh_status(ex.client, max_age_s=0))
-        if verify_advancement and _has_progress(ex, _BREED_PROGRESS):
-            state.completed_advancements.add(_BREED_PROGRESS)
-            yield rec("verify_breeding", {"advancement_confirmed": True})
-            return True
-        if _new_baby(_animals(ex, state, species, radius=radius), baseline, pair.values()):
-            yield rec("verify_breeding", {"advancement_confirmed": False, "observed_offspring": True})
-            return True
-        if poll < 2:
-            if poll == 0:
-                card_hit("C-1251", "双亲均已确认吃下饲料，留出原版繁殖等待时间")
-            yield rec("observe_breeding")
-    return False
-
-
-def breed_food_herd(ex, state, target, observed, *, deadline):
-    """Return None for a lone adult, or whether its observed pair produced an offspring."""
-    species = bare(target.get("name"))
-    if species not in _FEEDS:
-        return None
-    if not _live_parent(target, _FEEDS) or _baby(target):
-        return False
-    mates = (row for row in observed if row.get("id") != target["id"] and row.get("pos")
-             and bare(row.get("name")) == species and _live_parent(row, _FEEDS) and not _baby(row)
-             and math.dist(row["pos"], target["pos"]) <= _ANIMAL_RADIUS)
-    mate = min(mates, key=lambda row: math.dist(row["pos"], target["pos"]), default=None)
-    if mate is None:
-        return None
-    food = next((item for item in _FEEDS[species] if state.count(item) >= 2), None)
-    status = state.refresh_status(ex.client, max_age_s=0)
-    if (not food or not breedable_parent(target) or not breedable_parent(mate)
-            or _breeding_safety_blocker(state, status)):
-        return False
-    check = _breeding_guard(ex, state)
-    try:
-        bred = yield from _feed_pair(ex, state, species, (target, mate), food, check,
-                                    radius=_FLOCK_WIDE_RESCAN_RADIUS, deadline=deadline)
-    except EnvBlocked as exc:
-        if exc.missing_predicate not in {f"breeding_lure:{species}", f"breeding_feed:{food}"}:
-            raise
-        return False
-    if bred:
-        card_hit("C-1586", f"确认远处 {species} 畜群繁殖出幼崽，才允许猎取一只亲本")
-    return bred
 
 
 @register
@@ -1877,6 +1584,60 @@ class BreedAnimal(Skill):
                 _, parents, _, _ = _scan_animal_pairs(ex, state, species, radius=pair_radius)
                 if parents is None:
                     raise _pair_missing(species)
-        if not (yield from _feed_pair(ex, state, species, parents, food, check, radius=pair_radius,
-                                      verify_advancement=True)):
-            raise Replan("两只亲本已喂食，但尚未观察到繁殖进度或新幼崽")
+        ids = tuple(parent["id"] for parent in parents)
+        if not _parents_together(parents):
+            yield from _lure_pair(ex, state, species, ids, food, check, radius=pair_radius)
+        baseline = set(ids)
+        for remaining, parent_id in zip((2, 1), ids):
+            pair, seen = _recheck_pair(ex, state, species, ids, radius=pair_radius)
+            baseline.update(row["id"] for row in seen)
+            status = state.snapshot()
+            check(status)
+            target = pair[parent_id]["pos"]
+            stand = _stand_for(ex, status, target, reach=ENTITY_EYE_REACH, max_distance=pair_radius + 2,
+                               clear=lambda pos: _visible_parent(ex, {**status, "pos": pos}, target))
+            if stand is None:
+                raise _lure_missing(species)
+            if stand != feet_pos(status):
+                if math.dist(stand, feet_pos(status)) > 16:
+                    card_hit("C-1251", "已在同处的双亲距玩家超过十六格，走到安全喂食位置")
+                try:
+                    yield from move_local(ex, state, stand, max_distance=pair_radius + 2, rng=0.5,
+                                          stop_on=_SEED_STOP_ON, check_start=check, retries=0,
+                                          avoid_recent_stalls=True)
+                except LocalMoveMiss as exc:
+                    raise _lure_missing(species) from exc
+            pair, seen = _recheck_pair(ex, state, species, ids, radius=pair_radius)
+            baseline.update(row["id"] for row in seen)
+            status = state.snapshot()
+            check(status)
+            target = pair[parent_id]["pos"]
+            if (not _grounded(ex, status) or not _parents_together(pair.values())
+                    or not _can_reach(status, target, ENTITY_EYE_REACH) or not _visible_parent(ex, status, target)):
+                raise _lure_missing(species)
+            _fresh_inventory(ex, state)
+            before = state.count(food)
+            if before < remaining:
+                raise _feed_missing(species, food)
+            evidence = yield from use_item_on(ex, state, parent_id, food, stop_on=_SEED_STOP_ON)
+            check_interrupted(evidence["receipt"])
+            check(evidence["after"]["status"])
+            if before - state.count(food) != 1:
+                raise Replan(f"喂食后未确认本次仅消耗一份 {food}")
+        for poll in range(3):
+            if poll:
+                # Vanilla can take about 60 ticks after feeding to spawn the offspring.
+                sleep(1.6)
+                check(state.refresh_status(ex.client, max_age_s=0))
+            if _has_progress(ex, _BREED_PROGRESS):
+                state.completed_advancements.add(_BREED_PROGRESS)
+                yield rec("verify_breeding", {"advancement_confirmed": True})
+                return
+            if _new_baby(_animals(ex, state, species), baseline, pair.values()):
+                yield rec("verify_breeding", {"advancement_confirmed": False, "observed_offspring": True})
+                return
+            if poll < 2:
+                if poll == 0:
+                    card_hit("C-1251", "双亲均已确认吃下饲料，留出原版繁殖等待时间")
+                yield rec("observe_breeding")
+        raise Replan("两只亲本已喂食，但尚未观察到繁殖进度或新幼崽")

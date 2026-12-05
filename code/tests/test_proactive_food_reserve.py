@@ -146,10 +146,9 @@ class TestProactiveFoodReserve(unittest.TestCase):
                 drive(make("gather_food", args), ex, state)
             self.assertEqual(blocked.exception.missing_predicate, "food_source")
             self.assertIn(48, world.entity_radii)
-            # An observed 58-block lead may be approached; the blind stride to the clearing is still cooled.
-            self.assertNotIn([72.5, 64.0, 0.5], world.moves)
+            self.assertFalse(world.moves)
 
-            now = 399.0
+            now = 339.0
             drive(make("gather_food", args), ex, state)
             self.assertGreaterEqual(inventory_food_restore(state), 8)
 
@@ -179,8 +178,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         world.st.update(food=7, health=13)
         ex, state = world.session()
         planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
-        with (patch("time.monotonic", lambda: now),
-              patch("mcagent.skills.food_forage.monotonic", lambda: now)):
+        with patch("time.monotonic", lambda: now):
             skill = planner.select(state, []).skill
             with self.assertRaises(EnvBlocked) as blocked:
                 drive(skill, ex, state)
@@ -188,9 +186,13 @@ class TestProactiveFoodReserve(unittest.TestCase):
             planner.record_environment_block(skill, blocked.exception, state)
             self.assertIsNone(planner.select(state, []).skill)
 
-            # Startup does not bypass the site cooldown without evidence.
+            # The one startup retry still sees nothing. The next wake must come from evidence.
             now = 5.0
-            self.assertIsNone(planner.select(state, []).skill)
+            retry = planner.select(state, []).skill
+            self.assertIsNotNone(retry)
+            with self.assertRaises(EnvBlocked) as still_empty:
+                drive(retry, ex, state)
+            planner.record_environment_block(retry, still_empty.exception, state)
 
             now = 9.999
             # C-1549：沿途扫描新登记的食源动物地标在 64 格内即算证据；这里把远点放到 64 格外，
@@ -210,7 +212,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
             drive(retry, ex, state)
             self.assertGreater(inventory_food_restore(state), 0)
 
-    def test_startup_empty_scan_waits_three_minutes_without_evidence(self):
+    def test_startup_empty_scan_only_retries_once_without_evidence(self):
         now = 0.0
         world = _ForageFoodWorld(items={"stone_sword": 1})
         world.st.update(food=7, health=13)
@@ -218,17 +220,18 @@ class TestProactiveFoodReserve(unittest.TestCase):
         # Time waiting for ready is not part of the startup window.
         planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
         now = 60.0
-        with patch("mcagent.skills.food_forage.monotonic", side_effect=lambda: now):
+        for failure_at in (61.0, 66.0):
             skill = planner.select(state, []).skill
             self.assertIsNotNone(skill)
-            now = 61.0
+            now = failure_at
             with self.assertRaises(EnvBlocked) as blocked:
                 drive(skill, ex, state)
             planner.record_environment_block(skill, blocked.exception, state)
-            for now in (61.0, 66.0, 240.999):
-                self.assertIsNone(planner.select(state, []).skill)
-            now = 241.0
-            self.assertEqual(planner.select(state, []).skill.name, "gather_food")
+            self.assertIsNone(planner.select(state, []).skill)
+            now += 4.999
+            self.assertIsNone(planner.select(state, []).skill)
+            now = failure_at + 5.0
+        self.assertIsNone(planner.select(state, []).skill)
 
     def test_nonempty_food_miss_needs_new_in_range_adult_prey_or_new_food(self):
         now = 0.0

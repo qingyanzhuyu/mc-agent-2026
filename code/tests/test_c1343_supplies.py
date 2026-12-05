@@ -146,12 +146,10 @@ class SurfaceSupplyTests(unittest.TestCase):
         self.assertEqual(state.count("cooked_beef"), 10)
         self.assertEqual(state.count("beef"), 1)
 
-    def test_camp_wheat_skips_soil_inside_camp_and_plants_four_irrigated_cells(self):
-        plots = ((0, 63, 1), (3, 63, 0), (0, 63, -3), (-3, 63, 0), (0, 63, 3))
+    def test_camp_wheat_skips_soil_inside_camp_and_plants_three_outside(self):
+        plots = ((0, 63, 1), (3, 63, 0), (0, 63, -3), (-3, 63, 0))
         floor = {(x, 63, z): "stone" for x in range(-4, 5) for z in range(-4, 5)}
-        water = ((1, 63, 1), (4, 63, 0), (0, 63, -4), (-4, 63, 0), (0, 63, 4))
-        world = SupplyWorld(blocks=floor | dict.fromkeys(plots, "farmland") | dict.fromkeys(water, "water"),
-                            items={"wheat_seeds": 5, "wooden_hoe": 1})
+        world = SupplyWorld(blocks=floor | dict.fromkeys(plots, "farmland"), items={"wheat_seeds": 4})
         ex, state = world.session()
 
         def plant(pos, entity_id, item, **_):
@@ -168,7 +166,7 @@ class SurfaceSupplyTests(unittest.TestCase):
         with patch.object(world, "interact", create=True, side_effect=plant):
             drive(farm_food_wheat(ex, state, deadline=monotonic() + 15, camp=(0, 64, 0)), ex)
         self.assertEqual(state.count("wheat_seeds"), 1)
-        self.assertEqual(ex.acts.count("interact"), 4)
+        self.assertEqual(ex.acts.count("interact"), 3)
 
     def test_far_herd_leg_rechecks_position_near_the_memo_anchor(self):
         world = SupplyWorld(items={"stone_sword": 1})
