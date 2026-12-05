@@ -797,6 +797,42 @@ class BarrenMigrationTests(unittest.TestCase):
         self.assertEqual(resumed.get_camp()["pos"], list(map(math.floor, resumed_state.pos)))
         self.assertIsNone(resumed.barren_migration_origin(resumed_state.pos))
 
+    def test_migration_paths_to_dry_landing_past_a_two_step_rise(self):
+        world = self._World()
+        world.st["pos"] = [1.5, 68.0, 0.5]
+        world.blocks = {(1, 67, 0): "stone", (2, 68, 0): "stone",
+                        **{(x, 69, 0): "stone" for x in range(3, 48)}, (27, 70, 0): "oak_log"}
+        ex, state, planner = self._session(world)
+        for predicate in ("exposed_log", "food_source", "wood_across_water"):
+            self._record(planner, state, predicate)
+        memo = memo_for(state)
+
+        drive(self._dispatch(planner, state), ex, state)
+
+        first = next(call for name, call in world.calls if name == "move_to")
+        self.assertGreater(first["target"][0], 3)
+        self.assertEqual(first["target"][1], 70)
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        self.assertEqual(memo.get_camp()["pos"], list(map(math.floor, state.pos)))
+
+    def test_migration_bridges_a_one_block_water_gap_before_crossing(self):
+        world = self._World()
+        gap = (2, 67, 0)
+        world.blocks = {(1, 67, 0): "stone", gap: "water",
+                        **{(x, 67, 0): "stone" for x in range(3, 48)}, (27, 68, 0): "oak_log"}
+        world.st["pos"] = [1.5, 68.0, 0.5]
+        ex, state, planner = self._session(world)
+        state.set_inventory({"items": [{"name": "cobblestone", "count": 1, "slot": 0}]})
+        for predicate in ("exposed_log", "food_source", "wood_across_water"):
+            self._record(planner, state, predicate)
+
+        steps = drive(self._dispatch(planner, state), ex, state)
+
+        self.assertEqual([step["op"] for step in steps[:2]], ["place", "move_to"])
+        self.assertEqual(world.blocks[gap], "cobblestone")
+        self.assertGreater(state.pos[0], 3)
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+
     def test_crosses_to_known_shore_over_200_blocks_away_and_pauses_at_night(self):
         from mcagent.skills.barren_migration import RelocateBarrenArea
         from tests.test_ocean_departure import Ocean
