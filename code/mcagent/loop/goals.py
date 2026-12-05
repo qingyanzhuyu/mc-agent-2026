@@ -1049,6 +1049,8 @@ GOALS: tuple[GoalSpec, ...] = (
             _ENCHANT_LAPIS_SUPPLY,
             ("obsidian>=4", "mine_obsidian", (("count", 4),)),
             ("diamond>=2", "mine_diamond", (("count", 4),)),
+            # C-1310: 书架/砂轮/村庄取书命中在 gather_enchant_book_material 本体。
+            ("book>=1", "gather_enchant_book_material", ()),
         ),
         done_advancements=("minecraft:story/enchant_item",),
         budget_s=360.0,

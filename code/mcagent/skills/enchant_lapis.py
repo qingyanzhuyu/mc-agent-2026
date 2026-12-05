@@ -7,14 +7,18 @@ from .ore_ledger import mine_reachable_ores_and_record, query_harvestable_memo_o
 from .registry import register
 
 _LAPIS_CATEGORIES = ("lapis_ore", "deepslate_lapis_ore")
-_LAPIS_RADIUS = 6.0  # Match the bounded dry ore-sweep route, not the wider ore ledger.
+_LAPIS_RADIUS = 20.0  # A sealed mine corridor may detour to a recorded 8–20 m vein.
 
 
 def enchant_lapis_ores(state, status):
+    shelter = shelter_at_stance(state, status)
     if (state.inventory_dirty or state.world_scope()[0] != "overworld" or not status.get("pos")
-            or status.get("on_ground") is not True or shelter_at_stance(state, status) is not None
+            or status.get("on_ground") is not True
+            or (shelter is not None and shelter.get("kind") != "mine")
             or not safe_for_night_work(state, status, clear_dist=8.0)):
-        return ()  # Sealed work remains with night_mine_branch and its breach guards.
+        return ()
+    if shelter is not None:
+        card_hit("C-1310", "封口矿道内放行 20 格青金石顺采")
     return query_harvestable_memo_ores(state, _LAPIS_CATEGORIES, origin=status, max_dist=_LAPIS_RADIUS)
 
 

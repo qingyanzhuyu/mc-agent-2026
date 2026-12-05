@@ -97,6 +97,8 @@ _LEGACY_ENTRY_CATEGORY = "mine_shaft"
 _LEGACY_ENTRY_BLOCKED = "route_blocked"
 _ENTRY_BACKOFF = (300.0, 1800.0)
 _ENTRY_REPLACEMENT_WINDOW = (1800.0, 3600.0)
+_MINE_SEGMENT_MIN_DROP = 3
+_MINE_SEGMENT_WATER_COOLDOWN_S = 600.0
 _ENTRY_REPAIR_RUBBLE = frozenset({
     "snow", "snow_block", "grass_block", "dirt", "coarse_dirt", "podzol", "rooted_dirt",
     "stone", "cobblestone", "granite", "diorite", "andesite", "sand", "red_sand", "gravel",
@@ -222,9 +224,13 @@ def shaft_entry_recently_blocked(state: State, entry: Sequence[int], *, dimensio
 
 def cool_shaft_entry(
     state: State, entry: Sequence[int], *, dimension: str, ttl_s: float | None = None,
+    stage: str = "surface",
 ) -> None:
+    memo = memo_for(state)
+    ttl = 300.0 if ttl_s is None else float(ttl_s)
+    if memo.mark_mine_segment_blocked(entry, dimension=dimension, stage=stage, ttl_s=ttl):
+        card_hit("C-1509", f"只冷却受阻的{stage}段，矿道网其余段仍可复用")
     if not shaft_entry_cooling(state, entry, dimension=dimension):
-        memo = memo_for(state)
         # Continue a C-375 record in place so the first retry counts as a repeat.
         if memo.is_blocked(entry, dimension=dimension, category=_LEGACY_ENTRY_CATEGORY,
                            error_code=_LEGACY_ENTRY_BLOCKED, unreachable_cooldown_s=math.inf):
@@ -259,12 +265,22 @@ def remember_shaft_descent(
     """Record a walked segment; persist only a deep, dry route connected to an entrance."""
     if len(waypoints) < 2:
         return None
-    if water_blocked:
-        record_mine_trail(state, waypoints, scope=scope, reusable_only=checkpoint, extend=extend)
-        return None
-
     dim = scope[0]
     memo = memo_for(state)
+    if water_blocked:
+        route = record_mine_trail(
+            state, waypoints, scope=scope, reusable_only=checkpoint, extend=extend,
+        )
+        cells = [block_cell(cell) for cell in (route or waypoints)]
+        if len(cells) > 1 and cells[0][1] - min(cell[1] for cell in cells) >= _MINE_SEGMENT_MIN_DROP:
+            memo.remember_mine_segment(
+                cells[0], dimension=dim, lowest_pos=cells[-1], route=cells, wet=True,
+            )
+            memo.mark_mine_segment_blocked(
+                cells[0], dimension=dim, stage="inside_water", ttl_s=_MINE_SEGMENT_WATER_COOLDOWN_S,
+            )
+        return None
+
     primary = memo.get_mine_shaft(dimension=dim)
     same_context = _same_descent_context(ex, state, scope, epoch)
     saved = saved_shaft_route(primary) if same_context else []
@@ -276,6 +292,13 @@ def remember_shaft_descent(
         return None
     entry, low = block_cell(route[0]), block_cell(route[-1])
     old = block_cell(primary["entry"]) if primary else None
+    cells = list(map(block_cell, route))
+    if (entry != bypassed_entry and len(cells) > 1
+            and entry[1] - min(cell[1] for cell in cells) >= _MINE_SEGMENT_MIN_DROP):
+        # Keep every walked descent in the network even when it does not become the primary.
+        memo.remember_mine_segment(entry, dimension=dim, lowest_pos=low, route=cells)
+        if old is not None and old != entry and int(primary["lowest_y"]) <= low[1]:
+            card_hit("C-1509", f"浅于主井 Y={primary['lowest_y']} 的新井仍入网备用，不丢弃已挖过的旧矿道")
     if entry == bypassed_entry or shaft_entry_cooling(state, entry, dimension=dim):
         return None
     if low[1] > DEEP_SHAFT_MAX_Y or entry[1] - low[1] < DEEP_SHAFT_MIN_DROP:
@@ -286,7 +309,6 @@ def remember_shaft_descent(
             and not shaft_entry_recently_blocked(state, primary["entry"], dimension=dim)):
         return None
 
-    cells = list(map(block_cell, route))
     prev = cells[-2]
     heading = (low[0] - prev[0], low[2] - prev[2])
     if heading not in CARDINALS:
@@ -295,7 +317,12 @@ def remember_shaft_descent(
         memo.update_mine_shaft(dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells)
         card_hit("C-463", "实走至更深落点，同步保存主井阶梯")
     else:
-        memo.set_mine_shaft(entry, dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells)
+        memo.set_mine_shaft(
+            entry, dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells,
+            promote=bool(primary is not None and shaft_entry_recently_blocked(
+                state, primary["entry"], dimension=dim,
+            )),
+        )
         card_hit("C-463", "由实走干燥深井接管主矿井并保存转折路点")
     return entry
 
@@ -338,7 +365,10 @@ def remember_returned_shaft(
     if old == exit_cell and primary["lowest_y"] > low[1]:
         memo.update_mine_shaft(dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=route)
     else:
-        memo.set_mine_shaft(exit_cell, dimension=dim, lowest_pos=low, heading=heading, route=route)
+        memo.set_mine_shaft(
+            exit_cell, dimension=dim, lowest_pos=low, heading=heading, route=route,
+            promote=old_cooling,
+        )
     if old == exit_cell and old_cooling:
         memo.forget_seen(_ENTRY_CATEGORY, exit_cell, dimension=dim)
         memo.forget_seen(_LEGACY_ENTRY_CATEGORY, exit_cell, dimension=dim)
@@ -630,6 +660,7 @@ def navigate_to_shaft(
                 scope=scope, dry_descent=True, surface_entry=True,
             )
         card_hit("C-463", "分段重验并走通检查点保存的主井阶梯")
+        memo_for(state).touch_mine_segment(entry, dimension=dimension)
     return shaft
 
 

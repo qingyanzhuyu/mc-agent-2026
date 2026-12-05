@@ -451,12 +451,17 @@ def recorded_workings(state: State, pos: Sequence[float]) -> Sequence[Cell]:
     for trail in recorded_mine_waypoints(state):
         if here[1] < trail[0][1] and any(block_cell(wp) == here for wp in trail[1:]):
             return tuple(map(block_cell, trail))
-    if shaft := memo_for(state).get_mine_shaft(dimension=state.world_scope()[0]):
+    memo = memo_for(state)
+    if shaft := memo.get_mine_shaft(dimension=state.world_scope()[0]):
         route = checkpoint_iron_route(shaft)
         if here in route[1:]:
             return route
         if here == block_cell(shaft["lowest_pos"]) and here[1] < shaft["entry"][1]:
             return (block_cell(shaft["entry"]), here)
+    for segment in memo.mine_network(dimension=state.world_scope()[0]):
+        route = tuple(block_cell(cell) for cell in segment.get("route", ()))
+        if here in route[1:]:
+            return route
     return ()
 
 
@@ -804,6 +809,8 @@ def is_in_known_mine(
                 (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
             ):
                 return True
+    if state.world_scope()[0] == "overworld" and memo.mine_tread_recorded(pos, dimension="overworld"):
+        return True
     if not (recorded_only or require_record):
         _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
     if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])

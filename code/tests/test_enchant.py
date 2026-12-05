@@ -10,6 +10,7 @@ from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.enchant import EnchantItem, GatherEnchantBookMaterial, _option, enchant_book_material_evidence
+from mcagent.skills.enchant_lapis import GatherEnchantLapis
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -82,6 +83,23 @@ class EnchantWorld(ScriptedWorld):
             if row["name"] in self.enchanted:
                 row["enchantments"] = _ENCHANTMENTS
         return inv
+
+
+class LapisMineWorld(EnchantWorld):
+    """Sealed mine corridor: stone floor, no station, and one scripted lapis break."""
+
+    def __init__(self):
+        super().__init__(items={"stone_pickaxe": 1, "bread": 8}, at_table=False, xp=0)
+        self.blocks.update({(x, 63, z): "stone" for x in range(-2, 22) for z in range(-2, 3)})
+
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
+        raise AssertionError("memo ore candidates must not trigger a fresh scan")
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        cell = tuple(pos)
+        self.blocks.pop(cell, None)
+        self.items["lapis_lazuli"] = self.items.get("lapis_lazuli", 0) + 1
+        return {"dug": "lapis_ore", "gained": {"lapis_lazuli": 1}, "tool": "stone_pickaxe"}
 
 
 def _arrange_exchange(world, *, item=_ITEM, enchanted=True, first_slot_available=True):
@@ -753,3 +771,114 @@ class EnchantTests(unittest.TestCase):
             {"index": 1, "level_cost": 5, "lapis_cost": 2},
         ]}}, 6, 2), (2, 5, 1))
         self.assertIsNone(_option(_view(options=[{"id": 1, "level": 1, "price": 1}]), 6, 3))
+
+
+class EnchantMaterialSourceTests(unittest.TestCase):
+    def test_sealed_mine_lapis_fifteen_blocks_away_is_swept(self):
+        world = LapisMineWorld()
+        ore = (15, 64, 1)
+        world.blocks[ore] = "lapis_ore"
+        ex, state = world.session()
+        memo_for(state).record_seen("lapis_ore", "lapis_ore", ore)
+        state.set_sealed_shelter({
+            "pos": (0, 64, 0), "kind": "mine", "dim": "overworld",
+            "scope": state.world_scope(), "mine_cells": [(0, 64, 0)],
+        })
+        skill = GatherEnchantLapis()
+        self.assertEqual(skill.blocked(state), "")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(state.count("lapis_lazuli"), 1)
+        self.assertNotIn(ore, world.blocks)
+
+    def test_ledger_bookshelf_supplies_book_without_nearby_cow_or_cane(self):
+        shelf = (32, 64, 0)
+        world = EnchantWorld(items={"diamond_pickaxe": 1, "diamond": 2, "obsidian": 4, "lapis_lazuli": 1},
+                             at_table=False, xp=2)
+        world.blocks.update({(x, 63, z): "stone" for x in range(-2, 36) for z in range(-2, 3)})
+        world.blocks[shelf] = "bookshelf"
+        ex, state = world.session()
+        memo_for(state).record_seen("bookshelf", "bookshelf", shelf)
+        self.assertEqual(enchant_book_material_evidence(state), ("book",))
+
+        def find_shelf(w, *, types, radius, **_):
+            if "bookshelf" not in (types or ()):
+                return _find()
+            near = [pos for pos in (shelf,) if dist(w.st["pos"], pos) <= radius]
+            return {"blocks": [{"name": "bookshelf", "pos": list(pos)} for pos in near]}
+
+        def cut(w, *, pos, collect, **_):
+            self.assertTrue(collect)
+            self.assertEqual(tuple(pos), shelf)
+            w.blocks.pop(shelf)
+            w.items["book"] = 3
+            return {"dug": "bookshelf", "gained": {"book": 3}}
+
+        world.queue("find_blocks", find_shelf, find_shelf)
+        world.queue("dig", cut)
+        skill = GatherEnchantBookMaterial()
+        self.assertEqual(skill.blocked(state), "")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(state.count("book"), 3)
+        self.assertEqual(tuple(state.pos), (33.5, 64.0, 0.5))
+        world.assert_exhausted()
+
+    def test_single_book_and_table_materials_enchant_unenchanted_sword(self):
+        world = EnchantWorld(items={
+            "book": 1, "diamond": 2, "obsidian": 4, "lapis_lazuli": 1, "iron_sword": 1,
+        }, at_table=False, xp=2)
+        world.blocks[_TABLE] = "crafting_table"
+        world.queue("advancements", _progress())
+        world.queue("find_blocks", _find(), _find(("crafting_table", _TABLE)))
+        _arrange_table_crafts(self, world, "enchanting_table")
+        _arrange_exchange(world, item="iron_sword")
+        ex, state = world.session()
+
+        steps = drive(EnchantItem(), ex, state)
+
+        evidence = next(step for step in steps if step["op"] == "enchantment_evidence")
+        self.assertTrue(evidence["advancement_confirmed"])
+        self.assertEqual(evidence["item"], "iron_sword")
+        self.assertEqual(ex.acts[:2], ["craft", "place"])
+        world.assert_exhausted()
+
+    def test_remembered_cow_flock_at_thirty_two_blocks_is_rechecked_and_harvested(self):
+        cow = {"id": 8, "name": "cow", "type": "animal", "pos": [31.5, 64.0, 0.5]}
+        drop = {"id": 9, "type": "item", "item": "leatherx1", "pos": [31.5, 64.0, 1.5]}
+        world = EnchantWorld(items={"iron_pickaxe": 1, "paper": 3}, at_table=False, xp=2)
+        world.blocks.update({(x, 63, z): "stone" for x in range(-2, 36) for z in range(-2, 3)})
+        ex, state = world.session()
+        memo_for(state).record_landmark("cow_flock", (31, 64, 0), meta={"entity": "cow"})
+        self.assertEqual(enchant_book_material_evidence(state), ("leather",))
+        self.assertEqual(GatherEnchantBookMaterial.blocked(state), "")
+
+        def walk(w, *, pos, entity_id, **_):
+            self.assertIsNone(entity_id)
+            w.st["pos"] = list(pos)
+            return {"pos": w.st["pos"]}
+
+        def pickup(w, *, pos, **_):
+            self.assertEqual(list(pos), drop["pos"])
+            w.st["pos"] = list(pos)
+            w.items["leather"] = 1
+            return {"pos": w.st["pos"]}
+
+        def attack(w, *, entity_id, chase, stop_on, **_):
+            self.assertEqual(entity_id, cow["id"])
+            self.assertFalse(chase)
+            self.assertEqual(tuple(stop_on), ("hurt", "death"))
+            self.assertLessEqual(dist(w.st["pos"], cow["pos"]), 3)
+            return {"hits": 3, "killed": True}
+
+        world.queue("get_entities", {"entities": [cow]}, {"entities": [cow]}, {"entities": [cow]},
+                    {"entities": [drop]})
+        world.queue("move_to", walk, pickup)
+        world.queue("attack", attack)
+
+        drive(GatherEnchantBookMaterial(), ex, state)
+
+        self.assertEqual(state.count("leather"), 1)
+        world.assert_exhausted()

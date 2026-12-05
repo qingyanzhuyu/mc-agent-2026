@@ -166,6 +166,9 @@ _FOOD_RECHECK_ESCALATE_S = 30.0
 _ESCAPE_PROGRESS_SKILLS = frozenset({"scout_island", "survey_island", "emergency_escape"})
 _WorldScope = tuple[tuple[str, int, int], Optional[str], Optional[str]]
 _Pos = tuple[float, float, float]
+_Chunk = tuple[str, int, int]
+_SafetyPauseSlot = tuple[str, str, _Chunk]  # skill, target, chunk
+_SafetyPauseStreak = tuple[tuple[str, str], int]  # (error code, reason), consecutive count
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +330,9 @@ class MainLoop:
         self._pending_session_recovery: Optional[_PendingSessionRecovery] = None
         self._last_ready_session_status: dict | None = None
         self._fast_fail_streak: Optional[tuple[tuple[str, str, str, str], int]] = None
+        # 安全层反复暂停同一技能（<1s）时按技能/目标/区块冷却，避免 0 秒开停空转。
+        self._safety_pause_streaks: dict[_SafetyPauseSlot, _SafetyPauseStreak] = {}
+        self._safety_pause_cooldowns: dict[tuple[str, str, _Chunk], float] = {}
         self._canopy_recovery = CanopyRecovery()
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
@@ -600,6 +606,8 @@ class MainLoop:
         self._end_dispatch_idle("reconnect")
         self._failure_tier_scope = None
         self._fast_fail_streak = None
+        self._safety_pause_streaks.clear()
+        self._safety_pause_cooldowns.clear()
         self._canopy_recovery.reset()
         self._relog_cooldown_since = self._clock()
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
@@ -1216,6 +1224,57 @@ class MainLoop:
                 self._reset_failure_tier(end)
             else:
                 card_hit("C-105", "探索或逃生无实质进展，保留失败层级")
+
+    def _note_safety_pause(self, skill: Skill, cause: tuple[str, str], elapsed_s: float) -> float:
+        """Count rapid safety pauses of one skill and cool it down after three.
+
+        The safety layer pauses smelting/travel before the skill emits an action; treating
+        that as an ordinary failure would charge the goal, so the loop used to clear the
+        fast-fail streak and dispatch the same skill again immediately. That produced
+        thousands of 0-second starts per minute in ep-000956. Keep the skill's materials
+        untouched, but stop re-dispatching the same skill/target/chunk for 15..30 seconds.
+        Counts are kept per skill/target/chunk (cause must repeat) so alternating paused
+        skills cannot reset each other's streak, while a changing reason starts over.
+        """
+        target = skill.goal
+        chunk = chunk_of(self.state)
+        slot: _SafetyPauseSlot = (skill.name, target, chunk)
+        streaks = self._safety_pause_streaks
+        if elapsed_s >= 1.0:
+            streaks.pop(slot, None)
+            return 0.0
+        previous = streaks.get(slot)
+        streak = previous[1] + 1 if previous is not None and previous[0] == cause else 1
+        streaks[slot] = (cause, streak)
+        if len(streaks) > 32:
+            self._safety_pause_streaks = {slot: (cause, streak)}
+        if streak < 3:
+            return 0.0
+        cooldown_s = min(30.0, 15.0 + 5.0 * (streak - 3))
+        skill.mark_failed(cooldown_s=cooldown_s)
+        self._safety_pause_cooldowns[slot] = self._clock() + cooldown_s
+        card_hit("C-1521", f"同一技能安全暂停秒败 ×{streak}：{skill.name} 按目标/区块冷却 {cooldown_s:g}s")
+        self.log(f"[loop] 安全暂停秒败 {skill.name} ({cause[0]}/{cause[1]}) ×{streak}: 冷却 {cooldown_s:g}s")
+        return cooldown_s
+
+    def _clear_safety_pause_streaks(self, skill: Skill) -> None:
+        """A successful run of this skill/target/chunk ends its rapid-pause streak."""
+        target = skill.goal
+        chunk = chunk_of(self.state)
+        self._safety_pause_streaks.pop((skill.name, target, chunk), None)
+
+    def _safety_pause_held(self, skill: Skill, now: float) -> bool:
+        """Whether a recent safety-pause cooldown still blocks this skill/target/chunk."""
+        key = (skill.name, skill.goal, chunk_of(self.state))
+        until = self._safety_pause_cooldowns.get(key)
+        if until is None:
+            return False
+        if until > now:
+            return True
+        self._safety_pause_cooldowns.pop(key, None)
+        if len(self._safety_pause_cooldowns) > 16:
+            self._safety_pause_cooldowns = {k: v for k, v in self._safety_pause_cooldowns.items() if v > now}
+        return False
 
     def _finish_skill_attempt(
         self, skill: Skill, outcome: str, error_code: str, elapsed_s: float, *,
@@ -2042,6 +2101,8 @@ class MainLoop:
         self._log_idle_reason(f"session_recovery:{initial_err.code if initial_err else 'pending'}")
         self._failure_tier_scope = None
         self._fast_fail_streak = None
+        self._safety_pause_streaks.clear()
+        self._safety_pause_cooldowns.clear()
         self._canopy_recovery.reset()
         try:
             recovered_death = self._recover_session_or_respawn(
@@ -2883,6 +2944,15 @@ class MainLoop:
                         break
                     self._sleep(self.config.idle_sleep_s)
                     continue
+                if not decision.safety_escape and self._safety_pause_held(decision.skill, self._clock()):
+                    card_hit("C-1521", f"安全暂停冷却中，拒绝秒派 {decision.skill.name}，交回规划换目标")
+                    if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                        release()
+                    if self.config.idle_sleep_s == 0:
+                        stop_reason = "idle:safety_pause_cooldown"
+                        break
+                    self._sleep(self.config.idle_sleep_s)
+                    continue
                 # Selection can run while the monitor publishes a new status.
                 if self._defer_unready_dispatch(pre_inv_fp):
                     if callable(release := getattr(self.planner, "release_skill_materials", None)):
@@ -3233,7 +3303,8 @@ class MainLoop:
                             self._canopy_recovery.record_failure(self, canopy_context, canopy_start, code, str(e))
                         if safety_paused and not needs_session_recovery:
                             self._unreleased_busy_streak = 0
-                            self._fast_fail_streak = None
+                            self._fast_fail_streak = None  # 普通秒败计数不因安全暂停累计；下面单独计安全暂停
+                            self._note_safety_pause(active_skill, failure_cause(code, str(e)), skill_dt)
                             self.planner.release_skill_materials()
                             self.log(f"[loop] 安全中断 {active_skill}: {e}")
                             if self.observer is not None:
@@ -3517,6 +3588,7 @@ class MainLoop:
                                 self.planner.set_objective(None)
                         if not decision.filler and finished_name not in _ESCAPE_PROGRESS_SKILLS:
                             self._reset_failure_tier(self._pos_tuple(self.state.st))
+                        self._clear_safety_pause_streaks(finished_skill)  # 同一技能跑通即打断安全暂停连败
                         skills_ok += 1
                     else:
                         if not self._is_dead_now():

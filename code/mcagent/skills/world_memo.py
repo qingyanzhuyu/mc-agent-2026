@@ -678,6 +678,131 @@ def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+# A mine network keeps every walked descent/branch, not only the primary shaft.
+_MINE_NETWORK_LIMIT = 8
+_MINE_DIAMOND_Y = 0
+_MINE_SEGMENT_STAGES = ("surface", "entry", "inside_water", "inside_lava", "inside")
+
+
+def _copy_mine_segment(segment: Mapping[str, Any]) -> dict[str, Any]:
+    out = {
+        "entry": [int(v) for v in segment["entry"]],
+        "lowest_y": int(segment["lowest_y"]),
+        "lowest_pos": [int(v) for v in segment["lowest_pos"]],
+        "walked_at": float(segment.get("walked_at", 0.0)),
+        "diamond": bool(segment.get("diamond", int(segment["lowest_y"]) <= _MINE_DIAMOND_Y)),
+        "wet": bool(segment.get("wet", False)),
+        "blocked_stage": str(segment.get("blocked_stage") or ""),
+        "blocked_until": float(segment.get("blocked_until", 0.0)),
+    }
+    if route := segment.get("route"):
+        out["route"] = [list(cell) for cell in route]
+    return out
+
+
+def _parse_checkpoint_mine_segment(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    entry, lowest = _parse_cell(raw.get("entry")), _parse_cell(raw.get("lowest_pos"))
+    lowest_y, walked_at = raw.get("lowest_y"), _finite_float(raw.get("walked_at", 0.0))
+    stage = raw.get("blocked_stage", "")
+    blocked_until = _finite_float(raw.get("blocked_until", 0.0))
+    wet = raw.get("wet", False)
+    if (entry is None or lowest is None or type(lowest_y) is not int or walked_at is None
+            or stage not in ("", *_MINE_SEGMENT_STAGES) or blocked_until is None or type(wet) is not bool):
+        return None
+    route: tuple[Cell, ...] = ()
+    if raw.get("route") is not None:
+        if (route := _parse_shaft_route(raw["route"], entry) or ()) and route[-1] != lowest:
+            return None
+        if not route:
+            return None
+    if route:
+        # Trust the walked treads over a stale depth anchor.
+        lowest_y = min(cell[1] for cell in route)
+    return {
+        "entry": entry, "lowest_y": lowest_y, "lowest_pos": lowest,
+        "route": route, "walked_at": walked_at,
+        "diamond": lowest_y <= _MINE_DIAMOND_Y, "wet": wet,
+        "blocked_stage": stage, "blocked_until": blocked_until,
+    }
+
+
+def _segment_connected(segment: Mapping[str, Any], entry: Cell, route: tuple[Cell, ...]) -> bool:
+    """Two walked segments belong to one mine when they share a tread or an end tread."""
+    old_entry = tuple(segment["entry"])
+    old_route = tuple(tuple(cell) for cell in segment.get("route") or ())
+    if entry == old_entry:
+        return True
+    if not route or not old_route:
+        return False
+    if entry in old_route or old_entry in route:
+        return True
+    if set(route).intersection(old_route):
+        return True
+    return any(
+        abs(a[0] - b[0]) + abs(a[2] - b[2]) <= 1 and abs(a[1] - b[1]) <= 1
+        for a in (route[0], route[-1]) for b in (old_route[0], old_route[-1])
+    )
+
+
+def _merge_mine_segment(
+    segment: Mapping[str, Any], entry: Cell, route: tuple[Cell, ...],
+) -> dict[str, Any] | None:
+    """Join a newly walked shaft/tunnel to a connected one; `None` means keep them apart."""
+    old_entry = tuple(segment["entry"])
+    old_route = tuple(tuple(cell) for cell in segment.get("route") or ())
+    merged: tuple[Cell, ...]
+    if not old_route:
+        merged = route
+    elif not route:
+        merged = old_route
+    elif entry == old_entry:
+        merged = route if route[-1][1] <= old_route[-1][1] else old_route
+    elif entry in old_route:
+        # Reopened a recorded tread mid-shaft: keep the earlier shaft and the new descent.
+        merged = old_route[:old_route.index(entry) + 1] + route[1:]
+    elif old_entry in route and old_entry in old_route:
+        # A new well broke into the old mouth from another direction: keep both descents.
+        merged = route[:route.index(old_entry) + 1] + old_route[1:]
+    else:
+        common = set(route).intersection(old_route)
+        if not common:
+            return None
+        join = next(cell for cell in route if cell in common)
+        if int(entry[1]) >= int(old_entry[1]):
+            merged = route[:route.index(join) + 1] + old_route[old_route.index(join) + 1:]
+        else:
+            merged = old_route[:old_route.index(join) + 1] + route[route.index(join) + 1:]
+    if not merged:
+        return None
+    deepest = min(merged, key=lambda cell: cell[1])
+    return {
+        "entry": list(merged[0]),
+        "lowest_y": int(min(int(segment["lowest_y"]), deepest[1])),
+        "lowest_pos": list(merged[-1]),
+        "route": merged,
+        "walked_at": max(float(segment.get("walked_at", 0.0)), time.time()),
+        "diamond": bool(int(segment["lowest_y"]) <= _MINE_DIAMOND_Y or deepest[1] <= _MINE_DIAMOND_Y),
+        "wet": bool(segment.get("wet", False)),
+        "blocked_stage": str(segment.get("blocked_stage") or ""),
+        "blocked_until": float(segment.get("blocked_until", 0.0)),
+    }
+
+
+def _trim_mine_network(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep diamond shafts long-term; age out the rest beyond eight segments."""
+    if len(segments) <= _MINE_NETWORK_LIMIT:
+        return segments
+    diamonds = [seg for seg in segments if seg.get("diamond")]
+    others = [seg for seg in segments if not seg.get("diamond")]
+    diamonds.sort(key=lambda seg: int(seg["lowest_y"]))
+    others.sort(key=lambda seg: float(seg.get("walked_at", 0.0)), reverse=True)
+    keep = diamonds[: _MINE_NETWORK_LIMIT] if len(diamonds) >= _MINE_NETWORK_LIMIT else [*diamonds, *others]
+    keep_ids = {id(seg) for seg in keep}
+    return [seg for seg in segments if id(seg) in keep_ids][:_MINE_NETWORK_LIMIT]
+
+
 _DIAMOND_CAMP_STATIONS = ("crafting_table", "furnace")
 _DIAMOND_CAMP_MIN_Y, _DIAMOND_CAMP_MAX_Y = -64, 0
 
@@ -1098,6 +1223,7 @@ class WorldResourceMemo:
         self.startup_wood_plan: tuple[Point3, Cell] | None = None
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
+        self._mine_network: dict[str, list[dict[str, Any]]] = {}
         self._diamond_camps: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
         self._death_ledger: dict[str, list[dict[str, Any]]] = {}
@@ -1147,6 +1273,7 @@ class WorldResourceMemo:
             self.startup_wood_plan = None
             self._shelter_work.clear()
             self._mine_shafts.clear()
+            self._mine_network.clear()
             self._diamond_camps.clear()
             self._mine_shelter_exit = None
             self._death_ledger.clear()
@@ -3215,6 +3342,137 @@ class WorldResourceMemo:
             shaft = self._mine_shafts.get(dim)
             return _copy_shaft(shaft) if shaft is not None else None
 
+    def mine_network(self, *, dimension: str = "overworld") -> list[dict[str, Any]]:
+        """返回该维度所有实走矿道段（下阶/横巷/深井）的防御性副本。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            return [_copy_mine_segment(seg) for seg in self._mine_network.get(dim, ())]
+
+    def remember_mine_segment(
+        self, entry: Any, *, dimension: str = "overworld", lowest_pos: Any = None,
+        lowest_y: Optional[int] = None, route: Sequence[Sequence[int]] = (),
+        wet: bool = False, now: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """记录一段实走干阶/横巷；与已有段相接时合并成一张矿道网。"""
+        dim = _norm_dim(dimension)
+        entry_cell = block_cell(entry)
+        cells = tuple(block_cell(cell) for cell in route)
+        if cells and cells[0] != entry_cell:
+            cells = (entry_cell, *cells)
+        terminal = cells[-1] if cells else (
+            block_cell(lowest_pos) if lowest_pos is not None else entry_cell
+        )
+        depth = (_require_int(lowest_y, "最低Y坐标") if lowest_y is not None
+                 else min(cell[1] for cell in cells) if cells else terminal[1])
+        if len(cells) < 2 and depth >= entry_cell[1]:
+            return None
+        wall = time.time() if now is None else float(now)
+        with self._lock:
+            segments = self._mine_network.setdefault(dim, [])
+            for index, old in enumerate(segments):
+                if not _segment_connected(old, entry_cell, cells):
+                    continue
+                merged = _merge_mine_segment(old, entry_cell, cells)
+                if merged is None and tuple(old["entry"]) == entry_cell:
+                    # Two entry-only records of the same shaft: keep one, prefer the deeper anchor.
+                    merged = dict(old)
+                    if cells:
+                        merged["route"] = cells
+                        merged["lowest_pos"] = terminal
+                    elif depth <= int(old["lowest_y"]):
+                        merged["lowest_pos"] = terminal
+                    merged["lowest_y"] = min(int(old["lowest_y"]), depth)
+                if merged is None:
+                    continue
+                merged["walked_at"] = wall
+                merged["wet"] = bool(old.get("wet") or wet)
+                merged["lowest_y"] = min(int(merged["lowest_y"]), depth)
+                merged["diamond"] = merged["lowest_y"] <= _MINE_DIAMOND_Y
+                merged["blocked_stage"], merged["blocked_until"] = "", 0.0
+                segments[index] = merged
+                if tuple(old["entry"]) != entry_cell:
+                    card_hit("C-1509", "新井与旧矿道踏格相接，合并成一张可复用矿道网")
+                return _copy_mine_segment(merged)
+            segment = {
+                "entry": entry_cell, "lowest_y": int(depth), "lowest_pos": terminal,
+                "route": cells, "walked_at": wall, "diamond": int(depth) <= _MINE_DIAMOND_Y,
+                "wet": bool(wet), "blocked_stage": "", "blocked_until": 0.0,
+            }
+            segments.append(segment)
+            self._mine_network[dim] = _trim_mine_network(segments)
+            return _copy_mine_segment(segment)
+
+    def touch_mine_segment(
+        self, entry: Any, *, dimension: str = "overworld", now: Optional[float] = None,
+    ) -> bool:
+        """标记这一段刚被实走通过，并解除其段级受阻冷却。"""
+        dim, cell = _norm_dim(dimension), block_cell(entry)
+        wall = time.time() if now is None else float(now)
+        with self._lock:
+            for segment in self._mine_network.get(dim, ()):
+                if tuple(segment["entry"]) == cell:
+                    segment["walked_at"] = wall
+                    segment["blocked_stage"], segment["blocked_until"] = "", 0.0
+                    return True
+            return False
+
+    def mark_mine_segment_blocked(
+        self, entry: Any, *, dimension: str = "overworld", stage: str = "surface",
+        ttl_s: float = 120.0, now: Optional[float] = None,
+    ) -> bool:
+        """只冷却受阻的那一段：地表路线 / 井口塌了 / 井内有水或岩浆。"""
+        if stage not in _MINE_SEGMENT_STAGES:
+            raise ValueError(f"非法矿道受阻段: {stage!r}")
+        dim, cell = _norm_dim(dimension), block_cell(entry)
+        wall = time.time() if now is None else float(now)
+        with self._lock:
+            for segment in self._mine_network.get(dim, ()):
+                if tuple(segment["entry"]) == cell:
+                    segment["blocked_stage"] = stage
+                    segment["blocked_until"] = wall + max(0.0, float(ttl_s))
+                    segment["wet"] = segment.get("wet", False) or stage.startswith("inside_water")
+                    return True
+            return False
+
+    def mine_tread_recorded(self, pos: Any, *, dimension: str = "overworld") -> bool:
+        """快速判断一格是否属于任一实走矿道段（不复制整张网）。"""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            for segment in self._mine_network.get(dim, ()):
+                if int(segment["entry"][1]) - cell[1] < 6:
+                    continue  # The top few treads are still the entrance, not a deep mine.
+                if cell in (segment.get("route") or ()):
+                    return True
+                if int(segment["lowest_y"]) <= cell[1] and block_cell(segment["lowest_pos"]) == cell:
+                    return True
+            return False
+
+    def select_mine_shaft(
+        self, pos: Any, *, dimension: str = "overworld", max_distance: float = 256.0,
+        include_blocked: bool = False, now: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """挑一段已实走的矿道：先按 64 格距离分桶，越深越好，同深优先最近走通。"""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        wall = time.time() if now is None else float(now)
+        with self._lock:
+            candidates: list[tuple[tuple[float, int, float, float], dict[str, Any]]] = []
+            for segment in self._mine_network.get(dim, ()):
+                route = segment.get("route") or ()
+                if len(route) < 2 and int(segment["lowest_y"]) >= segment["entry"][1]:
+                    continue  # An entry-only marker is not a usable descent.
+                if not include_blocked and float(segment.get("blocked_until", 0.0)) > wall:
+                    continue
+                entry = segment["entry"]
+                distance = math.dist(cell, (entry[0] + 0.5, entry[1], entry[2] + 0.5))
+                if distance > float(max_distance):
+                    continue
+                key = (distance // 64.0, int(segment["lowest_y"]),
+                       -float(segment.get("walked_at", 0.0)), distance)
+                candidates.append((key, segment))
+            if not candidates:
+                return None
+            return _copy_mine_segment(min(candidates, key=lambda row: row[0])[1])
+
     def get_diamond_camp(self, *, dimension: str = "overworld") -> Optional[dict[str, Any]]:
         """返回已核验的钻石层营地（位置、井道、来路、横巷），未登记时 `None`。"""
         dim = _norm_dim(dimension)
@@ -3264,6 +3522,11 @@ class WorldResourceMemo:
             if existing is not None:
                 record["created_at"] = float(existing.get("created_at", now))
             self._diamond_camps[dim] = record
+            if entry is not None and route_cells:
+                # The camp and its descent route live in the same mine network.
+                self.remember_mine_segment(
+                    entry, dimension=dim, lowest_y=depth_y, lowest_pos=cell, route=route_cells,
+                )
             self.checkpoint_revision += 1
             return _copy_diamond_camp(record)
 
@@ -3344,8 +3607,9 @@ class WorldResourceMemo:
         heading: Sequence[int] = (1, 0),
         branch_index: Optional[Mapping[str, int]] = None,
         route: Sequence[Sequence[int]] = (),
+        promote: bool = False,
     ) -> dict[str, Any]:
-        """创建或覆盖指定维度的主矿井档案并返回防御性副本。"""
+        """登记一段实走矿井；主井只在更深（或显式 `promote`）时被替换。"""
         dim = _norm_dim(dimension)
         entry_cell = block_cell(entry)
         low_cell = block_cell(lowest_pos) if lowest_pos is not None else entry_cell
@@ -3381,8 +3645,36 @@ class WorldResourceMemo:
                 raise ValueError("矿井路线必须连接井口与实走最低点")
             shaft["route"] = cells
         with self._lock:
-            self._mine_shafts[dim] = shaft
-            return _copy_shaft(shaft)
+            self.remember_mine_segment(
+                entry_cell, dimension=dim, lowest_y=low_y, lowest_pos=low_cell,
+                route=shaft.get("route", ()),
+            )
+            existing = self._mine_shafts.get(dim)
+            record = shaft
+            if existing is None or promote:
+                self._mine_shafts[dim] = shaft
+            elif tuple(existing["entry"]) == entry_cell:
+                merged = dict(existing)
+                if low_y <= int(existing["lowest_y"]):
+                    merged["lowest_y"], merged["lowest_pos"] = low_y, list(low_cell)
+                    if cells := shaft.get("route"):
+                        merged["route"] = cells
+                        merged.pop("diamond_spine", None)
+                        merged.pop("diamond_face", None)
+                elif shaft.get("route") and (
+                    not existing.get("route") or shaft["route"][-1][1] < existing["route"][-1][1]
+                ):
+                    merged["route"] = shaft["route"]
+                merged["heading"] = head
+                if branch_index is not None:
+                    merged["branch_index"] = norm_branches
+                self._mine_shafts[dim] = merged
+                record = merged
+            elif low_y <= int(existing["lowest_y"]):
+                # Only a same-depth or deeper walked shaft displaces the recorded primary.
+                self._mine_shafts[dim] = shaft
+            self.checkpoint_revision += 1
+            return _copy_shaft(record)
 
     def update_mine_shaft(
         self,
@@ -3439,6 +3731,10 @@ class WorldResourceMemo:
                 existing["heading"] = parsed_heading
             if parsed_branch_level is not None and parsed_branch_idx is not None:
                 existing["branch_index"][str(parsed_branch_level)] = parsed_branch_idx
+            self.remember_mine_segment(
+                existing["entry"], dimension=dim, lowest_y=int(existing["lowest_y"]),
+                lowest_pos=existing["lowest_pos"], route=existing.get("route", ()),
+            )
             return _copy_shaft(existing)
 
     def next_mine_branch(self, level_y: int, *, dimension: str = "overworld") -> int:
@@ -3875,6 +4171,10 @@ class WorldResourceMemo:
                 "survey_sectors_done": {dim: sorted(ss) for dim, ss in self.survey_sectors_done.items() if ss},
                 "camps": {dim: _copy_camp(camp) for dim, camp in self._camps.items()},
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
+                "mine_networks": {
+                    dim: [_copy_mine_segment(seg) for seg in segments]
+                    for dim, segments in self._mine_network.items() if segments
+                },
                 "diamond_camps": {dim: _copy_diamond_camp(c) for dim, c in self._diamond_camps.items()},
                 "death_ledger": {dim: [_copy_death(death) for death in entries]
                                  for dim, entries in self._death_ledger.items()},
@@ -4249,6 +4549,35 @@ class WorldResourceMemo:
                 continue
             new_mine_shafts[_norm_dim(raw_dim)] = shaft
 
+        new_mine_networks: dict[str, list[dict[str, Any]]] = {}
+        for raw_dim, raw_segments in mapping("mine_networks").items():
+            if not isinstance(raw_segments, list):
+                skipped["mine_networks 维度不是列表"] += 1
+                continue
+            segments: list[dict[str, Any]] = []
+            seen_entries: set[tuple[int, int, int]] = set()
+            for raw_segment in raw_segments:
+                segment = _parse_checkpoint_mine_segment(raw_segment)
+                if segment is None or tuple(segment["entry"]) in seen_entries:
+                    skipped["mine_networks 矿道段或入口重复非法"] += 1
+                    continue
+                seen_entries.add(tuple(segment["entry"]))
+                segments.append(segment)
+            if segments:
+                new_mine_networks[_norm_dim(raw_dim)] = _trim_mine_network(segments)
+        # Older checkpoints stored only one shaft per dimension: seed the network from it.
+        for dim, shaft in new_mine_shafts.items():
+            segments = new_mine_networks.setdefault(dim, [])
+            if any(tuple(seg["entry"]) == tuple(shaft["entry"]) for seg in segments):
+                continue
+            segments.append({
+                "entry": shaft["entry"], "lowest_y": int(shaft["lowest_y"]),
+                "lowest_pos": shaft["lowest_pos"], "route": shaft.get("route", ()),
+                "walked_at": 0.0, "diamond": int(shaft["lowest_y"]) <= _MINE_DIAMOND_Y,
+                "wet": False, "blocked_stage": "", "blocked_until": 0.0,
+            })
+            new_mine_networks[dim] = _trim_mine_network(segments)
+
         new_diamond_camps = {}
         for raw_dim, raw_camp in mapping("diamond_camps").items():
             if (camp := _parse_checkpoint_diamond_camp(raw_camp)) is None:
@@ -4430,6 +4759,7 @@ class WorldResourceMemo:
                 self._seed_camp_chests_locked(dim, camp)
             self._shelter_work.clear()
             self._mine_shafts = new_mine_shafts
+            self._mine_network = new_mine_networks
             self._diamond_camps = new_diamond_camps
             self._mine_shelter_exit = None
             self._death_ledger = new_death_ledger

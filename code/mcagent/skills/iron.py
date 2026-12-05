@@ -4386,7 +4386,11 @@ class SmeltIron(Skill):
                 if track_primary and not primary_has_route:
                     _check_ore_context(ex, state, prospect_epoch, trail_scope)
                     if seed_shaft:
-                        memo.set_mine_shaft(block_cell(waypoints[0]), dimension=dim, lowest_pos=dest, heading=heading)
+                        # An excluded, route-less surface attempt is abandoned: this cut is the new primary.
+                        memo.set_mine_shaft(
+                            block_cell(waypoints[0]), dimension=dim, lowest_pos=dest, heading=heading,
+                            promote=True,
+                        )
                         seed_shaft = False
                     elif not high_shaft or dest[1] < lowest_y:
                         memo.update_mine_shaft(dimension=dim, lowest_pos=dest, heading=heading)

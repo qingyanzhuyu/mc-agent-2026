@@ -5176,8 +5176,10 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(tuple(map(floor, state.pos)), tip)
                 self.assertIn("下探否决", blocked.exception.searched_volume)
                 self.assertEqual(blocked.exception.wake_on, "chunk_moved")
-                if walked and y > -16:
-                    cool_entry.assert_called_once_with(state, entry, dimension="overworld", ttl_s=300.0)
+                if walked:
+                    cool_entry.assert_called_once_with(
+                        state, entry, dimension="overworld", ttl_s=300.0, stage="inside",
+                    )
                     self.assertIn("井口已冷却，请换区块另开干燥井道", str(blocked.exception))
                     self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
                 else:

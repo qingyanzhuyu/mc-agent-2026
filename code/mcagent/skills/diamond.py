@@ -1852,6 +1852,20 @@ class MineDiamond(Skill):
                     primary_route = saved_shaft_route(existing_shaft)
                     card_hit("C-1508", f"按钻石层营地来路复用旧井 Y={dcamp['depth']}，不在地表重开阶梯")
             start_cell = _cell(start["pos"])
+            if (memo is not None and start_cell[1] >= 50 and resume is None
+                    and not (dcamp is not None and route_ready(dcamp) and start_cell == camp_cell(dcamp))
+                    and not (dcamp is not None and route_ready(dcamp) and existing_shaft is not None
+                             and _cell(existing_shaft["entry"]) == camp_route(dcamp)[0])):
+                picked = memo.select_mine_shaft(start["pos"], dimension="overworld")
+                if picked is not None and (
+                        existing_shaft is None
+                        or _cell(picked["entry"]) != _cell(existing_shaft["entry"])):
+                    # Reuse the nearest deep walked shaft instead of cutting a fresh one from the surface.
+                    picked.setdefault("heading", [1, 0])
+                    picked.setdefault("branch_index", {})
+                    existing_shaft = picked
+                    primary_route = saved_shaft_route(existing_shaft)
+                    card_hit("C-1509", f"从矿道网选最深 Y={picked['lowest_y']} 的旧井复用，不在地表另开新井")
             surface_retry = start_cell[1] >= 50 and state.count("diamond") == initial
             deep_shaft = existing_shaft is not None and existing_shaft["lowest_y"] <= DIAMOND_SHAFT_RESUME_Y
             camp = (memo.get_camp(dimension="overworld")
@@ -2012,6 +2026,41 @@ class MineDiamond(Skill):
                         ))
                     except NavRouteBlocked:
                         bypass_shaft, failed_entry = True, entry_pos
+                        alternate = (memo.select_mine_shaft(start["pos"], dimension="overworld")
+                                     if memo is not None else None)
+                        alt_entry = _cell(alternate["entry"]) if alternate is not None else None
+                        if alternate is not None and alt_entry != entry_pos:
+                            # Surface route to the primary is blocked; descend another walked shaft.
+                            card_hit("C-1509", f"井口路线受阻，改从矿道网另一条旧井 Y={alternate['lowest_y']} 下行")
+                            alternate.setdefault("heading", [1, 0])
+                            alternate.setdefault("branch_index", {})
+                            memo.set_mine_shaft(
+                                alt_entry, dimension="overworld", lowest_y=alternate["lowest_y"],
+                                lowest_pos=alternate["lowest_pos"], heading=alternate["heading"],
+                                route=alternate.get("route", ()), promote=True,
+                            )
+                            try:
+                                approached_shaft = yield from within_budget(navigate_to_shaft(
+                                    ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld",
+                                    max_dist=DIAMOND_SHAFT_RETURN_RADIUS,
+                                    before_descent=prepare_mine_water,
+                                ))
+                            except NavRouteBlocked:
+                                pass
+                            else:
+                                existing_shaft = approached_shaft
+                                entry_pos = alt_entry
+                                primary_route = saved_shaft_route(existing_shaft)
+                                start = _safe_status(ex, state, "overworld")
+                                check_worksite(start)
+                                start_cell = _cell(start["pos"])
+                                here = start_cell
+                                resume_shallow = here[1] > _MIN_Y and here == _cell(existing_shaft["lowest_pos"])
+                                resume_workings = resume_shallow or (
+                                    here[1] <= _MIN_Y and _in_primary_workings(state, here, {*primary_route})
+                                )
+                                bypass_shaft = False
+                                card_hit("C-1509", f"已沿矿道网另一条旧井抵达 Y={here[1]}")
                     else:
                         existing_shaft = approached_shaft
                         primary_route = saved_shaft_route(existing_shaft)
@@ -2034,7 +2083,7 @@ class MineDiamond(Skill):
                                 card_hit("C-1343", f"原 C-1330：核验旧支道后续挖危险中断处 {here}")
                         if existing_shaft is not None and here != start_cell and here == _cell(existing_shaft["lowest_pos"]):
                             approached_shaft_tip = here
-                        elif (_PARTIAL_BRANCH_Y < here[1] <= _DIAMOND_MAX_GEN_Y and here[1] < start_cell[1]
+                        elif (_DEEP_BRANCH_Y < here[1] <= _DIAMOND_MAX_GEN_Y and here[1] < start_cell[1]
                               and here in primary_route):
                             # Navigation may settle on a verified tread just before an obstructed anchor.
                             rewalked_diamond_tread = True
@@ -3818,20 +3867,25 @@ class MineDiamond(Skill):
                                 if (visited_veto and not allow_visited_bridge and recovery_y <= 0
                                         and path[-1] != recovery_origin):
                                     card_hit("C-1393", "钻石层下阶遇已访列否决后确认干燥横移")
-                            if (step is None and not night_work and origin[1] > 0
-                                    and len(path) == 1 and _cell(state.pos) == origin and descent_reasons):
+                            if (step is None and not night_work and origin[1] > _DEEP_BRANCH_Y
+                                    and _cell(state.pos) == origin and descent_reasons):
                                 covered_shelter, covered_route, _ = _shelter_trail(state, status)
-                                if len(covered_route) > 2 and _excavatable_shelter(covered_shelter):
-                                    # At dawn the normal descent starts with only the current foot cell.
+                                if (len(covered_route) > 2 and _excavatable_shelter(covered_shelter)
+                                        and (len(path) == 1 or path[0] == _cell(covered_route[-1]))):
                                     # Recover the walked staircase so the existing fork can retreat from a cave lip.
-                                    path[:] = map(_cell, covered_route)
-                                    waypoints[:] = dry_waypoints[:] = covered_route
+                                    # Keep the current path and splice the earlier covered descent in front of it.
+                                    prefix_points = list(covered_route[:-1])
+                                    prefix_cells = [_cell(point) for point in prefix_points]
+                                    path[:0] = prefix_cells
+                                    waypoints[:0] = prefix_points
+                                    dry_waypoints[:0] = list(prefix_points)
                                     visited_columns.update((x, z) for x, _, z in path)
                                     x, _, z = path[-2]
                                     original_heading = self._normalize_heading(origin[0] - x, origin[2] - z, heading)
                                     tip = len(path) - 1
                                     fork_shelter = covered_shelter
                                     adopted_covered_route = True
+                                    card_hit("C-1509", f"复用已走覆盖矿梯 {len(prefix_cells)} 阶回退到 Y={origin[1]} 以下分叉")
                             if visited_dead_end:
                                 tip = len(path) - 1
                             if (step is None and not night_work and (middle_descent or visited_dead_end)
@@ -3840,6 +3894,7 @@ class MineDiamond(Skill):
                                     ex, state, path, waypoints, dry_waypoints, visited_columns,
                                     tip, original_heading, prospect_lava, first_tread=1 if fork_shelter else 0,
                                     visited_dead_end=visited_dead_end,
+                                    retreat_steps=8 if adopted_covered_route else None,
                                 ), preserve_prospect=True)
                                 if adopted_covered_route and len(path) - 1 < tip:
                                     card_hit("C-1302", "白天在受阻井底沿已走过的覆盖矿梯回退，另选干燥分叉")
@@ -3870,6 +3925,8 @@ class MineDiamond(Skill):
                                 card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，兜底开鱼骨")
                                 if (yield from prospect_branch(origin, partial_recovery=False)):
                                     continue
+                            # A failed deferred fishbone must cool this deep tip, not silently retry it.
+                            blocked_diamond_tip = origin
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         if radar_target is not None:
@@ -3893,7 +3950,7 @@ class MineDiamond(Skill):
                                 and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y and not tried_upper_fishbone):
                             card_hit("C-1235", "正 Y 钻石层下阶受阻，不按浅井保留重试")
                         if (descent_reasons and not stop_descent and shelter is None
-                                and _PARTIAL_BRANCH_Y < origin[1] <= 0):
+                                and _DEEP_BRANCH_Y < origin[1] <= 0):
                             # A rewalk adds no stairs; this band can stall without entering deferred_branch.
                             blocked_diamond_tip = origin
                         continue
@@ -3993,11 +4050,11 @@ class MineDiamond(Skill):
             ):
                 _SHALLOW_REDIRECTS[vc] = trail_scope
             if previous is not None or (primary_entry is not None and origin == approached_shaft_tip):
-                cool_shaft_entry(state, stall_entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S)
+                cool_shaft_entry(state, stall_entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S, stage="inside")
                 shallow_entry_cooled = True
                 if previous is not None:
                     if previous.entry != stall_entry:
-                        cool_shaft_entry(state, previous.entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S)
+                        cool_shaft_entry(state, previous.entry, dimension="overworld", ttl_s=_SHALLOW_COOLDOWN_S, stage="inside")
                     shallow_stalls[stall_key] = _ShallowStall(
                         stall_entry, origin[1], monotonic() + _SHALLOW_COOLDOWN_S,
                     )
@@ -4023,7 +4080,7 @@ class MineDiamond(Skill):
             and blocked_diamond_tip == origin == path[-1]
         )
         if diamond_entry_cooled:
-            cool_shaft_entry(state, primary_entry, dimension="overworld", ttl_s=300.0)
+            cool_shaft_entry(state, primary_entry, dimension="overworld", ttl_s=300.0, stage="inside")
             if origin[1] <= 0:
                 card_hit("C-1326", f"复走主井在 Y={origin[1]} 无安全延伸，冷却井口 300 秒")
             elif rewalked_diamond_tread:
@@ -4218,7 +4275,7 @@ class MineDiamond(Skill):
 
     def _fork_after_hollow(
         self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava, *,
-        first_tread=0, visited_dead_end=False,
+        first_tread=0, visited_dead_end=False, retreat_steps=None,
     ):
         """Find a dry side descent from the proven trail behind the blocked tip."""
         hx, hz = heading
@@ -4226,7 +4283,7 @@ class MineDiamond(Skill):
         dry_cells = list(map(_cell, dry_waypoints))
         known_air = {_above(cell, dy) for cell in dry_cells for dy in (0, 1)}
         known_air.update(_above(b, 2) for a, b in zip(dry_cells, dry_cells[1:]) if a[1] > b[1])
-        retreat_window = 10 if visited_dead_end else 4
+        retreat_window = retreat_steps or (10 if visited_dead_end else 4)
         for i in range(tip - 1, max(first_tread - 1, tip - retreat_window), -1):
             tail = path[i:]
             n = len(tail)

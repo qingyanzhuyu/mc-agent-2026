@@ -355,7 +355,8 @@ class MineCooldownTests(unittest.TestCase):
 
     def test_shallow_recorded_steps_do_not_count_as_a_deep_mine(self):
         route = [[depth, 69 - depth, 0] for depth in range(7)]
-        memo_for(self.state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        # This test fixes the recorded staircase as the primary; it is about tread depth.
+        memo_for(self.state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route, promote=True)
         for depth in (2, 3, 5, 6):
             with self.subTest(depth=depth):
                 self.move(69 - depth, x=depth + 0.5)
