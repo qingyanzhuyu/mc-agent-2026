@@ -105,7 +105,8 @@ class MineCooldownTests(unittest.TestCase):
         self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("mine_diamond", 30))
 
         self.now += 30
-        self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+        # C-1621：首把钻石镐还缺钻时冷却结束后回原井续挖，不再返表兜底
+        self.assertEqual(planner.select(self.state, []).skill.name, "mine_diamond")
 
     def test_campaign_waits_again_after_craft_while_diamond_stock_is_cooling(self):
         items = self.items | {"diamond_pickaxe": 1, "cobblestone": 18, "crafting_table": 1}

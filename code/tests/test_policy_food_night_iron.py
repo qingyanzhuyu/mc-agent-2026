@@ -873,7 +873,8 @@ class FoodAndNightIronTests(unittest.TestCase):
                     state,
                 )
                 self.assertIsNone(rules._choose_night_mine_wait(state))
-                self.assert_dispatch(rules.choose(state), "return_to_surface")
+                # C-1621：首把钻石镐还缺钻时，井下的「换区块」挂起在原区解除、原井续挖，不再返表兜底
+                self.assert_dispatch(rules.choose(state), "mine_diamond")
 
     def test_night_mine_chunk_block_keeps_core_iron_work_or_weak_gear_wait(self):
         for case, stock, equipped in (
@@ -1010,8 +1011,9 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assert_dispatch(rules.choose(state), "scout_island", radius=36)
 
     def night_surface_goal_state(self, **status):
+        # 已有钻石镐：C-1619/C-1621 的「夜里留井续挖三钻」不介入，这里只测地表任务的夜间闸门
         world = GridWorld(pos=(0.5, 70.0, 0.5), items={
-            "iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "cobblestone": 64, "oak_log": 4, "wheat": 2,
+            "iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "cobblestone": 64, "oak_log": 4, "wheat": 2, "diamond_pickaxe": 1,
         })
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000, armor_points=15,
                         offhand={"name": "shield", "count": 1, "slot": 45})
@@ -1062,7 +1064,8 @@ class FoodAndNightIronTests(unittest.TestCase):
                     choice = planner.rules.choose(state) if strategy == "legacy" else planner.select(state, [])
                 self.assert_dispatch(choice, "mine_diamond")
                 if strategy != "legacy":
-                    self.assertEqual(choice.objective.goal_id, "mine_diamond")
+                    # C-1619：夜里留井续挖三钻作为首把钻石镐的备料派发，战略目标不改写
+                    self.assertEqual(choice.goal_work_for, "prep_diamond_pickaxe")
 
     def test_night_fishing_uses_local_supply_without_another_objective(self):
         for strategy in ("legacy", "llm"):

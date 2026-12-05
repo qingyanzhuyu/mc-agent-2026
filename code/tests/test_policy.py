@@ -349,16 +349,11 @@ class DeferredMinePolicyTests(unittest.TestCase):
 
                 choice = rules.choose(state)
 
-                if exposed_ore:
-                    self.assertIsInstance(choice.skill, NightMineBranch, choice.reason)
-                    drive(choice.skill, ex, state)
-                    self.assertEqual(state.count("raw_iron"), 1)
-                else:
-                    self.assertIsNone(choice.skill)
-                    self.assertTrue(choice.env_stalled)
-                    self.assertFalse(choice.cooldown_blocked)
-                    self.assertEqual(choice.idle_wake_on, "cooldown")
-                    self.assertEqual(choice.cooldown_remaining_s, 15.0)
+                # C-1621：井下首把钻石镐还缺钻（无钻镐、钻石 < 3、铁镐耐久够）时，同区「换区块」挂起就地解除，
+                # 原井续挖钻石；不再先挖旁边的铁、也不闲等返表禁令过期
+                self.assertIsInstance(choice.skill, MineDiamond, choice.reason)
+                self.assertEqual(choice.reason, "同区采钻挂起解除，原井续挖")
+                self.assertNotIn(goal.id, rules.blocked_targets(state, goal.id))
                 self.assertEqual(brake_ledger.area_ban_remaining(surface_return.ReturnToSurface.name, state,
                                                                 now=self.clock()), until - self.clock())
 
@@ -811,8 +806,9 @@ class PostDiamondPreparationTests(unittest.TestCase):
                                        diamond=5, lapis_lazuli=1, water_bucket=1, lava_bucket=1)
         see_lava(state)
         work = rules._choose_goal_or_fallback(state, None)
+        # C-1620：还没有门、附魔台也没做时，首趟连门带台一次挖齐 10 + 4 块
         self.assertEqual((work.skill.name, work.skill.args["fill_bucket"], work.skill.args["count"]),
-                         ("mine_obsidian", False, 4))
+                         ("mine_obsidian", False, 14))
 
         state, rules = self.setup_plan("enchant_item", "enter_the_nether", diamond=2, obsidian=4, leather=1,
                                        sugar_cane=3, lapis_lazuli=1, water_bucket=1, lava_bucket=1)
@@ -832,8 +828,9 @@ class PostDiamondPreparationTests(unittest.TestCase):
                                        shield=1, cooked=8, cobblestone=32)
         portal = rules._choose_goal_or_fallback(state, None)
         self.assertEqual(portal.skill.name, "build_and_enter_portal", portal.reason)
-        self.assertTrue(portal.skill.args["first_touch"])
-        self.assertFalse(portal.skill.args["strict_preflight"])
+        # C-1634：行前物资已齐时首次进下界直接建碉堡留驻，不走「首次摸门」
+        self.assertFalse(portal.skill.args["first_touch"])
+        self.assertTrue(portal.skill.args["auto_bunker"])
 
     def test_roadside_observation_makes_known_book_materials_actionable(self):
         from mcagent.loop import LoopConfig, MainLoop

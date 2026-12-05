@@ -407,7 +407,8 @@ class DiamondPushTests(unittest.TestCase):
                 if work_for is not None:
                     self.assertEqual(decision.goal_work_for, work_for)
 
-    def test_ready_shore_fishing_passes_strategy_and_dispatch_during_diamond_push(self):
+    def test_ready_shore_fishing_waits_for_first_diamond_pick_during_diamond_push(self):
+        """C-1621：首把钻石镐所需的 3 颗钻石没凑齐前，现成的活鱼也暂缓，挖钻优先（原先这里会先钓鱼）。"""
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "lava_bucket", "tactical_fishing"))
         completed = {SMELTED, IRON_TOOLS}
         for picks, gear in (
@@ -420,25 +421,13 @@ class DiamondPushTests(unittest.TestCase):
                     state = state_with(*picks, **gear)
                     see_fish(state)
                     see_lava(state, pos=(65, 64, 1))  # Known lava outside the 64-block surface opportunity.
-                    eligible, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
-                    self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {
-                        "tactical_fishing": True, "mine_diamond": True,
-                    })
+                    eligible, suspended = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+                    self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {"mine_diamond": True})
+                    self.assertIn("未凑齐钻石镐所需钻石，暂缓捞鱼",
+                                  [item.message for item in suspended if item.goal_id == "tactical_fishing"])
                     planner = CampaignPlanner(strategy=strategy, ledger=ledger)
                     planner.rules.completed_advancements.update(completed)
-                    self.assertEqual(planner.rule_objective(state).goal_id, "tactical_fishing")
-                    skill, reason = planner.rules.for_objective("tactical_fishing").expand_objective_skill(state)
-                    self.assertIsNotNone(skill, reason)
-                    self.assertEqual((skill.name, skill.args), ("catch_aquatic_mob", {"target": "fish", "radius": 20}))
-                    if ingots := gear.get("iron_ingot"):
-                        decision = planner.select(state, [])
-                        self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
-                                         ("craft_iron_gear", "bucket"), decision.reason)
-                        # Apply the funded bucket crafts before checking fishing dispatch.
-                        stocked = state_with(*picks, bucket=ingots // 3, crafting_table=1)
-                        state.set_inventory(stocked.inventory)
-                    decision = planner.select(state, [])
-                    self.assertEqual(decision.skill.name, "catch_aquatic_mob", decision.reason)
+                    self.assertEqual(planner.rule_objective(state).goal_id, "mine_diamond")
 
     def test_shore_fishing_waits_for_live_nearby_fish_safe_stance_and_pick_budget(self):
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "tactical_fishing"))
@@ -477,6 +466,8 @@ class DiamondPushTests(unittest.TestCase):
                 if label == "mine":
                     memo_for(state).set_mine_shaft((0, 80, 0), lowest_y=64, lowest_pos=(0, 64, 0))
                 see_fish(state)
+                # C-1621 起首把钻石镐凑齐前活鱼暂缓；这里测凑齐后受伤/矿道岸边仍算安全
+                state.set_inventory({"items": [*state.inventory["items"], {"name": "diamond", "count": 3}]})
                 menu, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                 self.assertIn("tactical_fishing", {candidate.goal_id for candidate in menu})
 
