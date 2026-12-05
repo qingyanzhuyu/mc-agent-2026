@@ -71,6 +71,51 @@ class LowRoofWorld(TravelWorld):
         return {}
 
 
+class ControlWorld(TravelWorld):
+    """Bare leg control support; every scripted landing still revalidates terrain."""
+
+    def control(self, **keys):
+        return {}
+
+
+class PondWorld(TravelWorld):
+    """Script only where the swimmer ends up; water/bank geometry and guards stay real."""
+
+    def __init__(self, blocks, *, items=None, pos=(0.5, 62.4, 0.5)):
+        super().__init__(blocks)
+        self.st.update(pos=[float(value) for value in pos], in_water=True, submerged=False, on_ground=False)
+        self.items.update(items or {})
+        self.controls = []
+        self.climb_column = None
+
+    def get_block(self, pos, **kwargs):
+        # The real client accepts read hints; the grid does not need them.
+        return super().get_block(pos)
+
+    def control(self, **keys):
+        self.controls.append({key: value for key, value in keys.items() if value is not None})
+        if keys.get("forward") and keys.get("jump"):
+            if self.climb_column is None:
+                columns = {}
+                for (x, y, z), name in self.blocks.items():
+                    if name == "dirt" and y in (61, 62):
+                        columns[x, z] = max(columns.get((x, z), 0), y)
+                self.climb_column = max(columns.items(), key=lambda row: row[1])[0] if columns else (0, 0)
+            x, z = self.climb_column
+            self.st.update(pos=[x + 0.5, 63.0, z + 0.5], in_water=False, on_ground=True)
+        elif keys.get("jump"):
+            self.st.update(pos=[0.5, 63.4, 0.5], in_water=True, submerged=False, on_ground=False)
+        return {}
+
+
+def pond(depth=2):
+    """Flat pond: water above a solid riverbed, open sky above."""
+    blocks = {(x, y, z): "dirt" for x in range(-3, 4) for z in range(-3, 4) for y in (60,)}
+    blocks.update({(x, y, z): "water" for x in range(-3, 4) for z in range(-3, 4)
+                   for y in range(61, 61 + depth)})
+    return blocks
+
+
 def road(length=72):
     return {(x, 63, 0): "stone" for x in range(-length, length + 1)}
 
@@ -96,12 +141,70 @@ class BreakoutDefenseTests(unittest.TestCase):
             self.control.flee(self.clock(), state.pos, state.pos, "水平位移不足")
 
     def test_no_sword_or_usable_blocks_hands_off_to_normal_escape(self):
-        for items in ({}, {"stone_pickaxe": 1, "dirt": 16}):
+        # Four usable blocks is the L5 seal floor; a shorter stock still owns ordinary escape.
+        for items in ({}, {"stone_pickaxe": 1, "dirt": 3}):
             with self.subTest(items=items):
                 self.setUp()
                 _, state = self.start(**items)
                 self.assertIsNone(choose_breakout_defense(self.rules, state))
                 self.assertFalse(self.control.flee_pending(self.clock()))
+
+    def test_short_rock_stock_seals_with_a_soil_mix(self):
+        # ep-000809: one to seven cobblestone must not discard a full stack of soil.
+        self.world = RichGridWorld(blocks={(x, y, z): "dirt" for x in range(-1, 2) for z in range(-1, 2)
+                                          for y in (62, 63)})
+        self.world.st.update(dimension="overworld", nearest_hostile=self.enemy)
+        ex, state = self.start(cobblestone=2, dirt=16, stone_pickaxe=1)
+        decision = choose_breakout_defense(self.rules, state)
+        self.assertIsInstance(decision.skill, EmergencyEscape)
+        self.assertIsNone(decision.skill.breakout_defense[0])
+        with patch.object(self.world, "get_entities", return_value={"entities": [self.enemy]}):
+            steps = drive(decision.skill, ex, state)
+        placed = [(step["item"], tuple(step["pos"])) for step in steps if step["op"] == "place"]
+        self.assertEqual([item for item, _ in placed[:2]], ["cobblestone", "cobblestone"])
+        self.assertEqual(placed[2][0], "dirt")
+        self.assertIsNotNone(state.get_sealed_shelter())
+        state.inventory_dirty = True
+        state.refresh_inventory(self.world)
+        self.assertEqual(state.count("cobblestone"), 0)
+
+    def test_pick_with_no_rock_still_seals_with_soil(self):
+        # Dispatch now accepts any four placeables; the locked cover must not demand rock from a pick.
+        self.world = RichGridWorld(blocks={(x, y, z): "dirt" for x in range(-1, 2) for z in range(-1, 2)
+                                          for y in (62, 63)})
+        self.world.st.update(dimension="overworld", nearest_hostile=self.enemy)
+        ex, state = self.start(dirt=16, stone_pickaxe=1)
+        decision = choose_breakout_defense(self.rules, state)
+        self.assertIsInstance(decision.skill, EmergencyEscape)
+        with patch.object(self.world, "get_entities", return_value={"entities": [self.enemy]}):
+            steps = drive(decision.skill, ex, state)
+        placed = [step["item"] for step in steps if step["op"] == "place"]
+        self.assertTrue(placed)
+        self.assertEqual(set(placed), {"dirt"})
+        self.assertIsNotNone(state.get_sealed_shelter())
+
+    def test_ranged_standoff_never_returns_a_wakeup_less_idle(self):
+        # A skeleton retreats out of sword reach; waiting there is just standing in arrows.
+        self.enemy.update(name="skeleton", dist=5.0, pos=[5.5, 64, 0.5])
+        _, state = self.start(stone_sword=1)
+        self.assertIsNone(choose_breakout_defense(self.rules, state))
+        self.assertFalse(self.control.flee_pending(self.clock()))
+
+        self.clock.sleep(16)
+        self.world.items["dirt"] = 4
+        state.inventory_dirty = True
+        state.refresh_inventory(self.world)
+        self.stall(state)
+        self.assertIsInstance(choose_breakout_defense(self.rules, state).skill, EmergencyEscape)
+
+        # A melee mob outside reach may still close in; that wait needs a short recheck.
+        self.setUp()
+        self.enemy.update(name="zombie", dist=5.0, pos=[5.5, 64, 0.5])
+        _, state = self.start(stone_sword=1)
+        decision = choose_breakout_defense(self.rules, state)
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "cooldown")
+        self.assertEqual(decision.cooldown_remaining_s, 2.0)
 
     def test_failed_cover_and_missing_target_are_not_success_or_repeat_dispatch(self):
         for present in (True, False):
@@ -469,6 +572,115 @@ class BreakoutTests(unittest.TestCase):
         self.assertTrue(skill.unstuck)
         self.assertEqual(world.moves, 0)
         self.hit.assert_called_once()
+
+    def test_l4_crosses_to_a_dry_bank_three_blocks_away(self):
+        blocks = pond()
+        for z in range(-3, 4):
+            blocks[3, 62, z] = "dirt"
+            blocks.pop((3, 61, z), None)
+        world = PondWorld(blocks)
+        ex, state = world.session()
+
+        def swim(_ex, _state, target, water_y, **_kwargs):
+            world.st.update(pos=[target[0], target[1], target[2]], in_water=False, on_ground=True)
+            yield {"op": "control"}
+            return True
+
+        with (patch.object(breakout.nav_control, "control_coastal_swim", side_effect=swim) as swim_mock,
+              patch.object(breakout.nav_control, "control_shore_climb",
+                           side_effect=lambda *_a, **_k: (_ for _ in ()).throw(
+                               AssertionError("a bank three blocks away is not an adjacent climb")))):
+            skill = breakout.BreakoutTerrain()
+            drive(skill, ex, state)
+        self.assertEqual(swim_mock.call_args.args[2], (3.5, 63, 0.5))
+        self.assertEqual(swim_mock.call_args.args[3], 62)
+        self.assertTrue(skill.unstuck)
+        self.assertEqual(block_cell(state.pos), (3, 63, 0))
+
+    def test_l4_surfaces_before_scanning_when_submerged(self):
+        blocks = pond()
+        for z in range(-3, 4):
+            blocks[3, 62, z] = "dirt"
+            blocks.pop((3, 61, z), None)
+        world = PondWorld(blocks, pos=(0.5, 61.4, 0.5))
+        world.st.update(submerged=True)
+        ex, state = world.session()
+
+        def surface(_ex, _state):
+            world.st.update(pos=[0.5, 62.4, 0.5], in_water=True, submerged=False, on_ground=False)
+            yield {"op": "control"}
+            return True
+
+        def swim(_ex, _state, target, _water_y, **_kwargs):
+            world.st.update(pos=[target[0], target[1], target[2]], in_water=False, on_ground=True)
+            yield {"op": "control"}
+            return True
+
+        with (patch.object(breakout.nav_control, "control_surface_jump", side_effect=surface) as lift,
+              patch.object(breakout.nav_control, "control_coastal_swim", side_effect=swim) as swim_mock):
+            skill = breakout.BreakoutTerrain()
+            drive(skill, ex, state)
+        lift.assert_called_once()
+        self.assertEqual(swim_mock.call_args.args[3], 62)
+        self.assertTrue(skill.unstuck)
+
+    def test_l4_pillars_up_from_a_two_deep_riverbed(self):
+        world = PondWorld(pond(), items={"dirt": 4})
+        ex, state = world.session()
+        skill = breakout.BreakoutTerrain()
+        steps = drive(skill, ex, state)
+        places = [(step["item"], tuple(step["pos"])) for step in steps if step["op"] == "place"]
+        self.assertEqual(len(places), 2)
+        self.assertEqual(places[0][1][::2], places[1][1][::2])
+        self.assertEqual(places[0][1][1] + 1, places[1][1][1])
+        self.assertTrue(skill.unstuck)
+        self.assertEqual(state.pos[1], 63.0)
+        self.assertIs(state.st["in_water"], False)
+
+    def test_open_pit_allows_a_one_block_pillar_landing(self):
+        from mcagent.skills.mine_exit_steps import pillar_landings
+
+        blocks = {(x, y, z): "stone" for x in range(-2, 3) for z in range(-2, 3) for y in range(58, 64)}
+        for y in (62, 63):
+            blocks.pop((0, y, 0))
+        world = TravelWorld(blocks)
+        world.st["pos"] = [0.5, 62.0, 0.5]
+        ex, state = world.session()
+        here = block_cell(state.pos)
+        self.assertEqual(state.pos[1], 62.0)
+        self.assertEqual(list(pillar_landings(ex, here, 2, sky_open=True, state=state)), [])
+        landings = list(pillar_landings(ex, here, 2, sky_open=True, state=state, min_rise=1))
+        self.assertEqual({cell[1] for cell in landings}, {64})
+        self.assertGreaterEqual(len(landings), 1)
+
+    def test_surface_pit_cuts_or_climbs_one_rim_tread(self):
+        for deep in (False, True):
+            with self.subTest(deep=deep):
+                blocks = {(x, y, z): "stone" for x in range(-2, 3) for z in range(-2, 3)
+                          for y in range(58, 64)}
+                for y in ((62, 63) if deep else (63,)):
+                    blocks.pop((0, y, 0))
+                world = ControlWorld(blocks)
+                world.st["pos"] = [0.5, 62.0 if deep else 63.0, 0.5]
+                world.items.update(wooden_pickaxe=1, dirt=1)
+                ex, state = world.session()
+
+                def no_unstick(*_args, **_kwargs):
+                    return False
+                    yield
+
+                def step(_ex, _state, target, **_kwargs):
+                    world.st["pos"] = list(target)
+                    yield {"op": "control"}
+                    return True
+
+                with (patch.object(breakout.nav_control, "control_unstick", side_effect=no_unstick),
+                      patch.object(breakout.nav_control, "control_step_to", side_effect=step)):
+                    skill = breakout.BreakoutTerrain()
+                    steps = drive(skill, ex, state)
+                self.assertTrue(skill.unstuck)
+                self.assertEqual(state.pos[1], 63.0 if deep else 64.0)
+                self.assertEqual([step["op"] for step in steps], ["dig", "control"] if deep else ["control"])
 
     def test_a_control_receipt_without_movement_is_not_an_effective_unstick(self):
         world = TravelWorld(road())

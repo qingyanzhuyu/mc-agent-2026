@@ -401,7 +401,7 @@ def _pillar_floor(block):
     return True
 
 
-def pillar_landings(ex, origin, limit, *, sky_open, state=None):
+def pillar_landings(ex, origin, limit, *, sky_open, state=None, min_rise=MIN_PILLAR_RISE):
     """Yield actual side landings, not arbitrary heights in an already open sky column."""
     x, y, z = origin
     sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
@@ -425,10 +425,10 @@ def pillar_landings(ex, origin, limit, *, sky_open, state=None):
         if is_protected_cell(cell := above(origin, h)) or _blocked(state, "place", cell):
             limit = h
             break
-    if limit < MIN_PILLAR_RISE:
+    if limit < min_rise:
         return
-    side_blocks = read(ex, (above(side, h) for side in sides for h in range(MIN_PILLAR_RISE - 1, limit + 2)))
-    for h in range(MIN_PILLAR_RISE, limit + 1):
+    side_blocks = read(ex, (above(side, h) for side in sides for h in range(min_rise - 1, limit + 2)))
+    for h in range(min_rise, limit + 1):
         for side in sides:
             if footing(dest := above(side, h), side_blocks) and not _blocked(state, "move_to", dest):
                 yield dest
@@ -670,11 +670,12 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
     return blocks
 
 
-def _build_pillar(guard, origin, dest, *, cut_top):
+def _build_pillar(guard, origin, dest, *, cut_top, reserve=None):
     ex, state = guard.ex, guard.state
     jumping = False
     last_cut_takeoff = max(origin[1], cut_top - 3) if cut_top is not None else origin[1] - 1
-    reserve = CUT_PILLAR_RESERVE if cut_top is not None else PILLAR_RESERVE
+    if reserve is None:
+        reserve = CUT_PILLAR_RESERVE if cut_top is not None else PILLAR_RESERVE
     try:
         for y in range(origin[1], dest[1]):
             cell = origin[0], y, origin[2]

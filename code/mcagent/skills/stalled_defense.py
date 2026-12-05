@@ -304,8 +304,11 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
         if breakout is not None and state.inventory_dirty:
             state.refresh_inventory(ex.client)
         if breakout is not None and (not weapon or state.count(weapon) < 1 or state.hp < retreat_hp):
-            if not (state.count("cobblestone") if best_pickaxe(state) else total_placeable(state)):
+            # The seal accepts soil or planks too; requiring rock here would 0s-fail a dispatched cover.
+            if not total_placeable(state):
                 return None
+            if best_pickaxe(state) and not state.count("cobblestone"):
+                card_hit("C-1391", "L5 有镐但无圆石，改用泥土或木板围盒")
             base = block_cell(st["pos"])
             if (yield from emergency_stalled_cover(
                 ex, state, st, target,
