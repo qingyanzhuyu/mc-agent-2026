@@ -847,12 +847,21 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
             return False
 
     if is_in_known_mine(state, pos):
+        near_exit = False
         if surface is not None:
             sx, sy, sz = surface
-            # Another column near the exit can still be a covered tunnel.
-            if cy >= sy - 3 and max(abs(cx - sx), abs(cz - sz)) <= 4 and has_open_mine_ceiling(ex, pos):
-                card_hit("C-480", "出口邻坡复核露天，跳过旧矿道判定")
-                return False
+            near_exit = cy >= sy - 3 and max(abs(cx - sx), abs(cz - sz)) <= 4
+        if near_exit or surface_depth(state, pos) is False:
+            try:
+                if has_open_mine_ceiling(ex, pos):
+                    if near_exit:
+                        card_hit("C-480", "出口邻坡复核露天，跳过旧矿道判定")
+                    else:
+                        card_hit("C-1605", "露天旧矿道格复核非井下")
+                    return False
+            except ApiError as exc:
+                if exc.kind == FATAL:
+                    raise
         return True
     if _natural_mine_roof(ex, pos) is not True:
         return False

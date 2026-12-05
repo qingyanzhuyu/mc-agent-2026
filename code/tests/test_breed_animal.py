@@ -205,7 +205,7 @@ class BreedAnimalTests(unittest.TestCase):
             with self.subTest(adults=adults, completed=completed):
                 flock = [_animal("sheep", i, (1.5 + 0.5 * i, 64, 0.5)) for i in range(1, adults + 1)]
                 flock.append(_animal("sheep", 10, (1.5, 64, 0.5), baby=True))
-                world = FoodWorld(items={"stone_sword": 1}, entities=flock, food=12, bred=completed)
+                world = FoodWorld(items={"stone_sword": 1}, entities=flock, food=16, bred=completed)
                 ex, state = world.session()
                 hunt = make("gather_food", {})
                 drive(hunt._hunt_animals(ex, state, set(), 0, time.monotonic() + 5,

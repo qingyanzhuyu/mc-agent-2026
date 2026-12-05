@@ -144,6 +144,7 @@ _HUNT_MIN_HOP_GAIN = 3.0
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
 _HUNT_MAX_HEIGHT_DELTA = 12.0
+_EMERGENCY_HUNT_MAX_HEIGHT_DELTA = 18.0
 _HUNT_UNSAFE_RETRY_S = 12.0
 _HUNT_PREY_RETRY_S = 60.0
 _HUNT_PREY_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
@@ -1773,7 +1774,7 @@ class GatherFood(Skill):
         return stalls + 1 if drift < _HUNT_STALL_DRIFT else 0
 
     def _hunt_single_animal(self, ex, state, eid: int, stalls: int, deadline: float, *,
-                            herd_origin=None, rabbit=False, bred_parent=False):
+                            herd_origin=None, rabbit=False, bred_parent=False, waive_parent_protection=False):
         """追击只走已观察坐标；返回击杀结果及连续低位移失败次数。"""
         epoch = ex._preempt_epoch
         previous = state.snapshot()
@@ -1814,7 +1815,7 @@ class GatherFood(Skill):
                 fresh, near_hostile, rows = self._observe_prey(ex, st, eid)
                 if fresh is None or near_hostile:
                     return fresh is None and ever_hit, stalls
-                if not bred_parent and protects_parent(state, fresh, rows):
+                if not (bred_parent or waive_parent_protection) and protects_parent(state, fresh, rows):
                     return False, stalls
                 if not in_herd_patch(st, fresh):
                     return False, stalls
@@ -1827,7 +1828,7 @@ class GatherFood(Skill):
                     fresh, near_hostile, rows = self._observe_prey(ex, st, eid)
                     if fresh is None or near_hostile:
                         return fresh is None and ever_hit, stalls
-                    if not bred_parent and protects_parent(state, fresh, rows):
+                    if not (bred_parent or waive_parent_protection) and protects_parent(state, fresh, rows):
                         return False, stalls
                     if not in_herd_patch(st, fresh):
                         return False, stalls
@@ -2021,41 +2022,58 @@ class GatherFood(Skill):
         prey = []
         nearby_prey = {}
         herd_prey = {}
-        for ent in entities:
-            if not _is_food_prey(ent):
-                continue
-            name = bare(ent.get("name"))
-            rabbit = name == "rabbit"
-            try:
-                pos = point3(ent["pos"])
-                dist = math.dist(origin, pos)
-                if self.idle_hunt_radius is not None and (dist > self.idle_hunt_radius or abs(pos[1] - origin[1]) > 2):
+
+        in_crisis = state.hp <= 10 or float(st.get("food", 20)) < 16
+        if in_crisis and state.inventory_dirty:
+            state.refresh_inventory(ex.client)
+        in_crisis = in_crisis and not any(state.count(item) for item in EDIBLE_FOODS)
+
+        def scan_prey(*, emergency=False):
+            max_height = _EMERGENCY_HUNT_MAX_HEIGHT_DELTA if emergency else _HUNT_MAX_HEIGHT_DELTA
+            for ent in entities:
+                if not _is_food_prey(ent):
                     continue
-                if rabbit and dist > _RABBIT_HUNT_RADIUS:
-                    card_hit("C-724", "跳过 8 格外的兔子")
+                name = bare(ent.get("name"))
+                rabbit = name == "rabbit"
+                try:
+                    pos = point3(ent["pos"])
+                    dist = math.dist(origin, pos)
+                    height = abs(pos[1] - origin[1])
+                    if self.idle_hunt_radius is not None and (dist > self.idle_hunt_radius or height > 2):
+                        continue
+                    if rabbit and dist > _RABBIT_HUNT_RADIUS:
+                        card_hit("C-724", "跳过 8 格外的兔子")
+                        continue
+                    seen_prey.add(ent["id"])
+                    # A mapped herd normally gets a breeding attempt; in a crisis, try legal prey first.
+                    if (not emergency and (not fallback_herd or in_crisis)
+                            and protects_parent(state, ent, entities)):
+                        continue
+                    if ent["id"] in attempted:
+                        continue
+                    if ent["id"] in cooldowns:
+                        card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
+                        continue
+                    if height > max_height:
+                        if not emergency:
+                            card_hit("C-447", "跳过与站位高差超过 12 格的猎物")
+                        continue
+                    if not any(math.dist(pos, point3(h["pos"])) <= 8.0 for h in hostiles):
+                        far = dist > _HUNT_NEAR_RADIUS
+                        wool_prey = not emergency and need_wool and dist <= WOOL_RADIUS and wool_sheep(ent)
+                        color_rank = sheep_priority(state, ent) if wool_prey else (0, 0)
+                        prey.append((rabbit, far, not wool_prey, color_rank, dist, ent["id"], _MEAT_BY_PREY[name]))
+                        if fallback_herd and not emergency:
+                            herd_prey[ent["id"]] = ent
+                        if not emergency and not rabbit and dist <= _HUNT_CONTROL_RANGE and height <= 2:
+                            nearby_prey[ent["id"]] = pos
+                except Replan:
                     continue
-                seen_prey.add(ent["id"])
-                if not fallback_herd and protects_parent(state, ent, entities):
-                    continue
-                if ent["id"] in attempted:
-                    continue
-                if ent["id"] in cooldowns:
-                    card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
-                    continue
-                if abs(pos[1] - origin[1]) > _HUNT_MAX_HEIGHT_DELTA:
-                    card_hit("C-447", "跳过与站位高差超过 12 格的猎物")
-                    continue
-                if not any(math.dist(pos, point3(h["pos"])) <= 8.0 for h in hostiles):
-                    far = dist > _HUNT_NEAR_RADIUS
-                    wool_prey = need_wool and dist <= WOOL_RADIUS and wool_sheep(ent)
-                    color_rank = sheep_priority(state, ent) if wool_prey else (0, 0)
-                    prey.append((rabbit, far, not wool_prey, color_rank, dist, ent["id"], _MEAT_BY_PREY[name]))
-                    if fallback_herd:
-                        herd_prey[ent["id"]] = ent
-                    if not rabbit and dist <= _HUNT_CONTROL_RANGE and abs(pos[1] - origin[1]) <= 2:
-                        nearby_prey[ent["id"]] = pos
-            except Replan:
-                continue
+
+        scan_prey()
+        emergency_hunt = in_crisis and not prey
+        if emergency_hunt:
+            scan_prey(emergency=True)
         herd = set()
         if (self.idle_hunt_radius is None and _daylight_clear(st) and len(nearby_prey) > _BASE_HUNT_ANIMALS
                 and not any(math.dist(origin, point3(h["pos"])) < 12 for h in hostiles)):
@@ -2065,7 +2083,7 @@ class GatherFood(Skill):
         stalls = 0
         skipped_full_bag = False
         failed_breeding = set()
-        for rabbit, _, _, _, _, eid, meat in sorted(prey):
+        for rabbit, _, _, _, _, eid, meat in sorted(prey, key=(lambda row: row[4]) if emergency_hunt else None):
             if (monotonic() >= deadline or hunted >= MAX_HUNT_ANIMALS_PER_RUN
                     or len(attempted) - hunted >= MAX_HUNT_ATTEMPTS):
                 break
@@ -2088,6 +2106,8 @@ class GatherFood(Skill):
                 break
             if state.inventory_dirty:
                 state.refresh_inventory(ex.client)
+            if emergency_hunt and any(state.count(item) for item in EDIBLE_FOODS):
+                break  # Foraging or inventory rechecks may already have found ready food.
             if full_without_pickup_stack(state, (meat,)):
                 for aggressive in (False, True):
                     if monotonic() >= deadline or (empty_slot_count(state) or 0) > 0:
@@ -2116,7 +2136,7 @@ class GatherFood(Skill):
                     break
             check_preempted(ex, state, epoch)
             bred_parent = False
-            if fallback_herd:
+            if fallback_herd and not emergency_hunt:
                 target = herd_prey[eid]
                 species = bare(target["name"])
                 if species in failed_breeding:
@@ -2130,7 +2150,15 @@ class GatherFood(Skill):
                 bred_parent = bred is True
             attempted.add(eid)
             before_drops = {item: state.count(item) for item in _HUNT_DROPS}
-            if bred_parent:
+            if emergency_hunt:
+                card_hit("C-1605", "残血无粮豁免留种限制猎杀救命")
+                killed, stalls = yield from self._hunt_single_animal(
+                    ex, state, eid, stalls, rabbit_deadline if rabbit else deadline,
+                    rabbit=rabbit, waive_parent_protection=True,
+                )
+                if rabbit and not killed:
+                    _cool_hunt_prey(state, eid, "rabbit_short_attempt")
+            elif bred_parent:
                 killed, stalls = yield from self._hunt_single_animal(
                     ex, state, eid, stalls, deadline, rabbit=rabbit, bred_parent=True,
                 )
@@ -2166,6 +2194,8 @@ class GatherFood(Skill):
                 if meat in gained:
                     card_hit("C-1586", f"沿畜群线索到达，实收一只远处猎物的 {meat}")
                 break
+            if emergency_hunt:
+                break  # One emergency kill, then hand control back to food preparation.
         if skipped_full_bag and not hunted:
             card_hit("C-1343", "原 C-1248：有合法猎物但清包后仍无拾取槽，按背包变化挂起")
             raise EnvBlocked(
