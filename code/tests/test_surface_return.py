@@ -387,6 +387,52 @@ class ShallowCutPillarReturnTest(unittest.TestCase):
                 ex, state, origin, 5, steps.pick_stock(state), {known}))
 
 
+class ShortTreadToolTest(unittest.TestCase):
+    def test_tread_digs_conserve_diamond_only_with_a_safe_adequate_spare(self):
+        origin, dest = (0, 40, 0), (1, 41, 0)
+        cuts = (dest, steps.above(dest, 1))
+        for spare, uses, food, head, safety_return, expected in (
+            ("stone_pickaxe", 8, 20, "deepslate", False, "stone_pickaxe"),
+            ("copper_pickaxe", 8, 20, "deepslate", False, "copper_pickaxe"),
+            ("stone_pickaxe", 1, 20, "deepslate", False, "diamond_pickaxe"),
+            ("stone_pickaxe", 8, 0, "deepslate", False, "diamond_pickaxe"),
+            ("stone_pickaxe", 8, 20, "diamond_ore", False, "diamond_pickaxe"),
+            ("stone_pickaxe", 8, 20, "deepslate", True, "diamond_pickaxe"),
+        ):
+            with self.subTest(spare=spare, uses=uses, food=food, head=head, safety_return=safety_return):
+                class TreadWorld(ScriptedWorld):
+                    def inventory(self, timeout=10):
+                        inv = super().inventory(timeout)
+                        for stack in inv["items"]:
+                            if stack["name"] == spare:
+                                stack["durability"] = [remaining[spare], 131 if spare == "stone_pickaxe" else 190]
+                            else:
+                                stack["durability"] = [remaining["diamond_pickaxe"], 1561]
+                        return inv
+
+                def dig(w, *, pos, tool=None, **_):
+                    actual = tool or "diamond_pickaxe"  # Gateway auto mode uses the faster pick.
+                    remaining[actual] -= 1
+                    return {"dug": w.blocks.pop(tuple(pos)), "tool": actual}
+
+                remaining = {spare: uses, "diamond_pickaxe": 20}
+                world = TreadWorld(pos=steps.center(origin), items={spare: 1, "diamond_pickaxe": 1}, blocks={
+                    steps.above(origin, -1): "stone", steps.above(dest, -1): "stone",
+                    cuts[0]: "stone", cuts[1]: head,
+                })
+                world.supports = lambda name: False
+                world.st["food"] = food
+                world.queue("dig", dig, dig)
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                tread = steps.Step(dest, cuts=cuts, hard=("stone", head))
+                records = drive(steps.execute_step(guard, origin, tread, (), safety_return=safety_return), ex, state)
+                self.assertEqual([row["result"]["tool"] for row in records if row["op"] == "dig"], [expected] * 2)
+                self.assertEqual(remaining["diamond_pickaxe"], 18 if expected == "diamond_pickaxe" else 20)
+                self.assertEqual(tuple(state.pos), steps.center(dest))
+                world.assert_exhausted()
+
+
 class ShortTreadRecoveryTest(unittest.TestCase):
     origin = (0, 40, 0)
     dest = (1, 41, 0)

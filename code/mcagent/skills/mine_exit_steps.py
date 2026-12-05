@@ -1064,7 +1064,8 @@ class StepSearch:
                 yield step
 
 
-def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
+def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False,
+           recover_unconfirmed=None, expected_tool=None):
     block_on = mine_return._STEP_PLACE_BLOCK_ON if op == "place" else ()
     try:
         result = call() if state is None else attempt_cell_action(state, op, pos, call, block_on=block_on)
@@ -1082,6 +1083,8 @@ def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_d
             return (yield from recover_unconfirmed())
         return False
     yield rec(op, result, pos=list(pos), reason=reason)
+    if expected_tool is not None and not result.get("interrupted_by"):
+        mine_return._require_exit_dig_tool(result, expected_tool)
     return not (result.get("interrupted_by")
                 or (op == "dig" and result.get("warning") and bare(result.get("dug")) not in _SOFT
                     and not (allow_no_drops and bare(result.get("dug")) in LAST_LINK_ROCK)))
@@ -1388,7 +1391,17 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
     raise Replan("返表凿阶未确认，目标或支撑已变化，重新观察")
 
 
-def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
+def _tread_conservation_pick(state, hard, reserve):
+    st = state.st
+    intent = state.safety_intent
+    if (not hard or not reserve or starving(st) or not pillar_threat_clear(st)
+            or state.active_escape_intent or (intent and intent.get("severity") != "soft")
+            or state.inventory_dirty or any(n not in mine_return._EXIT_CONSERVATION_BLOCKS for n in hard)):
+        return None
+    return mine_return._exit_conservation_pick(hard[0], state.inventory, minimum=reserve + len(hard))
+
+
+def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False, safety_return=False):
     ex, state = guard.ex, guard.state
     dest = step.dest
     if _step_blocked(state, step):
@@ -1397,12 +1410,19 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         checks = _level_clearance(dest)
         if not _safe_level(checks, read(ex, checks)):
             return origin, "平挖脱顶的承重、侧壁或顶板已变化"
+    conservation = None
     if last_link:
         rock_left = LAST_LINK_MAX_ROCK
     elif step.hard:
         allowed = capable_picks(pick_stock(state), step.hard, reserve=reserve)
         if not allowed:
             return origin, "整阶所需硬块超出余镐预算"
+        if not safety_return:
+            conservation = _tread_conservation_pick(state, step.hard, reserve)
+            if conservation in allowed:
+                allowed = frozenset((conservation,))
+            else:
+                conservation = None
         yield from guard.flow(prepare_mining_pick(ex, state, allowed=allowed, stop_on=lambda: exit_stop_on(state)))
     for index, p in enumerate(step.cuts):
         st, current = guard.landing()
@@ -1419,6 +1439,7 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         rim = _cut_rim(lambda cells: read(ex, cells), p, None if last_link else guard.sky_open, blocks=blocks)
         if rim is False or not _safe_cut(ex, st, p, blocks, rim=rim):
             return origin, "凿阶净空不安全"
+        hard = ()
         if n not in _NO_PICK:
             hard = tuple(name(blocks[c]) for c in step.cuts[index:]
                          if not clear(blocks[c]) and name(blocks[c]) not in _NO_PICK)
@@ -1448,14 +1469,21 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
                 return guard.landing()[1], "浅表砂砾未确认净空"
             continue
 
-        def retry():
-            return action("dig", lambda: ex.dig(list(p), collect=False, stop_on=exit_stop_on(state), retries=0),
-                          p, state=state, reason=reason, allow_no_drops=last_link)
+        def cut(*, recover_unconfirmed=None):
+            if conservation and state.inventory_dirty:
+                state.refresh_inventory(ex.client)
+            tool = _tread_conservation_pick(state, hard, reserve) if conservation else None
 
-        dug = yield from guard.flow(action(
-            "dig", lambda: ex.dig(list(p), collect=False, stop_on=exit_stop_on(state), retries=0), p,
-            state=state, reason=reason, allow_no_drops=last_link,
-            recover_unconfirmed=lambda: _recover_step_dig(guard, origin, p, n, support=support, retry=retry)))
+            def dig():
+                if tool is not None:
+                    card_hit("C-1614", "安全返表开阶显式使用余量充足的石/铜镐")
+                return ex.dig(list(p), collect=False, tool=tool, stop_on=exit_stop_on(state), retries=0)
+
+            return (yield from action("dig", dig, p, state=state, reason=reason, allow_no_drops=last_link,
+                                      recover_unconfirmed=recover_unconfirmed, expected_tool=tool))
+
+        dug = yield from guard.flow(cut(recover_unconfirmed=lambda: _recover_step_dig(
+            guard, origin, p, n, support=support, retry=cut)))
         if last_link:
             dug = dug and clear(read(ex, (p,))[p])
         state.refresh_inventory(ex.client)

@@ -1508,7 +1508,8 @@ class ReturnToSurface(Skill):
                     step = search.with_takeoff_roof(origin, step, steps.pick_stock(state))
                 try:
                     cell, reason = yield from steps.execute_step(
-                        guard, origin, step, mine.reserved, reserve=reserve, last_link=last_link and origin == route_start)
+                        guard, origin, step, mine.reserved, reserve=reserve,
+                        last_link=last_link and origin == route_start, safety_return=self.safety_return)
                     st, actual = guard.landing()
                 except _LandingUnavailable:
                     steps.remember_failure(ex, origin, step, mine.failed_steps)

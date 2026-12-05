@@ -1373,22 +1373,31 @@ def _make_local_planks(ex: Executor, state: State, needed: int) -> Generator[dic
             shortfall -= batches * output
 
 
-def _exit_conservation_pick(block: str, inv: Mapping[str, Any]) -> str | None:
+def _exit_conservation_pick(block: str, inv: Mapping[str, Any], *, minimum: int = 1) -> str | None:
     """Use a cheap pick for known stone-tier blocks only when there is a better pick to save."""
     if block not in _EXIT_CONSERVATION_BLOCKS:
         return None
-    spare = None
+    held = inv.get("held") or {}
+    offhand_slot = (inv.get("offhand") or {}).get("slot")
+    uses = {}
     has_better = False
-    for stack in chain(inv.get("items") or (), (inv.get("held"),)):
-        if not isinstance(stack, Mapping):
+    for stack in chain(inv.get("items") or (), (held,)):
+        if not isinstance(stack, Mapping) or (stack is not held and offhand_slot is not None
+                                              and stack.get("slot") == offhand_slot):
             continue
         name = bare(stack.get("name"))
         if name in IRON_OR_BETTER_PICK_ORDER:
-            has_better = True
-        elif name in ("copper_pickaxe", "stone_pickaxe") and (stack_remaining_durability(stack) or 0) > 0:
-            if spare is None or name == "copper_pickaxe":
-                spare = name
-    return spare if has_better else None
+            has_better |= stack_remaining_durability(stack) != 0
+        elif name in ("copper_pickaxe", "stone_pickaxe"):
+            left = stack_remaining_durability(stack) or 0
+            uses[name] = min(left, uses.get(name, left))
+    if not has_better:
+        return None
+    held_name = bare(held.get("name"))
+    if held_name in uses:
+        # §4.2 retains the held instance; otherwise the gateway may choose any same-name stack.
+        uses[held_name] = stack_remaining_durability(held) or 0
+    return next((name for name in ("copper_pickaxe", "stone_pickaxe") if uses.get(name, 0) >= minimum), None)
 
 
 def _require_exit_dig_tool(result: dict, tool: str | None) -> None:
