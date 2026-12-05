@@ -1,0 +1,24 @@
+{
+ "比赛时间(北京)": "2026-12-05 14:03:44 至 22:03:44",
+ "最终游戏原始分(官方积分榜)": 220,
+ "计分成就": [
+  "deflect_arrow",
+  "enter_the_nether",
+  "find_fortress",
+  "form_obsidian",
+  "iron_tools",
+  "kill_a_mob",
+  "lava_bucket",
+  "mine_diamond",
+  "mine_stone",
+  "obtain_armor",
+  "plant_seed",
+  "shiny_gear",
+  "sleep_in_bed",
+  "smelt_iron",
+  "upgrade_tools"
+ ],
+ "运行段数": 44,
+ "换版次数": 28,
+ "死亡次数": 2
+}
