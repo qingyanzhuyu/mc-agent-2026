@@ -1157,7 +1157,6 @@ class FoodAndNightIronTests(unittest.TestCase):
                                  "obsidian": 10, "flint_and_steel": 1, "shield": 1, "cooked_beef": 8})
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         _, state = world.session()
-        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         state.set_inventory({**world.inventory(), "armor": {
             slot: {"name": item, "count": 1} for slot, item in (
                 ("head", "iron_helmet"), ("chest", "iron_chestplate"),

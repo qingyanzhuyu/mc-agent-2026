@@ -16,8 +16,7 @@ from .nether_mining import (
 from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold,
     build_pattern, build_shaped_portal, cast_scaffold,
-    nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready,
-    read_first_touch_landing, return_from_first_touch, traverse_portal, verify_portal_landing,
+    nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
 from .nether_portal_gallery import build_gallery_portal, gallery_exhausted
 from .nether_portal_recovery import cast_portal, prepare_portal_buckets
@@ -222,8 +221,6 @@ class BuildAndEnterPortal(Skill):
         "allow_lava_ignition": Param(bool, "岩浆引火备选开关，待实测", default=False),
         "strict_preflight": Param(bool, "跨门进下界前是否强制检查护甲、盾牌、点火物、食物和建材", default=False),
         "build_only": Param(bool, "只在主世界准备并记录活动门，不穿门", default=False, internal=True),
-        "first_touch": Param(bool, "首次摸门：进门拿成就后立刻原路回主世界，不建掩体", default=False,
-                             internal=True),
         "auto_bunker": Param(bool, "落地后是否立即建 3x3 圆石防恶魂碉堡", default=False),
     }
     goal = "route:nether"
@@ -281,14 +278,10 @@ class BuildAndEnterPortal(Skill):
         if status.get("ready") is not True:
             raise Replan("世界加载尚未就绪（ready=false），请等新世界区块和实体到齐后再重试")
         build_only = self.args["build_only"]
-        first_touch = self.args["first_touch"]
         if _dimension(status) == "nether" and not build_only:
-            landing = (read_first_touch_landing(ex, state) if first_touch
-                       else verify_portal_landing(ex, state))
+            landing = verify_portal_landing(ex, state)
             if isinstance(landing, dict) and landing.get("pos"):
                 memo_for(state).record_active_portal(landing["pos"], dimension="the_nether")
-            if first_touch:
-                yield from return_from_first_touch(ex, state, landing, before_hp=state.st.get("health"))
             return
         if _dimension(status) != "overworld":
             raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
@@ -301,7 +294,7 @@ class BuildAndEnterPortal(Skill):
                                  missing_predicate="safe_portal_start",
                                  searched_volume="当前站位及适用时的同层四向邻格",
                                  wake_on="chunk_moved")
-        if not build_only and not first_touch and self.args["strict_preflight"]:
+        if not build_only and self.args["strict_preflight"]:
             missing = nether_preflight_missing(state)
             if missing:
                 raise Replan(f"下界远征行前检查未通过，缺少：{', '.join(missing)}")
@@ -315,19 +308,14 @@ class BuildAndEnterPortal(Skill):
         if build_only:
             card_hit("C-1117", "主世界活动门已确认并登记，不穿门")
             return
-        if constructed and not first_touch and self.args["strict_preflight"] and nether_blast_block_shortfall(state):
+        if constructed and self.args["strict_preflight"] and nether_blast_block_shortfall(state):
             raise Replan("主世界活动门已登记；施工后请先补齐下界远征防爆建材，再穿门")
-        if not first_touch:
-            yield from ensure_gold_armor(ex, state, optional=True)
-        before_hp = state.st.get("health")
-        landing = yield from traverse_portal(ex, state, entry, first_touch=first_touch)
+        yield from ensure_gold_armor(ex, state, optional=True)
+        landing = yield from traverse_portal(ex, state, entry)
         if isinstance(landing, dict) and landing.get("pos"):
             memo.record_active_portal(landing["pos"], dimension="the_nether")
         yield rec("portal_landing", landing, source_dimension="overworld", source_portal=list(entry.foot),
                   advancement_confirmed="story/enter_the_nether" in completed_advancements(ex, require_ready=False))
-        if first_touch:
-            yield from return_from_first_touch(ex, state, landing, before_hp=before_hp)
-            return
         if self.args.get("auto_bunker") and _blast_block_count(state) >= 20:
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 

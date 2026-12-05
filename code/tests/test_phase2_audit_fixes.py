@@ -112,7 +112,6 @@ class Phase2AuditFixesTests(unittest.TestCase):
             ],
             "empty_slots": 25,
         })
-        st.completed_advancements = {"minecraft:story/enter_the_nether"}
         memo_for(st).set_camp([0, 64, 0], dimension="overworld", chest=[1, 64, 0], stored_items={"iron_sword": 1, "cooked_beef": 16})
         rp = RulePlanner(min_verified="offline")
         rem, _, eff_args = rp._apply_nether_preflight(st, "build_and_enter_portal", {})
