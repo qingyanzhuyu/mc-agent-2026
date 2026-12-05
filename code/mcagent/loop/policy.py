@@ -2252,16 +2252,29 @@ class RulePlanner:
         camp = diamond_camp(state)
         return camp is not None and at_camp(state.st, camp) and not camp_kit_block(state)
 
-    def _resume_night_diamond_prep(self, state: State) -> Optional[PlanDecision]:
-        if (is_underground(state) and not state.inventory_dirty
+    @staticmethod
+    def _needs_night_diamond_prep(state: State) -> bool:
+        return (not state.inventory_dirty and state.count("diamond") < 3
                 and not state.count("diamond_pickaxe") and not diamond_pick_available(state)
-                and state.count("diamond") < 3
-                and (mine := self._try_make(MineDiamond.name, {"count": 3}, state)) is not None):
-            self._last_selected_goal_id = "prep_diamond_pickaxe"
-            card_hit("C-1619", "夜间暂缓地表任务，在井下续挖至三钻补首把钻镐")
-            return PlanDecision(mine, "rule", "夜间留井续挖三钻以备钻石镐",
-                                objective_deferred=True, goal_work_for="prep_diamond_pickaxe")
-        return None
+                and is_underground(state))
+
+    def _resume_night_diamond_prep(self, state: State) -> Optional[PlanDecision]:
+        if not self._needs_night_diamond_prep(state):
+            return None
+        mine = self._try_make(MineDiamond.name, {"count": 3}, state)
+        if mine is None and not self.environment_block("covered:mine_diamond"):
+            covered_mine = MineDiamond(count=3)
+            covered_mine.covered_mining = True
+            covered_mine.start_from_shelter = shelter_at_stance(state, state.st) is not None
+            if (mine := self._ready_restricted_work(covered_mine, state)) is not None:
+                self.configure_dispatch(mine, state)
+                card_hit("C-1622", "普通采钻未就绪，夜间从已知覆盖矿道续挖第三颗钻")
+        if mine is None:
+            return None
+        self._last_selected_goal_id = "prep_diamond_pickaxe"
+        card_hit("C-1619", "夜间暂缓地表任务，在井下续挖至三钻补首把钻镐")
+        return PlanDecision(mine, "rule", "夜间留井续挖三钻以备钻石镐",
+                            objective_deferred=True, goal_work_for="prep_diamond_pickaxe")
 
     def _night_mine_surface_wait(
         self, state: State, skill_name: str, *, food_return: bool, resume_diamond: bool = True,
@@ -2284,6 +2297,13 @@ class RulePlanner:
             if is_night_shelter_window(st):
                 if resume_diamond and (mine := self._resume_night_diamond_prep(state)) is not None:
                     return mine
+                if (resume_diamond and known_mine and self._needs_night_diamond_prep(state)
+                        and is_in_known_mine(state, pos, require_record=True)
+                        and (work := self._choose_night_mining_skill(
+                            state, covered=True, shelter=shelter,
+                        )) is not None):
+                    card_hit("C-1622", "三钻批次未就绪，改派已记录矿道内可执行的夜间矿务")
+                    return replace(work, objective_deferred=True)
                 if camp_hold:
                     card_hit("C-1508", "夜间把已核验钻石层营地视作已知矿道，不派返表")
                 card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
