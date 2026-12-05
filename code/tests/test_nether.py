@@ -2105,6 +2105,94 @@ class PortalTests(unittest.TestCase):
         ex, state = world.session()
         return drive(BuildAndEnterPortal(**kwargs), ex, state), ex, state
 
+    def test_partial_portal_survives_abort_and_checkpoint_then_resumes_and_lights(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        from mcagent.skills.nether_portal import build_pattern
+
+        seen = _FRAME.ring[:6]
+        world = NetherWorld(items=_departure_supplies(obsidian=4, dirt=1, water_bucket=1, lava_bucket=1),
+                            extra=dict.fromkeys(seen, "obsidian"))
+        world.blocks.update({(x, 63, z): "stone" for x in range(-4, 5) for z in range(-13, -4)})
+        world.queue("place", _place, _place, _place, _place, _place)
+        world.queue("dig", _dig)
+        world.queue("interact", _activate(_FRAME))
+        ex, state = world.session()
+        flow = build_pattern(ex, state, _FRAME, stand=(0, 64, 0))
+        self.assertEqual(next(flow)["pos"], list(_FRAME.ring[6]))
+        flow.close()  # Safety can discard the generator at the very first placement yield.
+
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "world.json"
+            memo_for(state).save_checkpoint(checkpoint)
+            world.st["pos"] = [0.5, 64, -11.5]
+            world.move_to = lambda x=None, z=None, **kw: _move(world, x=x, z=z, **kw)
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+        self.assertFalse(BuildAndEnterPortal.blocked(state))
+        planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether")
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, BuildAndEnterPortal, reason)
+        steps = drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual(steps[0]["op"], "move_to")
+        self.assertEqual({tuple(s["pos"]) for s in steps if s.get("item") == "obsidian"},
+                         set(_FRAME.ring[7:]))
+        self.assertFalse(any(call == "find_blocks" and row["types"] == ["lava"] for call, row in world.calls))
+        self.assertEqual(memo_for(state).partial_portals(dimension="overworld"), ())
+        world.assert_exhausted()
+
+    def test_partial_portal_rechecks_destroyed_blocks_and_mines_only_live_deficit(self):
+        existing = _FRAME.ring[:7]
+        broken = existing[6]
+        ore = (1, 64, -1)
+        world = NetherWorld(items={"obsidian": 3, "flint_and_steel": 1, "dirt": 1, _PICK: 1},
+                            extra={**dict.fromkeys(existing[:6], "obsidian"), ore: "obsidian"},
+                            observed=(*existing[:6], ore))
+        world.queue("equip", _equip)
+        world.queue("dig", _dig, _dig)
+        world.queue("place", *([_place] * 5))
+        world.queue("interact", _activate(_FRAME))
+        world.move_to = lambda **kwargs: _move(world, **kwargs)
+        ex, state = world.session()
+        memo_for(state).record_partial_portal("overworld", _FRAME.base, _FRAME.axis, existing, stand=(0, 64, 0))
+
+        steps = drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual([tuple(s["pos"]) for s in steps if s.get("op") == "dig"
+                          and s.get("purpose") != "portal_scaffold"], [ore])
+        self.assertIn(broken, {tuple(s["pos"]) for s in steps if s.get("item") == "obsidian"})
+        self.assertEqual(world.items["obsidian"], 0)
+        world.assert_exhausted()
+
+    def test_unloaded_partial_frame_does_not_trigger_a_replacement_cast(self):
+        existing = _FRAME.ring[:7]
+        world = NetherWorld(items=_departure_supplies(obsidian=3, water_bucket=1, lava_bucket=1),
+                            extra=dict.fromkeys(existing, "obsidian"))
+        world.unloaded.add(existing[-1])
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_partial_portal("overworld", _FRAME.base, _FRAME.axis, existing, stand=(0, 64, 0))
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "partial_portal_observation")
+        self.assertFalse(any(call == "find_blocks" and row["types"] == ["lava"] for call, row in world.calls))
+        self.assertEqual(memo.portal_obsidian_target(), 3)
+
+    def test_ignition_clears_partial_before_safety_can_discard_skill(self):
+        world = NetherWorld(items={"flint_and_steel": 1}, extra=dict.fromkeys(_FRAME.ring, "obsidian"))
+        world.queue("interact", _activate(_FRAME))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_partial_portal("overworld", _FRAME.base, _FRAME.axis, _FRAME.ring, stand=(0, 64, 0))
+
+        flow = BuildAndEnterPortal(build_only=True).run(ex, state)
+        self.assertEqual(next(flow)["item"], "flint_and_steel")
+        flow.close()
+        self.assertEqual(memo.partial_portals(dimension="overworld"), ())
+        self.assertTrue(memo.has_active_portal(dimension="overworld"))
+        world.assert_exhausted()
+
     def test_gravity_floor_requires_dry_support_and_is_not_a_portal_foundation(self):
         for material, layers, support, waterlogged, loaded, safe in (
             ("sand", 1, "stone", False, True, True),
@@ -3120,11 +3208,52 @@ class PoolPortalTests(unittest.TestCase):
         self._script_sill_water(world, sills)
         ex, state = world.session()
 
-        steps = drive(_cast_portal_frame_from_lava(ex, state, start, pool_only=True), ex)
+        flow = _cast_portal_frame_from_lava(ex, state, start, pool_only=True)
+        steps = []
+        for step in flow:
+            steps.append(step)
+            if step.get("item") == "water_bucket":
+                break
+        # The first pour is already visible in the world at the Safety yield boundary.
+        self.assertEqual(steps[-1]["item"], "water_bucket")
+        partial, = memo_for(state).partial_portals(dimension="overworld")
+        self.assertEqual(partial.cells, frozenset((sills[0], *frame.ring[2:])))
+        steps.extend(drive(flow, ex))
         self.assertEqual([r["pos"] for r in steps[:2]], [[0, 67, -7], [0, 66, -6]])
         self.assertTrue(all(world.blocks.get(p) == "obsidian" for p in frame.ring))
+        partial, = memo_for(state).partial_portals(dimension="overworld")
+        self.assertEqual(partial.frame, frame)
+        self.assertEqual(partial.cells, frozenset(frame.ring))
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertNotIn("place", ex.acts)
+        world.assert_exhausted()
+
+    def test_partial_pool_frame_resumes_at_the_remaining_lava_sill(self):
+        frame = Frame((-1, 64, 1), "x")
+        sill = frame.ring[1]
+        missing = frame.ring[-1]
+        placed = tuple(p for p in frame.ring if p not in (sill, missing))
+        world = NetherWorld(items={"flint_and_steel": 1, "water_bucket": 1, "obsidian": 1}, observed=(sill,))
+        world.blocks = {(x, 64, z): "stone" for x in range(-2, 4) for z in range(-8, 2)}
+        world.blocks.update({(0, 65, -2): "stone", (1, 65, -1): "stone", (0, 65, -1): "stone"})
+        world.blocks.update(dict.fromkeys(placed, "obsidian"))
+        world.blocks[sill] = "lava"
+        world.properties[sill] = {"level": 0}
+        world.st.update(pos=[0.5, 65, 0.5], is_day=True)
+        world.move_to = lambda x=None, z=None, **kw: _move(world, x=x, z=z, **kw)
+        world.queue("place", _place)
+        self._script_sill_water(world, (sill,), then=(_activate(frame),))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_partial_portal("overworld", frame.base, frame.axis, placed, stand=(0, 65, 0))
+        memo.record_seen("lava_source", "lava", sill)
+
+        steps = drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual([step["item"] for step in steps if step["op"] == "interact"],
+                         ["water_bucket", "bucket", "flint_and_steel"])
+        self.assertEqual(world.blocks[sill], "obsidian")
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "place"], [missing])
+        self.assertEqual(memo.partial_portals(dimension="overworld"), ())
         world.assert_exhausted()
 
     def test_plans_pool_sill_from_a_seven_step_bank_two_levels_down(self):
@@ -3571,7 +3700,7 @@ class PoolPortalTests(unittest.TestCase):
                 w.items.update(water_bucket=1, bucket=0)
             return {"target": pos, "changed": True}
 
-        world.queue("interact", *([use_bucket] * 4), *then)
+        world.queue("interact", *([use_bucket] * (2 * len(sills))), *then)
 
     def _wall(self, **items):
         extra = {(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)}

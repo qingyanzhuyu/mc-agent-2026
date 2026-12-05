@@ -6,16 +6,26 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .field import LocalMoveMiss, move_local, scan_blocks
 from .iron_lava import observe_lava_source
-from .items import best_pickaxe
-from .landmark_nav import LandmarkRouteBlocked, _ROUTE_COOLDOWN_S
+from .items import AIR, best_pickaxe
+from .landmark_nav import LandmarkRouteBlocked, _ROUTE_COOLDOWN_S, walk_to_landmark_anchor
 from .mine_return import ensure_crafting_table_ready
-from .nether_cast import _HURT, cast_supplied
+from .mining_terrain import mining_names
+from .nav import NavRouteBlocked
+from .nether_cast import _HURT, cast_frame_cells, cast_supplied, dry_bank_routes
 from .nether_cast_access import MIN_LAVA_APPROACH_HP, UnstableLavaBank, approach_lava_pool, lava_anchors
-from .nether_mining import _obsidian_underground, _work_standing
-from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal, cast_leveled_foundation
+from .nether_cast_pool import _sill_source, plan_pool_bottom
+from .nether_mining import _durable_pick, _obsidian_underground, _require_cast_water, _work_standing
+from .nether_portal import (
+    _cast_portal_frame_from_lava, _material_scaffold, _placement_order, build_pattern, build_shaped_portal,
+    cast_leveled_foundation, cast_scaffold,
+)
 from .nether_portal_gallery import gallery_exhausted
-from .nether_portal_site import local_portal_anchors, portal_failure
-from .nether_site import OBSIDIAN, _above, _cell, _center, _hazard, _pos, _standable, _standing
+from .nether_portal_site import cool_site, local_portal_anchors, portal_failure, site_cooling
+from .nether_portal_supply import supply_portal_obsidian
+from .nether_site import (
+    OBSIDIAN, PORTAL, _above, _cell, _center, _dimension, _ground, _hazard, _neighbors, _pos, _standable,
+    _standing, _walk,
+)
 from .recipes import RECIPES, craft_recipe
 from .surface_return import is_underground
 from .world_memo import memo_for
@@ -38,12 +48,12 @@ def _distance_squared(a, b):
 def needs_surface_portal_cast(state) -> bool:
     """Whether the current underground portal job must finish on the surface.
 
-    Under ten obsidian there is no sill to pour on inside a closed mine, so the cast is
-    made at a pool reached from the surface (C-1502).  With a full stack of obsidian the
-    gallery is tried in place first; only after every adjacent face is rejected does the
-    surface worksite search take over (C-1527, four orientations since C-1553).
+    With frame stock (including a remembered shell), try construction before surface
+    casting. The gallery still gets the first chance for a completely new frame.
     """
     if memo_for(state).has_active_portal(dimension="overworld"):
+        return False
+    if memo_for(state).partial_portals(dimension="overworld"):
         return False
     if state.count(OBSIDIAN) >= 10:
         if not is_underground(state) or not gallery_exhausted(state):
@@ -59,6 +69,157 @@ def needs_surface_portal_cast(state) -> bool:
         return False
     card_hit("C-1502", "无黑曜石门框且近场无岩浆，建门前先返地表")
     return True
+
+
+def _partial_observation_block():
+    return EnvBlocked("暂未确认半成品门框，保留原门位而不另选址",
+                      missing_predicate="partial_portal_observation", searched_volume="半成品门框及原施工站位",
+                      wake_on="cooldown", retry_after_s=90)
+
+
+def _reach_partial_portal(ex, state, row):
+    frame = row.frame
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
+        raise Replan("返回半成品门框前未确认主世界干燥站位")
+    start = _cell(_pos(status))
+    if sum(abs(a - b) for a, b in zip(start, row.stand)) > 8:
+        def safe_stand(_pos):
+            return [row.stand] if _standable(ex, row.stand, fresh=True) else []
+
+        surface = not is_underground(state)
+        try:
+            yield from walk_to_landmark_anchor(ex, state, status, row.stand, label="partial_portal", rng=0,
+                                               approach=row.stand, surface=surface, follow_surface_grade=surface,
+                                               final_stands=safe_stand, cool_on_failure=False)
+        except (LandmarkRouteBlocked, NavRouteBlocked) as err:
+            cool_site(state, "partial", frame, err)
+            raise _partial_observation_block() from err
+        start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
+
+    ring, inside = frame.ring, frame.inside
+    names = mining_names(ex, (*ring, *inside), state=state, force=True)
+    if any(not names.get(pos) for pos in (*ring, *inside)):
+        raise _partial_observation_block()  # Unloaded is not destroyed.
+    memo = memo_for(state)
+    active = next((pos for pos in inside if names[pos] == PORTAL), None)
+    if active is not None:
+        memo.record_active_portal(active, dimension="overworld")
+        return None
+    placed = {pos for pos in ring if names[pos] == OBSIDIAN}
+    memo.record_partial_portal("overworld", frame.base, frame.axis, placed, stand=row.stand)
+    if not placed:
+        return None
+    missing = set(ring) - placed
+    sills = tuple(pos for pos in ring[:2] if pos in missing and names[pos] == "lava"
+                  and _sill_source(ex, pos) and observe_lava_source(ex, state, pos))
+    if any(names[pos] not in AIR and pos not in sills for pos in missing):
+        return None
+
+    # A dry, reachable apron on either face. Use the same placement witness as local ruin repair.
+    goals = {}
+    for u in (1, 2):
+        foot = frame.at(u, 1)
+        for side in _neighbors(foot):
+            if (side[0] == foot[0] if frame.axis == "x" else side[2] == foot[2]):
+                goals[side] = goals[_ground(side)] = foot
+    routes = dry_bank_routes(ex, start, goals, min_y=min(start[1], frame.base[1]) - 1,
+                             max_y=max(start[1], frame.base[1] + 1) + 1, max_steps=8,
+                             reserved=set(ring + inside))
+    for stand, route in routes:
+        if not _standable(ex, stand, fresh=True):
+            continue
+        if not sills:
+            order = _placement_order(ex, frame, stand)
+            if order is None:
+                continue
+            if any(op == "support" for op, _ in order) and not _material_scaffold(state, len(missing)):
+                continue
+        yield from _walk(ex, state, route, "overworld", allow_steps=True)
+        return goals[stand], stand, len(missing), sills
+    return None
+
+
+def recover_partial_portal(ex, state):
+    """Finish a witnessed frame before choosing a new build site or a lava expedition."""
+    memo = memo_for(state)
+    unavailable = False
+    start = _cell(_pos(state.st))
+    rows = sorted(memo.partial_portals(dimension="overworld"),
+                  key=lambda row: (-len(row.cells), _distance_squared(row.stand, start)))
+    for row in rows:
+        frame = row.frame
+        if site_cooling(state, "partial", frame):
+            unavailable = True
+            continue
+        try:
+            site = yield from _reach_partial_portal(ex, state, row)
+        except EnvBlocked as err:
+            if err.missing_predicate != "partial_portal_observation":
+                raise
+            unavailable = True
+            continue
+        if site is None:
+            continue
+        foot, stand, needed, sills = site
+        if sills:
+            if not state.count("water_bucket"):
+                yield from _require_cast_water(ex, state)
+                site = yield from _reach_partial_portal(ex, state, row)
+                if site is None:
+                    raise _partial_observation_block()
+                foot, stand, needed, sills = site
+            if sills:
+                scaffold = cast_scaffold(state)
+                pool_work = plan_pool_bottom(ex, state, stand, sills, scaffold)
+                if pool_work is None:
+                    raise _partial_observation_block()
+                card_hit("C-1582", f"按半成品缺额补黑曜石：只冷却 {len(sills)} 个原门底岩浆源")
+                yield from cast_frame_cells(ex, state, frame, stand, None, scaffold, (), None, pool_work=pool_work)
+                site = yield from _reach_partial_portal(ex, state, row)
+                if site is None or site[3]:
+                    raise _partial_observation_block()
+                foot, stand, needed, _ = site
+        state.refresh_inventory(ex.client)
+        stock = state.count(OBSIDIAN)
+        if stock >= needed:
+            card_hit("C-1582", "发现自己留下的半成品门框，回去补完")
+            yield from build_pattern(ex, state, frame, stand=stand)
+            return foot, stand
+        if _durable_pick(state):
+            yield from supply_portal_obsidian(ex, state, needed=needed)
+            # The supply trip can change chunks; check the same frame again before placing.
+            site = yield from _reach_partial_portal(ex, state, row)
+            if site is not None and not site[3] and site[2] <= state.count(OBSIDIAN):
+                foot, stand, _, _ = site
+                card_hit("C-1582", "发现自己留下的半成品门框，回去补完")
+                yield from build_pattern(ex, state, frame, stand=stand)
+                return foot, stand
+            raise Replan("补给后须重新确认原半成品门框及实际缺额")
+        if cast_supplied(state):
+            if stock:
+                yield from build_pattern(ex, state, frame, stand=stand, limit=stock)
+                needed -= stock
+            card_hit("C-1582", f"按半成品缺额补黑曜石：原位只浇铸余下 {needed} 格")
+            yield from prepare_portal_buckets(ex, state, needed=needed)
+            if not state.count("water_bucket"):
+                yield from _require_cast_water(ex, state)
+            site = yield from _reach_partial_portal(ex, state, row)
+            if site is not None and not site[3]:
+                foot, stand, needed, _ = site
+                prepared = yield from _natural_cast(ex, state, stand, only_frame=frame)
+                if prepared is None:
+                    front = (stand[0] - foot[0], stand[2] - foot[2])
+                    prepared = yield from build_shaped_portal(
+                        ex, state, stand, cast=True, open_rear=True, only_site=(frame, front, ()))
+                if prepared is not None:
+                    return prepared
+        raise EnvBlocked(f"已核验半成品门框还缺 {needed} 块，需补足黑曜石或可用浇铸条件",
+                         missing_predicate="partial_portal_supply", searched_volume="已登记的同维度半成品门框",
+                         wake_on="cell_or_inventory_changed")
+    if unavailable:
+        raise _partial_observation_block()
+    return None
 
 
 def dry_cast_sites(ex, state, sources, *, limit=_CAST_SITE_LIMIT):
@@ -108,11 +269,11 @@ def cast_from_dry_site(ex, state, sources):
     return None
 
 
-def prepare_portal_buckets(ex, state):
+def prepare_portal_buckets(ex, state, *, needed=10):
     # Keep the local single-bucket reservoir available if iron or a table is missing.
     count = sum(state.count(item) for item in ("bucket", "water_bucket", "lava_bucket"))
     iron_per_bucket = RECIPES["bucket"].ingredients[0][1]
-    craft = min(2, 4 - count, state.count("iron_ingot") // iron_per_bucket)
+    craft = min(2, min(4, needed + 1) - count, state.count("iron_ingot") // iron_per_bucket)
     if count < 1 or craft <= 0:
         return
     table = yield from ensure_crafting_table_ready(ex, state, local_only=True)

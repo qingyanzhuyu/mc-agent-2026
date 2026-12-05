@@ -675,6 +675,8 @@ def _cool_ore(ex, state, pos, dimension):
 
 def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reach=3.75, check=None,
                   standing=_work_standing, protecting_water=None):
+    if any(pos in row.cells for row in memo_for(state).partial_portals(dimension=dimension)):
+        return
     pick = _durable_pick(state)
     if pick is None:
         raise _obsidian_pick_env()
@@ -1351,7 +1353,10 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
 def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, remembered=False):
     memo = memo_for(state)
     cooled = False
+    frames = tuple(row.cells for row in memo.partial_portals(dimension=dimension))
     for pos in cells:
+        if any(pos in frame for frame in frames):
+            continue
         if not _durable_pick(state):
             raise _obsidian_pick_env()
         if remembered and not verify_or_deplete_memo_ore(

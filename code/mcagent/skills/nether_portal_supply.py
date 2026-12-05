@@ -12,10 +12,18 @@ from .lava_tunnel import lava_underground
 from .mine_return import is_underground_in_mine
 from .nav import NavRouteBlocked
 from .nether_cast_access import approach_lava_pool
-from .nether_mining import _work_standing
-from .nether_site import _approach, _cell, _center, _dimension, _grounded_status, _pos, _walk
+from .nether_mining import _harvest_obsidian, _take_available, _work_standing
+from .nether_site import OBSIDIAN, _approach, _cell, _center, _dimension, _grounded_status, _pos, _walk
 from .ore_ledger import _dry_edge
 from .world_memo import memo_for
+
+
+def supply_portal_obsidian(ex, state, *, needed):
+    """Acquire loose obsidian up to the freshly verified held-total target."""
+    card_hit("C-1582", f"按半成品缺额补黑曜石：只收集 {needed - state.count(OBSIDIAN)} 块")
+    yield from _take_available(ex, state, OBSIDIAN, needed, "overworld")
+    if state.count(OBSIDIAN) < needed:
+        yield from _harvest_obsidian(ex, state, needed, "overworld")
 
 
 def fetch_portal_lava(ex, state, home, health, *, needed):

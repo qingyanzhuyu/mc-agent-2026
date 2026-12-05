@@ -7,6 +7,7 @@ from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
 from .iron_lava import stationary_lava_footing
+from .mining_terrain import mining_name
 from .nether_cast import cast_supplied
 from .nether_core import ensure_gold_armor
 from .nether_landing_scout import ensure_piglin_gold_armor, record_nether_landing
@@ -22,7 +23,7 @@ from .nether_portal import (
     read_first_touch_landing, return_from_first_touch, traverse_portal, verify_portal_landing,
 )
 from .nether_portal_gallery import build_gallery_portal, gallery_exhausted
-from .nether_portal_recovery import cast_portal, prepare_portal_buckets
+from .nether_portal_recovery import cast_portal, prepare_portal_buckets, recover_partial_portal
 from .nether_portal_site import record_site_failure
 from .nether_site import (
     FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
@@ -240,8 +241,10 @@ class BuildAndEnterPortal(Skill):
             return ""
         if dim != "overworld":
             return "需先确认主世界站位，才能查可用下界门"
-        if (state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld")
-                or cast_supplied(state)):
+        memo = memo_for(state)
+        need = memo.portal_obsidian_target()
+        if (state.count(OBSIDIAN) >= need or memo.has_active_portal(dimension="overworld")
+                or cast_supplied(state) or (need < 10 and _durable_pick(state))):
             return ""
         return "未发现已点燃的主世界下界门；需 10 块黑曜石或可用的桶、水、岩浆和点火物"
 
@@ -255,12 +258,12 @@ class BuildAndEnterPortal(Skill):
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
         if _dimension(state.st) == "nether":
             return ()
-        # Reserve a new frame's materials; actual placement is reconciled against the observed site.
+        need = memo_for(state).portal_obsidian_target()
         igniter = portal_igniter(state)
-        if state.count(OBSIDIAN) < 10 and cast_supplied(state):
+        if state.count(OBSIDIAN) < need and cast_supplied(state):
             materials = [(item, 1, "borrow") for item in ("water_bucket", "bucket")
                          if state.count(item)]
-            if lava := min(10, state.count("lava_bucket")):
+            if lava := min(need - state.count(OBSIDIAN), state.count("lava_bucket")):
                 materials.append(("lava_bucket", lava, "consume"))
             if scaffold := cast_scaffold(state):
                 materials.append((scaffold, 24, "borrow"))
@@ -269,7 +272,7 @@ class BuildAndEnterPortal(Skill):
             else:
                 materials.append((igniter, 1, "consume" if igniter == "fire_charge" else "borrow"))
             return tuple(materials)
-        count = min(10, state.count(OBSIDIAN))
+        count = min(need, state.count(OBSIDIAN))
         materials = [(OBSIDIAN, count, "consume")] if count else []
         if scaffold := _material_scaffold(state, count):
             materials.append((scaffold, 1, "borrow"))
@@ -316,7 +319,8 @@ class BuildAndEnterPortal(Skill):
         if constructed:
             entry = yield from self._prepare_portal(ex, state, start, unstable_start=unstable_start)
         memo = memo_for(state)
-        memo.record_active_portal(entry.foot, dimension="overworld")
+        if not constructed:
+            memo.record_active_portal(entry.foot, dimension="overworld")
         if build_only:
             card_hit("C-1117", "主世界活动门已确认并登记，不穿门")
             return
@@ -339,7 +343,8 @@ class BuildAndEnterPortal(Skill):
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 
     def _prepare_portal(self, ex, state, start, *, unstable_start):
-        cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
+        memo = memo_for(state)
+        cast = state.count(OBSIDIAN) < memo.portal_obsidian_target() and cast_supplied(state)
         igniter = portal_igniter(state)
         build_from_stock = state.count(OBSIDIAN) >= 10 and igniter == "flint_and_steel"
         if cast and igniter is None:
@@ -361,8 +366,18 @@ class BuildAndEnterPortal(Skill):
                     _ignite_with_lava(ex, state, plan.entry.foot)
                 raise Replan("点火需要火焰弹或打火石，打火石配方需 1 铁锭与 1 燧石")
             start = _cell(_pos(state.st))
-        plan = _choose_build_plan(ex, state, start, ruins_only=True)
-        if plan is not None:
+        had_partial = bool(memo.partial_portals(dimension="overworld"))
+        prepared = (yield from recover_partial_portal(ex, state)) if had_partial else None
+        if prepared is None and had_partial:
+            start = _cell(_pos(state.st))
+            if memo.has_active_portal(dimension="overworld"):
+                if (entry := _find_activated_portal(ex, state, start)) is not None:
+                    return entry
+            cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
+        plan = _choose_build_plan(ex, state, start, ruins_only=True) if prepared is None else None
+        if prepared is not None:
+            cast = False
+        elif plan is not None:
             snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, state.hp
             try:
                 prepared = yield from self._place_portal_plan(ex, state, start, plan)
@@ -407,9 +422,21 @@ class BuildAndEnterPortal(Skill):
                 or not _near(_pos(status), sill)):
             raise Replan("点火前未确认可安全触达门内底部黑曜石")
         # §4.4 does not specify which face the backend chooses. Confirm the actual portal block.
-        yield from use_item_on(ex, state, list(sill), igniter)
-        if _name(ex, foot) != PORTAL:
-            raise Replan("点火回执未产生可观察的 nether_portal，停止进门")
+        activated = False
+        scope = state.world_scope()
+
+        def confirm_ignition(receipt):
+            nonlocal activated
+            if (not receipt.get("dimension_changed") and state.world_scope() == scope
+                    and mining_name(ex, foot, force=True) == PORTAL):
+                memo.record_active_portal(foot, dimension="overworld")
+                activated = True
+
+        evidence = yield from use_item_on(ex, state, list(sill), igniter, on_receipt=confirm_ignition)
+        if not activated:
+            confirm_ignition(evidence["receipt"])
+            if not activated:
+                raise Replan("点火回执未产生可观察的 nether_portal，停止进门")
         if build_from_stock:
             card_hit("C-1077", "用黑曜石门框库存搭门并成功用打火石点燃")
         if igniter == "fire_charge":

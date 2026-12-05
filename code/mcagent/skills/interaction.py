@@ -48,16 +48,19 @@ def _finish(receipt, before, after, verify):
     return evidence
 
 
-def use_item_on(ex, state, target, item=None, *, verify=None, stop_on=None):
+def use_item_on(ex, state, target, item=None, *, verify=None, stop_on=None, on_receipt=None):
     """§4.4：target 为 pos / entity_id / 对应单键字典；verify(evidence) 检查后验。
 
     不传 verify 时只返回尝试证据，调用方需独立判定后验（例如作物上方、繁殖或进度）。
+    on_receipt(receipt) 可在动作 yield 前记录已能观察到的世界变化，不发动作。
     """
     args = _target_args(target, block=True)
     item = bare(item) if item is not None else None
     before = _snapshot(ex, state, args.get("pos"))
     _check_item(state, item)
     receipt = ex.interact(**args, item=item, stop_on=stop_on)
+    if on_receipt is not None:
+        on_receipt(receipt)
     yield rec("interact", receipt, item=item, **args)
     return _finish(receipt, before, _snapshot(ex, state, args.get("pos")), verify)
 

@@ -131,7 +131,7 @@ def _down(ex, state, home, stairs, route, health, *, treads=None, item=None):
     yield from _walk(ex, state, _reverse_route(home, route), "overworld")
 
 
-def cast_wall_cell(ex, state, pos, home, front, item, rows, health, reservoir, work):
+def cast_wall_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, on_cast=None):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
     if stored:
@@ -176,7 +176,7 @@ def cast_wall_cell(ex, state, pos, home, front, item, rows, health, reservoir, w
             or not all(_solid(ex, p) for p in boundaries)
             or not _top_visible(ex, check(), lip, passable=AIR | {"lava"})):
         raise Replan("未确认岩浆源和可从干地投水的受限池唇")
-    yield from _cool_at(ex, state, pos, lip, lip, check)
+    yield from _cool_at(ex, state, pos, lip, lip, check, on_cast=on_cast)
     yield from _wait_dry(ex, (lip,), check)
     for p in reversed(owned):
         yield from _remove(ex, state, p, item, check)

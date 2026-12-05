@@ -73,7 +73,6 @@ from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import BuildAndEnterPortal, MineObsidian
 from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
-from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
     NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
@@ -4136,6 +4135,7 @@ class RulePlanner:
             portal is not None and state.world_scope()[0] == "overworld"
             and portal.id not in self._abandoned_goals and portal.id not in self._hub_suspensions
             and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+            and memo_for(state).portal_obsidian_target() == PORTAL_OBSIDIAN_COUNT
             and ((not self.target_goal or self._autonomous_target) and portal.stage in self.include_stages
                  or portal.id in normalize_goal_ids(self.target_goal))
             and not is_goal_achieved(portal, state, self.completed_advancements)
@@ -4179,7 +4179,7 @@ class RulePlanner:
             return True
         # Don't displace productive covered mining at night for a blind source search.
         memo = memo_for(state)
-        return (state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
+        return (state.count("obsidian") >= memo.portal_obsidian_target()
                 or memo.has_active_portal(dimension="overworld")
                 or any(e.pos[1] < SURFACE_LAVA_MIN_Y and e.block == "lava" for e in memo.query("lava_source"))
                 or bool(memo.query("obsidian"))
@@ -4401,8 +4401,7 @@ class RulePlanner:
         """C-1553: a carried frame plus igniter outranks routine supply top-ups."""
         return (not self.target_goal
                 and str(state.st.get("dimension") or "overworld").endswith("overworld")
-                and state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
-                and portal_igniter(state) is not None
+                and portal_frame_supplied(state)
                 and "minecraft:story/enter_the_nether" not in self.completed_advancements)
 
     def _choose_proactive_survival(

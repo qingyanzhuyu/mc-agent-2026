@@ -197,7 +197,7 @@ def obsidian_pick_ready(state: State) -> bool:
 
 
 def portal_frame_supplied(state: State) -> bool:
-    return (not state.inventory_dirty and state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
+    return (not state.inventory_dirty and state.count("obsidian") >= memo_for(state).portal_obsidian_target()
             and portal_igniter(state) is not None)
 
 
@@ -276,6 +276,9 @@ class GoalSpec:
             if memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state):
                 card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
                 return ()
+            if (memo_for(state).portal_obsidian_target() < PORTAL_OBSIDIAN_COUNT
+                    and obsidian_pick_ready(state) and portal_igniter(state)):
+                return ()  # The build skill rechecks and gathers only the live frame deficit.
             if portal_cast_needs_ignition(state):
                 return ()  # Ignition is a casting input, not a prerequisite to mine a frame.
             if _portal_cast_prep_iron(state) is not None:
@@ -360,6 +363,9 @@ class GoalSpec:
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
         if (self.id == "enter_the_nether" and not self.prereq_items
                 and not memo_for(state).has_active_portal(dimension="overworld")):
+            if memo_for(state).portal_obsidian_target() < PORTAL_OBSIDIAN_COUNT:
+                if portal_frame_supplied(state) or obsidian_pick_ready(state) or cast_supplied(state):
+                    return self  # Reverify the remembered frame before spending on a supply trip.
             if portal_cast_needs_ignition(state):
                 card_hit("C-1579", "有水桶和可用岩浆线索，优先补点火物，不先采十块黑曜石")
                 return replace(self, prereq_items=(_PORTAL_IGNITER_INPUT,),
@@ -4299,7 +4305,8 @@ def rank_actionable_goals(
             )
             diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
             # Underground casts without mold stock keep their normal priority: the skill must find a backed face.
-            if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
+            if (root_id == step_id == "enter_the_nether"
+                    and state.count("obsidian") < resolved_memo.portal_obsidian_target()
                     and cast_supplied(state) and nether_preflight_ready(state)
                     and cast_scaffold(state)):
                 if golem_ready:

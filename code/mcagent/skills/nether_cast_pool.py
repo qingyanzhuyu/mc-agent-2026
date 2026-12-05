@@ -76,10 +76,12 @@ def plan_pool_bottom(ex, state, start, bottom, item):
     return result
 
 
-def cast_pool_bottom(ex, state, start, plan, item):
+def cast_pool_bottom(ex, state, start, plan, item, *, on_cast=None):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
     for sill, water, bank, stand, pad, route in plan:
         if mining_name(ex, sill, force=True) == OBSIDIAN:
+            if on_cast is not None:
+                on_cast(sill)
             continue  # A preceding pour may have reached both sill cells.
         steps = any(p[1] != start[1] for p in route)
         yield from _walk(ex, state, route, "overworld", allow_steps=steps)
@@ -103,7 +105,7 @@ def cast_pool_bottom(ex, state, start, plan, item):
         remember_lava_stance(ex, state, check(), sill, route=route)
         # Click the air above the verified lip (gateway forces the lip's top face).
         # Water flows sideways, then drops onto the lower existing lava source.
-        yield from _cool_at(ex, state, sill, water, water, check, pool=True)
+        yield from _cool_at(ex, state, sill, water, water, check, pool=True, on_cast=on_cast)
         if len(route) > 6 or any(p[1] < start[1] - 1 for p in route):
             card_hit("C-1355", "经新增长度或下降两格的干燥台阶浇成池边门底")
         memo_for(state).record_lava_success(sill)

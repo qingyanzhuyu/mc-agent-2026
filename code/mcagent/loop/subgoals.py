@@ -682,7 +682,8 @@ def active_portal(
     m = memo if memo is not None else memo_for(state)
     if hasattr(m, "has_active_portal") and m.has_active_portal(dimension=dim):
         return True
-    return not state.inventory_dirty and state.count("obsidian") >= 10 and portal_igniter(state) is not None
+    return (not state.inventory_dirty and state.count("obsidian") >= memo_for(state).portal_obsidian_target(dimension=dim)
+            and portal_igniter(state) is not None)
 
 
 def evaluate_all_subgoals(

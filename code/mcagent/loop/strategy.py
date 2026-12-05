@@ -20,7 +20,6 @@ from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
 from ..skills.diamond_camp import trial_tunnel_objective_budget_s
-from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
@@ -41,6 +40,7 @@ from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, end_entry_priority, eval_item_expr, goal_landmarks_satisfied,
     has_taming_items, is_goal_achieved, is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
+    portal_frame_supplied,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
 from .objective_opportunities import immediate_opportunity_ready
@@ -611,7 +611,7 @@ class StrategyOrchestrator:
         )
 
     def _nether_portal_sticky(self, state: State) -> bool:
-        """C-1553: ten obsidian plus an igniter pins the strategic menu to the portal.
+        """A buildable frame plus an igniter pins the strategic menu to the portal.
 
         Side trips used to win the menu while the bot carried a ready frame; after the
         first interrupted build it wandered into wax/trials/axolotl and never came back.
@@ -623,7 +623,7 @@ class StrategyOrchestrator:
             return False
         if not str(state.st.get("dimension") or "overworld").endswith("overworld"):
             return False
-        if (state.count("obsidian") < 10 or portal_igniter(state) is None
+        if (not portal_frame_supplied(state)
                 or is_goal_achieved(spec, state, rules.completed_advancements)):
             return False
         if rules.breakout is not None and rules.breakout.goal_hold_remaining(spec.id, self.clock()) > 0:

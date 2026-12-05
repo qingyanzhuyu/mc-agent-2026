@@ -33,6 +33,7 @@ from .animal_husbandry import ANIMAL_RADIUS, FLOCK_TAGS, baby, live_parent
 from .items import bare
 from .items import norm_dim as _norm_dim
 from .lava_ledger import LAVA_BLOCKS, LAVA_CATEGORIES, ROUTE_KINDS, LavaLedger, LavaPool, is_lava_bucket_source
+from .portal_frame import PORTAL_FRAME_SIZE, Frame
 from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_pos, eye_to_block_dist, point3
 from .stronghold import PORTAL_SCAN_BLOCKS, discard_legacy_surface_strongholds, record_stronghold
@@ -1195,6 +1196,13 @@ def _parse_checkpoint_diamond_camp(raw: Any) -> dict[str, Any] | None:
     )
 
 
+@dataclass(frozen=True)
+class PartialPortal:
+    frame: Frame
+    cells: frozenset[Cell]
+    stand: Cell
+
+
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
@@ -1216,6 +1224,7 @@ class WorldResourceMemo:
         self._state_ref = state_ref
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
         self._portals: dict[str, list[Cell]] = {}
+        self._partial_portals: dict[str, dict[Frame, PartialPortal]] = {}
         self._nether_landings: list[dict[str, Any]] = []
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
         self._scout_stalls: deque[tuple[float, str, Point3, int]] = deque(maxlen=32)
@@ -1267,6 +1276,7 @@ class WorldResourceMemo:
             self._chests.clear()
             self._landmarks.clear()
             self._portals.clear()
+            self._partial_portals.clear()
             self._nether_landings.clear()
             self._blocked_regions.clear()
             self._scout_stalls.clear()
@@ -2485,6 +2495,11 @@ class WorldResourceMemo:
         """记录已激活传送门坐标，同维度 2.0 格内去重。"""
         dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
+            partials = self._partial_portals.get(dim)
+            if partials:
+                for frame in tuple(partials):
+                    if cell in frame.inside:
+                        del partials[frame]
             cells = self._portals.setdefault(dim, [])
             if any(math.dist(cell, existing) <= 2.0 for existing in cells):
                 return
@@ -2500,6 +2515,29 @@ class WorldResourceMemo:
         """Return the recorded coordinates for the requested dimension only."""
         with self._lock:
             return tuple(self._portals.get(_norm_dim(dimension), ()))
+
+    def record_partial_portal(self, dimension: str, base: Cell, axis: str, placed_cells: Iterable[Cell],
+                              *, stand: Cell) -> None:
+        """Record witnessed obsidian; an empty fresh observation retires that frame."""
+        dim, frame = _norm_dim(dimension), Frame(base, axis)
+        cells = frozenset(placed_cells).intersection(frame.ring)
+        with self._lock:
+            partials = self._partial_portals.setdefault(dim, {})
+            partials.pop(frame, None)
+            if cells:
+                partials[frame] = PartialPortal(frame, cells, stand)
+                if len(partials) > 8:
+                    del partials[next(iter(partials))]
+
+    def partial_portals(self, *, dimension: str) -> tuple[PartialPortal, ...]:
+        with self._lock:
+            return tuple(self._partial_portals.get(_norm_dim(dimension), {}).values())
+
+    def portal_obsidian_target(self, *, dimension: str = "overworld") -> int:
+        """Dispatch estimate only: construction must re-read the frame."""
+        with self._lock:
+            return PORTAL_FRAME_SIZE - max(
+                (len(row.cells) for row in self._partial_portals.get(_norm_dim(dimension), {}).values()), default=0)
 
     def record_nether_landing(self, survey: Mapping[str, Any]) -> None:
         """Deduplicate by the Nether and Overworld portal pair; retain the last eight."""
@@ -4216,6 +4254,11 @@ class WorldResourceMemo:
                 "station_meta": station_meta_out,
                 "landmarks": landmarks_out,
                 "portals": portals_out,
+                "partial_portals": [
+                    {"dimension": dim, "base": row.frame.base, "axis": row.frame.axis,
+                     "cells": sorted(row.cells), "stand": row.stand}
+                    for dim, partials in self._partial_portals.items() for row in partials.values()
+                ],
                 "resources": resources_out,
                 "lava_pools": self._lava.checkpoint(self._clock(), time.time()),
                 "visited_biomes": {dim: sorted(bs) for dim, bs in self.visited_biomes.items() if bs},
@@ -4399,6 +4442,21 @@ class WorldResourceMemo:
                     skipped["portals 坐标非法"] += 1
                     continue
                 new_portals.setdefault(dim, []).append(cell)
+        new_partial_portals: dict[str, dict[Frame, PartialPortal]] = {}
+        for row in rows("partial_portals"):
+            if (not isinstance(row, dict) or not isinstance(row.get("dimension"), str)
+                    or row.get("axis") not in ("x", "z") or (base := _parse_cell(row.get("base"))) is None
+                    or (stand := _parse_cell(row.get("stand"))) is None or not isinstance(row.get("cells"), list)):
+                skipped["partial_portals 记录非法"] += 1
+                continue
+            frame = Frame(base, row["axis"])
+            cells = frozenset(filter(None, map(_parse_cell, row["cells"]))).intersection(frame.ring)
+            if not cells:
+                continue
+            partials = new_partial_portals.setdefault(_norm_dim(row["dimension"]), {})
+            partials[frame] = PartialPortal(frame, cells, stand)
+            if len(partials) > 8:
+                del partials[next(iter(partials))]
 
         new_entries: dict[tuple[str, str, Cell], ResourceEntry] = {}
         custom_cooldown_seen = False
@@ -4796,6 +4854,7 @@ class WorldResourceMemo:
             self._chests = new_chests
             self._landmarks = new_landmarks
             self._portals = new_portals
+            self._partial_portals = new_partial_portals
             self.visited_biomes = biome_sets["visited_biomes"]
             self._confirmed_biomes = biome_sets["confirmed_biomes"]
             self._biome_progress.clear()

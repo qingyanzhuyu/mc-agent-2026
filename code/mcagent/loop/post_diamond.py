@@ -60,7 +60,9 @@ def _preparation(rules, state, *, lava_survey_ready):
     needs_table = enchant_ready and not (state.count("enchanting_table") or known_enchanting_table(state))
     stock = state.count("obsidian")
     count = 4 if needs_table and stock < 4 else 1 if obsidian and not stock else 0
-    needs_portal_stock = portal_stock and stock < PORTAL_OBSIDIAN_COUNT
+    target = memo.portal_obsidian_target()
+    partial = target < PORTAL_OBSIDIAN_COUNT
+    needs_portal_stock = portal_stock and stock < target
     water, empty = state.count("water_bucket"), state.count("bucket")
     known = known_lava(memo)
     owner = next((goal for goal in (lava, obsidian, enchant if needs_table else None, portal) if goal), None)
@@ -88,9 +90,9 @@ def _preparation(rules, state, *, lava_survey_ready):
         if enchant_inputs_ready(state, state.st):
             yield enchant.skill, enchant.args_dict, enchant, "d: 备齐附魔台并附魔一次"
     if portal:
-        if needs_portal_stock and not count and obsidian_pick_ready(state) and obsidian_work_evidence(state):
-            yield "mine_obsidian", {"count": PORTAL_OBSIDIAN_COUNT}, portal, "c: 补齐下界门框黑曜石"
-        if portal_frame_supplied(state):
+        if not partial and needs_portal_stock and not count and obsidian_pick_ready(state) and obsidian_work_evidence(state):
+            yield "mine_obsidian", {"count": target}, portal, "c: 补齐下界门框黑曜石"
+        if portal_frame_supplied(state) or (partial and obsidian_pick_ready(state)):
             yield portal.skill, portal.args_dict, portal, "e: 门框和点火物齐备，推进下界门"
 
 

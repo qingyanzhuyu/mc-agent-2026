@@ -32,6 +32,7 @@ from .nether_site import (
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head,
     _walk, portal_igniter,
 )
+from .portal_frame import RING, Frame
 from .shelter_repair import BLAST_BLOCKS
 from .sightline import block_center
 from .surface_return import is_underground
@@ -40,7 +41,6 @@ from .world_memo import memo_for
 
 _HAND_SCAFFOLDS = frozenset({"dirt", *(b for b in PLACEABLE_BLOCKS if b.endswith("_planks"))})
 
-_RING = ((1, 0), (2, 0), (0, 1), (3, 1), (0, 2), (3, 2), (0, 3), (3, 3), (1, 4), (2, 4))
 _FRAME_LIMIT = 16
 _POOL_RADIUS = 12
 _POLL_LIMIT = 12
@@ -67,24 +67,6 @@ _PIGLIN_GOLD = ("golden_helmet", "golden_boots", "golden_chestplate", "golden_le
 _MOB_LABELS = {"hoglin": "霍格林", "wither_skeleton": "凋灵骷髅", "blaze": "烈焰人"}
 NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
 NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
-
-
-@dataclass(frozen=True)
-class Frame:
-    base: tuple[int, int, int]
-    axis: str
-
-    def at(self, u, v):
-        x, y, z = self.base
-        return x + (u if self.axis == "x" else 0), y + v, z + (u if self.axis == "z" else 0)
-
-    @property
-    def ring(self):
-        return tuple(self.at(u, v) for u, v in _RING)
-
-    @property
-    def inside(self):
-        return tuple(self.at(u, v) for u in (1, 2) for v in (1, 2, 3))
 
 
 @dataclass(frozen=True)
@@ -211,7 +193,7 @@ def _frame_candidates(observed):
     evidence = Counter()
     for pos in observed:
         x, y, z = pos
-        for u, v in _RING:
+        for u, v in RING:
             evidence[Frame((x - u, y - v, z), "x")] += 1
             evidence[Frame((x, y - v, z - u), "z")] += 1
     for frame, count in islice(evidence.most_common(), _FRAME_LIMIT):
@@ -313,7 +295,7 @@ def _surface_cast_cover(ex, ring, missing):
     return cover
 
 
-def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_only=False):
+def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_only=False, only_frame=None):
     """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
     underground = _obsidian_underground(ex, state)
     scaffold = cast_scaffold(state)
@@ -321,7 +303,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                      and state.count(p)), key=state.count, default=None) if underground else None
     pool_frames = {}
     expanded_sources = set()
-    if not ruins_only:
+    if not ruins_only and only_frame is None:
         pool_levels = range(start[1] - 4, start[1] + 2)
         sources = dict.fromkeys(p for p in lava_anchors(state) if _near(state.st, p, radius=_POOL_RADIUS))
         expanded_sources.update(p for p in sources if not _near(state.st, p, radius=8))
@@ -336,7 +318,9 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
             sources.update(scanned)
             pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
                                         if base[1] in pool_levels)
-    if pool_only:
+    if only_frame is not None:
+        ruins = frames = (only_frame,)
+    elif pool_only:
         ruins = ()
         frames = pool_frames
     else:
@@ -410,7 +394,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
             if kind == "ruin" and ruins_only:
                 card_hit("C-1249", "优先补齐已有残框，不另开门位")
             return entry.foot, stand
-    if ruins_only or pool_only:
+    if ruins_only or pool_only or only_frame is not None:
         return None
     raise EnvBlocked("没找到平地：未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
@@ -433,13 +417,15 @@ def cast_leveled_foundation(ex, state, start):
     return (yield from _cast_portal_frame_from_lava(ex, state, start))
 
 
-def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None):
+def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None, only_site=None):
     """Prepare a witnessed local face, optionally within eight blocks of a live lava source."""
     if not best_pickaxe(state) or (cast and (
             not state.count("water_bucket")
             or not (state.count("lava_bucket") or state.count("bucket")))):
         return None
-    for frame, front, anchors in worksite_candidates(state, start, cast=cast, allow_all_fronts=open_rear):
+    candidates = ((only_site,) if only_site is not None
+                  else worksite_candidates(state, start, cast=cast, allow_all_fronts=open_rear))
+    for frame, front, anchors in candidates:
         if sources is not None and not any(
                 max(dist(frame.at(u, 0), p) for u in (1, 2)) <= 8 for p in sources):
             continue
@@ -493,7 +479,7 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
             clear_cast_failure(state, frame)
         card_hit("C-1249", "自建门位的十格门框和净空已确认，交回点火")
         return frame.at(u, 1), goal
-    if not cast:
+    if not cast and only_site is None:
         # C-1553: no 4×1 dry prepared site in 32 m; level one and build on it rather
         # than reporting "没找到平地" and dropping the portal.
         built = yield from build_ground_portal(ex, state, start)
@@ -552,7 +538,7 @@ def _step_into_reach(ex, state, status, pos, reserved):
     return state.refresh_status(ex.client, max_age_s=0)
 
 
-def build_pattern(ex, state, frame, *, stand):
+def build_pattern(ex, state, frame, *, stand, limit=None):
     """Place missing cells of the witnessed 4×5 frame and remove any borrowed corner."""
     order = _placement_order(ex, frame, stand)
     if order is None:
@@ -561,8 +547,21 @@ def build_pattern(ex, state, frame, *, stand):
     missing = sum(op == "obsidian" for op, _ in order)
     needs_scaffold = any(op == "support" for op, _ in order)
     support = _material_scaffold(state, missing) if needs_scaffold else None
-    if state.count(OBSIDIAN) < missing or (needs_scaffold and not support):
+    remaining = missing if limit is None else min(missing, limit)
+    if state.count(OBSIDIAN) < remaining or (needs_scaffold and not support):
         raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
+    memo = memo_for(state)
+    placed = set(frame.ring).difference(pos for op, pos in order if op == "obsidian")
+
+    def remember(pos, _block):
+        placed.add(pos)
+        memo.record_partial_portal("overworld", frame.base, frame.axis, placed, stand=stand)
+
+    def check(status):
+        if (_dimension(status) != "overworld" or not _standing(ex, status)
+                or _cell(_pos(status)) != stand or not _near(status, pos, radius=4.25)):
+            raise Replan("补框时施工站位或维度已变化")
+
     # C-1575: the gateway may walk the bot a short step while placing.  Only the witnessed
     # ring and interior cells are never a legal stance; a dry unhurt step is kept or undone.
     reserved = frozenset((*frame.ring, *frame.inside))
@@ -570,6 +569,8 @@ def build_pattern(ex, state, frame, *, stand):
     index = 0
     while index < len(order):
         op, pos = order[index]
+        if remaining == 0 and op != "remove":
+            break
         status = state.refresh_status(ex.client, max_age_s=0)
         if _cell(_pos(status)) != stand or not _standing(ex, status):
             if not _drift_eligible(ex, status, stand, pose, reserved, health):
@@ -582,21 +583,19 @@ def build_pattern(ex, state, frame, *, stand):
                 card_hit("C-1575", "补框站位漂移，回原位继续")
             else:
                 card_hit("C-1575", "补框站位漂移，换站位继续")
-                remaining = _remaining_order(ex, frame, cell, order, index)
-                if remaining is None:
+                pending_order = _remaining_order(ex, frame, cell, order, index)
+                if pending_order is None:
                     raise Replan("补框时施工站位或维度已变化")
-                if any(op2 == "support" for op2, _ in remaining) and support is None:
+                if any(op2 == "support" for op2, _ in pending_order) and support is None:
                     state.refresh_inventory(ex.client)
-                    support = _material_scaffold(state, sum(op2 == "obsidian" for op2, _ in remaining))
+                    support = _material_scaffold(state, sum(op2 == "obsidian" for op2, _ in pending_order))
                     if support is None:
                         raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
                 stand, pose = cell, _pos(status)
-                order, index = remaining, 0
+                order, index = pending_order, 0
                 health = status.get("health", health)
                 continue
-        if (_dimension(status) != "overworld" or not _standing(ex, status)
-                or _cell(_pos(status)) != stand or not _near(status, pos, radius=4.25)):
-            raise Replan("补框时施工站位或维度已变化")
+        check(status)
         health = status.get("health", health)
         if op != "remove" and not _near(status, pos, radius=_PLACE_REACH):
             # C-1575: walk into 4.2 eye reach instead of letting the gateway move us.
@@ -635,12 +634,15 @@ def build_pattern(ex, state, frame, *, stand):
         item = OBSIDIAN if op == "obsidian" else support
         state.refresh_inventory(ex.client)
         before = state.count(item)
-        yield from place_block(ex, state, item, pos)
+        yield from place_block(ex, state, item, pos, check_status=check,
+                               on_confirmed=remember if op == "obsidian" else None)
+        if op == "obsidian":
+            remaining -= 1
         state.refresh_inventory(ex.client)
         if state.count(item) != before - 1:
             raise Replan("放置后背包未确认恰好少一块施工材料")
         index += 1
-    if any(_name(ex, pos) != OBSIDIAN for pos in frame.ring):
+    if (limit is None or limit >= missing) and any(_name(ex, pos) != OBSIDIAN for pos in frame.ring):
         raise Replan("点火前未确认十格有效框架")
     return frame
 

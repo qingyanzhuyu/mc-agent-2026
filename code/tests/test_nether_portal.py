@@ -94,6 +94,27 @@ class PortalRecoveryTests(unittest.TestCase):
                 self.assertTrue(_backing(frame, front).isdisjoint(overworld))
                 self.assertEqual(actions.recovered, set(frame.ring))
 
+    def test_partial_portal_spends_carried_obsidian_before_casting_exact_remainder(self):
+        frame = nether_portal.Frame((-1, 64, -3), "x")
+        placed = frame.ring[:7]
+        world, ex, state = self._world(
+            items={"diamond_pickaxe": 0, "iron_pickaxe": 1, "obsidian": 1, "water_bucket": 1, "lava_bucket": 2},
+            extra=dict.fromkeys(placed, "obsidian"), sources=(),
+        )
+        actions = _BucketActions(self, ())
+        memo = memo_for(state)
+        memo.record_partial_portal("overworld", frame.base, frame.axis, placed, stand=(0, 64, -2))
+        world.move_to = lambda x=None, z=None, **kw: _move(world, x=x, z=z, **kw)
+        world.queue("interact", *([actions] * 6), _CampWorld.ignite)
+
+        drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual(world.frame, frame)
+        self.assertEqual(len(actions.poured), 2)
+        self.assertTrue(actions.poured.isdisjoint(placed))
+        self.assertEqual(world.items["obsidian"], 0)
+        self.assertEqual(memo.partial_portals(dimension="overworld"), ())
+        world.assert_exhausted()
+
     def test_blocked_descent_reports_missing_lava_and_cools_route(self):
         source = (20, 11, -1)
         midway = (17, 54, -1)

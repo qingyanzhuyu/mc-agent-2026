@@ -16,7 +16,7 @@ from .iron_lava import observe_lava_source, plug_lava_flows, remember_lava_stanc
 from .items import AIR, PASSABLE_COVER, bare, is_clear_space
 from .lava_source_trace import trace_lava_source
 from .nether_cast_access import lava_anchors
-from .mining_terrain import mining_block, mining_name
+from .mining_terrain import mining_block, mining_name, mining_names
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _hazard, _near,
@@ -297,11 +297,11 @@ def _step(ex, state, start, dest, health, *, aim=None):
     return _guard(ex, state, dest, health)
 
 
-def _bucket(ex, state, pos, used, gained, check, *, target=None):
+def _bucket(ex, state, pos, used, gained, check, *, target=None, on_receipt=None):
     check()
     state.refresh_inventory(ex.client)
     before_used, before_gained = state.count(used), state.count(gained)
-    evidence = yield from use_item_on(ex, state, pos, used, stop_on=_STOP)
+    evidence = yield from use_item_on(ex, state, pos, used, stop_on=_STOP, on_receipt=on_receipt)
     check()
     receipt = evidence["receipt"]
     reported = receipt.get("target")
@@ -615,23 +615,37 @@ def _water_face(ex, pos, back, front, stance, *, read_block=None):
     return water
 
 
-def _cool(ex, state, pos, back, front, lower_check):
+def _cool(ex, state, pos, back, front, lower_check, *, on_cast=None):
     water = _water_face(ex, pos, back, front, lower_check())
-    yield from _cool_at(ex, state, pos, back, water, lower_check, allow_pending=True)
+    yield from _cool_at(ex, state, pos, back, water, lower_check, allow_pending=True, on_cast=on_cast)
 
 
-def _cool_at(ex, state, pos, click, water, lower_check, *, allow_pending=False, pool=False):
+def _cool_at(ex, state, pos, click, water, lower_check, *, allow_pending=False, pool=False, on_cast=None):
     if not _lava(_fresh(ex, pos)):
         raise Replan("倒水前未确认静止岩浆")
     if pool:
         card_hit("C-984", "池边岩浆源直接浇成门底")
-    yield from _bucket(ex, state, click, "water_bucket", "bucket", lower_check, target=water)
+    converted = False
+    scope = state.world_scope()
+
+    def confirm():
+        nonlocal converted
+        converted = mining_name(ex, pos, force=True) == OBSIDIAN
+        if converted and on_cast is not None:
+            on_cast(pos)
+
+    def remember_on_receipt(receipt):
+        if not receipt.get("dimension_changed") and state.world_scope() == scope:
+            confirm()
+
+    yield from _bucket(ex, state, click, "water_bucket", "bucket", lower_check, target=water,
+                       on_receipt=remember_on_receipt if on_cast is not None else None)
     if allow_pending:
         card_hit("C-1012", "高一格水源下流冷却岩浆")
     deadline = time.monotonic() + 1.5
-    while True:
+    while not converted:
         lower_check()
-        converted = mining_name(ex, pos, force=True) == OBSIDIAN
+        confirm()
         if converted or time.monotonic() >= deadline:
             break
         yield rec("wait_portal_cast", pos=list(pos))
@@ -831,7 +845,7 @@ def plan_shaped_cast(ex, state, start, front, missing, *, frame, cut, fill):
 
 
 def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None,
-               needed=1, cover=(), mold_peak=0):
+               needed=1, cover=(), mold_peak=0, on_cast=None):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
     if resupply is not None and (stored or not state.count("water_bucket")):
@@ -888,10 +902,10 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
         for a, b in zip(stairs, stairs[1:-1]):
             yield from _step(ex, state, a, b, health)
     if resupply is None:
-        yield from _cool(ex, state, pos, back, front, lower_check)
+        yield from _cool(ex, state, pos, back, front, lower_check, on_cast=on_cast)
     else:
         water = _water_face(ex, pos, back, front, lower_check())
-        yield from _cool_at(ex, state, pos, back, water, lower_check)
+        yield from _cool_at(ex, state, pos, back, water, lower_check, on_cast=on_cast)
         yield from _wait_dry(ex, (water, _above(pos)), lower_check)
         card_hit("C-1249", "自建门位的一格已浇成黑曜石、收水并确认退水")
     # Use the center on return so a missed scoop cannot wet us across the tread edge.
@@ -938,10 +952,21 @@ def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=
 def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=(),
                      shaped=False, cover=(), mold_peak=0):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
+    memo = memo_for(state)
+    placed = None
+
+    def remember(pos):
+        nonlocal placed
+        if placed is None:
+            placed = {cell for cell, name in mining_names(ex, frame.ring, state=state, force=True).items()
+                      if name == OBSIDIAN}
+        placed.add(pos)
+        memo.record_partial_portal("overworld", frame.base, frame.axis, placed, stand=start)
+
     if pool_work:
         from .nether_cast_pool import cast_pool_bottom
 
-        yield from cast_pool_bottom(ex, state, start, pool_work, item)
+        yield from cast_pool_bottom(ex, state, start, pool_work, item, on_cast=remember)
     if not missing:
         return
     approach, work, cast_front = access
@@ -967,10 +992,11 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
         for index, (pos, work_step) in enumerate(zip(missing, work)):
             yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir,
                                   work_step, resupply=fetch_portal_lava, needed=len(missing) - index,
-                                  mold_peak=mold_peak)
+                                  mold_peak=mold_peak, on_cast=remember)
     else:
         for pos, work_step in zip(missing, work):
-            yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
+            yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step,
+                              on_cast=remember)
     if reservoir is not None:
         bank = reservoir[1]
         yield from _walk(ex, state, (bank,), "overworld")
