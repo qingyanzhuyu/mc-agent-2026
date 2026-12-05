@@ -393,6 +393,80 @@ def apply_match(src: str = DEFAULT_MATCH, dst: str = DEFAULT_ENV) -> tuple[bool,
     return True, f"已用 {os.path.basename(src)} 覆盖 {os.path.basename(dst)}"
 
 
+DEFAULT_SOAK_ROOT = os.path.join(HERE, "logs", "soak-omp")
+_GATE_PARITY = "比赛与挂机放行的技能和目标一致"
+
+
+def match_gate_meta(official: bool = True) -> dict:
+    """比赛守护起 bot 时实际生效的门禁：用守护自己的参数（match_run.bot_loop_args）走一遍主循环的解析。"""
+    from .loop.__main__ import build_parser, resolve_cli_include_stages, resolve_min_verified
+    from .match_run import bot_loop_args
+
+    args = build_parser().parse_args(bot_loop_args("match.env", "run", "memo.json", 3600.0))
+    stages = resolve_cli_include_stages(args)
+    return {"min_verified": resolve_min_verified(args, official=official),
+            "include_stages": list(stages) if stages is not None else None}
+
+
+def latest_soak_meta(root: str = DEFAULT_SOAK_ROOT) -> dict | None:
+    """最近一段挂机主线道的启动参数（`<root>/main/ep-*/timeline.jsonl` 首行 run_start 的 meta）。"""
+    import glob
+    import json
+
+    paths = sorted(glob.glob(os.path.join(root, "main", "ep-*", "timeline.jsonl")), key=os.path.getmtime, reverse=True)
+    for path in paths[:20]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                first = json.loads(f.readline() or "{}")
+        except (OSError, ValueError):
+            continue
+        if first.get("event") == "run_start" and isinstance(first.get("meta"), dict):
+            return first["meta"]
+    return None
+
+
+def _effective_gates(meta: dict) -> tuple[set[str], set[str]]:
+    """一份启动参数实际放行的技能名和目标 id（和 RulePlanner 的默认阶段规则一致）。"""
+    from .loop.goals import DEFAULT_CAMPAIGN_STAGES, GOALS, OFFICIAL_CAMPAIGN_STAGES
+    from .planner.skill_choice import meets_verification
+    from .skills import REGISTRY
+
+    min_verified = meta.get("min_verified") or "live"
+    stages = meta.get("include_stages")
+    if not stages:
+        stages = OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else DEFAULT_CAMPAIGN_STAGES
+    skills = {name for name, cls in REGISTRY.items() if meets_verification(cls, min_verified)}
+    goals = {g.id for g in GOALS if g.stage in tuple(stages)}
+    return skills, goals
+
+
+def _diff_text(kind: str, soak: set[str], match: set[str]) -> list[str]:
+    out = []
+    for word, names in (("比赛少", soak - match), ("比赛多", match - soak)):
+        if names:
+            shown = "、".join(sorted(names)[:6]) + ("…" if len(names) > 6 else "")
+            out.append(f"{word} {len(names)} 个{kind}（{shown}）")
+    return out
+
+
+def check_gate_parity(match_meta: dict, soak_meta: dict | None) -> Check:
+    """12-05 赛后补：挂机验证的是一套技能/目标，比赛就必须放行同一套。
+
+    正式赛开局时挂机用 --min-verified offline，守护起的 bot 默认 live，31 个注册技能整局派不出去。
+    只比实际放行的集合：参数写法不同但效果一样（比如目标全是 graduated 时带不带 --include-draft）不算不一致。
+    """
+    if not soak_meta:
+        return Check(_GATE_PARITY, False, "没找到挂机主线道的 run_start 记录，无法比对；确认挂机目录后再开赛", level=WARN)
+    soak_skills, soak_goals = _effective_gates(soak_meta)
+    match_skills, match_goals = _effective_gates(match_meta)
+    diff = _diff_text("技能", soak_skills, match_skills) + _diff_text("目标", soak_goals, match_goals)
+    if diff:
+        return Check(_GATE_PARITY, False, "；".join(diff) + "  ← 比赛跑的不是挂机验证过的那一套", level=BLOCK)
+    return Check(_GATE_PARITY, True,
+                 f"技能 {len(match_skills)} 个、目标 {len(match_goals)} 个，与挂机相同"
+                 f"（比赛 min_verified={match_meta.get('min_verified')}，挂机 {soak_meta.get('min_verified')}）")
+
+
 def render(checks: list[Check]) -> str:
     lines = []
     for c in checks:
@@ -430,6 +504,9 @@ def main(argv: list[str]) -> int:
     print()
 
     checks = check_static(env)
+    soak_root = argv[argv.index("--soak-root") + 1] if "--soak-root" in argv else DEFAULT_SOAK_ROOT
+    official = _host(env.get("MC_API_BASE", "")) in OFFICIAL_HOSTS
+    checks.append(check_gate_parity(match_gate_meta(official=official), latest_soak_meta(soak_root)))
     if live:
         checks += check_live(env)
     print(render(checks))

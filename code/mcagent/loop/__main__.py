@@ -64,6 +64,19 @@ def resolve_cli_strategy(args: argparse.Namespace) -> str:
     return str(getattr(args, "strategy", "rule"))
 
 
+def resolve_min_verified(args: argparse.Namespace, *, official: bool) -> str:
+    """技能验证门槛。显式 `--min-verified` 照传；连官方端点默认 `live`。
+
+    例外：比赛守护（`--match-supervised`）起的 bot 和赛前挂机一致用 `offline`。12-05 正式赛开局按 `live`
+    拦掉了 31 个挂机里一直在用的注册技能（夜里下挖、挖煤红石、下界线等），14:38 热修 009d131 改成这样；
+    `preflight.check_gate_parity` 负责在开赛前比对比赛与挂机实际放行的技能和目标。
+    """
+    explicit = getattr(args, "min_verified", None)
+    if explicit:
+        return str(explicit)
+    return "live" if official and not getattr(args, "match_supervised", False) else "offline"
+
+
 def resolve_cli_include_stages(args: argparse.Namespace) -> tuple[str, ...] | None:
     """解析 `--include-draft` 与 `--goal-stages`；未传时返回 None 以保持既有默认阶段门禁。"""
     raw_stages = getattr(args, "goal_stages", None)
@@ -276,9 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[loop] LLM 配置: {prof['profile']} (model={prof['model'] or '(未设置)'})")
 
     source_tag = "official" if official else "local-target"
-    # 12-05 比赛热修：守护(match_run)起的 bot 和赛前挂机一致，不按 verified 等级拦技能；
-    # 之前默认 live 让 41 个技能（夜里下挖、挖煤红石、下地狱等）整局派不出去。显式传 --min-verified 仍照传的来。
-    min_ver = args.min_verified or ("live" if source_tag == "official" and not args.match_supervised else "offline")
+    min_ver = resolve_min_verified(args, official=source_tag == "official")
     if (official or args.live) and (args.include_draft or (include_stages is not None and "draft" in include_stages)):
         print(
             f"[loop] ⚠ 风险提示：官方端点已开启 --include-draft / draft 目标阶段（stages={list(include_stages or ())}），"

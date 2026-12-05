@@ -38,6 +38,16 @@ RECONNECT_DELAY = 31
 FAST_EXIT_WINDOW = 120
 FAST_EXIT_LIMIT = 5
 CHECKPOINT_INTERVAL = 5
+
+
+def bot_loop_args(env_file: Path | str, run_dir: Path | str, checkpoint: Path | str, remaining: float) -> list[str]:
+    """守护起 bot 用的 `mcagent.loop` 参数；preflight 用同一份参数比对比赛与挂机的门禁，别在别处另抄一份。"""
+    return ['--mode', 'campaign', '--live', '--llm',
+            '--env-file', str(env_file), '--run-dir', str(run_dir), '--match-supervised',
+            '--checkpoint', str(checkpoint), '--max-seconds', str(remaining),
+            '--match-seconds', str(MATCH_SECONDS), '--match-elapsed', str(max(0.0, MATCH_SECONDS - remaining))]
+
+
 LIMITS = {'LLM_MAX_CONCURRENCY': '2', 'LLM_TOKEN_BUDGET': '7500000'}
 
 
@@ -196,10 +206,7 @@ class MatchRunner:
         self._handoff_log: dict | None = None
 
     def command(self, run_dir: Path, remaining: float) -> list[str]:
-        return [sys.executable, '-m', 'mcagent.loop', '--mode', 'campaign', '--live', '--llm',
-                '--env-file', str(self.env_file), '--run-dir', str(run_dir), '--match-supervised',
-                '--checkpoint', str(self.memo.path), '--max-seconds', str(remaining),
-                '--match-seconds', str(MATCH_SECONDS), '--match-elapsed', str(max(0.0, MATCH_SECONDS - remaining))]
+        return [sys.executable, '-m', 'mcagent.loop', *bot_loop_args(self.env_file, run_dir, self.memo.path, remaining)]
 
     def _remaining(self) -> float:
         return 0.0 if self.stopping else self.ends_at - self.wall()
