@@ -14,11 +14,14 @@ from .base import failure, rec
 from .field import equip_item, is_placement_space, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_block, mining_blocks, mining_name
-from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access, plan_shaped_cast
+from .nether_cast import (
+    _drift_standing, _recover_place_drift, cast_frame_cells, cast_space, dry_bank_routes,
+    plan_cast_access, plan_shaped_cast,
+)
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
-from .nether_mining import _obsidian_underground
+from .nether_mining import _obsidian_underground, _work_route_to
 from .nether_portal_site import (
     clear_cast_failure, plan_worksite, portal_failure, prepare_worksite, record_site_failure,
     site_cooling, worksite_candidates,
@@ -471,6 +474,56 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
     return None
 
 
+_PLACE_REACH = 4.2
+_DRIFT_DISTANCE = 3.0
+
+
+def _stanced(ex, state, stand):
+    """Refresh the stance; a gateway-drifted pose must stay a dry, clear cell."""
+    status = state.refresh_status(ex.client, max_age_s=0)
+    here = _cell(_pos(status))
+    if (_dimension(status) != "overworld"
+            or not (_standing(ex, status) if here == stand else _drift_standing(ex, status))):
+        raise Replan("补框时施工站位或维度已变化")
+    return status
+
+
+def _drift_eligible(ex, status, stand, pose, reserved, health):
+    """C-1575: a short, dry, unhurt gateway step is not a lost construction site."""
+    cell = _cell(_pos(status))
+    return (cell != stand and cell not in reserved and _dimension(status) == "overworld"
+            and status.get("health", 20) >= health and dist(pose, _pos(status)) <= _DRIFT_DISTANCE
+            and _drift_standing(ex, status))
+
+
+def _remaining_order(ex, frame, stand, order, index):
+    """Re-plan the pending ring for an adopted stance; keep the witnessed tail if unobservable."""
+    remaining = _placement_order(ex, frame, stand)
+    if remaining is not None:
+        return remaining
+    # A borrowed corner placed for an earlier cell hides nothing here (corners are not
+    # ring cells), but a changed wall can make the fresh plan unusable; the witnessed tail
+    # still holds when every pending cell stays inside the same reach of the new stance.
+    tail = order[index:]
+    if all(pos[::2] != stand[::2] and _near(_center(stand), pos, radius=4.25) for _, pos in tail):
+        return tail
+    return None
+
+
+def _step_into_reach(ex, state, status, pos, reserved):
+    """C-1575: walk one safe cell so ``pos`` is inside 4.2 eye reach before placing."""
+    feet = _cell(_pos(status))
+    reachable = [cell for cell in ((feet[0] + dx, feet[1], feet[2] + dz)
+                                   for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+                 if cell[::2] != pos[::2] and cell not in reserved and _standable(ex, cell)
+                 and _near({**status, "pos": _center(cell)}, pos, radius=_PLACE_REACH)]
+    route = _work_route_to(ex, feet, reachable, max_steps=1) if reachable else None
+    if not route:
+        return status
+    yield from _walk(ex, state, route, "overworld", allow_steps=True)
+    return state.refresh_status(ex.client, max_age_s=0)
+
+
 def build_pattern(ex, state, frame, *, stand):
     """Place missing cells of the witnessed 4×5 frame and remove any borrowed corner."""
     order = _placement_order(ex, frame, stand)
@@ -482,11 +535,53 @@ def build_pattern(ex, state, frame, *, stand):
     support = _material_scaffold(state, missing) if needs_scaffold else None
     if state.count(OBSIDIAN) < missing or (needs_scaffold and not support):
         raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
-    for op, pos in order:
+    # C-1575: the gateway may walk the bot a short step while placing.  Only the witnessed
+    # ring and interior cells are never a legal stance; a dry unhurt step is kept or undone.
+    reserved = frozenset((*frame.ring, *frame.inside))
+    pose, health = _center(stand), state.st.get("health", 20)
+    index = 0
+    while index < len(order):
+        op, pos = order[index]
         status = state.refresh_status(ex.client, max_age_s=0)
-        if (_dimension(status) != "overworld" or _cell(_pos(status)) != stand
-                or not _standing(ex, status) or not _near(status, pos, radius=4.25)):
+        if _cell(_pos(status)) != stand or not _standing(ex, status):
+            if not _drift_eligible(ex, status, stand, pose, reserved, health):
+                raise Replan("补框时施工站位或维度已变化")
+            yield from _recover_place_drift(ex, state, status, pose, stand,
+                                            lambda: _stanced(ex, state, stand), reserved)
+            status = state.refresh_status(ex.client, max_age_s=0)
+            cell = _cell(_pos(status))
+            if cell == stand:
+                card_hit("C-1575", "补框站位漂移，回原位继续")
+            else:
+                card_hit("C-1575", "补框站位漂移，换站位继续")
+                remaining = _remaining_order(ex, frame, cell, order, index)
+                if remaining is None:
+                    raise Replan("补框时施工站位或维度已变化")
+                if any(op2 == "support" for op2, _ in remaining) and support is None:
+                    state.refresh_inventory(ex.client)
+                    support = _material_scaffold(state, sum(op2 == "obsidian" for op2, _ in remaining))
+                    if support is None:
+                        raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
+                stand, pose = cell, _pos(status)
+                order, index = remaining, 0
+                health = status.get("health", health)
+                continue
+        if (_dimension(status) != "overworld" or not _standing(ex, status)
+                or _cell(_pos(status)) != stand or not _near(status, pos, radius=4.25)):
             raise Replan("补框时施工站位或维度已变化")
+        health = status.get("health", health)
+        if op != "remove" and not _near(status, pos, radius=_PLACE_REACH):
+            # C-1575: walk into 4.2 eye reach instead of letting the gateway move us.
+            status = yield from _step_into_reach(ex, state, status, pos, reserved)
+            cell = _cell(_pos(status))
+            if cell != stand:
+                stand, pose = cell, _pos(status)
+                health = status.get("health", health)
+                if not all(pos2[::2] != stand[::2] and _near(_center(stand), pos2, radius=4.25)
+                           for _, pos2 in order[index + 1:]):
+                    raise Replan("补框时施工站位或维度已变化")
+            if not _near(status, pos, radius=_PLACE_REACH):
+                raise Replan("补框时施工站位或维度已变化")
         if op == "remove":
             if _name(ex, pos) != support:
                 raise Replan("无法确认自己放置的临时支撑")
@@ -505,6 +600,7 @@ def build_pattern(ex, state, frame, *, stand):
             state.refresh_inventory(ex.client)
             if _name(ex, pos) not in AIR or state.count(support) < before + 1:
                 raise Replan("未确认临时施工支撑已拆除并回收")
+            index += 1
             continue
         if not _attachment(ex, pos):
             raise Replan("已观察的相邻施工支撑发生变化")
@@ -515,6 +611,7 @@ def build_pattern(ex, state, frame, *, stand):
         state.refresh_inventory(ex.client)
         if state.count(item) != before - 1:
             raise Replan("放置后背包未确认恰好少一块施工材料")
+        index += 1
     if any(_name(ex, pos) != OBSIDIAN for pos in frame.ring):
         raise Replan("点火前未确认十格有效框架")
     return frame
