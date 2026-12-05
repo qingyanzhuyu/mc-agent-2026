@@ -1491,15 +1491,16 @@ class ReturnToSurface(Skill):
                         job = station.at(cell, actual=True)
                         if job is None and station.item:
                             route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at)
-                if not route and job is None and not mine.last_link_used:
-                    if station is not None:
-                        route, job = _last_link(ex, search, cell, candidates, station)
-                    if not route and not stock:
-                        route = next(((step,) for step in search.bare_stairs(candidates)), ())
-                        if route:
-                            card_hit("C-1636", "无镐且无可用工位，选取未记录的单阶徒手出口")
+                if not route and job is None and station is not None and not mine.last_link_used:
+                    route, job = _last_link(ex, search, cell, candidates, station)
                     if route:
                         mine.last_link_used = last_link = True
+                if not route and job is None and not stock:
+                    route = next(((step,) for step in search.bare_stairs(candidates, max_rock=steps.BARE_STAIR_MAX_ROCK)), ())
+                    if route:
+                        last_link = True
+                        card_hit("C-1636", "无镐且无可用工位，选取未记录的单阶徒手出口")
+                        card_hit("C-1637", "徒手开阶不占用一次性回连额度")
             route_start = cell
             for step in route:
                 if not steps_left():

@@ -72,6 +72,7 @@ LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
 }
 LAST_LINK_MAX_ROCK = 2
+BARE_STAIR_MAX_ROCK = 3
 
 
 def starving(st):
@@ -1058,9 +1059,9 @@ class StepSearch:
         return sorted(candidates, key=lambda s: (len(s.hard), len(s.cuts) + bool(s.pad), s.dest not in self.known))
 
     @staticmethod
-    def bare_stairs(stairs):
+    def bare_stairs(stairs, max_rock=LAST_LINK_MAX_ROCK):
         return (step for step in stairs if step.pad is None
-                and 0 < len(step.hard) <= LAST_LINK_MAX_ROCK
+                and 0 < len(step.hard) <= max_rock
                 and all(n in LAST_LINK_ROCK for n in step.hard))
 
     def last_links(self, origin, stairs):
@@ -1426,7 +1427,7 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
             return origin, "平挖脱顶的承重、侧壁或顶板已变化"
     conservation = None
     if last_link:
-        rock_left = LAST_LINK_MAX_ROCK
+        rock_left = LAST_LINK_MAX_ROCK if pick_stock(state) else BARE_STAIR_MAX_ROCK
     elif step.hard:
         allowed = capable_picks(pick_stock(state), step.hard, reserve=reserve)
         if not allowed:
@@ -1460,6 +1461,8 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
             if last_link:
                 if len(hard) > rock_left or any(kind not in LAST_LINK_ROCK for kind in hard):
                     return origin, "紧急回连的硬岩已超出核验预算"
+                if len(hard) > LAST_LINK_MAX_ROCK:
+                    card_hit("C-1637", "无镐短阶通过三块硬岩预算核验")
                 if allowed := capable_picks(pick_stock(state), (n,), reserve=0):
                     yield from guard.flow(prepare_mining_pick(
                         ex, state, allowed=allowed, stop_on=lambda: exit_stop_on(state)))

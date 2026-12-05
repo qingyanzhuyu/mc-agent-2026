@@ -28,6 +28,7 @@ def park_return(test, world, ex, state, *, refuge_entry_y=None):
         for dx in range(-2, 3) for dz in range(-2, 3) for dy in range(-1, 4)
         if dx != 0 or dz != 0 or dy not in (0, 1)
     })
+    world.blocks[(x, y + 2, z)] = "bedrock"  # Keep this setup blocked even with three-rock bare stairs.
     surface_return.remember_underground(state, refuge_entry_y=refuge_entry_y)
     with test.assertRaises(EnvBlocked):
         drive(surface_return.ReturnToSurface(), ex, state)
@@ -185,6 +186,26 @@ class RecordedStairReconnectTest(unittest.TestCase):
         self.assertFalse({"dig", "place"}.intersection(ex.acts))
         self.assertEqual(records[-1]["op"], "surface_confirmed")
         self.assertEqual(block_cell(state.pos), stair[0])
+
+
+class BareStairSurfaceReturnTest(unittest.TestCase):
+    def test_bare_stairs_continue_through_a_second_tread_with_three_rocks(self):
+        first_cuts = [(0, 61, 0), (1, 61, 0)]
+        second_cuts = [(1, 62, 0), (2, 61, 0), (2, 62, 0)]
+        world = GridWorld(pos=(0.5, 59, 0.5), blocks={
+            (0, 58, 0): "stone", (1, 59, 0): "stone", (2, 60, 0): "stone",
+            **dict.fromkeys(first_cuts + second_cuts, "stone"),
+        })
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        records = drive(surface_return.ReturnToSurface(), ex, state)
+
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "dig"],
+                         first_cuts + second_cuts)
+        self.assertEqual([block_cell(req["pos"]) for op, req in world.calls if op == "move_to"],
+                         [(1, 60, 0), (2, 61, 0)])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
 
 
 class SurfaceReturnThreatTest(unittest.TestCase):
