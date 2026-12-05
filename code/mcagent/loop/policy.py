@@ -73,7 +73,7 @@ from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import BuildAndEnterPortal, MineObsidian
 from ..skills import nether_open
-from ..skills.nether_mining import obsidian_cast_missing_buckets, underground_obsidian_lead
+from ..skills.nether_mining import obsidian_cast_missing_buckets, obsidian_work_hint, underground_obsidian_lead
 from ..skills.nether_portal import (
     NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
@@ -3404,6 +3404,22 @@ class RulePlanner:
             return PORTAL_OBSIDIAN_COUNT + ENCHANT_TABLE_OBSIDIAN_COUNT
         return PORTAL_OBSIDIAN_COUNT
 
+    def _night_portal_obsidian_need(self, state: State, *, underground_only: bool = False) -> int | None:
+        if (self._post_diamond_quota(state) is None
+                or not _night_mine_goal_pending(self, state, "enter_the_nether")
+                or state.count("obsidian") >= (need := self._portal_obsidian_gather_count(state))):
+            return None
+        if not underground_only and obsidian_work_hint(state):
+            return need
+        return need if is_underground(state) and underground_obsidian_lead(state) else None
+
+    def _try_night_portal_obsidian(self, state: State, need: int) -> Optional[Skill]:
+        if ((state.hp >= 12.0 or is_underground(state))
+                and (obs := self._try_make(MineObsidian.name, {"count": need}, state)) is not None):
+            card_hit("C-1632", f"夜间避难所优先补齐{need}块黑曜石，不再抢派采钻")
+            return obs
+        return None
+
     def _goal_supplies(self, goal: GoalSpec, state: State):
         waiting_at_gate = (
             goal.id == "enter_the_nether" and memo_for(state).has_active_portal(dimension="overworld")
@@ -4095,7 +4111,14 @@ class RulePlanner:
                     and iron_pick_count(state) > 0
                     and not self._mine_food_return_needed(state, st)
                 )
-                if deep_healthy_mine or self._surface_dispatch_deferred(state):
+                defer_surface = deep_healthy_mine or self._surface_dispatch_deferred(state)
+                if (not defer_surface and float(st.get("health", 20.0)) >= 12.0
+                        and food >= 6
+                        and not self._mine_food_return_needed(state, st)
+                        and self._night_portal_obsidian_need(state, underground_only=True) is not None):
+                    card_hit("C-1632", "地下有黑曜石作业线索，暂缓因矿道无法封口返表")
+                    defer_surface = True
+                if defer_surface:
                     card_hit("C-1049", "夜间撤离暂缓，继续矿道补给和作业候选")
                     card_hit("C-1046", f"{reason}，返表已暂缓，交还地下调度")
                 else:
@@ -4358,9 +4381,11 @@ class RulePlanner:
                        for goal in pending))
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
+        if self._post_diamond_quota(state) is not None:
+            return None  # Post-diamond work, including a pending obsidian trip, owns this slot.
         st = state.st
         night = is_night_shelter_window(st)
-        if (self._post_diamond_quota(state) is not None or st.get("on_ground") is not True
+        if (st.get("on_ground") is not True
                 or not safe_for_night_work(state, st, clear_dist=12.0, client=self.station_client if night else None,
                                            verify_isolation=night)
                 or not diamond_push_ready(state, is_daytime(state))):
@@ -5494,6 +5519,9 @@ class RulePlanner:
     def _select_shelter_work(
         self, state: State, st: Mapping[str, Any], info: dict, *, now: Optional[float] = None,
     ) -> Optional[tuple[Skill, Optional[str]]]:
+        if (need := self._night_portal_obsidian_need(state)) is not None:
+            obs = self._try_night_portal_obsidian(state, need)
+            return (obs, "enter_the_nether") if obs is not None else None
         if info.get("kind") == MINE_SHELTER:
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info)
             if choice is not None:
@@ -5653,7 +5681,8 @@ class RulePlanner:
                                         objective_deferred=True, goal_work_for=goal_id)
                 if mine:
                     return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}", goal_work_for=goal_id)
-                return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
+                return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业",
+                                    goal_work_for=goal_id if skill.name == MineObsidian.name else None)
             if mine:
                 if info.get("refuge_only") and self.environment_block(mine_work_scope(NightShelter.goal, info)):
                     return self._choose_safety_escape(state) or PlanDecision(
@@ -5673,7 +5702,8 @@ class RulePlanner:
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")
                 return PlanDecision(None, "idle", "封口矿道内暂无安全可派作业，等待天亮或条件恢复",
                                     idle_wake_on="day")
-            if (NightShelterDescent._ready(state, st, info, client=self.station_client)
+            if (self._night_portal_obsidian_need(state) is None
+                    and NightShelterDescent._ready(state, st, info, client=self.station_client)
                     and (descent := self._try_make(NightShelterDescent.name, {}, state)) is not None):
                 card_hit("C-1522", "封口洞无其他作业且满足满血石镐圆石，派向洞底开封闭阶梯继续挖钻/炼铁")
                 return PlanDecision(descent, "rule", "地面封口洞就地转矿道，继续下挖")
@@ -6013,6 +6043,10 @@ class RulePlanner:
         covered_diamond_only: bool = False,
     ) -> Optional[PlanDecision]:
         """通过夜间安全检查后，先兑现就地铁甲，再推进已知矿道的钻石阶段。"""
+        if (need := self._night_portal_obsidian_need(state)) is not None:
+            if (obs := self._try_night_portal_obsidian(state, need)) is not None:
+                return PlanDecision(obs, "rule", "夜间优先补下界门和附魔台黑曜石", goal_work_for="enter_the_nether")
+            return None
         quota = self._post_diamond_quota(state)
         armor_iron, armor_item = None, "iron_helmet"
         if self._first_armor_pending(state) and (armor := opening_iron_armor(state, self.completed_advancements)):
