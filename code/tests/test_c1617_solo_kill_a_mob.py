@@ -110,7 +110,8 @@ class SoloFirstKillTests(unittest.TestCase):
         _, _, state = self.setup_hunt(12)
         goal = GOAL_MAP["kill_a_mob"]
         completed = {"minecraft:story/mine_diamond"}
-        self.assertEqual(goal.score, 10)
-        self.assertEqual(ADVANCEMENT_SCORES_V2[KILL_MOB], 10)
+        # 官方计分表 5 分（12-05 赛后改回）；优先级由 opening_score_ready 的落单首杀分支保证，不靠抬分值
+        self.assertEqual(goal.score, 5)
+        self.assertEqual(ADVANCEMENT_SCORES_V2[KILL_MOB], 5)
         self.assertTrue(opening_score_ready(goal, goal, state, state.snapshot(), memo_for(state), completed))
         self.assertFalse(opening_score_ready(goal, goal, state, state.snapshot(), memo_for(state), completed | {KILL_MOB}))

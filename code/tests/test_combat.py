@@ -323,25 +323,16 @@ class HuntMobTests(CombatTestCase):
         ex, state = world.session()
         state.record_entity_observation(state.world_scope(), monotonic(), state.pos, 32, ("hostile",), [zombie])
 
-        def approach(w, **request):
-            self.assertTrue(request["forward"])
-            w.st["pos"] = [5.5, 64, 0.5]
-            return {"pos": w.st["pos"]}
-
-        def strike(w, **request):
-            self.assertEqual(request["hit"], 1)
-            w.entities.clear()
-            w.seen.add(KILL_MOB)
-            return {"hits": [{"entity": {"id": zombie["id"]}}]}
-
-        world.queue("control", approach, strike)
+        # C-1617：确认落单后短程走近、原地 /attack（不再用 control 按键接近和挥击）
+        world.attack_result(progress=(KILL_MOB,))
         skill = RulePlanner().choose(state).skill
         self.assertIsInstance(skill, HuntMob)
         self.assertEqual(progress_records(drive(skill, ex, state)), [{KILL_MOB: True}])
         world.assert_exhausted()
 
     def test_open_ground_does_not_admit_a_second_hostile_creeper_or_low_health(self):
-        for name, hp, extra in (("zombie", 20, [mob("skeleton", identifier=92, pos=(-12, 64, 0.5))]),
+        # C-1617 起落单判定只看 SOLO_HUNT_CLEARANCE（10 格）内的第二只敌怪，骷髅放在 8 格处
+        for name, hp, extra in (("zombie", 20, [mob("skeleton", identifier=92, pos=(-8, 64, 0.5))]),
                                 ("creeper", 20, []), ("zombie", 15, [])):
             with self.subTest(name=name, hp=hp, extra=extra):
                 world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob(name), *extra])

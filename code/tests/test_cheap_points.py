@@ -32,18 +32,8 @@ class CheapPointsTests(unittest.TestCase):
         ex, state = world.session()
         state.record_entity_observation(state.world_scope(), monotonic(), state.pos, 24, ("hostile",), [zombie])
 
-        def approach(w, **request):
-            self.assertTrue(request["forward"])
-            w.st["pos"] = [4.5, 64, 0.5]
-            return {"pos": w.st["pos"]}
-
-        def strike(w, **request):
-            self.assertEqual(request["hit"], 1)
-            w.entities.clear()
-            w.seen.add(KILL_MOB)
-            return {"hits": [{"entity": {"id": zombie["id"]}}]}
-
-        world.queue("control", approach, strike)
+        # C-1617：确认落单后短程走近、原地 /attack（不再用 control 按键接近和挥击）
+        world.attack_result(progress=(KILL_MOB,))
         planner = RulePlanner()
         planner.completed_advancements.update(_OPENING)
         skill = planner.choose(state).skill

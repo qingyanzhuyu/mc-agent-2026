@@ -75,7 +75,7 @@ ADVANCEMENT_SCORES_V2: dict[str, int] = {
     "minecraft:adventure/use_lodestone": 15,
     "minecraft:adventure/walk_on_powder_snow_with_leather_boots": 15,
     "minecraft:adventure/whos_the_pillager_now": 15,
-    "minecraft:adventure/kill_a_mob": 10,
+    "minecraft:adventure/kill_a_mob": 5,  # 官方计分表 5 分；C-1617 曾改成 10 抬优先级，12-05 赛后改回，优先级走 opening_score_ready
     "minecraft:adventure/shoot_arrow": 5,
     "minecraft:adventure/sleep_in_bed": 5,
     "minecraft:husbandry/feed_snifflet": 60,
