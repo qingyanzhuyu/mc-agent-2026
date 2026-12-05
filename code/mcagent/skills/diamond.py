@@ -3581,7 +3581,8 @@ class MineDiamond(Skill):
                         continue
                     check_budget()
                     if ore in memo_ore_cells:
-                        needs_move = not local_only and math.dist(origin, ore) > 30.0
+                        # 超过 5 格的台账钻矿要先走过去（0e0ba97 批量把追踪范围改成 30 时误把这里也改成了 30，12-05 赛后改回）
+                        needs_move = not local_only and math.dist(origin, ore) > 5.0
                         if needs_move and (radar_target is not None or resume_workings or night_work):
                             continue  # Don't abandon a verified shaft or guided cut for an unverified detour.
                         if needs_move and on_upper_descent:

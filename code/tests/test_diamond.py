@@ -176,11 +176,6 @@ class ProspectWorld(DiamondWorld):
         if not collect and cell in self.side_drops:
             # These fixtures put the drop on the same-level tread below its ore.
             self.pending_drops[cell[0], stance[1], cell[2]] = drop
-        elif not collect and drop == "diamond":
-            # C-1619: the descent sweep may cut a diamond with collect=False and then pick the drop up on foot
-            # from observed item entities. This world does not model item entities, so credit the diamond as
-            # picked up; the on-foot pickup itself is covered by test_c1619_diamond_vein_pickup (OreWorld).
-            collect = True
         return {**_dig(drop if collect else None)(self, pos=pos), "tool": used}
 
 
@@ -2655,7 +2650,8 @@ class DiamondTests(unittest.TestCase):
             ("exact total", 5, 15, "diamond_ore_known", ore, "overworld", "pick_uses:20", True),
             ("saved budget", 5, 63, "diamond_ore_known", ore, "overworld", "pick_uses:69", False),
             ("other dimension", 5, 63, "diamond_ore_known", ore, "the_nether", "pick_uses:20", False),
-            ("out of range", 5, 63, "diamond_ore_known", (0, -19, -25), "overworld", None, False),
+            # 0e0ba97 赛中把台账钻矿追踪范围从 24 格扩到 30 格
+            ("out of range", 5, 63, "diamond_ore_known", (0, -19, -35), "overworld", None, False),
             ("blocked", 5, 63, "diamond_ore_known", ore, "overworld", None, False),
             ("untagged", 5, 63, "diamond_ore_known", ore, "overworld", None, True),
             ("observed ore", 5, 63, "diamond_ore", ore, "overworld", None, True),
@@ -3379,8 +3375,9 @@ class DiamondTests(unittest.TestCase):
 
                 calls = world.calls
                 self.assertEqual(
+                    # C-1619 起台阶旁 5 格扫矿也带上钻矿（用于记台账），这里只看大范围探钻扫描
                     {(args["y"], args["radius"]) for op, args in calls
-                     if op == "find_blocks" and DIAMOND_ORES.intersection(args["types"])},
+                     if op == "find_blocks" and DIAMOND_ORES.intersection(args["types"]) and args["radius"] > 5},
                     {(y, 32) for y in wide_scan_heights},
                 )
                 self.assertEqual([tuple(map(floor, args["pos"])) for op, args in calls if op == "move_to"],

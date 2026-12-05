@@ -1649,7 +1649,9 @@ def sweep_descent_side_ores(
 
     mined = 0
     if approach_ores and blocks:
-        candidates = [(name, row["pos"]) for row in blocks if (name := bare(row.get("name"))) in approach_ores]
+        # 12-05 赛后：C-1619 的短步近接只接管站着挖不到的钻矿；够得着的仍由调用方原地开采并自动拾取。
+        candidates = [(name, row["pos"]) for row in blocks if (name := bare(row.get("name"))) in approach_ores
+                      and eye_to_block_dist(state.st, row["pos"]) > DIG_EYE_REACH]
         if candidates and side_picks(candidates[0][0]):
             def detour_guard(cell, name):
                 if dig_guard is not None and not dig_guard(cell, name):
