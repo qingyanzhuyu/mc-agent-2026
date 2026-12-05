@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 400" width="880" height="400" font-family="Noto Sans CJK SC, Noto Sans CJK TC, PingFang SC, Microsoft YaHei, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">12-05 正式赛：游戏原始分与换版时间线</title>
+<desc id="d">分数从 0 涨到 220；14:38 到 21:11 共换版 28 次，每次掉线约 40 秒。</desc>
+<rect width="880" height="400" fill="#fcfcfb"/>
+<text x="56" y="26" font-size="16" font-weight="600" fill="#0b0b0b">12-05 正式赛：游戏原始分（北京时间）</text>
+<text x="56" y="44" font-size="12" fill="#52514e">下方短竖线 = 比赛中热修换版（共 28 次，每次掉线约 40 秒）</text>
+<line x1="56" x2="856" y1="328.0" y2="328.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="332.0" font-size="11" fill="#52514e" text-anchor="end">0</text>
+<line x1="56" x2="856" y1="273.6" y2="273.6" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="277.6" font-size="11" fill="#52514e" text-anchor="end">50</text>
+<line x1="56" x2="856" y1="219.2" y2="219.2" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="223.2" font-size="11" fill="#52514e" text-anchor="end">100</text>
+<line x1="56" x2="856" y1="164.8" y2="164.8" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="168.8" font-size="11" fill="#52514e" text-anchor="end">150</text>
+<line x1="56" x2="856" y1="110.4" y2="110.4" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="114.4" font-size="11" fill="#52514e" text-anchor="end">200</text>
+<line x1="56" x2="856" y1="56.0" y2="56.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="48" y="60.0" font-size="11" fill="#52514e" text-anchor="end">250</text>
+<text x="149.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">15:00</text>
+<text x="249.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">16:00</text>
+<text x="349.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">17:00</text>
+<text x="449.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">18:00</text>
+<text x="549.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">19:00</text>
+<text x="649.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">20:00</text>
+<text x="749.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">21:00</text>
+<text x="849.8" y="346" font-size="11" fill="#52514e" text-anchor="middle">22:00</text>
+<line x1="56" x2="856" y1="328" y2="328" stroke="#52514e" stroke-width="1"/>
+<path d="M65.5,328.0 H68.9 V317.1 H79.2 V311.7 H96.2 V300.8 H123.4 V295.4 H344.6 V213.8 H419.4 V208.3 H467.1 V192.0 H565.8 V186.6 H640.7 V170.2 H770.1 V153.9 H773.6 V88.6 H856.0 V88.6" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round"/>
+<line x1="114.1" x2="114.1" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="157.7" x2="157.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="182.5" x2="182.5" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="207.7" x2="207.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="226.6" x2="226.6" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="236.8" x2="236.8" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="266.5" x2="266.5" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="393.8" x2="393.8" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="402.7" x2="402.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="409.1" x2="409.1" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="456.4" x2="456.4" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="474.6" x2="474.6" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="480.4" x2="480.4" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="497.9" x2="497.9" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="527.7" x2="527.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="544.1" x2="544.1" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="552.2" x2="552.2" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="558.6" x2="558.6" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="599.7" x2="599.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="616.7" x2="616.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="631.8" x2="631.8" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="642.5" x2="642.5" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="664.6" x2="664.6" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="677.2" x2="677.2" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="693.2" x2="693.2" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="750.8" x2="750.8" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="756.7" x2="756.7" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<line x1="768.4" x2="768.4" y1="354" y2="366" stroke="#52514e" stroke-width="1.5"/>
+<text x="56" y="382" font-size="11" fill="#52514e">换版</text>
+<circle cx="123.4" cy="295.4" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="131.4" y="287.4" font-size="12" fill="#0b0b0b" text-anchor="start">14:44 铁器阶段 30</text>
+<circle cx="344.6" cy="213.8" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="352.6" y="205.8" font-size="12" fill="#0b0b0b" text-anchor="start">16:56 钻石线：30→105</text>
+<circle cx="773.6" cy="88.6" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="765.6" y="80.6" font-size="12" fill="#0b0b0b" text-anchor="end">21:14 进下界：160→220</text>
+</svg>
