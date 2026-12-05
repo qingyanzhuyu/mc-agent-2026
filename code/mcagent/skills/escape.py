@@ -2921,17 +2921,27 @@ def _lava_jump_heading(ex, st, shore: Cell, dim: str) -> float | None:
     if not dist or shore[1] > y + 1:
         return None
     cols = nav_control._sweep(pos, dx, dz, 1.15)
-    names = terrain_blocks(ex.client, ((a, h, b) for a, b in cols for h in range(y - 1, y + 4)),
-                            dimension=dim, force=True, reason="跳离岩浆前确认短控方向全身净空")
+    # 同层/下阶岸格只需脚格与头格净空：2 格高矿道（y+2 就是顶板）同样能走/跳离岩浆。
+    # 只有 shore[1] == y+1 需要跳上阶时才把 y+2 纳入硬校验，避免为了顶板少一层就站桩烧死。
+    climb = shore[1] == y + 1
+    names = terrain_blocks(ex.client, ((a, h, b) for a, b in cols for h in range(y - 1, y + 3)),
+                            dimension=dim, force=True, reason="跳离岩浆前确认短控方向脚格、头格与顶板净空")
+    relaxed = False
     for a, b in cols:
-        floor, feet, *headroom = (names.get((a, h, b), {}) for h in range(y - 1, y + 4))
-        riser = (a, b) == shore[::2] and shore[1] == y + 1 and is_safe_solid_floor(feet)
+        floor, feet, head, above = (names.get((a, h, b), {}) for h in range(y - 1, y + 3))
+        riser = (a, b) == shore[::2] and climb and is_safe_solid_floor(feet)
         if not (riser or bare(feet.get("name")) in LAVA_BLOCKS
                 or (_dry_shore_space(feet)
                     and (is_safe_solid_floor(floor) or bare(floor.get("name")) in LAVA_BLOCKS))):
             return None
-        if any(not (_dry_shore_space(block) or bare(block.get("name")) in LAVA_BLOCKS) for block in headroom):
+        if not (_dry_shore_space(head) or bare(head.get("name")) in LAVA_BLOCKS):
             return None
+        if not (_dry_shore_space(above) or bare(above.get("name")) in LAVA_BLOCKS):
+            if climb:
+                return None
+            relaxed = True  # 旧实现会因 y+2 顶板放弃；同层/下阶无需跳起，放行。
+    if relaxed:
+        card_hit("C-1505", "2 格高矿道同层岸格：只校验脚格与头格后放行跳离岩浆")
     return math.atan2(-dx, -dz)
 
 

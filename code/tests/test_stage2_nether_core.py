@@ -20,6 +20,7 @@ from mcagent.skills.nether_core import (
     BASTION_LOOT, ChargeRespawnAnchor, DistractPiglin, HuntBlaze, HuntWitherSkull,
     LootBastion, MineAncientDebris, drop_item, ensure_gold_armor, loot_container_items,
 )
+from mcagent.skills.nether_blaze import BlazeCover, BlazeEncounter
 from mcagent.skills.nether_portal import nether_preflight_ready
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.sightline import voxel_line_cells
@@ -330,13 +331,107 @@ class NetherCoreTests(unittest.TestCase):
                         self.assertLessEqual(args["dest"][0], x + 1.5, "moved past cover toward the blaze")
                 self.assertEqual((st.count("blaze_rod"), skill.verify_done(st)), (1, ""))
 
-    def test_hunt_blaze_does_not_peek_when_both_retreat_tiles_are_unsafe(self):
+    def test_hunt_blaze_fires_from_the_lava_edge_without_peeking_or_stepping(self):
+        # 两侧都站不住：建不出掩体，但同层退路和射击线成立时只原地举盾点射，绝不横移进岩浆/虚空。
         world = self._blaze_arena("cobblestone")
         world.blocks.update({(0, 63, 1): "lava", (0, 63, -1): "air"})
+        ex, st = world.session()
+        skill = HuntBlaze(count=1)
+        drive(skill, ex, st)
+        engagement = [(op, args) for op, args in world.calls
+                      if op in {"place", "posture", "shoot", "attack", "move_to"}]
+        self.assertFalse(any(op in {"place", "move_to", "attack"} for op, _ in engagement))
+        shots = [i for i, (op, _) in enumerate(engagement) if op == "shoot"]
+        self.assertEqual(len(shots), 1)
+        postures = [(i, args["shield"]) for i, (op, args) in enumerate(engagement) if op == "posture"]
+        # 举盾等待 -> 放下盾射出 -> 立刻重新举盾 -> 收尾放盾（弓弩和盾牌不能共用动作）。
+        self.assertEqual([shield for _, shield in postures], [True, False, True, False])
+        self.assertTrue(postures[0][0] < postures[1][0] < shots[0] < postures[2][0])
+        self.assertEqual(engagement[shots[0]][1]["pos"], (0.5, 64.0, 0.5))
+        self.assertEqual(engagement[shots[0]][1]["entity_id"], 11)
+        self.assertFalse(world.st["blocking"])
+        self.assertEqual((st.count("blaze_rod"), skill.verify_done(st)), (1, ""))
+
+    def test_hunt_blaze_envblocked_when_the_open_fire_lane_is_blocked(self):
+        world = self._blaze_arena("cobblestone")
+        world.blocks.update({(0, 63, 1): "lava", (0, 63, -1): "air",
+                             (2, 64, 0): "netherrack", (2, 65, 0): "netherrack"})
         ex, st = world.session()
         self._env_blocked(HuntBlaze(count=1), ex, st, "blaze_cover", "cell_or_inventory_changed")
         self.assertFalse(any(op in {"place", "shoot", "attack", "move_to"} for op, _ in world.calls))
         self.assertFalse(world.st["blocking"])
+
+    def test_hunt_blaze_open_fire_on_a_narrow_bridge_without_cover_material(self):
+        # 1 格窄桥：两侧是虚空、背包没有圆石/地狱岩，_cover_site 必然返回 None。
+        world = NetherWorld(
+            items={"shield": 1, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20}],
+        )
+        world.blocks = {(x, 63, 0): "netherrack" for x in range(-2, 8)}
+        ex, st = world.session()
+        skill = HuntBlaze(count=1)
+        drive(skill, ex, st)
+        engagement = [(op, args) for op, args in world.calls
+                      if op in {"place", "posture", "shoot", "attack", "move_to"}]
+        self.assertFalse(any(op in {"place", "move_to", "attack"} for op, _ in engagement))
+        shots = [i for i, (op, _) in enumerate(engagement) if op == "shoot"]
+        self.assertEqual(len(shots), 1)
+        postures = [(i, args["shield"]) for i, (op, args) in enumerate(engagement) if op == "posture"]
+        self.assertEqual([shield for _, shield in postures], [True, False, True, False])
+        self.assertTrue(postures[0][0] < postures[1][0] < shots[0] < postures[2][0])
+        self.assertEqual(engagement[shots[0]][1]["weapon"], "bow")
+        self.assertFalse(world.st["blocking"])
+        self.assertEqual((st.count("blaze_rod"), skill.verify_done(st)), (1, ""))
+
+    def test_hunt_blaze_tolerates_a_second_spawner_blaze_out_of_arm_reach(self):
+        world = NetherWorld(
+            blocks={(x, 63, z): "netherrack" for x in range(-6, 9) for z in range(-4, 8)},
+            items={"shield": 1, "cobblestone": 2, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20},
+                      {"id": 12, "type": "hostile", "name": "blaze", "pos": [2.5, 64.0, 6.5], "health": 20}],
+        )
+        ex, st = world.session()
+        skill = HuntBlaze(count=1)
+        drive(skill, ex, st)
+        self.assertEqual([args["entity_id"] for op, args in world.calls if op == "shoot"], [11])
+        self.assertEqual((st.count("blaze_rod"), skill.verify_done(st)), (1, ""))
+
+    def test_blaze_encounter_aborts_for_a_sibling_blaze_within_arm_reach(self):
+        world = NetherWorld(
+            items={"shield": 1, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20},
+                      {"id": 12, "type": "hostile", "name": "blaze", "pos": [2.0, 64.0, 2.0], "health": 20}],
+        )
+        ex, st = world.session()
+        with self.assertRaises(Replan):
+            BlazeEncounter(ex, st, shield_guard=True, radius=32).observe(11)
+
+    def test_blaze_encounter_tolerates_a_sibling_blaze_above_arm_reach(self):
+        # 刷怪笼同框的第二只烈焰人在 5m（旧逻辑 8m 内一律中止）继续卡位，只有 4m 内才撤。
+        world = NetherWorld(
+            items={"shield": 1, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20},
+                      {"id": 12, "type": "hostile", "name": "blaze", "pos": [0.5, 64.0, 5.5], "health": 20}],
+        )
+        ex, st = world.session()
+        _, target = BlazeEncounter(ex, st, shield_guard=True, radius=32).observe(11)
+        self.assertEqual(target["id"], 11)
+
+    def test_blaze_encounter_tolerates_a_hostile_behind_the_verified_wall(self):
+        zombie = {"id": 13, "type": "hostile", "name": "zombie", "pos": [5.5, 64.0, 1.5]}
+        world = NetherWorld(
+            items={"shield": 1, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20},
+                      zombie],
+        )
+        ex, st = world.session()
+        encounter = BlazeEncounter(ex, st, shield_guard=True, radius=32)
+        with self.assertRaises(Replan):
+            encounter.observe(11)
+        cover = BlazeCover(peek=(0, 64, 0), hide=(0, 64, 1), wall=((1, 64, 1), (1, 65, 1)))
+        self.assertTrue(cover.screens(zombie))
+        _, target = encounter.observe(11, cover=cover)
+        self.assertEqual(target["id"], 11)
 
     def test_hunt_blaze_replans_after_retreating_under_cover_and_eating(self):
         world = self._blaze_arena("cobblestone")

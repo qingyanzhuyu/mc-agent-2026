@@ -75,6 +75,7 @@ from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     focused_nether_entry_ready, nether_blast_block_shortfall, nether_preflight_missing,
 )
+from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
@@ -82,6 +83,7 @@ from ..skills.night_mine_entry import (
     SURFACE_MINE_ENTRY_DIRECTION, NightMineEntry, NightShelterDescent, pending_night_diamond,
 )
 from ..skills.barren_migration import RelocateBarrenArea
+from ..skills.breakout import BreakoutTerrain
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
@@ -253,6 +255,7 @@ _FIRST_IRON_RELOCATE_BACKOFF_S = 30.0
 _NIGHT_DIAMOND_IRON_WAIT_S = 12.0
 _NIGHT_RECHECK_WAKE = "night_safety_recheck"
 _NIGHT_RECHECK_S = 4.0
+_IDLE_RECHECK_S = 15.0  # Short wake so a bare idle re-enters selection within one 15s observation beat.
 _SURFACE_IRON_WAIT_S = 25.0
 _IRON_LEASE_WAKE = "iron_lease_ready"
 _IRON_RESERVE_COSTS = {
@@ -1451,6 +1454,8 @@ class RulePlanner:
     def release_target_goal(self, state: State, *, stopped_out: bool) -> None:
         """Return to the campaign ledger without losing observations or stop-loss accounting."""
         if stopped_out:
+            now = self._clock()
+            pos = _environment_position(state.st)
             for gid in normalize_goal_ids(self.target_goal):
                 spec = self.ledger_map[gid]
                 if is_goal_achieved(spec, state, self.completed_advancements):
@@ -1458,6 +1463,13 @@ class RulePlanner:
                 self._stopped_focus_goals.add(gid)
                 self._abandoned_goals.add(gid)
                 self._hub_suspensions.pop(gid, None)
+                if gid not in _FAST_RECOVERY_GOALS and gid not in self._side_stopped_meta:
+                    # A focused stop-out used to be permanent for the rest of the 8h run,
+                    # so a lead that only needed a new chunk (<2 min into the segment) was
+                    # never retried. Keep the stop site and let the ordinary side-goal gate
+                    # (600s and 48 horizontal blocks) hand it back to the campaign.
+                    self._side_stopped_meta[gid] = (now, pos)
+                    card_hit("C-1459", f"定向止损 {gid} 记下失败现场，冷却且换区块后交回战役复评")
         self.target_goal = None
         self._allow_diamond_prereqs = False
         self.active_goals = self._night_work_goals = resolve_active_goals(
@@ -1859,7 +1871,16 @@ class RulePlanner:
         candidates: list[tuple[int, float, str]] = []
         for goal in self.active_goals:
             gid = goal.id
-            if gid in exclude_goals or gid in self._stopped_focus_goals:
+            if gid in exclude_goals:
+                continue
+            focused_stop = gid in self._stopped_focus_goals
+            if focused_stop and (
+                self._hub_suspensions.get(gid) is not None
+                or not self._side_goal_ready_to_revive(gid, state, t_now)
+            ):
+                # A focused stop-out only stays retired while the bot is still at the
+                # failure site; once it has cooled down and left, the goal is ordinary
+                # side-goal material and may be re-evaluated by the campaign.
                 continue
             suspension = self._hub_suspensions.get(gid)
             if gid in _CORE_HUB_GOALS and suspension is not None:
@@ -1900,6 +1921,9 @@ class RulePlanner:
                 self.ep_goal_fails.pop(gid, None)
                 self._clear_single_goal_cooldown(gid, state)
                 self._side_stopped_meta.pop(gid, None)
+            if gid in self._stopped_focus_goals:
+                self._stopped_focus_goals.discard(gid)
+                card_hit("C-1459", f"定向止损的 {gid} 已冷却且离开失败现场，交回战役重新评估")
             if gid not in _FAST_RECOVERY_GOALS:
                 card_hit("C-396", f"{gid} 冷却与位移均满足且可展开，恢复支线")
             return gid
@@ -2095,6 +2119,8 @@ class RulePlanner:
 
     @staticmethod
     def _requires_surface_skill(name: str, state: State, args: Mapping | None = None) -> bool:
+        if name == "build_and_enter_portal":
+            return needs_surface_portal_cast(state)
         if name == "manage_camp_chest" and args:
             mode = args.get("mode")
             if (mode == FIELD_STASH_MODE or (mode == "withdraw" and args.get("item", "auto") != "auto")
@@ -3847,6 +3873,11 @@ class RulePlanner:
         ]
         return min(cooling, key=lambda entry: entry[1], default=None)
 
+    def _first_iron_owns_idle(self, state: State, cooldown: Optional[float]) -> bool:
+        """choose() attaches the first-iron deadline to wake-less idles; keep that signal exact."""
+        return (cooldown is None and self._first_iron_phase(state)
+                and self._first_iron_cooldown(state) is not None)
+
     def first_iron_rush(self, state: State) -> bool:
         if not self._first_iron_phase(state):
             return False
@@ -5249,8 +5280,23 @@ class RulePlanner:
         spawn_exposed = blocked_site is not None and str(blocked_site).startswith("出生点附近禁止垂直挖坑")
         exposed_ground = spawn_exposed or floor in ("sand", "red_sand", "gravel")
         exposed_site = not sealed and (canopy_site or exposed_ground)
+        # A plain EnvBlocked carries no floor, so a blocked seal route still proves dry solid
+        # ground; treat it like a known dry floor instead of requiring full health to move.
+        breakout_terrain_blocked = (
+            self.environment_block("recovery:breakout_terrain") is not None
+            or self.environment_block("recovery:breakout_night_shelter") is not None
+        )
+        route_or_terrain_blocked = (
+            blocked_site is not None and not sealed and not exposed_site and not water_underfoot
+            and st.get("ready") is not False and st.get("alive") is not False
+            and st.get("on_ground") is True and not st.get("in_water")
+            and (site_block is None or blocked_site.missing_predicate == "reachable_night_shelter_route"
+                 or breakout_terrain_blocked)
+        )
         # A known dry floor whose shelter preflight failed need not be on a material allowlist.
-        blocked_ground = not sealed and bool(floor) and floor not in WATER_BLOCKS and not exposed_site
+        blocked_ground = not sealed and (
+            (bool(floor) and floor not in WATER_BLOCKS and not exposed_site) or route_or_terrain_blocked
+        )
         shore_site = (
             floor in WATER_BLOCKS
             and st.get("on_ground") is True
@@ -5258,9 +5304,13 @@ class RulePlanner:
         )
         relocation_safe = (
             blocked_site is not None and not sealed and st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
+            and safe_for_night_work(
+                state, st, clear_dist=10.0 if route_or_terrain_blocked else 12.0,
+                min_hp=0.0 if exposed_site or blocked_ground else 16.0,
+            )
         )
         short_budget_exhausted = False
+        scout_unavailable = False
         if relocation_safe:
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
@@ -5285,6 +5335,8 @@ class RulePlanner:
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
                     elif blocked_ground:
                         self._env_recovery_counts[cell] = attempts + 1
+                        if route_or_terrain_blocked:
+                            card_hit("C-1413", "避难路线受阻的实心地，残血按区块预算派发 12 格外迁")
                         if st.get("health", 20.0) < 16.0:
                             card_hit("C-418", f"脚下 {floor} 未通过封洞预检，残血时按区块预算派发 12 格外迁")
                         elif attempts > 0:
@@ -5297,11 +5349,13 @@ class RulePlanner:
                     if canopy_route_blocked and (state.hp < 16.0 or (not floor and attempts > 0)):
                         card_hit("C-454", "树冠移位挂起后，派发 12 格短程外迁")
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
+                scout_unavailable = True
             elif cell not in self._night_medium_scout_cells:
                 if (scout := self._try_make("scout_island", {"radius": 24}, state)) is not None:
                     self._night_medium_scout_cells.add(cell)
                     card_hit("C-529", "夜间短程外迁额度已用尽，派发一次 24 格探路")
                     return PlanDecision(scout, "rule", "夜间短程外迁额度已用尽，尝试寻找可封洞的干地")
+                scout_unavailable = True
         if canopy_site and relocation_safe:
             if (descent := choose_night_canopy_descent(self, state, st, NightShelter.goal)) is not None:
                 return descent
@@ -5310,6 +5364,26 @@ class RulePlanner:
             if canopy_site and (canopy_route_blocked or state.hp < 14.0):
                 card_hit("C-454", "树冠短程外迁未能派发，交还常规规划与近场脱困")
             return None
+        if route_or_terrain_blocked and not state.in_safe_mode:
+            close_hostile = not hostile_clear(st, math.nextafter(8.0, math.inf))
+            # The seal route, the short budget and the medium scout are all blocked: seal a
+            # local pit once instead of idling in the open until dawn.
+            if (not close_hostile and not st.get("in_lava") and not st.get("on_fire")
+                    and not st.get("submerged")
+                    and (not relocation_safe or short_budget_exhausted or scout_unavailable
+                         or self.environment_block(ScoutIsland.goal) is not None)):
+                terrain = BreakoutTerrain(shelter_only=True)
+                if (skill_choice.meets_verification(BreakoutTerrain, self.min_verified)
+                        and not terrain.is_cooling(state)
+                        and self.environment_block(terrain.cooldown_key(state)) is None
+                        and not (self.breakout is not None and self.breakout.skill_held(
+                            terrain.name, chunk_of(state), self._clock()))
+                        and not self.brake_blocks(terrain.name, state)):
+                    card_hit("C-1413", "避难路线与短程外迁均受阻，就地试封两格竖坑")
+                    return PlanDecision(terrain, "rule", f"夜间避难路线与外迁受阻，尝试就地封口 ({reason})",
+                                        objective_deferred=True)
+                card_hit("C-1413", "避难、外迁与就地封口均受阻，驻留至天亮而非四秒复核")
+                return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day")
         if (
             blocked_site is not None and not sealed and not state.in_safe_mode and not relocation_safe
             and blocked_site.missing_predicate == "reachable_night_shelter_route"
@@ -6047,10 +6121,12 @@ class RulePlanner:
             gid = ranked_goal_id
             reason = f"目标 {gid} 无可启动技能，且探索受环境挂起"
             card_hit("C-411", "白天目标无法启动且探索挂起，进入同位空转止损")
+        card_hit("C-1501", "环境停滞空转补 15 秒唤醒期限，交给空转填充或下一拍复核")
         return PlanDecision(
             None, "idle", reason,
             blocked_goal_id=gid, env_stalled=True,
             routine_goal_explore_exhausted=goal_explore_exhausted,
+            idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S,
         )
 
     def _record_explore_fallback_dispatch(self, preference: str) -> None:
@@ -6386,7 +6462,9 @@ class RulePlanner:
                 return wait
             if env_goal_id is None and not iron_cooling:
                 if not post_diamond_day and SmeltIron.waiting_for_pick_replacement(state):
-                    return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
+                    card_hit("C-1501", "补镐等待改为 15 秒唤醒，允许填充接管周期性复核")
+                    return PlanDecision(None, "idle", "等待补齐石镐或更好的镐",
+                                        idle_wake_on="cooldown", cooldown_remaining_s=_IDLE_RECHECK_S)
                 if cooling_goal_id is not None:
                     if is_underground(state) and (wait := self._wait_for_underground_cooldown(state)) is not None:
                         return wait
@@ -6435,6 +6513,8 @@ class RulePlanner:
                 stall := self._environment_stall(state, env_target, ranked_goal_id=top_goal_id)
             ) is not None:
                 return post_diamond_daytime_recheck(stall) if post_diamond_day else stall
+            first_iron_wait = self._first_iron_owns_idle(state, shortest_cooldown)
+            card_hit("C-1501", "无可用技能兜底补 15 秒唤醒期限，交给空转填充")
             idle = PlanDecision(
                 None,
                 "idle",
@@ -6442,7 +6522,9 @@ class RulePlanner:
                 if top_goal_id and not (top_goal_id == "iron_tools" and iron_pick_rejection) else explore_reason,
                 cooldown_blocked=shortest_cooldown is not None,
                 blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
-                cooldown_remaining_s=shortest_cooldown,
+                cooldown_remaining_s=(shortest_cooldown if shortest_cooldown is not None
+                                      else None if first_iron_wait else _IDLE_RECHECK_S),
+                idle_wake_on=None if first_iron_wait else "cooldown",
             )
             return post_diamond_daytime_recheck(idle) if post_diamond_day else idle
 
@@ -6503,7 +6585,9 @@ class RulePlanner:
                     card_hit("C-1178", "聚焦目标夜间无可派避险，交执行层确认能否等天亮")
                     return PlanDecision(None, "idle", f"{reason}，等候天亮或安全作业",
                                         objective_deferred=True, idle_wake_on="day")
-                return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
+                card_hit("C-1501", "聚焦目标环境阻塞补 15 秒复核唤醒")
+                return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化",
+                                    idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             exhausted = self.targets_exhausted(state)
             return PlanDecision(
                 None,
@@ -6549,12 +6633,16 @@ class RulePlanner:
             stall := self._environment_stall(state, env_target)
         ) is not None:
             return stall
+        first_iron_wait = self._first_iron_owns_idle(state, fb_cooling)
+        card_hit("C-1501", "无符合验证等级兜底技能时补 15 秒唤醒期限，交给空转填充")
         return PlanDecision(
             None,
             "idle",
             sleep_wait_reason or f"无符合 verified={self.min_verified} 且可启动的兜底技能",
             cooldown_blocked=fb_cooling is not None,
-            cooldown_remaining_s=fb_cooling,
+            cooldown_remaining_s=(fb_cooling if fb_cooling is not None
+                                  else None if first_iron_wait else _IDLE_RECHECK_S),
+            idle_wake_on=None if first_iron_wait else "cooldown",
         )
 
 

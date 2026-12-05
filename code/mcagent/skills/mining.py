@@ -201,6 +201,17 @@ def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
     return next((item for item in PICKAXE_ORDER if item in allowed and state.count(item) > 0), None)
 
 
+def _conservation_pick_left(state: State, reserve: int) -> bool:
+    """A named cheap pick that still outlasts the shelter exit reserve."""
+    inv = state.inventory or {}
+    for row in chain(inv.get("items") or (), (inv.get("offhand"),)):
+        if isinstance(row, Mapping) and bare(row.get("name")) in CONSERVATION_PICKS:
+            left = stack_remaining_durability(row)
+            if left is not None and left > reserve:
+                return True
+    return False
+
+
 def _low_pick_budget(state: State, allowed: frozenset[str]) -> bool:
     inv = state.inventory or {}
     # The hand mirrors a hotbar slot in items; offhand may be listed separately.
@@ -264,8 +275,12 @@ def select_conservation_pick(
         reserve = MIN_EXIT_USES
     inv = state.inventory
     offhand_slot = (inv.get("offhand") or {}).get("slot")
+    # Only sealed-shelter work is bounded by its recorded exit reserve; open trips keep
+    # the two-spare descent rule in iron_trip.
+    shelter_mining = bool(state.get_sealed_shelter())
     best = {}
     high_pick = False
+    reserve_covered = False
     iron_uses = 0
     spares = 0
     for row in inv.get("items") or ():
@@ -281,6 +296,8 @@ def select_conservation_pick(
             best[pick] = max(left, best.get(pick, 0))
         else:
             high_pick = True
+            if reserve and left > reserve and shelter_mining:
+                reserve_covered = True
             if fast_pick_reserve is not None and pick in allowed_picks:
                 if pick == "diamond_pickaxe" and left >= max(300, fast_pick_reserve + 200):
                     return pick
@@ -301,10 +318,18 @@ def select_conservation_pick(
             continue
         # §4.2 retains the matching hand, even if another slot of that name lasts longer.
         left = held_left if pick == held_name and held_left > 0 else best.get(pick, 0)
-        if left >= minimum and not (reserve and reserve <= left < reserve + minimum):
-            if pick == "stone_pickaxe" and "copper_pickaxe" in allowed_picks and best.get("copper_pickaxe", 0) >= minimum:
-                card_hit("C-1084", "普通开凿优先使用石镐")
-            return pick
+        if left < minimum:
+            continue
+        short = reserve and reserve <= left < reserve + minimum
+        if short:
+            if not reserve_covered:
+                continue
+            # The untouched high-tier pick already pays for unsealing; wearing this one below
+            # MIN_EXIT_USES no longer strands the trip.
+            card_hit("C-1498", f"高阶镐覆盖出口 {reserve} 耐久，普通开凿改用 {pick}")
+        if pick == "stone_pickaxe" and "copper_pickaxe" in allowed_picks and best.get("copper_pickaxe", 0) >= minimum:
+            card_hit("C-1084", "普通开凿优先使用石镐")
+        return pick
     return None
 
 
@@ -1649,6 +1674,12 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             card_hit("C-237", "预留返程耐久后确认开凿一格阶梯")
         if _best_allowed_pick(state, allowed_picks) is None:
             if restricted:
+                cut_name = bare(name)
+                reserve = int((state.get_sealed_shelter() or {}).get("exit_pick_uses") or 0)
+                if (cut_name in CONSERVATION_BLOCKS and not cut_name.endswith("_ore")
+                        and _conservation_pick_left(state, reserve)):
+                    card_hit("C-1498", f"开凿 {cut_name} 后主力镐耗尽，石/铜镐仍够出口 {reserve} 耐久")
+                    raise MineStepUnsafe("budget", "预留返程的镐已耗尽，普通岩层交回上层改用石镐")
                 raise MiningToolUnavailable("预留返程的工具在开凿后未确认")
             from .mine_return import is_underground_in_mine
 

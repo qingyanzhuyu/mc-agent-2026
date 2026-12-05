@@ -1,14 +1,19 @@
 """Descend through verified cover without opening the original shelter exit."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
 from .camp_plan import is_protected_cell
-from .items import AIR, bare
+from .items import AIR, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, record_mine_trail, recorded_mine_waypoints
 from .mine_shaft import horizontal_step
-from .mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, mine_step, prepare_mining_pick
+from .mining import (
+    CARDINALS, CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, mine_step,
+    prepare_mining_pick,
+)
 from .mining_terrain import mining_blocks, mining_name
 from .night_shelter import _bury_full, _is_solid_stable, is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from .observations import observe_block
@@ -125,6 +130,25 @@ class CoveredMining:
         if self.info is not None:
             require_exit_pick_reserve(self.ex, self.state, self.info, needs_pick=True)
 
+    def _terrain_picks(self, cuts, blocks, allowed_picks):
+        """Spend stone/copper on ordinary rock while the exit reserve stays covered."""
+        if any(pick in allowed_picks for pick in CONSERVATION_PICKS):
+            return allowed_picks
+        solid = {bare(blocks.get(cell, {}).get("name")) for cell in cuts} - _AIR
+        if not solid or not solid <= CONSERVATION_BLOCKS:
+            return allowed_picks
+        reserve = int((self.info or {}).get("exit_pick_uses") or 0)
+        inv = self.state.refresh_inventory(self.ex.client)
+        held = inv.get("held") or {}
+        held_name, held_left = bare(held.get("name")), stack_remaining_durability(held) or 0
+        best = max((stack_remaining_durability(row) or 0 for row in inv.get("items") or ()
+                    if isinstance(row, Mapping) and bare(row.get("name")) in CONSERVATION_PICKS), default=0)
+        # The named cheap tool itself has to outlast unsealing; the hand mirror may be a high-tier pick.
+        if best <= reserve or (held_name in CONSERVATION_PICKS and held_left <= reserve):
+            return allowed_picks
+        card_hit("C-1498", f"普通岩层保留出口 {reserve} 耐久后改用石/铜镐")
+        return allowed_picks | frozenset(CONSERVATION_PICKS)
+
     def _step(self, st, *, allowed_picks):
         origin = x, y, z = block_cell(st["pos"])
         self.visited.add((x, z))
@@ -142,7 +166,8 @@ class CoveredMining:
                 if blocks is None:
                     continue
                 roof = bare(blocks[lx, y + 2, lz].get("name")) if level else None
-                if (yield from self._advance(st, origin, cuts, allowed_picks=allowed_picks, level_roof=roof)):
+                picks = self._terrain_picks(cuts, blocks, allowed_picks)
+                if (yield from self._advance(st, origin, cuts, allowed_picks=picks, level_roof=roof)):
                     return True
         return False
 

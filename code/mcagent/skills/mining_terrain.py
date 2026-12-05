@@ -64,21 +64,33 @@ def _section_names(view, cells, dim, force, opaque, max_age_s):
     return names
 
 
+def _opaque_cell(cell, opaque) -> bool:
+    """True when the caller allowed this cell to be an anonymous solid (C-1504)."""
+    return opaque is True or cell in opaque
+
+
 def mining_blocks(ex, cells, *, state=None, dimension=None, force=False, need_props=True, opaque=(), snapshot=None,
                   max_age_s: float | None = None):
-    """Resolve occluded cells when the caller needs safety state, even in a shared snapshot."""
+    """Resolve occluded cells only when the caller needs safety state; trust explicit geometry cells."""
     cells = tuple(cells)
     if not has_mining_view(ex):
         return get_cached_blocks(ex, cells, state=state, dimension=dimension, force=force or max_age_s is not None)
+    geometry_only = need_props is False
+    if geometry_only:
+        opaque = True
+    if snapshot is not None and max_age_s is None:
+        # Keep fallback reads inside the same probe window as the shared snapshot.
+        max_age_s = MINING_PROBE_MAX_AGE_S
     blocks = (
         section_mining_blocks(ex, cells, state=state, dimension=dimension, force=force,
-                              need_props=need_props, opaque=opaque if need_props is False else (),
-                              max_age_s=max_age_s)
+                              need_props=need_props, opaque=opaque, max_age_s=max_age_s)
         if snapshot is None else {
             cell: block for cell in cells if (block := snapshot.get(cell)) is not None
-            and (need_props is False or block.get("name") != OCCLUDED)
+            and (geometry_only or block.get("name") != OCCLUDED or _opaque_cell(cell, opaque))
         }
     )
+    if (geometry_only or opaque) and any(block.get("name") == OCCLUDED for block in blocks.values()):
+        card_hit("C-1504", "遮蔽格按实心几何信任，省去逐格 /get_block 回退")
     missing = [cell for cell in cells if cell not in blocks]
     if missing:
         blocks.update(ex.client.get_blocks_batch(missing, use_sections=False,

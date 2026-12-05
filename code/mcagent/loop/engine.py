@@ -157,6 +157,10 @@ _TIER3_MAX_ABANDONED_GOALS = 6
 _TIER3_MAX_ABANDONED_PER_PREDICATE = 2
 _TIER3_ESCAPE_IDLE_S = 20.0
 _TIER3_ESCAPE_BACKOFF_S = 35.0
+# FOOD_RECHECK_S(20s) vs the 15s idle observation beat: retry inside the beat so every recheck is
+# preceded by a relocation probe, and let a persistent food idle escalate after 30s without Tier 2.
+_FOOD_RECHECK_RELOCATE_S = 14.0
+_FOOD_RECHECK_ESCALATE_S = 30.0
 
 
 _ESCAPE_PROGRESS_SKILLS = frozenset({"scout_island", "survey_island", "emergency_escape"})
@@ -850,22 +854,35 @@ class MainLoop:
         self._tier3_last_escape_at = -math.inf
 
     def _retry_tier3_relocation(self, decision: PlanDecision) -> PlanDecision:
-        if (not getattr(decision, "env_stalled", False) or getattr(decision, "routine_goal_explore_exhausted", False)
-                or self.state.in_safe_mode or is_night_shelter_window(self.state.st)):
+        wake = getattr(decision, "idle_wake_on", None)
+        food_recheck = wake == FOOD_RECHECK_WAKE
+        # A food recheck also escalates without env_stalled: the pre-mine supply gate emits the
+        # same 20s wait and used to reset the stall clock before any relocation could fire.
+        if (getattr(decision, "routine_goal_explore_exhausted", False)
+                or self.state.in_safe_mode or is_night_shelter_window(self.state.st)
+                or (not getattr(decision, "env_stalled", False) and not food_recheck)):
             self._tier3_env_idle_since = None
             return decision
         now = self._clock()
         if self._tier3_env_idle_since is None:
             self._tier3_env_idle_since = now
-        food_recheck = getattr(decision, "idle_wake_on", None) == FOOD_RECHECK_WAKE
+        stalled_s = now - self._tier3_env_idle_since
+        food_relocate = food_recheck and self.failure_tier_state == "food_relocate"
         backoff = FOOD_RECHECK_S if food_recheck else _TIER3_ESCAPE_BACKOFF_S
+        if food_recheck:
+            backoff = min(backoff, _FOOD_RECHECK_RELOCATE_S)
+        food_escalated = food_recheck and stalled_s >= _FOOD_RECHECK_ESCALATE_S
+        retry_gap = now - self._tier3_last_escape_at
         if (
-            self._failure_tier < 2
-            or (not (food_recheck and self.failure_tier_state == "food_relocate")
-                and now - self._tier3_env_idle_since < _TIER3_ESCAPE_IDLE_S)
-            or now - self._tier3_last_escape_at < backoff
+            (self._failure_tier < 2 and not food_escalated)
+            or (not food_relocate and stalled_s < _TIER3_ESCAPE_IDLE_S)
+            or retry_gap < backoff
         ):
             return decision
+        if food_escalated and self._failure_tier < 2:
+            card_hit("C-1501", f"food_recheck 持续 {stalled_s:.1f}s，豁免 Tier<2 限制复核外迁")
+        elif food_recheck and retry_gap < FOOD_RECHECK_S:
+            card_hit("C-1501", "food_recheck 14 秒对齐重试，不等 20 秒错拍")
 
         self._tier3_last_escape_at = now  # No available skill also consumes this attempt.
         if food_recheck:
@@ -3042,6 +3059,7 @@ class MainLoop:
                         call_deadline = deadline if watchdog.timeout_s <= 0 else (
                             watchdog.deadline if deadline is None else min(deadline, watchdog.deadline)
                         )
+                        step_origin = self._pos_tuple(self.state.st)
                         if call_deadline is None:
                             done = active_skill.step(self.executor, self.state)
                         else:
@@ -3054,11 +3072,23 @@ class MainLoop:
                             watchdog.observe(self._clock(), name, result)
                             if name == "move_to" or self.state.inventory is not self._breakout_inventory:
                                 self._observe_breakout()
-                            if (name == "move_to" and not (decision.safety_escape or active_skill.name.startswith("breakout_"))
+                            if (name in ("move_to", "control")
+                                    and not (decision.safety_escape or active_skill.name.startswith("breakout_"))
                                     and isinstance(result, dict) and not result.get("interrupted_by")):
                                 failed_move = getattr(self.executor, "last_failed_move", None)
-                                if self._breakout.move(self._pos_tuple({"pos": move_start}), self._pos_tuple(result), name):
-                                    raise Replan("破局 L4：停止无进展的重复移动")
+                                # control 回执没有 move_start：以本步开始时的坐标衡量短控位移。
+                                start = (self._pos_tuple({"pos": move_start}) if move_start is not None
+                                         else step_origin)
+                                end = self._pos_tuple(result)
+                                # 矿梯 dig+control 爬升后紧跟的同格居中 move_to 不是原地重复移动：
+                                # control 推进了有效位移就先清零 L4 计数；小位移的 control 不计数。
+                                if (name == "move_to"
+                                        or (start is not None and end is not None
+                                            and math.dist(start, end) >= self._breakout.config.small_move_distance)):
+                                    if name == "control":
+                                        card_hit("C-1505", "control 有效位移已清零 L4 原地移动计数")
+                                    if self._breakout.move(start, end, name):
+                                        raise Replan("破局 L4：停止无进展的重复移动")
                         if not done:
                             step = active_skill.last or {}
                             if not isinstance(self.executor, Executor) or step.get("op") in (

@@ -592,13 +592,28 @@ def _recover_ore_drop(
     label = "主钻" if primary else "副矿"
     kind = "diamond_ore" if primary else "bonus_ore"
 
+    def dig_approach_cell(cell):
+        # 规范 §4.2：/dig 会先走近到可挖距离再落镐，落镐前记录的站位可能已经过期。
+        # 只放行「朝本次矿块走近不超过两格、且仍在该矿块可采范围内」的已核验干燥站位。
+        return (max(abs(cell[0] - stand_cell[0]), abs(cell[2] - stand_cell[2])) <= 2
+                and abs(cell[1] - stand_cell[1]) <= 1
+                and max(abs(cell[0] - pos[0]), abs(cell[1] - pos[1]), abs(cell[2] - pos[2])) <= 4)
+
     def checked_stance(*allowed):
         status = _safe_status(ex, state, "overworld")
         cell = _cell(status["pos"])
-        if (cell not in allowed or state.world_scope() != scope or ex._preempt_epoch != epoch
-                or state.hp < hp or state.last_hurt_at > last_hurt
-                or not all(_standing(ex, step) for step in protected[-2:])):
+        approached = cell not in allowed and dig_approach_cell(cell)
+        if ((cell not in allowed and not approached)
+                or state.world_scope() != scope or ex._preempt_epoch != epoch
+                or state.hp < hp or state.last_hurt_at > last_hurt):
             raise Replan(f"{label}掉落未入包，挖掘后安全站位或健康状态已变化")
+        # 挖到矿前的清障可能把原路阶挖空，但当前站位已由 _safe_status 核验；
+        # 拾取与回退每一步都还要过 safe_cell，不能因此丢掉已经挖出来的主钻。
+        stale_tread = not all(_standing(ex, step) for step in protected[-2:])
+        if approached:
+            card_hit("C-1467", f"{label}挖掘时服务端先走近到 {cell}，按新站位继续复核掉落")
+        elif stale_tread:
+            card_hit("C-1467", f"{label}清障后原路阶已不可站，按已核验站位继续复核掉落")
         if check_night_worksite is not None and is_night_shelter_window(status):
             check_night_worksite(status)
         return status

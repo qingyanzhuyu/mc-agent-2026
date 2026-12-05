@@ -25,9 +25,12 @@ if TYPE_CHECKING:
 
 _BIOME_CUT = frozenset({"snow_block", "sandstone", "red_sandstone", "terracotta", "mud",
                         "clay", "netherrack", "blackstone"})
-# Do not excavate camp fixtures, masonry, ores, gravity blocks or unrecognized blocks.
+# Do not excavate camp fixtures, masonry, gravity blocks or unrecognized blocks. Surface
+# cover (grass, ferns, leaf litter) and cheap coal/copper ore are cleared so a steep shore
+# or terraced bank can be leveled into a cast face; plants are cover, never support.
 _CUT = frozenset({"stone", "deepslate", "tuff", "andesite", "diorite", "granite", "calcite",
-                  "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block"}) | _BIOME_CUT
+                  "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block",
+                  "short_grass", "tall_grass", "fern", "leaf_litter", "coal_ore", "copper_ore"}) | _BIOME_CUT  # card_hit: 无（只扩充可清除方块白名单）
 _cast_failures = WeakKeyDictionary()
 
 

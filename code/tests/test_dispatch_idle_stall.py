@@ -16,14 +16,14 @@ from mcagent.loop.night_prep import (
     FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_scout,
     choose_food_survey,
 )
-from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision
+from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.loop.routine_explore import ROUTINE_EXPLORE_WAKE
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
-from mcagent.skills import Skill, make, rec
+from mcagent.skills import REGISTRY, Skill, make, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.breakout import BreakoutTerrain, BreakoutTravel
-from mcagent.skills.night_shelter import shelter_at_stance
+from mcagent.skills.night_shelter import NightShelter, shelter_at_stance
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
@@ -677,3 +677,164 @@ class CriticalFoodDispatchTests(unittest.TestCase):
         self.assertEqual(relocated.skill.name, "survey_island")
         self.assertTrue(relocated.environment_recovery)
         self.assertIs(loop._retry_tier3_relocation(idle), idle)
+
+
+class NightRouteBlockedRecoveryTests(unittest.TestCase):
+    """C-1413: a blocked seal route on dry ground must move or seal, not idle exposed."""
+
+    def setUp(self):
+        self.clock = _Clock()
+        timer = patch("time.monotonic", self.clock)
+        timer.start()
+        self.addCleanup(timer.stop)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    @staticmethod
+    def _world(hp, hostile_dist=None):
+        world = RichGridWorld(pos=(0.5, 64.0, 0.5))
+        world.st.update(is_day=False, time_of_day=18000, dimension="overworld",
+                        health=hp, food=9, on_ground=True, in_water=False)
+        world.st["nearest_hostile"] = (
+            {"name": "zombie", "dist": hostile_dist} if hostile_dist is not None else None
+        )
+        _, state = world.session()
+        return state
+
+    def _planner(self, *skills, min_verified="live"):
+        return RulePlanner(ledger=(), min_verified=min_verified,
+                           registry={name: REGISTRY[name] for name in skills}, clock=self.clock)
+
+    @staticmethod
+    def _block_shelter(planner, state, error=None):
+        planner.record_environment_block(NightShelter(), error or EnvBlocked(
+            "实心地避难所移位寻路受阻，已排除落脚格 [(1, 64, 0)]",
+            missing_predicate="reachable_night_shelter_route",
+            searched_volume="当前站位及避难所近场路线", wake_on="chunk_moved",
+        ), state)
+
+    def test_low_hp_route_block_releases_short_scout_to_dry_ground(self):
+        for hp in (7.7, 9.6):
+            for kind in ("route", "plain", "breakout"):
+                with self.subTest(hp=hp, kind=kind):
+                    state = self._world(hp, hostile_dist=12.5)
+                    planner = self._planner("night_shelter", "scout_island")
+                    error = None
+                    if kind == "plain":
+                        error = EnvBlocked(
+                            "封口站位寻路受阻，已排除落脚格 [(1, 64, 0)]",
+                            missing_predicate="safe_night_shelter_site",
+                            searched_volume="当前站位及避难所近场路线", wake_on="chunk_moved",
+                        )
+                    self._block_shelter(planner, state, error)
+                    if kind == "breakout":
+                        planner.record_environment_block(BreakoutTerrain(shelter_only=True), EnvBlocked(
+                            "未证实可安全脱困的地形动作", missing_predicate="breakout:terrain",
+                            searched_volume="当前脚列、邻格及局部岸线", wake_on="cell_or_inventory_changed",
+                        ), state)
+
+                    decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+                    self.assertIsNotNone(decision)
+                    self.assertIsNotNone(decision.skill, decision.reason)
+                    self.assertEqual((decision.skill.name, decision.skill.args["radius"]),
+                                     ("scout_island", 12))
+
+    def test_breakout_cooldown_does_not_block_the_short_scout(self):
+        state = self._world(7.7, hostile_dist=12.5)
+        planner = self._planner("night_shelter", "scout_island")
+        self._block_shelter(planner, state)
+
+        with patch.dict(_COOLDOWN, {"recovery:breakout_night_shelter": float("inf")}):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+
+    def test_exhausted_scouts_without_close_hostile_wait_for_dawn(self):
+        state = self._world(7.7, hostile_dist=9.0)
+        planner = self._planner("night_shelter", "scout_island")
+        self._block_shelter(planner, state)
+        cell = planner._env_recovery_cell(state)
+        planner._env_recovery_counts[cell] = planner._max_env_recovery_per_cell
+
+        with patch.dict(_COOLDOWN, {"explore:island": float("inf")}):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "day")
+        self.assertFalse(decision.safety_escape)
+
+    def test_exhausted_scouts_seal_a_pit_when_breakout_is_available(self):
+        state = self._world(7.7, hostile_dist=9.0)
+        planner = self._planner("night_shelter", "scout_island", min_verified="offline")
+        self._block_shelter(planner, state)
+        cell = planner._env_recovery_cell(state)
+        planner._env_recovery_counts[cell] = planner._max_env_recovery_per_cell
+
+        with patch.dict(_COOLDOWN, {"explore:island": float("inf")}):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertIsNotNone(decision.skill)
+        self.assertEqual(decision.skill.name, "breakout_terrain")
+        self.assertTrue(decision.skill.shelter_only)
+
+    def test_cooling_scout_with_budget_still_tries_a_pit(self):
+        state = self._world(7.7, hostile_dist=9.0)
+        planner = self._planner("night_shelter", "scout_island", min_verified="offline")
+        self._block_shelter(planner, state)
+
+        with patch.dict(_COOLDOWN, {"explore:island": float("inf")}):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertIsNotNone(decision.skill)
+        self.assertEqual(decision.skill.name, "breakout_terrain")
+        self.assertTrue(decision.skill.shelter_only)
+
+    def test_breakout_cooling_drops_to_a_day_wait(self):
+        state = self._world(7.7, hostile_dist=9.0)
+        planner = self._planner("night_shelter", "scout_island", min_verified="offline")
+        self._block_shelter(planner, state)
+        cell = planner._env_recovery_cell(state)
+        planner._env_recovery_counts[cell] = planner._max_env_recovery_per_cell
+
+        with patch.dict(_COOLDOWN, {
+            "explore:island": float("inf"), "recovery:breakout_night_shelter": float("inf"),
+        }):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "day")
+        self.assertFalse(decision.safety_escape)
+
+    def test_close_hostile_still_keeps_the_short_recheck(self):
+        state = self._world(7.7, hostile_dist=5.0)
+        planner = self._planner("night_shelter", "scout_island")
+        self._block_shelter(planner, state)
+        cell = planner._env_recovery_cell(state)
+        planner._env_recovery_counts[cell] = planner._max_env_recovery_per_cell
+
+        with patch.dict(_COOLDOWN, {"explore:island": float("inf")}):
+            decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertIsNone(decision.skill)
+        self.assertTrue(decision.safety_escape)
+        self.assertIsNone(decision.idle_wake_on)
+
+    def test_fallback_propagates_the_short_scout_dispatch(self):
+        state = self._world(7.7, hostile_dist=12.5)
+        planner = self._planner("night_shelter", "scout_island")
+        self._block_shelter(planner, state)
+
+        decision = planner._choose_night_shelter_fallback(state, state.snapshot())
+
+        self.assertEqual(decision.skill.name, "scout_island")
+        self.assertEqual(decision.skill.args["radius"], 12)
+
+    def test_water_underfoot_keeps_the_careful_relocation_gate(self):
+        state = self._world(7.7, hostile_dist=12.5)
+        state.set_status({**state.snapshot(), "in_water": True})
+        planner = self._planner("night_shelter", "scout_island")
+        self._block_shelter(planner, state)
+
+        decision = planner._night_surface_guard(state, state.snapshot(), "低血量夜间避险")
+
+        self.assertNotEqual(getattr(decision.skill, "name", None), "scout_island")

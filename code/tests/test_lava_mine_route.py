@@ -22,6 +22,9 @@ class LavaMineRouteTests(unittest.TestCase):
         gateway.motion["on_ground"] = True
         state = State()
         state.set_status(client.status())
+        # Harvesting obsidian now stops before any route search without a diamond-tier pick.
+        state.set_inventory({"items": [{"name": "diamond_pickaxe", "count": 1, "durability": [15, 100]}],
+                             "held": None})
         return CountingExecutor(client, state), state
 
     def disconnected_cave(self):
