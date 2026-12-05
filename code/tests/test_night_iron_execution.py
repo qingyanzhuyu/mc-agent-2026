@@ -3,11 +3,13 @@ import unittest
 from itertools import product
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.shelter_work import SmeltShelterIron
 from mcagent.skills.testing import drive
 from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
@@ -178,3 +180,52 @@ class NightIronExecutionTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertIsNone(book.get_lease(cell))
         self.assertEqual([op for op, _ in world.calls if op == "window_act"], ["window_act"])
+
+    def test_sealed_cave_iron_uses_foot_level_air_or_single_cut_after_canonical_miss(self):
+        canonical, fallback, cap, exit_cell = (1, 65, 0), (-1, 64, 0), (0, 66, 0), (0, 64, 1)
+        for material in ("air", "stone"):
+            with self.subTest(material=material):
+                walls = dict.fromkeys((cap, exit_cell, (0, 65, 1), (0, 64, -1), (0, 65, -1),
+                                       (1, 64, 0), (1, 66, 0), (2, 65, 0), (1, 65, -1), (1, 65, 1),
+                                       (-1, 65, 0), (-1, 64, -1), (-1, 64, 1)), "stone")
+                blocks = {**walls, canonical: "air", fallback: material,
+                          (-2, 64, 0): "stone" if material == "stone" else "air"}
+                world, ex, state, _ = self.session(
+                    items={"raw_iron": 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1},
+                    blocks=blocks, views=[view(), view(output=1), view()],
+                )
+                world.st.update(health=10, food=15)
+                state.set_status(world.status())
+                state.set_sealed_shelter({
+                    "pos": (0, 64, 0), "kind": "dig3_fill1", "dim": "overworld", "cap": cap,
+                    "exit_plan": {"seal_cells": (cap,)}, "exit_cells": (exit_cell,),
+                    "exit_pick_uses": 2, "station_recess": canonical,
+                })
+                place, open_window = world.place, world.window_view
+
+                def reject_canonical(item, pos, *, stop_on=None):
+                    if tuple(pos) == canonical:
+                        raise ApiError("place_failed", "canonical face rejected")
+                    return place(item, pos=pos, stop_on=stop_on)
+
+                def check_furnace(target, *, stop_on=None):
+                    self.assertEqual(target["pos"], list(fallback))
+                    self.assertEqual(world.get_block(fallback)["name"], "furnace")
+                    return open_window(target, stop_on=stop_on)
+
+                with (patch.object(world, "get_entities", create=True, return_value={"entities": []}),
+                      patch.object(world, "place", side_effect=reject_canonical) as places,
+                      patch.object(world, "window_view", side_effect=check_furnace)):
+                    drive(SmeltShelterIron(), ex, state)
+
+                self.assertEqual([call.args[1] for call in places.call_args_list],
+                                 [list(canonical), list(fallback)])
+                self.assertEqual([(req["pos"], req["collect"], req["tool"])
+                                  for op, req in world.calls if op == "dig"],
+                                 [(list(fallback), False, "stone_pickaxe")] * (material == "stone")
+                                 + [(list(fallback), True, "stone_pickaxe")])
+                self.assertEqual(state.count("iron_ingot"), 1)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual({cell: world.blocks[cell] for cell in walls}, walls)
+                self.assertEqual(state.get_sealed_shelter()["exit_cells"], (exit_cell,))
+                self.assertNotIn("move_to", ex.acts)

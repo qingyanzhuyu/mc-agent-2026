@@ -29,7 +29,8 @@ from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, WATER_BLOCKS,
     BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
     _CLEAR_AIR, _cut_allowed_picks, _dry_name, _footing, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
-    dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig, restock_conservation_pick,
+    covered_work_footing, dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig,
+    restock_conservation_pick,
     restore_spare_pick_stance, safe_mine_column, under_feet,
 )
 from .mining_terrain import (
@@ -981,6 +982,7 @@ def horizontal_step(
     dig_resync_stances: set[Cell] | None = None,
     collect_ores: bool = True,
     allowed_fluids: Collection[Cell] = (),
+    covered_origin: bool = False,
 ) -> Generator[dict, None, list[float]]:
     """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
 
@@ -1028,7 +1030,8 @@ def horizontal_step(
             raise Replan("支道站位、维度或存活状态变化，停止开凿")
         if not _grounded_dry(status):
             raise Replan("支道未确认干燥落地，停止开凿")
-        if not dry_footing(ex, here, solid):
+        safe_footing = covered_work_footing(ex, here) if covered_origin and here == origin else dry_footing(ex, here, solid)
+        if not safe_footing:
             raise Replan("支道脚下支撑或净空变化，停止开凿")
         raw = status.get("nearest_hostile")
         dist = raw.get("dist") if isinstance(raw, dict) else None

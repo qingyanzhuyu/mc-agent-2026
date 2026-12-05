@@ -11,7 +11,7 @@ from .items import AIR, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, record_mine_trail, recorded_mine_waypoints
 from .mine_shaft import horizontal_step
 from .mining import (
-    CARDINALS, CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, mine_step,
+    CARDINALS, CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, covered_work_footing, mine_step,
     prepare_mining_pick,
 )
 from .mining_terrain import mining_blocks, mining_name
@@ -30,9 +30,9 @@ _FOOTING = SOLID_SUPPORT | {"bedrock"}
 
 
 def _unread(block) -> bool:
-    """C-1554: no name (or the occluded/void placeholders) is unconfirmed, not solid."""
+    """Missing or masked evidence is distinct from observed void air."""
     name = bare((block or {}).get("name"))
-    return not name or name in ("occluded", "unknown", "void_air")
+    return not name or name in ("occluded", "unknown")
 
 
 class CoveredMining:
@@ -86,7 +86,7 @@ class CoveredMining:
                                            min_hp=14.0 if self.from_shelter else 10.0, client=self.ex.client,
                                            verified_tread=verified_tread, verify_isolation=True)):
             raise Replan("夜间覆盖矿道站位不安全，停止作业")
-        if not dry_footing(self.ex, block_cell(st["pos"]), _FOOTING):
+        if not covered_work_footing(self.ex, block_cell(st["pos"])):
             raise Replan("夜间覆盖矿道未确认脚下干燥承重与净空")
         if self.info is not None:
             active = self.state.get_sealed_shelter()
@@ -222,12 +222,12 @@ class CoveredMining:
                 dest = yield from horizontal_step(
                     self.ex, self.state, landing, allowed_picks=allowed_picks, solid=_FOOTING | {level_roof},
                     avoid_caves=False, plug_caves=False, known_air=self.air, before_dig=lambda _: iter(()),
-                    before_action=before_action,
+                    before_action=before_action, covered_origin=True,
                 )
             else:
                 dest, _ = yield from mine_step(self.ex, self.state, landing, allowed_picks=allowed_picks,
                                                known_air=self.air, plug_caves=False, before_action=before_action,
-                                               strict=True)
+                                               strict=True, covered_origin=True)
         except MineStepUnsafe as err:
             if committed or err.stage != "cut" or block_cell(self.check_stance()["pos"]) != origin:
                 raise

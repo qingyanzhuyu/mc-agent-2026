@@ -28,7 +28,7 @@ from mcagent.skills.mine_shaft import (
 from mcagent.skills.mine_shelter import (
     can_seal_mine, mine_night_site, mine_work_candidates, mine_work_safe, open_mine_shelter, seal_mine,
 )
-from mcagent.skills.mining import MineStepUnsafe, mine_step
+from mcagent.skills.mining import MineStepUnsafe, covered_work_footing, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import SmeltShelterIron, shelter_work_candidates
@@ -1247,6 +1247,73 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         self.assertEqual(world.dug, [ore])
         self.assertEqual(state.count("diamond"), 1)
         self.assertNotIn("move_to", ex.acts)
+
+    def test_covered_diamond_uses_current_tread_when_floor_is_solid_or_unread(self):
+        floor, ore = (0, 49, 0), (1, 51, 0)
+        route = tuple((14 - depth, 64 - depth, 0) for depth in range(15))
+        for floor_reads, head, should_mine in (
+            (("stone",), "air", True),
+            (("snow_block",), "air", True),
+            (("occluded", "occluded"), "air", True),
+            (("", "occluded"), "air", True),
+            (("occluded", "lava"), "air", False),
+            (("lava",), "air", False),
+            (("void_air",), "air", False),
+            (("stone",), "lava", False),
+        ):
+            with self.subTest(floor_reads=floor_reads, head=head):
+                world = _TunnelWorld(pos=(0.5, 50.0, 0.5), items={"iron_pickaxe": 1}, overrides={
+                    (0, 50, 0): "air", (0, 51, 0): head, ore: "diamond_ore",
+                })
+                world.st.update(is_day=False, time_of_day=15000, health=13.4)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(route[0], lowest_y=50, lowest_pos=route[-1], heading=(-1, 0), route=route)
+                skill = MineDiamond(count=1)
+                skill.covered_mining = True
+                get_block, dig = world.get_block, world.dig
+                reads = iter(floor_reads)
+
+                def observe(pos):
+                    if tuple(pos) == floor:
+                        return {"name": next(reads, floor_reads[-1])}
+                    return get_block(pos)
+
+                def collect(pos, collect, **kwargs):
+                    world.items["diamond"] = 1
+                    return dig(pos, collect, **kwargs)
+
+                with patch.object(world, "get_block", side_effect=observe), \
+                        patch.object(world, "find_blocks", return_value={"blocks": [{"pos": ore}]}), \
+                        patch.object(world, "dig", side_effect=collect):
+                    if should_mine:
+                        drive(skill, ex, state)
+                        self.assertEqual(world.dug, [ore])
+                        self.assertEqual(state.count("diamond"), 1)
+                    else:
+                        with self.assertRaisesRegex(Replan, "脚下干燥承重与净空"):
+                            drive(skill, ex, state)
+                        self.assertEqual(ex.acts, [])
+
+    def test_covered_footing_admits_diggable_rock_in_clearance_but_not_bedrock(self):
+        for head in ("stone", "bedrock"):
+            with self.subTest(head=head):
+                world = _TunnelWorld(overrides={(0, 50, 0): "air", (0, 51, 0): head})
+                ex, _ = world.session()
+                self.assertEqual(covered_work_footing(ex, (0, 50, 0)), head == "stone")
+
+    def test_covered_diamond_descends_from_solid_snow_tread(self):
+        world, ex, state = self._sealed_room(items={"iron_pickaxe": 1, "cobblestone": 16})
+        world.overrides[(0, 63, 0)] = "snow_block"
+        info = state.get_sealed_shelter()
+        state.set_sealed_shelter({**info, "mining_exhausted": True})
+        skill = MineDiamond(count=1)
+        skill.covered_mining = skill.start_from_shelter = True
+
+        self._run_until_mine_landing(skill, ex, state)
+
+        self.assertEqual(block_cell(state.pos)[1], 63)
+        self.assertEqual(world.get_block((0, 63, 0))["name"], "snow_block")
+        self.assertTrue(all(world.get_block(c)["name"] == "cobblestone" for c in info["exit_plan"]["seal_cells"]))
 
     def test_sealed_meal_precedes_iron_at_13_point_4_hp(self):
         _, _, state = self._sealed_room(

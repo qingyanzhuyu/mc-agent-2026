@@ -53,6 +53,7 @@ _RETREAT_BRANCH_TREADS = 3
 _SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
 # C-1554: a lenient descent column is three cuts; unconfirmed reads are admitted, real dangers are not.
 _LENIENT_CUTS = 3
+_LENIENT_ROCK = frozenset({'stone', 'deepslate', 'dirt'})
 _LENIENT_FIRE = frozenset({'fire', 'soul_fire', 'campfire', 'soul_campfire', 'magma_block'})
 _LENIENT_FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _LENIENT_STOP = object()  # A just-sealed breach stops the batch like mine_step's (None, True).
@@ -673,17 +674,22 @@ def seal_mine(ex, state, st, *, diamond_shaft=None):
     card_hit('C-646', '确认自家矿道封口，留在地下过夜')
 
 
-def _boundary_open(ex, cell, air):
+def _closed_mine_face(block):
+    return _box_solid(block) or (bare(block.get('name')) in SOLID_SUPPORT and _is_solid_stable(block))
+
+
+def _boundary_open(ex, cell, air, *, allow_unconfirmed=False):
     faces = _faces(cell)
     snap = _read(ex, (cell, *faces), masked=tuple(p for p in faces if p not in air))
     foreign = any(
-        not (_box_solid(snap[p]) or (bare(snap[p].get('name')) in SOLID_SUPPORT and _is_solid_stable(snap[p])))
+        not (allow_unconfirmed and _lenient_unconfirmed(snap[p]))
+        and not _closed_mine_face(snap[p])
         and not (p in air and is_open_air_block(snap[p])) for p in faces
     )
     return snap[cell], foreign
 
 
-def repair_mine_cut(ex, state, info):
+def repair_mine_cut(ex, state, info, *, allow_unconfirmed_boundary=False):
     """Recheck the last cut before any further dig, movement or sheltered wait."""
     cell = info.get('pending_cut')
     if cell is None:
@@ -693,7 +699,9 @@ def repair_mine_cut(ex, state, info):
         if (state.world_scope() != info['scope'] or not st.get('pos')
                 or block_cell(st['pos']) not in info['mine_cells']):
             raise Replan('开凿后未确认仍在封口矿段内')
-        block, foreign = _boundary_open(ex, cell, info['work_air'])
+        block, foreign = _boundary_open(
+            ex, cell, info['work_air'], allow_unconfirmed=allow_unconfirmed_boundary,
+        )
         if is_open_air_block(block) or matches_fluid(block):
             if foreign or matches_fluid(block):
                 yield from _place(ex, state, st, cell)
@@ -871,7 +879,7 @@ def mine_shelter_retreat(state, st):
 
 def _lenient_unconfirmed(block):
     name = bare((block or {}).get('name'))
-    return not name or name == 'occluded'
+    return not name or name in ('occluded', 'unknown')
 
 
 def _lenient_scan(ex, state, cuts):
@@ -880,8 +888,8 @@ def _lenient_scan(ex, state, cuts):
     return mining_blocks(ex, (*cuts, *sorted(boundary.difference(cuts))), state=state, force=True)
 
 
-def _lenient_hazard(blocks, cuts, *, protected=()):
-    """True only for a read hazard; empty/None/occluded reads are the uncertainty this card admits."""
+def _lenient_hazard(blocks, cuts, *, protected=(), sealed_air=None):
+    """Veto observed hazards; a sealed step also distinguishes its own air from a cave."""
     if any(cell in protected for cell in cuts):
         return True
     for cell in cuts:
@@ -892,8 +900,11 @@ def _lenient_hazard(blocks, cuts, *, protected=()):
         if _lenient_unconfirmed(block):
             continue
         if name in OPEN_AIR:
+            if sealed_air is not None and cell not in sealed_air:
+                return True
             continue
-        if matches_fluid(block) or name in _LENIENT_FIRE or block.get('diggable') is False:
+        if (matches_fluid(block) or name in _LENIENT_FIRE or block.get('diggable') is False
+                or (sealed_air is not None and name not in _LENIENT_ROCK)):
             return True
     for cell, block in blocks.items():
         if _lenient_unconfirmed(block):
@@ -901,8 +912,13 @@ def _lenient_hazard(blocks, cuts, *, protected=()):
         name = bare(block.get('name'))
         if matches_fluid(block) or name in _LENIENT_FIRE or is_protected_cell(cell):
             return True
-        if name not in OPEN_AIR and block.get('diggable') is False:
+        if sealed_air is not None:
+            if cell not in cuts and not (cell in sealed_air and name in OPEN_AIR) and not _closed_mine_face(block):
+                return True
+        elif name not in OPEN_AIR and block.get('diggable') is False:
             return True
+    if sealed_air is not None:
+        return False  # The boundary check above covered known support; recheck it after cutting.
     support = blocks.get(_up(cuts[0], -1)) or {}
     return not _lenient_unconfirmed(support) and bare(support.get('name')) not in SOLID_SUPPORT
 
@@ -917,29 +933,6 @@ def _lenient_cut_ready(blocks, cuts):
     return False
 
 
-def _lenient_dig_repair(ex, state, info):
-    """C-1554: an unconfirmed face after a cut is not a breach; seal only a read cave or fluid."""
-    cell = info.get('pending_cut')
-    if cell is None:
-        return None
-    block = _read(ex, (cell,))[cell]
-    if matches_fluid(block):
-        return True if (yield from repair_mine_cut(ex, state, info)) else None
-    if is_open_air_block(block):
-        faces = _read(ex, _faces(cell))
-        if any(is_open_air_block(blk) and pos not in info['work_air'] for pos, blk in faces.items()):
-            info['breach_plugs'] += (cell,)
-            st = state.refresh_status(ex.client, max_age_s=0)
-            yield from _place(ex, state, st, cell)
-            del info['pending_cut']
-            state.set_sealed_shelter(info)
-            return True
-        info['work_air'] += (cell,)
-    del info['pending_cut']
-    state.set_sealed_shelter(info)
-    return None
-
-
 def _lenient_confirmed(blocks, cuts):
     """True when mine_step's strict column check has every cell it needs already read."""
     structural = (*cuts, _up(cuts[0], -1), _up(cuts[-1]))
@@ -948,15 +941,25 @@ def _lenient_confirmed(blocks, cuts):
     return all(bare((block or {}).get('name')) for block in blocks.values())
 
 
-def _lenient_direct_step(ex, state, landing, cuts, *, picks, guard, after_dig, after_step, protected):
+def _lenient_direct_step(ex, state, landing, cuts, blocks, *, picks, guard, after_dig, after_step,
+                         protected, sealed_air):
     """Dig an unconfirmed column with the same dig/move primitives, then verify the stance."""
     hp, hurt_at = state.st.get('health', 20), state.last_hurt_at
+    scope, connection, epoch = state.world_scope(), state.connection_epoch, ex._preempt_epoch
+
+    def check_safety(status):
+        if (state.world_scope() != scope or state.connection_epoch != connection or ex._preempt_epoch != epoch
+                or (state.safety_intent or {}).get('severity') == 'urgent'
+                or state.last_hurt_at > hurt_at or status.get('health', 20) < hp):
+            raise Replan('封口下阶被安全抢占、受击或切换会话')
+
     committed = False
     for cell in reversed(cuts):
-        blocks = _lenient_scan(ex, state, cuts)
-        if _lenient_hazard(blocks, cuts, protected=protected):
+        if committed:
+            blocks = _lenient_scan(ex, state, cuts)
+        if _lenient_hazard(blocks, cuts, protected=protected, sealed_air=sealed_air() if sealed_air else None):
             if committed:
-                raise MineStepUnsafe('cut', '宽松下阶开凿中读到流体、火、保护区或不可挖方块')
+                raise MineStepUnsafe('cut', '宽松下阶开凿中读到危险方块或外部空腔')
             return None
         block = blocks.get(cell) or {}
         name = bare(block.get('name'))
@@ -967,31 +970,53 @@ def _lenient_direct_step(ex, state, landing, cuts, *, picks, guard, after_dig, a
                 if committed:
                     raise MineStepUnsafe('cut', f'宽松下阶开凿中遇到不在石/土白名单的 {name}')
                 return None
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if sealed_air is not None:
+            check_safety(status)
+            # The exposed cut itself must be rock/dirt, even if a wall on its far side is unread.
+            # Keep the action local: /dig may path to a target the bot cannot reach from here.
+            if name not in _LENIENT_ROCK or not can_reach_block(
+                ex, status, cell, passable=OPEN_AIR, reject_waterlogged=True, cache=blocks,
+            ):
+                if committed:
+                    raise Replan('未确认下一开凿格是原地可达的岩土')
+                return None
         tool = next((pick for pick in PICKAXE_ORDER if pick in picks and state.count(pick)), None)
         if tool is None:
             if committed:
                 raise MineStepUnsafe('budget', '宽松下阶开凿中镐已不可用')
             return None
-        status = state.refresh_status(ex.client, max_age_s=0)
         if guard is not None:
             guard(status, cell, cuts)
         if not committed:
-            card_hit("C-1554", "四向下阶只有未确认读格，挑石/土方向直接开凿")
+            if sealed_air is not None:
+                card_hit("C-1585", "封口四向严格下阶未确认，选择岩土方向直接开凿")
+            else:
+                card_hit("C-1554", "四向下阶只有未确认读格，挑石/土方向直接开凿")
         try:
             with track_local_mutation(ex, state, cell, kind='dig',
                                       dimension=str(state.st.get('dimension') or 'overworld')):
                 result = ex.dig(list(cell), collect=False, tool=tool, stop_on=('hurt', 'death'), retries=0)
         except Replan:
-            if committed:
+            if committed or sealed_air is not None:
                 raise
             return None
         yield rec('dig', result, pos=list(cell), reason='lenient_descent_step')
         committed = True
         if result.get('interrupted_by') or result.get('dimension_changed'):
             raise Replan('宽松下阶开凿被中断或切换维度')
+        if sealed_air is not None:
+            check_safety(state.st)
         if after_dig is not None and (yield from after_dig()):
             return _LENIENT_STOP
     status = state.refresh_status(ex.client, max_age_s=0)
+    if sealed_air is not None:
+        check_safety(status)
+        blocks = _lenient_scan(ex, state, cuts)
+        if (_lenient_hazard(blocks, cuts, protected=protected, sealed_air=sealed_air())
+                or _lenient_unconfirmed(blocks.get(_up(landing, -1)))
+                or any(not is_open_air_block(blocks.get(cell) or {}) for cell in cuts)):
+            raise Replan('下阶前读到危险方块、外部空腔或未确认承重与净空')
     if guard is not None:
         guard(status, None, cuts)
     dest = list(foot_center(landing))
@@ -1000,6 +1025,11 @@ def _lenient_direct_step(ex, state, landing, cuts, *, picks, guard, after_dig, a
     if result.get('interrupted_by') or result.get('dimension_changed'):
         raise Replan('宽松下阶移动被中断或切换维度')
     status = state.refresh_status(ex.client, max_age_s=0)
+    if sealed_air is not None:
+        check_safety(status)
+        if (status.get('on_ground') is not True or not status.get('alive', True)
+                or status.get('ready') is not True or status.get('in_vehicle')):
+            raise Replan('封口下阶后未确认仍在干燥站稳状态')
     if (not status.get('pos') or block_cell(status['pos']) != landing
             or any(status.get(flag) for flag in ('in_water', 'submerged', 'in_lava', 'on_fire'))
             or status.get('health', 20) < hp or state.last_hurt_at > hurt_at):
@@ -1011,7 +1041,7 @@ def _lenient_direct_step(ex, state, landing, cuts, *, picks, guard, after_dig, a
 
 def lenient_descent_step(
     ex, state, origin, *, protected=(), visited=(), directions=CARDINALS,
-    allowed_picks=STONE_OR_BETTER_PICKS, known_air=(), after_dig=None, after_step=None,
+    allowed_picks=STONE_OR_BETTER_PICKS, sealed_air=None, after_dig=None, after_step=None,
     guard=None, ground_cover=True, explicit_pick=True,
 ):
     """C-1554: strict four-way probes only lacked evidence, so cut one read rock/dirt step.
@@ -1019,6 +1049,8 @@ def lenient_descent_step(
     A direction is admitted only when every read cell is non-hazardous; fluid, fire,
     protected cells and undiggable reads still refuse it, and a read support below the
     landing must be load-bearing. Unconfirmed reads are the uncertainty this path admits.
+    When sealed_air supplies the current registered interior, cut only locally read rock/dirt
+    and keep unregistered air out of both the cuts and their enclosing faces.
     """
     x, y, z = origin
     picks = frozenset(allowed_picks)
@@ -1032,7 +1064,12 @@ def lenient_descent_step(
         if any(cell in protected for cell in cuts):
             continue
         blocks = _lenient_scan(ex, state, cuts)
-        if _lenient_hazard(blocks, cuts, protected=protected) or not _lenient_cut_ready(blocks, cuts):
+        if _lenient_hazard(blocks, cuts, protected=protected, sealed_air=sealed_air() if sealed_air else None):
+            continue
+        if sealed_air is not None:
+            if not any(bare((blocks.get(c) or {}).get('name')) in _LENIENT_ROCK for c in cuts):
+                continue
+        elif not _lenient_cut_ready(blocks, cuts):
             continue
         step_picks = picks
         for cell in cuts:
@@ -1040,10 +1077,10 @@ def lenient_descent_step(
                 step_picks = step_picks.intersection(required)
         if not step_picks:
             continue
-        if not _lenient_confirmed(blocks, cuts):
+        if sealed_air is not None or not _lenient_confirmed(blocks, cuts):
             landing = yield from _lenient_direct_step(
-                ex, state, landing, cuts, picks=step_picks, guard=guard,
-                after_dig=after_dig, after_step=after_step, protected=protected,
+                ex, state, landing, cuts, blocks, picks=step_picks, guard=guard,
+                after_dig=after_dig, after_step=after_step, protected=protected, sealed_air=sealed_air,
             )
             if landing is _LENIENT_STOP:
                 return None
@@ -1064,7 +1101,7 @@ def lenient_descent_step(
 
         try:
             dest, _ = yield from mine_step(
-                ex, state, landing, allowed_picks=step_picks, plug_caves=False, known_air=known_air,
+                ex, state, landing, allowed_picks=step_picks, plug_caves=False,
                 after_dig=after_dig, after_step=after_step, before_action=before_action,
                 strict=True, ground_cover=ground_cover, explicit_pick=explicit_pick,
             )
@@ -1363,7 +1400,7 @@ def mine_enclosed_branch(
                 break
         if not lenient_descent or strict_plugged:
             return None
-        # C-1554: every strict direction only lacked confirmation; cut one read rock/dirt column.
+        # The strict envelope failed; try a local rock/dirt cut, not a move into a cave.
         if not (lenient_picks := _picks(state, (info.get('exit_pick_uses') or 0) + _LENIENT_CUTS + 1, picks)):
             return None
 
@@ -1384,14 +1421,24 @@ def mine_enclosed_branch(
                 raise Replan('宽松下阶前未确认仍在原起步格')
             if not mine_work_safe(state, st, info, client=ex.client, descent=descent_only) or not ready(st):
                 raise Replan('敌情、血量或补粮变化，暂停支线开挖')
+            if not check_mine_seals(ex, state, info):
+                raise Replan('下阶前原避难所封口已变化')
             if cell is None:
-                if not check_mine_seals(ex, state, info) or not all(c in info['work_air'] for c in cuts):
+                if not all(c in info['work_air'] for c in cuts):
                     raise Replan('下阶前未确认封口矿段仍可安全作业')
-            elif not lenient_picks.issubset(_picks(state, reserve, lenient_picks)):
+                return
+            state.refresh_inventory(ex.client)
+            if not lenient_picks.issubset(_picks(state, reserve, lenient_picks)):
                 raise MineStepUnsafe('budget', '封口支线保留拆封耐久，停止开凿')
-            else:
-                info['pending_cut'] = cell
-                state.set_sealed_shelter(info)
+            info['pending_cut'] = cell
+            state.set_sealed_shelter(info)
+
+        def lenient_after_dig():
+            cell = info['pending_cut']
+            if (yield from repair_mine_cut(ex, state, info, allow_unconfirmed_boundary=True)):
+                return True
+            if cell not in info['work_air']:
+                raise Replan('宽松下阶后未确认开凿格净空')
 
         def lenient_after_step(status):
             cell = block_cell(status['pos'])
@@ -1407,8 +1454,8 @@ def mine_enclosed_branch(
         return (yield from lenient_descent_step(
             ex, state, origin, protected=protected,
             directions=tuple((dx, dz) for dx, dz in directions if lenient_direction_ok(dx, dz)),
-            allowed_picks=lenient_picks, known_air=info['work_air'],
-            after_dig=lambda: _lenient_dig_repair(ex, state, info),
+            allowed_picks=lenient_picks, sealed_air=lambda: info['work_air'],
+            after_dig=lenient_after_dig,
             after_step=lenient_after_step, guard=lenient_guard, explicit_pick=descent_only,
         ))
 
