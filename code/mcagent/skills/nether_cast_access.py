@@ -35,8 +35,13 @@ def lava_anchors(state, *, include_cooling=False):
             _LAVA, dimension=dim, include_unreachable=True,
         ) if entry.block == "lava" and memo.is_blocked(entry.pos, dimension=dim, category="landmark")))
         return cells
-    return {cell: None for cell in cells if not memo.is_blocked(cell, dimension=dim, category=_LAVA)
-            and not memo.is_blocked(cell, dimension=dim, category="landmark")}
+    usable = {cell: None for cell in cells if not memo.is_blocked(cell, dimension=dim, category=_LAVA)
+              and not memo.is_blocked(cell, dimension=dim, category="landmark")}
+    if cooled := [cell for cell in usable if memo.cast_anchor_cooling(cell, dimension=dim)]:
+        card_hit("C-1507", f"浇铸复查失败后冷却中的 {len(cooled)} 个岩浆锚点不再算可浇铸证据")
+        for cell in cooled:
+            usable.pop(cell, None)
+    return usable
 
 
 def _work_cells(anchor, cur):

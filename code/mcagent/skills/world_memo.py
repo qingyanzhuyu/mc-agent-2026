@@ -172,6 +172,9 @@ _PASSIVE_BLOCK_LANDMARKS = {
     **SCULK_LANDMARKS,
 }
 _LAVA_LANDMARKS = ("lava_source", "surface_lava", "lava")
+# A cast recheck says this one anchor is not castable now, not that the pool is gone.
+_CAST_ANCHOR = "cast_anchor"
+CAST_ANCHOR_COOLDOWN_S = 1200.0
 _PASSIVE_RESOURCE_CATEGORIES = {
     "hay_block": "structure",
     **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
@@ -1481,6 +1484,22 @@ class WorldResourceMemo:
         with self._lock:
             now = self._clock()
             return self._lava_source_cooling(dim, cell, now) or self._lava.cooling(dim, cell, now)
+
+    def cool_cast_anchor(self, pos: Any, *, dimension: str = "overworld", reason: str = "") -> None:
+        """An in-world cast recheck failed here; keep other cells of the pool eligible.
+
+        A new lava cell is a different anchor and a fresh confirmation of another source is
+        unaffected, so exploration still lifts the whole pool out of the cast slump.
+        """
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        self.mark_unreachable(cell, dimension=dim, category=_CAST_ANCHOR,
+                              error_code="cast_source_unavailable", cooldown_s=CAST_ANCHOR_COOLDOWN_S)
+        card_hit("C-1507", f"浇铸复查失败，锚点冷却 {CAST_ANCHOR_COOLDOWN_S / 60:g} 分钟：{reason}")
+
+    def cast_anchor_cooling(self, pos: Any, *, dimension: str = "overworld") -> bool:
+        """Only cast dispatch consults this; bucket scooping and landmark travel keep their own ledgers."""
+        return self.is_blocked(pos, dimension=dimension, category=_CAST_ANCHOR,
+                               error_code="cast_source_unavailable")
 
     def lava_pools(self, *, dimension: str = "overworld", origin: Any = None,
                    include_unavailable: bool = False) -> list[LavaPool]:

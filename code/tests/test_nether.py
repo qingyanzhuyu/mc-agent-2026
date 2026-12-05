@@ -16,7 +16,7 @@ from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, LandmarkTravelPaused, goto_known_landmark_or_biome
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
-from mcagent.skills.nether_cast import _collect_lava, _cool, _guard, _source_routes
+from mcagent.skills.nether_cast import _collect_lava, _cool, _guard, _lava_routes, _source_routes, cast_supplied
 from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
@@ -249,6 +249,53 @@ class NetherContractTests(unittest.TestCase):
         self.assertFalse(state.count(_PICK))
         self.assertFalse(state.count("obsidian"))
 
+    def test_cooled_cast_anchor_is_not_cast_evidence(self):
+        world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1})
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        anchor = (3, 63, 1)
+        memo.record_landmark("lava_source", anchor)
+        self.assertTrue(cast_supplied(state))
+        self.assertEqual(BuildAndEnterPortal.blocked(state), "")
+
+        memo.cool_cast_anchor(anchor, reason="fixture")
+        self.assertFalse(cast_supplied(state))
+        self.assertNotEqual(BuildAndEnterPortal.blocked(state), "")
+        gap = diagnose_goal_gap(GOAL_MAP["enter_the_nether"], state)
+        self.assertIn("form_obsidian", gap["missing_prereqs"])
+        self.assertIn("prep_diamond_pickaxe", gap["missing_prereqs"])
+
+    def test_exhausted_source_recheck_cools_the_anchor(self):
+        world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1}, extra={(3, 63, 1): "lava"})
+        world.properties[(3, 63, 1)] = {"level": "3"}  # flowing lava is not a bucket source
+        world.st.update(pos=[0.5, 64.0, 0.5], is_day=True)
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (3, 63, 1)
+        memo.record_landmark("lava_source", anchor)
+        self.assertTrue(cast_supplied(state))
+
+        self.assertEqual(list(_lava_routes(ex, state, (0, 64, 0), 1, set(), require_all=False)), [])
+        self.assertTrue(memo.cast_anchor_cooling(anchor))
+        self.assertFalse(cast_supplied(state))
+
+    def test_obsidian_stock_supply_needs_a_diamond_tier_pick(self):
+        # Holding 1 looted obsidian used to keep the ten-block supply goal alive and re-dispatch
+        # mine_obsidian every tick even though no pick could produce the rest.
+        world = NetherWorld(items={"obsidian": 1, "water_bucket": 1, "flint_and_steel": 1, "bucket": 2})
+        world.st["is_day"] = True
+        _, state = world.session()
+        goal = GOAL_MAP["enter_the_nether"].for_state(state)
+        self.assertNotIn("mine_obsidian", [fallback for _, fallback, _ in goal.gather_fallbacks])
+        self.assertNotIn("obsidian>=10", goal.prereq_items)
+
+        world.items[_PICK] = 1
+        state.set_inventory(world.inventory())
+        picked = GOAL_MAP["enter_the_nether"].for_state(state)
+        self.assertIn("mine_obsidian", [fallback for _, fallback, _ in picked.gather_fallbacks])
+        self.assertIn("obsidian>=10", picked.prereq_items)
+
     def test_focused_portal_prepares_casting_bucket_before_mining_diamonds(self):
         world = NetherWorld(items=_departure_supplies(
             obsidian=0, flint_and_steel=0, flint=1, iron_ingot=2, iron_pickaxe=1, furnace=1,
@@ -371,6 +418,24 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.calls, [])
+
+    def test_obsidian_stock_without_diamond_pick_blocks_before_any_dig(self):
+        # A single looted obsidian used to pass the class gate, then the stock fallback raised a
+        # plain Replan at the first nearby scan and was reselected on the next tick.
+        world = NetherWorld(items={"obsidian": 1, "water_bucket": 1, "flint_and_steel": 1, "bucket": 2})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo_for(state).record_landmark("lava_source", (3, 63, 1))
+        self.assertEqual(MineObsidian.blocked(state), "")
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(count=10), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "diamond_pickaxe")
+        self.assertEqual(caught.exception.wake_on, "inventory_changed")
+        self.assertNotIn("dig", ex.acts)
+        self.assertTrue(memo_for(state).cast_anchor_cooling((3, 63, 1)))
+        self.assertFalse(cast_supplied(state))
+        gap = diagnose_goal_gap(GOAL_MAP["enter_the_nether"], state)
+        self.assertIn("prep_diamond_pickaxe", gap["missing_prereqs"])
 
     def test_work_standing_clearance_and_natural_support(self):
         feet, floor, head = (0, 64, 0), (0, 63, 0), (0, 65, 0)

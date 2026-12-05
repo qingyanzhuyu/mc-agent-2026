@@ -44,7 +44,11 @@ def _anchors(state, category, landmark):
 
 
 def cast_supplied(state) -> bool:
-    """Cheap dispatch evidence only. The caster rechecks sources, stance, and containment."""
+    """Cheap dispatch evidence only. The caster rechecks sources, stance, and containment.
+
+    An anchor whose in-world cast recheck already failed stays cooling, so a no-pick bot
+    returns to the ordinary prep chain instead of selecting the portal again every tick.
+    """
     if not state.ready or _dimension(state.st) != "overworld":
         return False
     igniter = portal_igniter(state)
@@ -238,11 +242,13 @@ def _pour_air(ex, state, pos, item, check):
     yield from _bucket(ex, state, pos, item, "bucket", check)
 
 
-def _fill(ex, state, pos, item, check, verify):
+def _fill(ex, state, pos, item, check, verify, *, on_lingering=None):
     if not verify(_fresh(ex, pos)) or not _reach(ex, check(), pos):
         raise Replan("未确认可从干地收取静止流体源")
     yield from _bucket(ex, state, pos, "bucket", item, check)
     if verify(_fresh(ex, pos)):
+        if on_lingering is not None:
+            on_lingering()
         raise Replan("装桶后源格未消失")
 
 
@@ -362,11 +368,13 @@ def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
     def sources(candidates):
         for pos in candidates:
             if (pos in seen or pos in reserved or not _near(status, pos, radius=_RADIUS)
-                    or memo.lava_cooling(pos)):
+                    or memo.lava_cooling(pos) or memo.cast_anchor_cooling(pos)):
                 continue
             seen.add(pos)
             if observe_lava_source(ex, state, pos):
                 yield pos
+            else:
+                memo.cool_cast_anchor(pos, dimension="overworld", reason="实读源格已不是可装桶的静止岩浆源")
 
     routes = list(islice(_source_routes(ex, start, sources(leads), status, reserved, banks), wanted))
     if len(routes) >= wanted:
@@ -447,16 +455,21 @@ def _collect_lava(ex, state, home, rows, health, *, required=True):
         yield from _walk(ex, state, route, "overworld", allow_steps=slope)
         status = _guard(ex, state, stand, health)
         if not observe_lava_source(ex, state, source):
+            memo_for(state).cool_cast_anchor(source, dimension="overworld", reason="实读源格已不可装桶")
             yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=slope)
             continue
         if not (yield from plug_lava_flows(ex, state, status, source)):
-            memo_for(state).record_lava_failure(source)
+            memo = memo_for(state)
+            memo.record_lava_failure(source)
+            memo.cool_cast_anchor(source, dimension="overworld", reason="取浆位挡流失败")
             raise Replan("挡流没确认：铸门取浆位未能挡住流浆")
         status = _guard(ex, state, stand, health)
         if not _interact_here(status, source):
             raise Replan("装岩浆前未确认不会触发自动寻路")
         remember_lava_stance(ex, state, status, source, route=route)
-        yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava)
+        yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava,
+                         on_lingering=lambda: memo_for(state).cool_cast_anchor(
+                             source, dimension="overworld", reason="装桶后源格未消失"))
         memo_for(state).record_lava_success(source)
         card_hit("C-1232", "铸门装桶实收入包，登记此处成功")
         yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=slope)

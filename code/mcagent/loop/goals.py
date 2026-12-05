@@ -351,10 +351,12 @@ class GoalSpec:
                 and bare(state.st.get("dimension") or "overworld") == "overworld"
                 and not memo_for(state).has_active_portal(dimension="overworld") and not cast_supplied(state)
                 and (obsidian_pick_ready(state) or ruined_portal_site(state) is not None)):
-            *ignition_fallbacks, obsidian_fallback = self.gather_fallbacks
+            # Only a diamond-tier pick, or a lootable chest, can honestly produce frame stock.
+            # Without one the goal stays on its normal prep chain instead of retrying this supply.
+            obsidian_fallback = (_PORTAL_OBSIDIAN_STOCK, "mine_obsidian", (("count", PORTAL_OBSIDIAN_COUNT),))
             water_prep = _obsidian_water_inputs(state)
             return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
-                           gather_fallbacks=(*water_prep, obsidian_fallback, *ignition_fallbacks))
+                           gather_fallbacks=(*water_prep, obsidian_fallback, *self.gather_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
             if not state.count("lapis_lazuli"):
                 # Confirm lapis before spending the time and diamonds on a new station.
@@ -1024,7 +1026,6 @@ GOALS: tuple[GoalSpec, ...] = (
             ("flint|flint_and_steel|fire_charge>=1", "gather_flint", ()),
             ("iron_ingot|flint_and_steel|fire_charge>=1", "smelt_iron", (("count", 1),)),
             ("flint_and_steel|fire_charge>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
-            (_PORTAL_OBSIDIAN_STOCK, "mine_obsidian", (("count", PORTAL_OBSIDIAN_COUNT),)),
         ),
         budget_s=240.0,
         est_cost_s=95.0,
