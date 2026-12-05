@@ -837,7 +837,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
                 clock = _FakeClock()
                 started = []
                 waits = []
-                spider = {"id": 1, "name": "spider", "dist": 2.2}
+                spider = {"id": 1, "name": "creeper", "dist": 2.2}
 
                 class PinnedWorld(_LoopMockClient):
                     def move_to(self, *args, **kwargs):

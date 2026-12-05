@@ -90,6 +90,8 @@ _SOLID_LANDING_RADIUS = 12
 _ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
 _MINE_REFUGE_HOSTILE_RADIUS = 8
+#: A creeper only swells at 3 blocks; keep the fuse out of reach even behind a verified wall.
+_CREEPER_FACE_DIST = 3.5
 _MINE_REFUGE_RECHECK_S = 4.0
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
@@ -589,6 +591,7 @@ def _mine_refuge_hostiles_isolated(
     if dist is None or dist < min_dist or not callable(getattr(client, "get_entities", None)):
         return False
     scope = state.world_scope()
+    walled_creeper = False
     try:
         # §3.1 may omit coordinates and only shows the closest mob; another mob can be on our level.
         response = client.get_entities(radius=radius, types=["hostile"])
@@ -613,8 +616,14 @@ def _mine_refuge_hostiles_isolated(
             if abs(dy) < WORKSITE_HOSTILE_Y_GAP:
                 # A rear-only seal is not a closed room. Keep waiting only if there
                 # is separately observed cover, not just because the rear plug holds.
-                if not working and (sealed is None or name == "creeper"
-                                    or math.dist((px, player_y, pz), mob_pos) < min_dist):
+                if not working and sealed is None:
+                    return False
+                # A solid wall hides a creeper from contact but not from its own fuse.
+                if name == "creeper":
+                    if math.dist((px, player_y, pz), mob_pos) <= _CREEPER_FACE_DIST:
+                        return False
+                    walled_creeper = True
+                if not working and name != "creeper" and math.dist((px, player_y, pz), mob_pos) < min_dist:
                     return False
                 lateral_rays.extend((
                     voxel_line_cells((px, player_y + 0.5, pz), (mx, my + 0.5, mz))[1:-1],
@@ -650,10 +659,11 @@ def _mine_refuge_hostiles_isolated(
         and not shelter_hazard(state, latest) and not state.get_recent_hurt(max_age_s=4.0)
     )
     if isolated:
-        if working:
+        if walled_creeper:
+            card_hit("C-1510", "隔墙苦力怕已超出 3.5 格贴脸距离且头身双射线被实心方块完全遮挡，继续夜间作业")
+        elif working:
             card_hit("C-1202", "夜间矿务复核顶板和近敌头身双线隔墙后继续")
-            return True
-        if lateral_rays:
+        elif lateral_rays:
             card_hit("C-1169", "封口矿梯旁近敌高差不足，复核头身双线隔墙后继续守候")
         else:
             card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
@@ -842,13 +852,21 @@ def night_work_safety(
 def _night_mine_hostile_blocker(state, st, client, clear_dist, verified_tread=None):
     if hostile_clear(st, clear_dist):
         return ""
-    if (hostile_clear(st, DEEP_MINE_WORK_CLEARANCE) and not state.get_recent_hurt(max_age_s=4.0)
-            and st.get("on_ground") is True and _move_position(st.get("pos"))
-            and (_covered_night_stance(state, st, client)
-                 or (bare(st.get("dimension")) == "overworld" and block_cell(st["pos"]) == verified_tread))
-            and isolated_night_mine_hostiles(client, state, st, radius=clear_dist,
-                                            min_dist=DEEP_MINE_WORK_CLEARANCE, full_blocks=_NIGHT_MINE_FULL_BLOCKS)):
-        card_hit("C-1299", "区块段已确认封闭连通域且无八格内可见敌怪，继续夜矿")
+    pos = st.get("pos")
+    if (state.get_recent_hurt(max_age_s=4.0) or st.get("on_ground") is not True or not _move_position(pos)
+            or not (_covered_night_stance(state, st, client)
+                    or (bare(st.get("dimension")) == "overworld" and block_cell(pos) == verified_tread))):
+        return "hostile_clearance"
+    # A one-block wall hides a mob from the distance field, not from a closed component:
+    # trust the observed seal even for a mob inside the old three-metre ring.
+    if isolated_night_mine_hostiles(client, state, st, radius=clear_dist, min_dist=0.0,
+                                    full_blocks=_NIGHT_MINE_FULL_BLOCKS):
+        nearest = st.get("nearest_hostile")
+        dist = _hostile_dist(nearest, pos) if isinstance(nearest, Mapping) else None
+        if dist is not None and dist < DEEP_MINE_WORK_CLEARANCE:
+            card_hit("C-1510", f"封口矿道 {dist:.1f}m 敌怪已由封闭连通域证实隔绝，继续夜间作业")
+        else:
+            card_hit("C-1299", "区块段已确认封闭连通域且无八格内可见敌怪，继续夜矿")
         return ""
     return "hostile_clearance"
 

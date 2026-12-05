@@ -1379,6 +1379,10 @@ class EatFood(Skill):
         self._ate_confirmed = False
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        from ..skills.safety_escape import eject_from_contact_hazard
+
+        if (yield from eject_from_contact_hazard(ex, state)):
+            state.refresh_status(ex.client, max_age_s=0)
         item = best_food(state)
         if not item:
             raise Replan("背包没有可食用食物")

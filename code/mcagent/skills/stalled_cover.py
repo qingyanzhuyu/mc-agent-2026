@@ -38,6 +38,13 @@ def emergency_stalled_cover(ex, state, st, target, check_stance, *, cobblestone_
     pick = best_pickaxe(state)
     if cobblestone_only and pick and (count := state.count("cobblestone")):
         items = ("cobblestone",)
+        if count < 9:
+            # A pick is only needed to harvest the first rock; soil or planks can close the rest.
+            extra, _ = box._pickless_box_stock(state, allow_rock=True)
+            items = ("cobblestone", *(item for item in extra if item != "cobblestone"))
+            count = sum(state.count(item) for item in items)
+            if len(items) > 1:
+                card_hit("C-1391", "L5 圆石不足九块，混入泥土或木板补齐围盒")
     else:
         items, count = box._pickless_box_stock(state, allow_rock=pick is not None)
     if not count:

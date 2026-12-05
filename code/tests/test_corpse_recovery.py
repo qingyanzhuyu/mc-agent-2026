@@ -6,6 +6,7 @@ from unittest.mock import patch
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
+from mcagent.skills.corpse_kit import prepare_starter_kit, starter_kit_possible
 from mcagent.skills.corpse_recovery import plan_corpse_recovery
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shelter import can_seal_mine
@@ -72,11 +73,11 @@ class StarterCorpseWorld(CorpseWorld):
         self.blocks.update(dict.fromkeys(self.stone, "stone"))
         self.descents = []
 
-    def respawn(self, *, lost=None, age=0):
+    def respawn(self, *, lost=None, age=0, route=()):
         ex, state = self.session()
         state._record_death()
         death = memo_for(state).record_death(
-            self.DEATH, now=time.monotonic() - age, lost_items=self.LOST if lost is None else lost,
+            self.DEATH, now=time.monotonic() - age, lost_items=self.LOST if lost is None else lost, mine_route=route,
         )
         state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
         voxel_cache_for(state).get_block(self, (12, 62, 0))
@@ -119,6 +120,40 @@ class StarterCorpseWorld(CorpseWorld):
             self.descents.append((self.items.get("stone_pickaxe", 0), self.items.get("cobblestone", 0)))
         return super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
 
+
+class CoveredStoneWorld(StarterCorpseWorld):
+    def __init__(self):
+        super().__init__(nearby_wood=False, items={"oak_log": 3})
+        for p in self.stone:
+            del self.blocks[p]
+        self.stone = {(x, 61, z) for x in range(-8, 6) for z in range(-2, 3)}
+        self.covers = {(x, y, z) for x, _, z in self.stone for y in (62, 63)}
+        self.blocks.update({p: "grass_block" if p[1] == 63 else "dirt" for p in self.covers})
+        self.blocks.update(dict.fromkeys(self.stone | {(x, 60, z) for x, _, z in self.stone}, "stone"))
+
+    def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+        if {"dirt", "grass_block", "stone", "cobblestone"}.isdisjoint(types):
+            return super().find_blocks(types, radius, limit, **kwargs)
+        # Buried stone only enters the scan after the cover is actually removed.
+        cells = sorted(self.stone | self.covers, key=lambda p: (math.dist(p, self.st["pos"]), p))
+        return {"blocks": [
+            {"name": self.blocks[p], "pos": list(p)} for p in cells
+            if self.blocks.get(p) in types and math.dist(p, self.st["pos"]) <= radius
+            and self.get_block((p[0], p[1] + 1, p[2]))["name"] == "air"
+        ][:limit]}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        cell = tuple(pos)
+        assert cell[::2] != (0, 0), "starter quarry altered the spawn column"
+        assert cell[::2] != tuple(math.floor(v) for v in self.st["pos"][::2]), "dug underfoot"
+        if cell in self.covers:
+            assert not collect, "gateway may walk into the cut to pick up soil"
+        receipt = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        if cell in self.stone and collect:
+            # Exercise the gateway's follow-up movement to collect the drop (§4.2).
+            assert abs(pos[1] - self.st["pos"][1]) <= 1, "no one-block return step from pickup"
+            self.st["pos"] = [pos[0] + 0.5, pos[1], pos[2] + 0.5]
+        return receipt
 
 
 def record_loss(state, pos, *, age=0, cause="", dimension="overworld"):
@@ -496,6 +531,68 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertTrue(all(pick == 1 and cobble >= 2 for pick, cobble in world.descents))
         self.assertEqual(steps[-1]["result"]["recovered"], sorted(world.LOST))
         self.assertEqual(memo_for(state).get_last_death()["recovered_items"], world.LOST)
+
+    def test_empty_respawn_crafts_kit_before_following_the_recorded_mine(self):
+        world = StarterCorpseWorld()
+        route = tuple((x, max(60, 71 - x), 0) for x in range(7, 13))
+        for x, y, z in route:
+            for dy in range(3):
+                world.blocks.pop((x, y + dy, z), None)
+        ex, state = world.respawn(route=route)
+
+        plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+        self.assertTrue(plan.rush and plan.needs_starter_kit)
+        self.assertEqual(plan.stairs, route)
+        self.assertFalse(plan.excavate)
+        # can_start() gates dispatch without an executor client; the route must still be offered,
+        # and recover_corpse re-plans with observations before deciding to resupply.
+        self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
+        steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        craft_at = next(i for i, step in enumerate(steps)
+                        if step["op"] == "craft" and step.get("item") == "stone_pickaxe")
+        down_at = next(i for i, step in enumerate(steps) if step["op"] == "move_to" and step["pos"][1] < 64)
+        self.assertLess(craft_at, down_at)
+        self.assertEqual(state.count("cobblestone"), 2)
+        self.assertEqual(memo_for(state).get_last_death()["recovered_items"], world.LOST)
+
+    def test_underground_death_off_route_uses_starter_kit_for_saved_mine_prefix(self):
+        world = StarterCorpseWorld()
+        _, state = world.session()
+        memo = memo_for(state)
+        route = [(2, 63, 2), (3, 62, 2), (4, 61, 2), (5, 60, 2)]
+        memo.set_mine_shaft(route[0], lowest_y=58, lowest_pos=route[-1], heading=(1, 0), route=route)
+        world.blocks[(6, 57, 2)] = "stone"
+        world.blocks[(6, 61, 2)] = "stone"  # A roof above the death classifies it as underground.
+        voxel_cache_for(state).get_block(world, (6, 61, 2))
+        memo.record_death((6, 58, 2), lost_items={"iron_pickaxe": 1})
+
+        plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.rush and plan.excavate and plan.needs_starter_kit)
+        self.assertEqual(plan.stairs, tuple(route))
+        self.assertFalse(memo.get_last_death().get("deferred_reason"))
+
+    def test_strips_dry_cover_and_returns_with_stone_pick_and_two_seals(self):
+        world = CoveredStoneWorld()
+        ex, state = world.session()
+        origin = state.pos
+        memo_for(state).set_spawn(origin)
+
+        self.assertFalse(world.find_blocks(types=("stone", "cobblestone"))["blocks"])
+        self.assertTrue(starter_kit_possible(state, origin, world))
+        steps = drive(prepare_starter_kit(ex, state, origin, deadline=time.monotonic() + 35,
+                                          check=lambda: state.refresh_status(world, max_age_s=0)), ex)
+
+        wood_pick_at = next(i for i, step in enumerate(steps)
+                            if step["op"] == "craft" and step.get("item") == "wooden_pickaxe")
+        cuts = [(i, tuple(step["pos"])) for i, step in enumerate(steps) if step["op"] == "dig"]
+        self.assertTrue(all(i > wood_pick_at for i, _ in cuts))
+        self.assertEqual(sum(p in world.stone for _, p in cuts), 5)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("cobblestone"), 2)
+        self.assertEqual(state.pos[1], origin[1])
 
     def test_ready_pick_only_mines_the_missing_seals_before_cutting(self):
         world = StarterCorpseWorld(nearby_wood=False, items={"iron_pickaxe": 1, "cobblestone": 1})

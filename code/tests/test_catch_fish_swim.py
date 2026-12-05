@@ -4,10 +4,11 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner, _requires_physical_escape
-from mcagent.runtime import Replan, Safety
+from mcagent.runtime import EnvBlocked, Replan, Safety
 from mcagent.skills.sightline import eye_to_point_dist
 from mcagent.skills.t2_overworld import CatchAquaticMob
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 from test_stage2_overworld import OverworldTestWorld
 
@@ -192,3 +193,85 @@ class CatchFishSwimTests(unittest.TestCase):
         with patch("mcagent.skills.aquatic_swim.monotonic", side_effect=lambda: world.now):
             drive(inspect_steps(), ex, state)
         self.assertTrue(checks)
+
+
+class WideBankPool(Pool):
+    """C-1412：两格宽干石岸贴着三格深水塘，方便把不安全站位落在岸上。"""
+
+    def __init__(self, entities):
+        super().__init__()
+        self.blocks = {(x, y, z): "stone" for x in range(-3, 3) for y in range(58, 64) for z in range(-3, 4)}
+        self.blocks.update({(x, y, z): "water" for x in range(3, 12) for y in range(60, 64) for z in range(-3, 4)})
+        self.entities = [dict(ent) for ent in entities]
+
+
+class CatchFishStanceRecoveryTests(unittest.TestCase):
+    """C-1412：靠近水中鱼后的不安全站位与目标游走不再连发 0s Replan。"""
+
+    @staticmethod
+    def drain(gen, ex):
+        for _ in range(200):
+            before = len(ex.acts)
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+            if len(ex.acts) - before > 1:
+                raise AssertionError("一步内发了多个阻塞动作")
+        raise AssertionError("生成器未结束")
+
+    @staticmethod
+    def approach_landing(world, pos, *, in_water=False, submerged=False):
+        def fake_approach(*_args, **_kwargs):
+            world.st.update(pos=[float(v) for v in pos], in_water=in_water, submerged=submerged,
+                            on_ground=not (in_water or submerged))
+            if False:
+                yield
+        return fake_approach
+
+    def test_drifted_fish_switches_to_another_live_fish_in_reach(self):
+        world = WideBankPool([{"id": 11, "name": "cod", "type": "animal", "pos": [6.5, 61.5, 0.5]}])
+        ex, state = world.session()
+        skill = CatchAquaticMob(target="fish")
+        original = dict(world.entities[0])
+
+        def swim_past(*_args, **_kwargs):
+            world.st.update(pos=[2.5, 64.0, 0.5], in_water=False, submerged=False, on_ground=True)
+            world.entities[:] = [
+                {"id": 11, "name": "cod", "type": "animal", "pos": [14.5, 61.5, 0.5]},  # 游出 8 格复核半径
+                {"id": 13, "name": "cod", "type": "animal", "pos": [4.5, 62.5, 0.5]},   # 站位上 4.5 格眼距内
+            ]
+            if False:
+                yield
+
+        with patch("mcagent.skills.t2_overworld._approach", swim_past):
+            ent = self.drain(skill._approach_fish(ex, state, original, 32), ex)
+        self.assertIsNotNone(ent)
+        self.assertEqual(ent["id"], 13)
+
+    def test_unsafe_bank_stance_after_approach_swims_with_verified_site(self):
+        world = WideBankPool([{"id": 11, "name": "cod", "type": "animal", "pos": [6.5, 61.5, 0.5]}])
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft((2, 66, 0), lowest_pos=(2, 63, 0),
+                                       route=[(2, 66, 0), (2, 65, 0), (2, 64, 0), (2, 63, 0)])
+        skill = CatchAquaticMob(target="fish")
+        with patch("mcagent.skills.t2_overworld._approach", self.approach_landing(world, (2.5, 64.0, 0.5))), \
+                patch("mcagent.skills.aquatic_swim.monotonic", side_effect=lambda: world.now):
+            ent = self.drain(skill._approach_fish(ex, state, dict(world.entities[0]), 32), ex)
+        self.assertIsNone(ent)  # 兜底捕捞已完成，调用方不应再交互原目标
+        self.assertEqual(state.count("cod_bucket"), 1)
+        self.assertTrue(world.st["on_ground"])
+        self.assertFalse(world.st["in_water"])
+
+    def test_unsafe_stance_without_swim_site_raises_cooldown_env_block(self):
+        world = WideBankPool([{"id": 11, "name": "cod", "type": "animal", "pos": [6.5, 61.5, 0.5]}])
+        ex, state = world.session()
+        skill = CatchAquaticMob(target="fish")
+        with patch("mcagent.skills.t2_overworld._approach",
+                   self.approach_landing(world, (4.5, 62.0, 0.5), in_water=True, submerged=True)):
+            with self.assertRaises(EnvBlocked) as raised:
+                self.drain(skill._approach_fish(ex, state, dict(world.entities[0]), 32), ex)
+        self.assertEqual(raised.exception.wake_on, "cooldown")
+        self.assertEqual(raised.exception.retry_after_s, 30.0)
+        self.assertTrue(memo_for(state).is_region_blocked("fishing_water:overworld", (0, 0)))
+        self.assertEqual(state.count("cod_bucket"), 0)

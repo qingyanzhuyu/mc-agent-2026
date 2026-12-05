@@ -2172,6 +2172,11 @@ class GatherFood(Skill):
 
     def _gather_hay_and_berries(self, ex, state, deadline: float, *, hay_only=False, berries_only=False, local_only=False):
         """Finish a nearby hay pile once started; the stock cap is a gate, not a mid-pile cutoff."""
+        from .safety_escape import eject_from_contact_hazard
+
+        # Never harvest from inside a berry bush or beside a cactus/fire.
+        if (yield from eject_from_contact_hazard(ex, state, force=True, feet_only=True)):
+            card_hit("C-1514", "采集前先离开脚下的浆果丛或伤害方块")
         prior = state.snapshot()
         origin = feet_pos(prior)
         dim, cache = _state_dim(prior), voxel_cache_for(state)

@@ -36,6 +36,7 @@ from ..skills.corpse_recovery import defer_corpse_for_safety
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
+from ..skills.diamond_camp import at_camp, camp_kit_block, diamond_camp
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, MineDiamond, _already_has_gear, diamond_craft_hold_released,
     diamond_stance_retry_remaining, nearby_deep_diamond_shaft,
@@ -170,7 +171,8 @@ from .diamond_push import (
 from .breakout_control import BreakoutControl, chunk_of
 from .breakout_dispatch import choose_breakout, choose_breakout_defense, choose_breakout_pit_work, isolated_breakout_hostile
 from .flee_retry import (
-    flee_hostile_isolated, flee_stall_active, stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
+    flee_hostile_isolated, flee_stall_active, stalled_counter_mode, stalled_counter_target, stalled_flee_ready,
+    take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
 from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
@@ -2146,14 +2148,23 @@ class RulePlanner:
                                 objective_deferred=True, idle_wake_on="day")
         return None
 
+    @staticmethod
+    def _at_diamond_camp(state: State) -> bool:
+        camp = diamond_camp(state)
+        return camp is not None and at_camp(state.st, camp) and not camp_kit_block(state)
+
     def _night_mine_surface_wait(
         self, state: State, skill_name: str, *, food_return: bool,
     ) -> Optional[PlanDecision]:
         st = state.st
+        pos = st.get("pos")
+        known_mine = pos is not None and is_in_known_mine(state, pos)
+        camp_hold = pos is not None and not known_mine and self._at_diamond_camp(state)
         if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
                 and is_mine_night_window(st) and not food_return
                 and best_pickaxe(state) in STONE_OR_BETTER_PICKS
-                and (pos := st.get("pos")) and is_in_known_mine(state, pos)
+                and pos
+                and (known_mine or camp_hold)
                 and safe_for_night_work(state, st, clear_dist=12.0)):
             self._last_selected_goal_id = None
             if (shelter := shelter_at_stance(state, st)) is not None:
@@ -2161,6 +2172,8 @@ class RulePlanner:
             if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
                 return seal
             if is_night_shelter_window(st):
+                if camp_hold:
+                    card_hit("C-1508", "夜间把已核验钻石层营地视作已知矿道，不派返表")
                 card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
                 return PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill_name} 冒夜返表",
                                     objective_deferred=True, idle_wake_on="day")
@@ -2537,7 +2550,11 @@ class RulePlanner:
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
         if counter_target is not None and (extracted is None or extracted[0] == "flee") and relog_reason is None:
-            extracted = "fight", "同一近战怪三次撤退无位移"
+            extracted = "flee", (
+                "无近战武器且贴身，改下挖两格封顶"
+                if stalled_counter_mode(state, state.st) == "cover"
+                else "同一近战怪两次撤退无位移，锁定反击"
+            )
         if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
         resume_covered = extracted is None and covered_recovery and not close_only
@@ -2620,6 +2637,9 @@ class RulePlanner:
             esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
             if isinstance(esc, EmergencyEscape):
                 esc.stalled_flee = True
+                if counter_target is not None:
+                    esc.counter_target = counter_target
+                    card_hit("C-1514", "已达门槛，锁敌后原地反击或下挖封顶")
             else:
                 esc = None
         defending = esc is not None
@@ -2653,8 +2673,8 @@ class RulePlanner:
             if fight is not None:
                 fight.attempted_escape = True
             if defending and counter_target is not None:
-                card_hit("C-1328", "同一近战怪 60 秒内三次撤退无位移，派发锁定自保")
-                reason = "同一近战怪三次撤退无位移，改用锁定反击或封口"
+                card_hit("C-1328", "同一近战怪 60 秒内两次撤退无位移，派发锁定自保")
+                reason = "同一近战怪两次撤退无位移，改用锁定反击或下挖封顶"
             else:
                 reason = "两次撤退无位移，改用有界近距自保" if defending else f"安全意图应急脱险 ({intent}: {why})"
             return PlanDecision(esc, "rule", reason, safety_escape=True)

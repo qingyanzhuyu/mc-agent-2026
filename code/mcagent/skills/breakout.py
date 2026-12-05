@@ -10,7 +10,7 @@ from . import nav, nav_control
 from .action_cell_backoff import cell_action_blocked
 from .base import Skill, rec
 from .camp_plan import is_protected_cell
-from .items import AIR, best_pickaxe, pick_placeable, standing_cells, total_placeable
+from .items import AIR, bare, best_pickaxe, pick_placeable, standing_cells, total_placeable
 from .night_shelter import (
     BURY_MODE, NightShelter, _box_wall_matches, _bury_cells, _bury_full, _bury_stock, _plan_emergency_barehand_bury,
     _in_spawn_column, hostile_clear, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
@@ -35,6 +35,8 @@ _LANDMARK_KINDS = (
 )
 _LANDMARK_RADIUS = 8
 _STOP = ("hurt", "death")
+_WATER_SHORE_RADIUS = 5
+_WATER_PILLAR_BUDGET = 8
 
 
 def _center(cell):
@@ -431,8 +433,34 @@ class BreakoutPitCraft(Skill):
         card_hit("C-1342", f"L3 封口内完成随身合成 {item}")
 
 
+def _shore_cells(origin):
+    """Dry-bank candidates from the adjacent ring outwards, closest first."""
+    x, y, z = origin
+    return sorted(((x + dx, y + dy, z + dz)
+                   for dx in range(-_WATER_SHORE_RADIUS, _WATER_SHORE_RADIUS + 1)
+                   for dz in range(-_WATER_SHORE_RADIUS, _WATER_SHORE_RADIUS + 1)
+                   if dx or dz for dy in (0, 1)),
+                  key=lambda p: (max(abs(p[0] - x), abs(p[2] - z)), math.dist((x, y, z), p)))
+
+
+def _water_surface_y(ex, state, st):
+    """The water block that has air above it in the player's own column."""
+    x, y, z = block_cell(st["pos"])
+    blocks = _observed_blocks(ex, state, ((x, level, z) for level in (y - 1, y, y + 1, y + 2)),
+                              reason="突围核对当前水面高度", max_age_s=1)
+    for level in (y, y + 1, y - 1):
+        surface = bare(blocks.get((x, level, z), {}).get("name"))
+        above = bare(blocks.get((x, level + 1, z), {}).get("name"))
+        if nav_control.is_water_block(surface) and above in _DRY_AIR:
+            return level
+    return None
+
+
 def _water_exit(ex, state, st, scope, protected):
-    from .escape import _COVERED_CLEAR, _find_soft_bank_dig_cell, _find_step_cell, _water_place_reachable
+    from .escape import (
+        _COVERED_CLEAR, _build_water_pillar, _find_soft_bank_dig_cell, _find_step_cell, _find_water_pillar,
+        _water_place_reachable,
+    )
 
     if not nav_control.available(ex):
         return False
@@ -440,16 +468,41 @@ def _water_exit(ex, state, st, scope, protected):
     if repaired is not None:
         return repaired
     cache = voxel_cache_for(state)
+    if st.get("submerged"):
+        lifted = yield from nav_control.control_surface_jump(ex, state)
+        if lifted is not None:
+            card_hit("C-1391", "突围沉水且头顶可通，先尝试上浮再找岸")
+            st = _fresh(ex, state, scope)
+            if _dry_landed(st):
+                return True
     pos = tuple(st["pos"])
     x, y, z = block_cell(pos)
-    shores = sorted(((x + dx, y + dy, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
-                     if dx or dz for dy in (0, 1)), key=lambda p: math.dist(pos, _center(p)))
-    blocks = _observed_blocks(ex, state, standing_cells(shores), reason="突围验证邻近的干燥水岸",
+    shores = _shore_cells((x, y, z))
+    blocks = _observed_blocks(ex, state, standing_cells(shores), reason="突围验证五格内的干燥水岸",
                               max_age_s=1)
+    water_y = None
+    surface_y_checked = False
     for shore in shores:
         if protected(shore) or not nav._dry_stance(blocks, shore, shore=True):
             continue
-        result = yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)
+        if max(abs(shore[0] - x), abs(shore[2] - z)) <= 1:
+            result = yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)
+        else:
+            # A bank two to five blocks away needs one verified surface crossing, not a jump.
+            if not surface_y_checked:
+                water_y, surface_y_checked = _water_surface_y(ex, state, st), True
+            if water_y is None:
+                break  # The surface is not observable; no farther bank can be verified either.
+            card_hit("C-1391", "突围对五格内干岸尝试一次短渡")
+
+            def permitted(snapshot, *, in_progress=False, retreat=False):
+                return (state.world_scope() == scope and snapshot.get("alive") is not False
+                        and snapshot.get("ready") is not False and not snapshot.get("in_lava")
+                        and not snapshot.get("dimension_changing")
+                        and (in_progress or snapshot.get("in_water") or snapshot.get("submerged")))
+
+            result = yield from nav_control.control_coastal_swim(
+                ex, state, _center(shore), water_y, permitted=permitted, segments=1)
         if result is not None:
             if result:
                 return True
@@ -461,29 +514,39 @@ def _water_exit(ex, state, st, scope, protected):
     step = _find_step_cell(ex, state, st, cache, "overworld", set()) if total_placeable(state) else None
     cut = None if step is not None else _find_soft_bank_dig_cell(ex, st, cache, "overworld", set(), set())
     edit = step if step is not None else cut
-    if (edit is None or protected(edit) or cell_action_blocked(state, "place" if step is not None else "dig", edit)
-            or not (_water_place_reachable(ex, st, st["pos"], edit) if step is not None
-                    else can_reach_block(ex, st, edit, passable=_COVERED_CLEAR, reject_waterlogged=True))):
-        return False
-    if step is not None:
-        item = pick_placeable(state)
-        result = ex.place(item, pos=list(step), stop_on=_STOP, retries=0)
-        shore = (step[0], step[1] + 1, step[2])
-        yield rec("place", result, pos=step, item=item, reason="breakout_shore_step")
-    else:
-        result = ex.dig(list(cut), collect=False, stop_on=_STOP, retries=0)
-        shore = cut
-        yield rec("dig", result, pos=cut, reason="breakout_shore_cut")
-    if result.get("interrupted_by") or result.get("dimension_changed"):
-        raise Replan("突围登岸改造被打断")
-    cache.invalidate(edit, dimension="overworld")
-    _fresh(ex, state, scope)
-    return bool(not protected(shore) and _dry_at(ex, state, shore)
-                and (yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)))
+    if (edit is not None and not protected(edit)
+            and not cell_action_blocked(state, "place" if step is not None else "dig", edit)
+            and (_water_place_reachable(ex, st, st["pos"], edit) if step is not None
+                 else can_reach_block(ex, st, edit, passable=_COVERED_CLEAR, reject_waterlogged=True))):
+        if step is not None:
+            item = pick_placeable(state)
+            result = ex.place(item, pos=list(step), stop_on=_STOP, retries=0)
+            shore = (step[0], step[1] + 1, step[2])
+            yield rec("place", result, pos=step, item=item, reason="breakout_shore_step")
+        else:
+            result = ex.dig(list(cut), collect=False, stop_on=_STOP, retries=0)
+            shore = cut
+            yield rec("dig", result, pos=cut, reason="breakout_shore_cut")
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("突围登岸改造被打断")
+        cache.invalidate(edit, dimension="overworld")
+        _fresh(ex, state, scope)
+        return bool(not protected(shore) and _dry_at(ex, state, shore)
+                    and (yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)))
+    # No reachable bank or tread: a solid riverbed under an observed water column can be built up.
+    if total_placeable(state) >= 2:
+        plan = _find_water_pillar(ex, state, st, cache, "overworld", tuple(st["pos"]), set(),
+                                  _WATER_PILLAR_BUDGET)
+        if plan is not None and not protected(plan.base) and not protected(plan.landing):
+            card_hit("C-1391", "突围无干岸可攀，沿水下实底搭一格水柱")
+            return bool((yield from _build_water_pillar(
+                ex, state, st, cache, "overworld", plan, set(), _WATER_PILLAR_BUDGET)))
+    return False
 
 
 def _pillar(ex, state, st, protected):
     from .mine_exit_steps import MIN_PILLAR_RISE, PILLAR_RESERVE, _build_pillar, pillar_landings
+    from .surface_departure import _sky
     from .surface_return import _Guard
 
     if not nav_control.available(ex) or not hostile_clear(st, 8.0):
@@ -492,20 +555,77 @@ def _pillar(ex, state, st, protected):
     if _horizontal(_center(origin), feet_pos(st)) > 0.15:
         return False
     state.refresh_inventory(ex.client)
-    limit = min(4, total_placeable(state) - PILLAR_RESERVE)
-    if limit < MIN_PILLAR_RISE:
+    # An open-sky shallow pit needs one verified tread, not a full return-to-surface pillar.
+    surface_pit = _sky(ex, origin) is True
+    reserve = 0 if surface_pit else PILLAR_RESERVE
+    min_rise = 1 if surface_pit else MIN_PILLAR_RISE
+    limit = min(4, total_placeable(state) - reserve)
+    if limit < min_rise:
         return False
-    for dest in pillar_landings(ex, origin, limit, sky_open=True, state=state):
+    for dest in pillar_landings(ex, origin, limit, sky_open=True, state=state, min_rise=min_rise):
         rise = dest[1] - origin[1]
         if protected(dest) or any(protected((origin[0], y, origin[2])) for y in range(origin[1], dest[1] + 2)):
             continue
+        if surface_pit:
+            card_hit("C-1391", "地表露天浅坑降配一格垫柱，不留返程储备")
         guard = _Guard(ex, state)
-        yield from guard.flow(_build_pillar(guard, origin, dest, cut_top=None))
+        yield from guard.flow(_build_pillar(guard, origin, dest, cut_top=None, reserve=reserve))
         _, actual = guard.landing()
         if actual != (origin[0], origin[1] + rise, origin[2]):
             return False
         return (yield from nav_control.control_step_to(ex, state, _center(dest), protected_fn=protected,
                                                        stop_on=lambda: _STOP))
+    return False
+
+
+def _surface_rim_step(ex, state, st, scope, protected):
+    """Cut one lip block above the pit floor, then climb the resulting one-block tread."""
+    from . import mine_exit_steps as steps
+    from .escape import _is_fast_breachable
+
+    if not nav_control.available(ex) or not hostile_clear(st, 8.0):
+        return False
+    pick = best_pickaxe(state)
+    if not pick:
+        return False
+    origin = block_cell(st["pos"])
+    x, y, z = origin
+    state.refresh_inventory(ex.client)
+    for dx, dz in steps.CARDINALS:
+        dest = (x + dx, y + 1, z + dz)
+        support = (x + dx, y, z + dz)
+        head = (x + dx, y + 2, z + dz)
+        if any(protected(p) for p in (dest, support)) or cell_action_blocked(state, "move_to", dest):
+            continue
+        cells = {*steps.faces(dest), *steps.faces(support)}
+        blocks = steps.read(ex, cells, force=True)
+        if not steps.floor(blocks[support]):
+            continue
+        # The climb lands with the player's head in this cell; a solid or wet roof is not a tread.
+        if steps.name(blocks[head]) not in _DRY_AIR:
+            continue
+        if steps.name(blocks[dest]) not in _DRY_AIR:
+            if (cell_action_blocked(state, "dig", dest) or not _is_fast_breachable(blocks[dest], bool(pick))
+                    or not steps._safe_cut(ex, st, dest, blocks)):
+                continue
+            card_hit("C-1391", "地表浅坑持镐削低一格坑沿作台阶")
+            if not (yield from steps.action(
+                "dig", lambda: ex.dig(list(dest), collect=False, stop_on=_STOP, retries=0),
+                dest, state=state, reason="breakout_surface_lip",
+            )):
+                return False
+            voxel_cache_for(state).invalidate(dest, dimension=scope[0])
+            state.refresh_inventory(ex.client)
+        fresh = _fresh(ex, state, scope)
+        if not (_dry_landed(fresh) and block_cell(fresh["pos"]) == origin and hostile_clear(fresh, 8.0)):
+            return False
+        if not _dry_at(ex, state, dest):
+            return False
+        if (yield from nav_control.control_step_to(ex, state, _center(dest), max_steps=1,
+                                                    protected_fn=protected, stop_on=lambda: _STOP)):
+            fresh = _fresh(ex, state, scope)
+            return _dry_landed(fresh) and block_cell(fresh["pos"]) == dest
+        return False
     return False
 
 
@@ -674,6 +794,13 @@ class BreakoutTerrain(Skill):
                             tactic = "地下侧挖或垫脚后短控移离"
                     elif (yield from _pillar(ex, state, st, protected)):
                         tactic = "垫柱登上已核验的干燥边沿"
+                    else:
+                        # A shallow surface pit may owe its trap to an unclimbable lip, not to depth.
+                        st = _fresh(ex, state, scope)
+                        if (_dry_landed(st) and block_cell(st["pos"]) == block_cell(origin)
+                                and (yield from _surface_rim_step(ex, state, st, scope, protected))):
+                            card_hit("C-1391", "地表浅坑垫柱不足，削沿或直接登上一格台阶")
+                            tactic = "地表削沿一级台阶"
             if tactic is not None:
                 st = _fresh(ex, state, scope)
                 cell = block_cell(st["pos"])

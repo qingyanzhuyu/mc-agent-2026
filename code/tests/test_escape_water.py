@@ -17,8 +17,8 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _escape_covered_water, _flee_hostile, _observed_roof, _solid_overhead, escape_hazard_step,
-    escape_water_to_shore, open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _observed_roof, _open_water_heading, _open_water_search,
+    _solid_overhead, escape_hazard_step, escape_water_to_shore, open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -962,6 +962,106 @@ class TestEscapeWater(unittest.TestCase):
         self.assertLess(state.pos[2], before)
         self.assertEqual(world.move_requests, [])
 
+    def test_stranded_swimmer_returns_to_verified_spawn_after_blind_legs(self) -> None:
+        def heading(legs, *, support="stone"):
+            world = EscapeWorld(pos=(3.5, 62.7, 0.5), blocks=_floating_ocean_blocks(), in_water=True)
+            world.st["on_ground"] = False
+            if support is not None:
+                world.blocks[(0, 63, 0)] = support
+            ex, state = world.session()
+            memo_for(state).set_spawn([0, 64, 0])
+            search = _open_water_search(state)
+            search.bypassed_shore = (1, 64, 0)
+            search.shore = (1, 64, 0)
+            search.scan_origin = state.pos
+            search.rescan_at = time.monotonic() + 60
+            search.blind_legs = legs
+            yaw, _, mode, _ = _open_water_heading(
+                ex, state, voxel_cache_for(state), "overworld", tuple(state.pos), None, set(), submerged=False,
+            )
+            return yaw, mode, tuple(state.pos)
+
+        yaw, mode, pos = heading(3)
+        self.assertEqual(mode, "blind")  # C-566 still keeps the fresh bypass out of the target set.
+        # Four blind legs without a shore make the verified respawn column the only lead.
+        yaw, mode, pos = heading(4)
+        self.assertEqual(mode, "spawn")
+        self.assertAlmostEqual(
+            math.remainder(yaw, math.tau),
+            math.remainder(math.atan2(-(0.5 - pos[0]), -(0.5 - pos[2])), math.tau), places=3,
+        )
+        # A recorded spawn without solid support under its own feet is not land.
+        _, mode, _ = heading(8, support="water")
+        self.assertEqual(mode, "blind")
+
+    def test_recovered_spawn_platform_is_a_landing_not_a_floating_bank(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-12, 13) for z in range(-20, 21) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(0.5, 62.3, 12.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 64, 0)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+
+        def swim(req):
+            x, y, z = world.st["pos"]
+            yaw = req["yaw"]
+            step = 1.3 if req.get("forward") else 0.0
+            x, z = x - math.sin(yaw) * step, z - math.cos(yaw) * step
+            if abs(x) <= 1.5 and abs(z) <= 1.5:
+                world.st.update(pos=[x, 64.0, z], in_water=False, on_ground=True, submerged=False)
+            else:
+                world.st.update(pos=[x, 62.3, z], in_water=True, on_ground=False, submerged=False)
+
+        def path(dest):
+            # A low platform is a valid pathfinder landing; every other water column stays wet.
+            if abs(dest[0]) <= 1.5 and abs(dest[2]) <= 1.5:
+                world.st.update(pos=[dest[0], 64.0, dest[2]], in_water=False, on_ground=True, submerged=False)
+            else:
+                world.st.update(pos=list(dest), in_water=True, on_ground=False, submerged=False)
+
+        world.on_control = swim
+        world.on_move = path
+        self.assertTrue(_drive_result(
+            escape_water_to_shore(ex, state, max_steps=10, stop_at_open_water=True), ex,
+        )[0])
+        # The verified spawn platform must not be bypassed as another floating bank.
+        self.assertTrue(world.move_requests)
+        self.assertFalse(world.st["in_water"])
+        self.assertTrue(world.st["on_ground"])
+        self.assertLessEqual(abs(state.pos[0]), 1.5)
+        self.assertLessEqual(abs(state.pos[2]), 1.5)
+
+    def test_last_resort_spawn_swim_is_not_aborted_over_deep_water(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-16, 17) for z in range(-16, 17) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(12.5, 62.3, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 64, 0)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        world.on_control = lambda req: self.assertTrue(req.get("forward") and req.get("jump"))
+
+        self.assertFalse(_drive_result(
+            escape_water_to_shore(ex, state, max_steps=2, stop_at_open_water=True), ex,
+        )[0])
+        self.assertTrue(world.control_requests)  # C-730's no-shore budget guard does not veto the verified target.
+        dx, dz = 0.5 - state.pos[0], 0.5 - state.pos[2]
+        self.assertAlmostEqual(
+            math.remainder(world.control_requests[0]["yaw"], math.tau),
+            math.remainder(math.atan2(-dx, -dz), math.tau), places=3,
+        )
+
     def test_deep_water_route_rejects_unknown_or_unsafe_water_support(self) -> None:
         # The third cell below the start or every adjacent lane is not water.
         for columns in (((0, 0),), ((1, 0), (-1, 0), (0, 1), (0, -1))):
@@ -1214,7 +1314,7 @@ class TestEscapeWater(unittest.TestCase):
         self.assertFalse(state.st["submerged"])
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_frozen_roof_respects_tool_oxygen_and_dig_safety(self) -> None:
+    def test_frozen_roof_last_resort_makes_one_cut_except_protected_cells(self) -> None:
         for roof, upper, held, oxygen, protected in (
             ("packed_ice", (), None, 20, None),
             ("blue_ice", (), {"name": "iron_pickaxe"}, 11, None),
@@ -1234,7 +1334,10 @@ class TestEscapeWater(unittest.TestCase):
                     with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
                         drive(EmergencyEscape(intent="surface"), ex, state)
 
-                self.assertEqual(ex.acts, [])
+                if protected is not None:
+                    self.assertNotIn("dig", ex.acts)
+                else:
+                    self.assertEqual(ex.acts.count("dig"), 1)
 
     def test_surface_never_digs_protected_natural_roof(self) -> None:
         for roof in ("andesite", "dirt"):

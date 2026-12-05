@@ -20,6 +20,10 @@ from .diamond_branch import (
     DIAMOND_RIB_SPACING, SHAFT_TREAD_JOIN_RADIUS, nearby_shaft_tread, primary_diamond_spine,
     spine_rejoin, walk_spine_rejoin,
 )
+from .diamond_camp import (
+    CAMP_MAX_Y, camp_cell, camp_kit_block, camp_pick_repair_ready, camp_route, camp_tunnel_layer,
+    camp_tunnel_round, diamond_camp, ensure_diamond_camp, only_stone_picks, restore_camp_shaft, route_ready,
+)
 from .diamond_radar import GUIDANCE_RADIUS, OreRadar
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
@@ -1012,6 +1016,11 @@ def _diamond_night_enclosure(state, st) -> bool:
     shelter = _shelter_trail(state, st)[0]
     if shelter is not None and shelter_mining_safety_pause(state, shelter):
         return False
+    camp = diamond_camp(state)
+    if camp is not None and route_ready(camp) and here[1] <= CAMP_MAX_Y:
+        route = camp_route(camp)
+        if route and here in route:
+            return True
     if (shaft := _world_memo(state).get_mine_shaft(dimension="overworld")) is not None:
         if here[1] < shaft["entry"][1] and (
             here == _cell(shaft["lowest_pos"]) or here in shaft_waypoints(state, shaft, target_y=here[1])
@@ -1222,8 +1231,14 @@ def nearby_deep_diamond_shaft(state) -> bool:
         return False
     memo = _world_memo(state)
     shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
-    return (shaft is not None and shaft["lowest_y"] <= DIAMOND_SHAFT_RESUME_Y
-            and math.dist(here, shaft["entry"]) <= DIAMOND_SHAFT_RETURN_RADIUS)
+    if (shaft is not None and shaft["lowest_y"] <= DIAMOND_SHAFT_RESUME_Y
+            and math.dist(here, shaft["entry"]) <= DIAMOND_SHAFT_RETURN_RADIUS):
+        return True
+    camp = memo.get_diamond_camp(dimension="overworld") if memo is not None else None
+    if camp is None or int(camp["depth"]) > _PARTIAL_BRANCH_Y or not route_ready(camp):
+        return False
+    entry = camp.get("shaft_entry") or camp["pos"]
+    return math.dist(here, _cell(entry)) <= DIAMOND_SHAFT_RETURN_RADIUS
 
 
 def pending_diamond_retry(state) -> int | None:
@@ -1287,8 +1302,25 @@ class MineDiamond(Skill):
             if held:
                 card_hit("C-226", "已有钻石不再跳过采钻安全门控")
             return reason
+        repair_ready = camp_pick_repair_ready(state, st)
+        if held < cls.params["count"].default and not repair_ready:
+            camp = diamond_camp(state)
+            if camp is not None and (reason := camp_kit_block(state)) and st.get("pos"):
+                try:
+                    at_surface = _cell(st["pos"])[1] >= 50
+                except Replan:
+                    at_surface = False
+                if at_surface:
+                    card_hit("C-1508", "钻石层营地补给未齐，先在表层补齐再原路下井")
+                    return reason
         # Class gate checks the smallest batch; the instance checks its actual count.
         if not diamond_mining_supplied(state, cls.params["count"].min - held, bare(st.get("dimension"))):
+            if repair_ready:
+                card_hit("C-1508", "铁镐已损坏但营地铁锭与工作台齐备，就地合镐再挖")
+                return ""
+            if only_stone_picks(state):
+                card_hit("C-1508", "背包只有石镐：挖钻石不掉落，先补铁镐")
+                return "石镐挖钻石不掉落，先用铁锭合铁镐后再采钻"
             return "采钻需要耐久足够的铁镐、钻石镐或下界合金镐，请先补镐"
         return ""
 
@@ -1303,6 +1335,8 @@ class MineDiamond(Skill):
         if _stance_cooling(state) or _mining_safety_block(state, st, covered=self.covered_mining):
             return False
         if diamond_mining_supplied(state, missing, bare(st.get("dimension"))):
+            return True
+        if camp_pick_repair_ready(state, st):
             return True
         if held:
             card_hit("C-226", f"现持 {held} 钻不足本批 {self.args['count']} 且无可用镐，拒绝采钻")
@@ -1426,6 +1460,22 @@ class MineDiamond(Skill):
     def mark_failed(self, *, cooldown_s=None) -> None:
         if not getattr(self, "_local_stance_failure", False):
             super().mark_failed(cooldown_s=cooldown_s)
+
+    def _repair_camp_pick(self, ex, state, st):
+        """Replace a broken iron pick at the diamond camp when ingots and a table are on hand."""
+        if not camp_pick_repair_ready(state, st):
+            return False
+        from .iron_gear import CraftIronGear
+
+        craft = CraftIronGear(item="iron_pickaxe")
+        if not craft.can_start(state):
+            return False
+        card_hit("C-1508", "铁镐已损坏且营地铁锭与工作台齐备，就地合镐不回地面")
+        try:
+            yield from craft.run(ex, state)
+        except Replan:
+            return False
+        return _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is not None
 
     def _mine(self, ex, state):
         budget_s = _PROSPECT_BUDGET_S
@@ -1765,7 +1815,10 @@ class MineDiamond(Skill):
             start = _safe_status(ex, state, "overworld")
             check_worksite(start)
             if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
-                raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
+                if not (yield from self._repair_camp_pick(ex, state, start)):
+                    raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
+                start = _safe_status(ex, state, "overworld")
+                check_worksite(start)
             _, wear = _terrain_pick_stock(state)
             guided_ore = _low_wear_diamond_target(state, start, "overworld", wear, exit_reserve=exit_reserve)
             local_only = (guided_ore is None and wear < _PROSPECT_PICK_USES
@@ -1788,6 +1841,16 @@ class MineDiamond(Skill):
             memo = _world_memo(state)
             existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
             primary_route = saved_shaft_route(existing_shaft)
+            dcamp = memo.get_diamond_camp(dimension="overworld") if memo is not None else None
+            if dcamp is not None and route_ready(dcamp) and (
+                    existing_shaft is None
+                    or (_cell(existing_shaft["entry"]) == camp_route(dcamp)[0]
+                        and existing_shaft["lowest_y"] > int(dcamp["depth"]))):
+                restored = restore_camp_shaft(memo, dcamp, existing=existing_shaft)
+                if restored is not None:
+                    existing_shaft = restored
+                    primary_route = saved_shaft_route(existing_shaft)
+                    card_hit("C-1508", f"按钻石层营地来路复用旧井 Y={dcamp['depth']}，不在地表重开阶梯")
             start_cell = _cell(start["pos"])
             surface_retry = start_cell[1] >= 50 and state.count("diamond") == initial
             deep_shaft = existing_shaft is not None and existing_shaft["lowest_y"] <= DIAMOND_SHAFT_RESUME_Y
@@ -1847,6 +1910,12 @@ class MineDiamond(Skill):
             if redirect_route and not night_work and start_cell[1] > _MIN_Y:
                 resume_shallow = True
             resume_workings = resume_workings or resume_shallow or bool(redirect_route)
+            if (dcamp is not None and shelter is None and route_ready(dcamp)
+                    and start_cell == camp_cell(dcamp)):
+                # Already standing on the recorded camp tread: work here, never reopen a surface stair.
+                resume_workings = True
+                approach_shaft = False
+                card_hit("C-1508", f"下一次采钻从钻石层营地 Y={dcamp['depth']} 起工，不从地表重下")
             if shelter is not None:
                 # Neither branch accounting nor descent may share a sealed fallback's workings.
                 approach_shaft, bypass_shaft = False, True
@@ -3107,6 +3176,22 @@ class MineDiamond(Skill):
                 origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
+                if (origin[1] <= 0 and origin == path[-1] and dry_waypoints
+                        and shelter is None and not night_work
+                        and (dcamp is None or origin[1] <= int(dcamp["depth"]) - 4)):
+                    dcamp = yield from ensure_diamond_camp(
+                        ex, state, status, shaft=existing_shaft,
+                        walked=tuple(map(_cell, dry_waypoints)), carve=start_y > 0,
+                    )
+                    if dcamp is not None and _cell(state.pos) != origin:
+                        status = _safe_status(ex, state, "overworld")
+                        check_worksite(status)
+                        landed = _cell(status["pos"])
+                        if landed != origin:
+                            path.append(landed)
+                            waypoints.append(status["pos"])
+                            visited_columns.add((landed[0], landed[2]))
+                            origin = landed
                 if guided_ore is not None:
                     ore_name = _dry_name(mining_block(ex, guided_ore, force=True))
                     if ore_name and ore_name not in DIAMOND_ORES:
@@ -3636,6 +3721,16 @@ class MineDiamond(Skill):
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
                     step = None
+                    if (step is None and dcamp is not None and shelter is None
+                            and (radar_target is None or abs(radar_target[1] - origin[1]) <= 4)
+                            and origin == path[-1] and camp_tunnel_layer(origin, dcamp)
+                            and _cell(_safe_status(ex, state, "overworld")["pos"]) == origin):
+                        moved = yield from camp_tunnel_round(
+                            ex, state, status, dcamp, picks=frozenset(_IRON_PICKS), radar=radar,
+                            deadline=deadline,
+                        )
+                        if moved:
+                            continue
                     if redirect and radar_target is None and origin == path[-1]:
                         directions = redirect_directions(redirect_route, origin, heading, redirect)
                         redirect = 0

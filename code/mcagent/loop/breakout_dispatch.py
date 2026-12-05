@@ -7,8 +7,9 @@ from ..cardhit import card_hit
 from ..client import ApiError, FATAL
 from ..runtime import safety_proximity_hostile
 from ..skills.breakout import BreakoutPitCraft, BreakoutTerrain, BreakoutTravel, safety_intent_blocks_breakout
+from ..skills.combat_eval import RANGED_MOBS
 from ..skills.combat_materials import carried_sword
-from ..skills.items import SOLID_SUPPORT, bare, best_pickaxe, total_placeable
+from ..skills.items import SOLID_SUPPORT, bare, total_placeable
 from ..skills.night_shelter import is_night_shelter_window, shelter_at_stance, shelter_hazard
 from ..skills.safety_escape import EmergencyEscape
 from ..skills.sightline import block_cell
@@ -128,14 +129,25 @@ def choose_breakout_defense(rules, state):
         return None
     cfg = control.config
     sword = carried_sword(state)
-    needs_cover = state.hp < cfg.retreat_hp or not sword
-    cover = needs_cover and (state.count('cobblestone') > 0 if best_pickaxe(state) else total_placeable(state) > 0)
+    target_name = bare(target.get('name')).strip().lower()
+    ranged_standoff = dist > cfg.melee_distance and target_name in RANGED_MOBS
+    materials = total_placeable(state)
+    # The standing box needs four usable blocks; below that the seal would fail on dispatch.
+    needs_cover = state.hp < cfg.retreat_hp or not sword or (ranged_standoff and materials >= 4)
+    cover = needs_cover and materials >= 4
     if needs_cover and not cover:
         control.clear_flee(rules._clock())
         card_hit('C-1353', 'L5 无可用封口材料，解除锁定交还普通避险')
         return None
     if not cover and dist > cfg.melee_distance:
-        return PlanDecision(None, 'idle', '破局 L5 停止追逃，等可就地反击的距离', safety_escape=True)
+        if ranged_standoff:
+            # A shooter backs off faster than the sword can close; normal escape owns this fight.
+            control.clear_flee(rules._clock())
+            card_hit('C-1391', 'L5 远程敌怪超出近战距且材料不足四块，交还普通避险')
+            return None
+        card_hit('C-1391', 'L5 近战等待补两秒唤醒，不裸等')
+        return PlanDecision(None, 'idle', '破局 L5 停止追逃，等可就地反击的距离', safety_escape=True,
+                            idle_wake_on='cooldown', cooldown_remaining_s=2.0)
     if not (escape := rules._build_emergency_escape('flee', state, ignore_cooldown=True)):
         return None
     if not isinstance(escape, EmergencyEscape):

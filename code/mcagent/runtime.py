@@ -1961,6 +1961,37 @@ def safety_flee_required(state: State, st: dict, client, *, rows=None) -> bool:
     return safety_hostiles_overwhelming(state, st, client, rows=rows)
 
 
+def safety_counter_veto(state: State, st: dict, client, *, rows=None) -> bool:
+    """Hard vetoes that still forbid a stationary counter after a stalled close retreat.
+
+    A single ordinary melee mob never vetoes: low HP is why this branch exists, not a
+    reason to keep backpedalling into it. Creepers, groups and an unoccluded ranged
+    threat keep the retreat.
+    """
+    if (state.in_safe_mode or not _dry_grounded(st) or state.get_support().get("risk")
+            or st.get("on_fire")
+            or state.has_contact_fire(st) or state.get_in_wall() is not None):
+        return True
+    if safety_hostiles_overwhelming(state, st, client, rows=rows):
+        return True
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return True
+    from .skills.combat_eval import RANGED_MOBS
+
+    seen = safety_hostile_rows(state, st, client, 6.0) if rows is None else rows
+    for row in seen:
+        name = _mob_name(row)
+        if name not in RANGED_MOBS or not _move_position(row.get("pos")):
+            continue
+        if safety_mob_screened(state, st, row, client=client):
+            continue
+        if math.dist(pos, row["pos"]) <= max(6.0, effective_hostile_flee_dist(state, name)):
+            card_hit("C-1514", f"无遮挡远程敌怪 {name} 仍在射程，保留撤退")
+            return True
+    return False
+
+
 def safety_hostiles_overwhelming(state: State, st: dict, client, *, rows=None) -> bool:
     pos = st.get("pos")
     if not _move_position(pos):

@@ -18,6 +18,10 @@ from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site, _ensure_ore_space,
 )
+from mcagent.skills.diamond_camp import (
+    camp_kit_missing, camp_pick_repair_ready, camp_tunnel_round, ensure_diamond_camp, night_work_ready,
+    only_stone_picks, restore_camp_shaft, rock_column_ok, route_ready, tunnel_heading,
+)
 from mcagent.skills.diamond_site import DIAMOND_ORES, DiamondStanceBlocked, _approach, _safe_status, _standing
 from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
@@ -6542,6 +6546,326 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
         world.items["oak_planks"] -= 2
         world.items["stick"] = 4
         return {"crafted": item, "gained": 4}
+
+
+CAMP_ENTRY = (0, 0, 0)
+CAMP_ROUTE = ((0, 0, 0), (1, -1, 0), (2, -2, 0))
+CAMP_POS = CAMP_ROUTE[-1]
+
+
+def _seed_camp(state, *, route=CAMP_ROUTE, heading=(1, 0), tunnel=()):
+    memo = memo_for(state)
+    return memo.set_diamond_camp(
+        route[-1], dimension="overworld", shaft_entry=route[0], depth=route[-1][1],
+        heading=heading, route=route, tunnel=tunnel,
+    )
+
+
+class DiamondCampTests(unittest.TestCase):
+    def test_first_negative_y_landing_registers_camp_route_and_depth(self):
+        world = ScriptedWorld(pos=(2.5, -2.0, 0.5), blocks={(2, -3, 0): "deepslate"})
+        world.st["dimension"] = "overworld"
+        ex, state = world.session()
+        memo = memo_for(state)
+        shaft = memo.set_mine_shaft(
+            CAMP_ENTRY, lowest_y=-2, lowest_pos=CAMP_POS, heading=(1, 0), route=CAMP_ROUTE,
+        )
+
+        steps = drive(ensure_diamond_camp(ex, state, state.st, shaft=shaft, walked=CAMP_ROUTE), ex, state)
+
+        self.assertEqual(steps, [])
+        camp = memo.get_diamond_camp()
+        self.assertIsNotNone(camp)
+        self.assertEqual(camp["pos"], list(CAMP_POS))
+        self.assertEqual(camp["depth"], -2)
+        self.assertEqual(camp["shaft_entry"], list(CAMP_ENTRY))
+        self.assertEqual(camp["route"], [list(cell) for cell in CAMP_ROUTE])
+
+    def test_missing_shaft_is_restored_from_the_camp_route(self):
+        world = DiamondWorld(items={IRON: 1}, picks={IRON: 250}, held=IRON)
+        _, state = world.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        self.assertIsNone(memo.get_mine_shaft())
+
+        restored = restore_camp_shaft(memo, memo.get_diamond_camp())
+
+        self.assertEqual(restored["entry"], list(CAMP_ENTRY))
+        self.assertEqual(restored["lowest_pos"], list(CAMP_POS))
+        self.assertEqual(saved_shaft_route(restored), [tuple(cell) for cell in CAMP_ROUTE])
+
+    def test_restore_never_overwrites_a_deeper_or_foreign_shaft(self):
+        deep = DiamondWorld(items={IRON: 1}, picks={IRON: 250}, held=IRON)
+        _, state = deep.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        memo.set_mine_shaft(CAMP_ENTRY, lowest_y=-58, lowest_pos=(58, -58, 0), heading=(1, 0))
+        self.assertIsNone(restore_camp_shaft(memo, memo.get_diamond_camp(), existing=memo.get_mine_shaft()))
+
+        foreign = DiamondWorld(items={IRON: 1}, picks={IRON: 250}, held=IRON)
+        _, other = foreign.session()
+        other_memo = memo_for(other)
+        _seed_camp(other)
+        other_memo.set_mine_shaft((9, 0, 9), lowest_y=-30, lowest_pos=(39, -30, 9), heading=(1, 0))
+        self.assertIsNone(restore_camp_shaft(other_memo, other_memo.get_diamond_camp(),
+                                             existing=other_memo.get_mine_shaft()))
+
+    def test_blocked_camp_route_falls_back_to_a_fresh_descent(self):
+        world = DiamondWorld(items={IRON: 1}, picks={IRON: 250}, held=IRON)
+        _, state = world.session()
+        memo = memo_for(state)
+        broken = {
+            "pos": list(CAMP_POS), "depth": -2, "shaft_entry": list(CAMP_ENTRY),
+            "heading": [1, 0], "route": [[0, 0, 0], [3, -3, 0], list(CAMP_POS)],
+            "tunnel": [], "stations": {}, "sealed": True, "created_at": 0.0, "updated_at": 0.0,
+        }
+        self.assertFalse(route_ready(broken))
+        self.assertIsNone(restore_camp_shaft(memo, broken))
+
+    def test_kit_requires_food_spare_pick_and_cobble(self):
+        base = {IRON: 1, "cooked_beef": 8, "stone_pickaxe": 1, "cobblestone": 32, "torch": 1}
+        world = DiamondWorld(items=dict(base), picks={IRON: 250}, held=IRON)
+        _, state = world.session()
+        self.assertEqual(camp_kit_missing(state), ())
+
+        hungry = DiamondWorld(items={**base, "cooked_beef": 2}, picks={IRON: 250}, held=IRON)
+        _, hungry_state = hungry.session()
+        self.assertIn("熟食", " ".join(camp_kit_missing(hungry_state)))
+
+        worn = DiamondWorld(items={"iron_pickaxe": 1, "stone_pickaxe": 1, "cooked_beef": 8,
+                                   "cobblestone": 32, "torch": 1}, picks={IRON: 10}, held=IRON)
+        _, worn_state = worn.session()
+        self.assertIn("备用镐", " ".join(camp_kit_missing(worn_state)))
+
+        poor = DiamondWorld(items={**base, "cobblestone": 4, "cobbled_deepslate": 2}, picks={IRON: 250}, held=IRON)
+        _, poor_state = poor.session()
+        self.assertIn("圆石", " ".join(camp_kit_missing(poor_state)))
+
+    def test_stone_only_pick_cannot_start_diamond_ore_work(self):
+        world = DiamondWorld(items={STONE: 1}, picks={STONE: 250}, held=STONE)
+        _, state = world.session()
+
+        self.assertTrue(only_stone_picks(state))
+        self.assertFalse(MineDiamond(count=1).can_start(state))
+        self.assertIn("石镐", MineDiamond.blocked(state))
+        self.assertIn("不掉落", MineDiamond.blocked(state))
+
+    def test_next_trip_restores_camp_shaft_instead_of_cutting_from_surface(self):
+        blocks = {(2, -3, 0): "deepslate", (2, 0, 0): "deepslate"}
+        world = ProspectWorld(start=(2.5, -2.0, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        self.assertIsNone(memo.get_mine_shaft())
+
+        with self.assertRaises((Replan, EnvBlocked)):
+            drive(MineDiamond(count=1), ex, state)
+
+        shaft = memo.get_mine_shaft()
+        self.assertIsNotNone(shaft)
+        self.assertEqual(shaft["entry"], list(CAMP_ENTRY))
+        self.assertEqual(shaft["lowest_pos"], list(CAMP_POS))
+        self.assertTrue(all(args["pos"][1] <= 0 for op, args in world.calls if op == "dig"))
+
+    def test_surface_start_with_incomplete_camp_kit_is_not_dispatched(self):
+        world = ScriptedWorld(pos=(0.5, 64.0, 0.5), blocks={(0, 63, 0): "grass_block"})
+        world.st["dimension"] = "overworld"
+        ex, state = world.session()
+        _seed_camp(state)
+
+        reason = MineDiamond.blocked(state)
+
+        self.assertIn("营地补给不足", reason)
+        self.assertIn("熟食", reason)
+
+    def test_camp_ingots_and_table_allow_an_in_place_pick_repair(self):
+        world = ScriptedWorld(pos=(2.5, -2.0, 0.5), blocks={(2, -3, 0): "deepslate", (2, 0, 0): "deepslate"})
+        world.st["dimension"] = "overworld"
+        world.items.update({"iron_ingot": 3, "stick": 2, "crafting_table": 1})
+        ex, state = world.session()
+        _seed_camp(state)
+
+        self.assertTrue(camp_pick_repair_ready(state, state.st))
+        self.assertNotIn("请先补镐", MineDiamond.blocked(state))
+
+        world.items.pop("iron_ingot")
+        ex, state = world.session()
+        _seed_camp(state)
+        self.assertFalse(camp_pick_repair_ready(state, state.st))
+        self.assertIn("补镐", MineDiamond.blocked(state))
+
+    def test_camp_survives_a_checkpoint_round_trip(self):
+        world = DiamondWorld(items={IRON: 1}, picks={IRON: 250}, held=IRON)
+        _, state = world.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            _, other_state = DiamondWorld().session()
+            other = memo_for(other_state)
+            self.assertTrue(other.load_checkpoint(path))
+            self.assertEqual(other.get_diamond_camp(), memo.get_diamond_camp())
+
+    def test_tunnel_column_rejects_gravel_or_lava_above(self):
+        sides = ("deepslate",) * 4
+        self.assertTrue(rock_column_ok("deepslate", "deepslate", "stone", "deepslate", sides))
+        self.assertFalse(rock_column_ok("deepslate", "deepslate", "stone", "gravel", sides))
+        self.assertFalse(rock_column_ok("deepslate", "deepslate", "stone", "lava", sides))
+        self.assertFalse(rock_column_ok("deepslate", "deepslate", "stone", "air", sides))
+        self.assertFalse(rock_column_ok("deepslate", "deepslate", "gravel", "deepslate", sides))
+        self.assertFalse(rock_column_ok("lava", "deepslate", "stone", "deepslate", sides))
+
+    def test_tunnel_heading_follows_nearest_same_layer_diamond(self):
+        st = {"pos": [2.5, -2.0, 0.5]}
+        camp = {"pos": [2, -2, 0], "heading": [0, 1]}
+
+        self.assertEqual(tunnel_heading(st, camp, ((2, -2, 9), (0, -2, 0))), (-1, 0))
+        self.assertEqual(tunnel_heading(st, camp, ((0, -8, 0),)), (0, 1))
+
+    def test_night_work_only_on_the_verified_camp_route(self):
+        world = ScriptedWorld(pos=(2.5, -2.0, 0.5), blocks={(2, -3, 0): "deepslate"})
+        world.st.update(dimension="overworld", time_of_day=18000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(CAMP_ENTRY, lowest_y=-2, lowest_pos=CAMP_POS, heading=(1, 0), route=CAMP_ROUTE)
+        _seed_camp(state)
+
+        self.assertTrue(night_work_ready(state, state.st))
+
+        state.st["pos"] = [12.5, -2.0, 0.5]
+        self.assertFalse(night_work_ready(state, state.st))
+
+    def test_camp_tunnel_round_cuts_a_level_lane_and_returns(self):
+        blocks = {(x, y, z): "deepslate" for x in range(2, 6) for y in (-3, -2, -1, 0) for z in (-1, 0, 1)}
+        blocks[(2, -3, 0)] = "deepslate"
+        world = ProspectWorld(start=(2.5, -2.0, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(CAMP_ENTRY, lowest_y=-2, lowest_pos=CAMP_POS, heading=(1, 0), route=CAMP_ROUTE)
+        _seed_camp(state)
+        memo.record_exposed_ore("diamond_ore", "deepslate_diamond_ore", (5, -2, 0), dimension="overworld")
+
+        moved = None
+
+        def flow():
+            nonlocal moved
+            moved = yield from camp_tunnel_round(
+                ex, state, state.st, memo.get_diamond_camp(), steps=1,
+            )
+
+        drive(flow(), ex, state)
+
+        self.assertEqual(moved, 1)
+        camp = memo.get_diamond_camp()
+        self.assertIn([3, -2, 0], camp["tunnel"])
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"],
+                         [[3, -1, 0], [3, -2, 0]])
+        self.assertEqual(world.st["pos"], [2.5, -2.0, 0.5])
+
+
+    def test_camp_route_alone_makes_night_work_dispatchable(self):
+        start, ore = (0.5, -40, 0.5), (1, -40, 0)
+        rock = {(x, y, z): "deepslate" for x in range(-3, 4)
+                for y in range(-44, -36) for z in range(-3, 4)}
+        rock.update({(0, -40, 0): "air", (0, -39, 0): "air", ore: "deepslate_diamond_ore"})
+        world = ProspectWorld(start=start, blocks=rock, exposures={})
+        world.st.update(is_day=False, time_of_day=14000)
+        ex, state = world.session()
+        bind_sections(world, state)
+        route = ((0, 64, 0), *((i % 2, 64 - i, 0) for i in range(1, 105)))
+        memo = memo_for(state)
+        memo.set_diamond_camp(
+            (0, -40, 0), dimension="overworld", shaft_entry=route[0], depth=-40,
+            heading=(1, 0), route=route,
+        )
+        self.assertEqual(memo.get_diamond_camp()["route"][-1], [0, -40, 0])
+        self.assertIsNone(memo.get_mine_shaft())
+
+        self.assertTrue(diamond_night_site(state, state.st))
+        self.assertEqual(MineDiamond.blocked(state), "")
+        self.assertTrue(MineDiamond(count=1).can_start(state))
+
+    def test_planner_holds_night_surface_trip_at_the_diamond_camp(self):
+        world = ScriptedWorld(pos=(2.5, -2.0, 0.5), blocks={(2, -3, 0): "deepslate"})
+        world.st.update(dimension="overworld", is_day=False, time_of_day=14000)
+        world.items.update({"cooked_beef": 8, "iron_pickaxe": 1, "cobblestone": 32, "torch": 1})
+        ex, state = world.session()
+        _seed_camp(state)
+
+        planner = RulePlanner(ledger=())
+        hold = planner._night_mine_surface_wait(state, "gather_wood", food_return=False)
+
+        self.assertIsNotNone(hold)
+        self.assertIsNone(hold.skill)
+        self.assertEqual(hold.idle_wake_on, "day")
+        self.assertIn("冒夜返表", hold.reason)
+
+        state.st["pos"] = [12.5, -2.0, 0.5]
+        self.assertIsNone(planner._night_mine_surface_wait(state, "gather_wood", food_return=False))
+
+    def test_camp_tunnel_turns_away_from_a_gravel_roof(self):
+        blocks = {(x, y, z): "deepslate" for x in range(1, 8) for y in (-3, -2, -1, 0) for z in (-3, -2, -1, 0, 1, 2)}
+        blocks[(3, 0, 0)] = "gravel"
+        world = ProspectWorld(start=(2.5, -2.0, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        memo.record_seen("diamond_ore_known", "deepslate_diamond_ore", (6, -2, 0), dimension="overworld")
+
+        moved = None
+
+        def flow():
+            nonlocal moved
+            moved = yield from camp_tunnel_round(
+                ex, state, state.st, memo.get_diamond_camp(), steps=1,
+            )
+
+        drive(flow(), ex, state)
+
+        self.assertEqual(moved, 1)
+        digs = [args["pos"] for op, args in world.calls if op == "dig"]
+        self.assertEqual(digs, [[2, -1, -1], [2, -2, -1]])
+        self.assertNotIn([3, -1, 0], digs)
+        self.assertIn([2, -2, -1], memo.get_diamond_camp()["tunnel"])
+
+
+    def test_carved_camp_room_returns_to_the_shaft_tread(self):
+        blocks = {
+            (3, -3, 0): "deepslate", (3, -2, 0): "deepslate", (3, -1, 0): "deepslate", (3, 0, 0): "deepslate",
+            (4, -2, 0): "deepslate", (4, -1, 0): "deepslate",
+            (3, -2, 1): "deepslate", (3, -1, 1): "deepslate",
+            (3, -2, -1): "deepslate", (3, -1, -1): "deepslate",
+        }
+        world = ProspectWorld(start=(2.5, -2.0, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+        memo = memo_for(state)
+        shaft = memo.set_mine_shaft(CAMP_ENTRY, lowest_y=-2, lowest_pos=CAMP_POS, heading=(1, 0), route=CAMP_ROUTE)
+
+        drive(ensure_diamond_camp(ex, state, state.st, shaft=shaft, walked=CAMP_ROUTE), ex, state)
+
+        camp = memo.get_diamond_camp()
+        self.assertEqual(camp["pos"], list(CAMP_POS))
+        self.assertEqual(camp["route"], [list(cell) for cell in CAMP_ROUTE])
+        self.assertEqual(state.st["pos"], [2.5, -2.0, 0.5])
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"],
+                         [[3, -1, 0], [3, -2, 0]])
+
+    def test_deepening_from_the_camp_keeps_the_surface_entry(self):
+        world = ScriptedWorld(pos=(6.5, -6.0, 0.5), blocks={(6, -7, 0): "deepslate"})
+        world.st["dimension"] = "overworld"
+        ex, state = world.session()
+        memo = memo_for(state)
+        _seed_camp(state)
+        deeper = ((2, -2, 0), (3, -3, 0), (4, -4, 0), (5, -5, 0), (6, -6, 0))
+
+        drive(ensure_diamond_camp(ex, state, state.st, walked=deeper), ex, state)
+
+        camp = memo.get_diamond_camp()
+        self.assertEqual(camp["depth"], -6)
+        self.assertEqual(camp["route"], [list(cell) for cell in (*CAMP_ROUTE, *deeper[1:])])
+        self.assertEqual(camp["shaft_entry"], list(CAMP_ENTRY))
+        self.assertTrue(route_ready(camp))
 
 
 if __name__ == "__main__":

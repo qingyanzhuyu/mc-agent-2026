@@ -12,13 +12,16 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError, Client
 from ..runtime import (
     Replan, _EDIBLE_FOODS, _same_hostile, has_equipped_armor, lower_melee_out_of_reach,
-    needs_lower_melee_observation, safety_flee_required, safety_mob_screened, safety_proximity_hostile,
+    needs_lower_melee_observation, safety_counter_veto, safety_flee_required, safety_mob_screened,
+    safety_proximity_hostile,
 )
 from .base import rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
-from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, is_clear_space, is_safe_solid_floor, standing_cells
+from .items import (
+    AIR, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, is_clear_space, is_safe_solid_floor, standing_cells,
+)
 from .mining import WATER_BLOCKS, matches_fluid
 from .sightline import Cell, block_cell, eye_pos, feet_pos, point3, voxel_line_cells
 from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, terrain_blocks
@@ -891,8 +894,9 @@ def decide_combat_or_flee(
         evasion = EvasionAssessment(False, 0.0, 0, False, "连续两次撤离未产生有效位移")
         # A stalled retreat waives the win-ratio floor, not hard danger vetoes.
         if (target is not None and stalled_flee_kind(target, radius=radius) == "melee"
-                and not power.force_flee and not safety_flee_required(state, st, ex.client, rows=seen)
-                and (weapon := best_melee_weapon(state, st)) is not None):
+                and not power.force_flee and not safety_counter_veto(state, st, ex.client, rows=seen)
+                and (weapon := best_melee_weapon(state, st) or best_pickaxe(state)) is not None):
+            card_hit("C-1514", f"撤退停滞后用 {weapon} 反击单只近战怪")
             return TacticalDecision("fight", weapon, target, power, evasion, evasion.reason)
         return TacticalDecision("flee", None, target, power, evasion, evasion.reason)
     all_hostiles = [mob for mob in observe_nearby_hostiles(ex, state, radius=max(radius, 16.0))
