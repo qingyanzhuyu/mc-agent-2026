@@ -3042,6 +3042,7 @@ class MainLoop:
                         call_deadline = deadline if watchdog.timeout_s <= 0 else (
                             watchdog.deadline if deadline is None else min(deadline, watchdog.deadline)
                         )
+                        step_origin = self._pos_tuple(self.state.st)
                         if call_deadline is None:
                             done = active_skill.step(self.executor, self.state)
                         else:
@@ -3054,11 +3055,23 @@ class MainLoop:
                             watchdog.observe(self._clock(), name, result)
                             if name == "move_to" or self.state.inventory is not self._breakout_inventory:
                                 self._observe_breakout()
-                            if (name == "move_to" and not (decision.safety_escape or active_skill.name.startswith("breakout_"))
+                            if (name in ("move_to", "control")
+                                    and not (decision.safety_escape or active_skill.name.startswith("breakout_"))
                                     and isinstance(result, dict) and not result.get("interrupted_by")):
                                 failed_move = getattr(self.executor, "last_failed_move", None)
-                                if self._breakout.move(self._pos_tuple({"pos": move_start}), self._pos_tuple(result), name):
-                                    raise Replan("破局 L4：停止无进展的重复移动")
+                                # control 回执没有 move_start：以本步开始时的坐标衡量短控位移。
+                                start = (self._pos_tuple({"pos": move_start}) if move_start is not None
+                                         else step_origin)
+                                end = self._pos_tuple(result)
+                                # 矿梯 dig+control 爬升后紧跟的同格居中 move_to 不是原地重复移动：
+                                # control 推进了有效位移就先清零 L4 计数；小位移的 control 不计数。
+                                if (name == "move_to"
+                                        or (start is not None and end is not None
+                                            and math.dist(start, end) >= self._breakout.config.small_move_distance)):
+                                    if name == "control":
+                                        card_hit("C-1505", "control 有效位移已清零 L4 原地移动计数")
+                                    if self._breakout.move(start, end, name):
+                                        raise Replan("破局 L4：停止无进展的重复移动")
                         if not done:
                             step = active_skill.last or {}
                             if not isinstance(self.executor, Executor) or step.get("op") in (
