@@ -124,6 +124,7 @@ class ObjectiveCandidate:
     step_id: str = ""
     core_step_roi: Optional[float] = None
     side_trip_core_floor: float = 0.0
+    success_rate: float = 1.0  # C-1537：历史成功率折算系数，1.0 表示没有历史证据。
 
 
 @dataclass(frozen=True)
@@ -477,6 +478,7 @@ def collect_objective_candidates(
     side_trip_fails: Optional[Mapping[str, int]] = None,
     side_trip_timeouts: Collection[str] = (),
     core_only: bool = False,
+    goal_success: Optional[Mapping[str, float]] = None,
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
@@ -488,6 +490,7 @@ def collect_objective_candidates(
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
+    from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
     from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
@@ -514,6 +517,7 @@ def collect_objective_candidates(
     abandoned_set = set(abandoned_goals or ())
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
     status = state.snapshot()
+    hungry_sides = focus_ids is None and hungry_without_food(state, status)
     diamond_ready = focus_ids is None and diamond_push_ready(state, is_daytime(state))
     post_diamond = focus_ids is None and diamond_milestone_reached(state, completed_advs)
     armor_is_fallback = focus_ids is None and diamond_armor_is_optional(state, completed_advs)
@@ -565,6 +569,14 @@ def collect_objective_candidates(
             card_hit("C-1082", f"{g.id} 不进入支线菜单：{estimate}")
             suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, "", "side_trip_not_ready", estimate))
             continue
+        side_trip = estimate is not None
+        if hungry_sides and is_side_goal(g.id, side_trip=side_trip):
+            card_hit("C-1537", f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且无存粮，支线 {g.id} 不进入候选")
+            suspended.append(SuspendedGoalInfo(
+                g.id, g.title, g.score, "food>=14", "side_hungry",
+                f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且背包没有食物，先补粮再选支线",
+            ))
+            continue
         if not gear and (info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs)):
             suspended.append(info)
             continue
@@ -599,6 +611,13 @@ def collect_objective_candidates(
             rem_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
         else:
             roi, rem_cost = estimate
+        success_rate = 1.0
+        if goal_success:
+            rate = goal_success.get(g.id)
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(rate) and rate > 0.0:
+                success_rate = min(1.0, float(rate))
+                roi *= success_rate
+                card_hit("C-1537", f"{g.id} 按历史成功率 {success_rate:.2f} 折算 ROI={roi:.4f}")
         missing = tuple(node.id for node in chain[:-1])
         prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in chain[-1].prereq_items)
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
@@ -616,7 +635,6 @@ def collect_objective_candidates(
         if direct_end_entry and g.id == "enter_the_end" and prereqs_met:
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
             card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
-        side_trip = estimate is not None
         budget_s = g.budget_s
         if side_trip:
             step = ledger_map[probe._last_selected_goal_id].for_state(state)
@@ -634,6 +652,7 @@ def collect_objective_candidates(
         if post_diamond and g.id in POST_IRON_CORE_GOALS:
             step = ledger_map[probe._last_selected_goal_id].for_state(state)
             score = 0 if goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo) else step.score
+            # 支线让位的阈值仍用核心步原始 ROI：成功率只决定「选谁」，不改已有承诺语义。
             core_step_roi = score / goals_mod.effective_goal_cost(step, telemetry, state=state)
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
@@ -641,6 +660,7 @@ def collect_objective_candidates(
             progression_priority=progression_priority,
             env_retry=any(memo.goal_env_rank(scope, node.id) == GoalEnvRank.RETRY_LAST for node in chain),
             side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
+            success_rate=success_rate,
         ))
     if focus_ids is None and state.world_scope()[0] == "overworld" and goals_mod.obsidian_pick_ready(state):
         cooling = any(info.missing_predicate == _PORTAL_SKILL_COOLDOWN for info in suspended)
@@ -803,6 +823,7 @@ def resolve_objective(
         post_iron_core_active,
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
+    from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
 
@@ -851,6 +872,10 @@ def resolve_objective(
             return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
     memo = memo_for(state)
     status = state.snapshot()
+    if (not focus_goals and is_side_goal(goal_id, side_trip=diamond_milestone_reached(state, completed_advs))
+            and hungry_without_food(state, status)):
+        card_hit("C-1537", f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且无存粮，拒绝模型选择支线 {goal_id}")
+        return None, [f"目标 {goal_id} 是支线，但饱食 <{HUNGRY_SIDE_MIN_FOOD:g} 且背包没有食物，请先补粮再选"]
     goal = goal.for_state(state)
     focused = goal_id in goals_mod.normalize_goal_ids(focus_goals)
     if focused and goal_id == "prep_diamond_pickaxe":

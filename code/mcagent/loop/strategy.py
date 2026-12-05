@@ -32,6 +32,10 @@ from .diamond_push import (
     SIDE_TRIP_COOLDOWN_S, diamond_milestone_reached, side_trip_estimate,
 )
 from .goal_environment import absence_kinds
+from .goal_success import (
+    MAINLINE_STALL_S, STALLED_SIDE_MAX_BUDGET_S, STALLED_SIDE_MIN_BUDGET_S, STALLED_SIDE_ROTATE_S,
+    GoalSuccessLedger, is_side_goal, stalled_side_ready,
+)
 from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, end_entry_priority, eval_item_expr, goal_landmarks_satisfied,
@@ -78,6 +82,12 @@ _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
 }
 _REPEAT_ENV_BLOCK_LIMIT = 3
 _REPEAT_ENV_HOLD_S = 1200.0
+# C-1537：主线停滞判定的目标集合与「失败」结局；支线轮换只在这些主线连败后介入。
+_STALL_MAINLINE_GOALS = frozenset({
+    FULL_DIAMOND_ARMOR, "shiny_gear", "prep_diamond_pickaxe", "mine_diamond",
+    "lava_bucket", "enter_the_nether", "form_obsidian",
+})
+_STALL_FAIL_OUTCOMES = frozenset({"env_blocked", "max_fails", "budget_exceeded", "no_skill", "timeout"})
 
 
 def env_float(name: str, default: float) -> float:
@@ -165,6 +175,11 @@ class StrategyOrchestrator:
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
         self._last_failure_kind, self._last_failure_detail = {}, {}
+        # C-1537：目标退出时记一次「选中/拿到」，主线久滞时按它折算 ROI 并轮换支线。
+        self.goal_success = GoalSuccessLedger()
+        self._objective_gained = False
+        self._last_score_gain_at = self.clock()
+        self._stalled_side_picked: dict[str, float] = {}
         self._deaths_initialized, self._last_deaths_marker = False, (0, None)
         self._last_is_day, self._deferred_trigger, self._seen_failure_str = None, None, ""
         self._had_taming_items = False
@@ -251,6 +266,7 @@ class StrategyOrchestrator:
         self._objective_skill_elapsed_s = 0.0
         self._objective_step = None
         self._objective_skill_name = None
+        self._objective_gained = False
         self._objective_advancement_count = len(self.planner.rules.completed_advancements)
 
     def set_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
@@ -448,6 +464,39 @@ class StrategyOrchestrator:
         if count > self._objective_advancement_count:
             self._objective_advancement_count = count
             self._objective_skill_elapsed_s = 0.0
+            self._objective_gained = True
+            self._note_score_gain()
+
+    def _note_score_gain(self) -> None:
+        """记录最近一次涨分时刻；支线轮换名单随涨分清空。"""
+        self._last_score_gain_at = self.clock()
+        self._stalled_side_picked.clear()
+
+    def _mainline_failure_streak(self) -> bool:
+        """最近 3 次主线退出都失败，或当前主线已连续 3 次战术失败。"""
+        recent = [record for record in self.recent_objectives if record.goal_id in _STALL_MAINLINE_GOALS][-3:]
+        if len(recent) >= 3 and all(record.outcome in _STALL_FAIL_OUTCOMES for record in recent):
+            return True
+        obj = self.current_objective
+        if obj is None or obj.goal_id not in _STALL_MAINLINE_GOALS:
+            return False
+        return max(
+            self._consecutive_goal_fails.get(obj.goal_id, 0),
+            self.planner.rules.ep_goal_fails.get(obj.goal_id, 0),
+        ) >= 3
+
+    def mainline_stall_active(self, state: State, now: float) -> bool:
+        """白天、45 分钟没涨分且主线连败：战略层改选顺手支线。"""
+        if self.planner.target_goal or self._side_trip() is not None:
+            return False
+        obj = self.current_objective
+        if obj is not None and obj.goal_id in self._stalled_side_picked:
+            return False  # 本轮轮换的支线还没做完，不再被地标/周期复核打断。
+        if is_daytime(state) is not True:
+            return False
+        if now - self._last_score_gain_at < MAINLINE_STALL_S:
+            return False
+        return self._mainline_failure_streak()
 
     def is_iron_complete(self, state: State) -> bool:
         iron_goal = self.planner.rules.ledger_map.get("smelt_iron")
@@ -538,7 +587,7 @@ class StrategyOrchestrator:
             exclude_goals=excluded,
             remaining_match_s=self.remaining_match_s(now), side_trip_fails=self.side_trip_fail_history(),
             side_trip_timeouts=self.side_trip_timeouts,
-            core_only=core_only,
+            core_only=core_only, goal_success=self.goal_success.rates(rules.telemetry),
         )[0]
 
     def rule_objective(
@@ -568,10 +617,30 @@ class StrategyOrchestrator:
         memo = memo_for(state)
         bootstrap = not self.is_iron_complete(state)
         core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
+        stalled = direct_goal is None and not prefer_core and self.mainline_stall_active(state, t_now)
+        stalled_side: dict[str, bool] = {}
+        if stalled:
+            status = state.snapshot()
+            for candidate in candidates:
+                if (candidate.score <= 0 or not candidate.prereqs_met or candidate.env_retry
+                        or not (candidate.side_trip or is_side_goal(candidate.goal_id))):
+                    continue
+                if t_now - self._stalled_side_picked.get(candidate.goal_id, float("-inf")) < STALLED_SIDE_ROTATE_S:
+                    continue
+                spec = rules.ledger_map.get(candidate.goal_id)
+                if spec is None:
+                    continue
+                try:
+                    ready = stalled_side_ready(spec, state, status, memo, registry=p.registry)
+                except Exception:  # One skill's best-effort gate must not break the menu.
+                    ready = False
+                if ready:
+                    stalled_side[candidate.goal_id] = True
 
         def rank_key(c: objective.ObjectiveCandidate) -> tuple:
+            side_rank = 1 if c.goal_id in stalled_side else 0
             if c.side_trip and c.score > 0:
-                return not c.env_retry, False, False, False, True, 0, False, c.marginal_roi
+                return side_rank, not c.env_retry, False, False, False, True, 0, False, c.marginal_roi
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -592,6 +661,7 @@ class StrategyOrchestrator:
             if bootstrap and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
                 mult *= 1.6
             return (
+                side_rank,
                 not c.env_retry,
                 is_focused,
                 c.sleep_now,
@@ -624,10 +694,19 @@ class StrategyOrchestrator:
         if tunnel_budget > budget_s:
             card_hit("C-1533", f"{best.goal_id} 改从矿道/营地修隧道，预算 {budget_s:g}s 放宽到 {tunnel_budget:g}s")
             budget_s = tunnel_budget
+        if best.goal_id in stalled_side:
+            budget_s = min(max(budget_s, STALLED_SIDE_MIN_BUDGET_S), STALLED_SIDE_MAX_BUDGET_S)
+            self._stalled_side_picked[best.goal_id] = t_now
+            card_hit("C-1537", f"主线 {MAINLINE_STALL_S / 60:.0f} 分钟没涨分且最近连败，轮支线 {best.goal_id}，限 {budget_s:g}s")
+        stat = self.goal_success.stat(best.goal_id, rules.telemetry)
+        rate_note = (f"成功率{best.success_rate:.2f}({stat.gained}/{stat.selected})" if stat.selected
+                     else f"成功率{best.success_rate:.2f}(无历史)")
+        if best.goal_id in stalled_side:
+            rate_note += "，主线久滞轮支线"
         return Objective(
             goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
             side_trip_core_floor=best.side_trip_core_floor if best.side_trip else None,
-            why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
+            why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s，{rate_note}）",
         )
 
     def drop_held_objective(self, state: State, *, now: Optional[float] = None) -> bool:
@@ -722,6 +801,10 @@ class StrategyOrchestrator:
         })
 
     def record_objective_history(self, obj: Objective, *, outcome: str, failure_kind: str, now: float, detail: str = "") -> None:
+        gained = outcome == "achieved" or self._objective_gained
+        self.goal_success.record_outcome(obj.goal_id, gained=gained)
+        if gained:
+            self._note_score_gain()
         self.recent_objectives.append(ObjectiveRecord(
             goal_id=obj.goal_id, outcome=outcome, failure_kind=failure_kind,
             elapsed_s=round(self.current_objective_elapsed(now), 1), detail=detail,

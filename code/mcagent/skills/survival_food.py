@@ -40,7 +40,8 @@ from .recipes import CraftWindowFault, EmptyCraftReceipt, craft_item_verified, c
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH,
-    Cell, Point3, block_cell, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
+    Cell, Point3, block_cell, block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist,
+    feet_pos, point3,
 )
 from .surface_return import is_underground
 from .survival import _on_ground, _stand_for
@@ -164,6 +165,7 @@ _FOOD_SOURCE_WAKE_DISTANCE = 16.0
 _FOOD_SOURCE_NEAR_WAKE_RADIUS = 24.0
 _FOOD_SOURCE_FAR_WAKE_DELAY_S = 90.0
 _FOOD_SOURCE_LOW_HP_RETRY_S = 120.0
+_FOOD_LANDMARK_WAKE_DIST = 64.0
 _MISSING_LOCAL_FOOD_RETRY_S = 120.0
 _FOOD_SOURCE_STRIDE_BACKOFF_S = 120.0
 _FOOD_SOURCE_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
@@ -217,6 +219,15 @@ def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
         card_hit("C-653", f"放弃当前猎物并冷却：{reason}")
     else:
         card_hit("C-724", f"放弃追丢或未捕获的猎物并冷却：{reason}")
+
+
+def _food_landmark_cells(state: State, dimension: str) -> frozenset[tuple[str, Cell]]:
+    """Animal leads currently in the world memo, tagged by kind so a new one is visible."""
+    memo = memo_for(state)
+    return frozenset(
+        (kind, cell) for kind in _FOOD_ANIMAL_LANDMARKS
+        for cell in memo.landmarks(kind, dimension=dimension)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +295,7 @@ class FoodSourceWait:
     wide: bool = False
     cook_wait: _CookSiteWait | None = None
     local_sources_missing: bool = False
+    landmark_cells: frozenset[tuple[str, Cell]] = frozenset()
 
     @classmethod
     def observe(cls, error: EnvBlocked, state: State, *, now: float, startup: bool) -> FoodSourceWait:
@@ -292,8 +304,9 @@ class FoodSourceWait:
             origin = feet_pos(state.st)
         except Replan:
             origin = None
+        scope = state.world_scope()
         return cls(
-            state.world_scope(), origin, time.monotonic(), state.inventory_at,
+            scope, origin, time.monotonic(), state.inventory_at,
             tuple(state.count(item) for item in FOOD_RESTORE), seen_prey,
             now, startup and isinstance(error, FoodSourceBlocked) and error.empty_scan,
             _food_fallback_inputs(state),
@@ -301,6 +314,22 @@ class FoodSourceWait:
             wide=isinstance(error, FoodSourceBlocked) and error.wide,
             cook_wait=error.cook_wait if isinstance(error, FoodSourceBlocked) else None,
             local_sources_missing=isinstance(error, FoodSourceBlocked) and error.local_sources_missing,
+            landmark_cells=_food_landmark_cells(state, scope[0]),
+        )
+
+    def new_food_landmark(self, state: State, feet: Point3) -> bool:
+        """The roadside scan records a fresh animal lead, which is evidence the wait never sees."""
+        dimension = self.scope[0]
+        if state.world_scope()[0] != dimension:
+            return False
+        fresh = _food_landmark_cells(state, dimension).difference(self.landmark_cells)
+        if not fresh:
+            return False
+        cache = voxel_cache_for(state)
+        return any(
+            math.dist(feet, block_center(cell)) <= _FOOD_LANDMARK_WAKE_DIST
+            and not cache.is_unreachable(_FOOD_LANDMARK_KEY, cell, dimension=dimension)
+            for _, cell in fresh
         )
 
     def wake_reason(self, state: State, status: dict, *, now: float, read_only: bool) -> str:
@@ -332,6 +361,10 @@ class FoodSourceWait:
             feet = feet_pos(status)
         except Replan:
             return ""
+        if self.new_food_landmark(state, feet):
+            if not read_only:
+                card_hit("C-1549", "补粮挂起期间沿途扫到 64 格内新食源动物地标，解除挂起立即复查")
+            return "沿途增量扫描登记了新食源地标，解除补粮挂起"
         if not state.inventory_dirty and state.inventory_at > self.inventory_at and any(
             current and not old for old, current in zip(self.local_inputs, _food_fallback_inputs(state))
         ):

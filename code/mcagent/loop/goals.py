@@ -488,9 +488,11 @@ _ARCHAEOLOGY_SNIFFER_EDITABLE: tuple[str, ...] = (
     "code/mcagent/skills/archaeology_sniffer.py",
     "code/tests/test_archaeology_sniffer.py",
 )
-_FISHING_STOCK = ("fishing_rod|string>=2", "gather_string", (("count", 2),))
-_BOW_STOCK = ("bow|string>=3", "gather_string", (("count", 3),))
-_CROSSBOW_STOCK = ("crossbow|string>=2", "gather_string", (("count", 2),))
+_FISHING_STOCK = ("fishing_rod|string>=2", "gather_string",
+                  (("count", 2), ("product", "fishing_rod")))
+_BOW_STOCK = ("bow|string>=3", "gather_string", (("count", 3), ("product", "bow")))
+_CROSSBOW_STOCK = ("crossbow|string>=2", "gather_string",
+                   (("count", 2), ("product", "crossbow")))
 _STRING_GOAL_STOCK = {
     "fishy_business": _FISHING_STOCK[0], "shoot_arrow": _BOW_STOCK[0],
     "ol_betsy": _CROSSBOW_STOCK[0], "whos_the_pillager_now": _CROSSBOW_STOCK[0],

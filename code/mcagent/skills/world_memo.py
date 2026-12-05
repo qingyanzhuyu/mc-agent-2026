@@ -649,6 +649,12 @@ def _parse_death_entry(row: Any) -> dict[str, Any] | None:
         if (retry_at := _finite_float(row["recovery_retry_at"])) is None:
             return None
         entry["recovery_retry_at"] = retry_at
+    for key in ("respawn_at", "pickup_s", "pickup_dist"):
+        if key in row:
+            value = _finite_float(row[key])
+            if value is None or value < 0:
+                return None
+            entry[key] = value
     return entry
 
 
@@ -3893,6 +3899,15 @@ class WorldResourceMemo:
             card_hit("C-1344", death["deferred_reason"] + "（C-1323）")
             return True
 
+    def note_corpse_respawn(self, dimension, death_id, *, now) -> None:
+        """Stamp the first respawn-priority planning pass for the pickup-time audit."""
+        with self._lock:
+            death = self._death(dimension, death_id)
+            if death is None or death["status"] != "pending" or "respawn_at" in death:
+                return
+            death["respawn_at"] = now
+            self.checkpoint_revision += 1
+
     def defer_corpse_recovery(self, dimension, death_id, reason, *, now, cooldown_s=0) -> None:
         with self._lock:
             death = self._death(dimension, death_id)
@@ -3905,7 +3920,7 @@ class WorldResourceMemo:
                 self.checkpoint_revision += 1
                 card_hit("C-1102", f"死亡#{death_id}延后: {reason}")
 
-    def record_corpse_pickup(self, dimension, death_id, gained) -> bool:
+    def record_corpse_pickup(self, dimension, death_id, gained, *, now=None, distance=None) -> bool:
         with self._lock:
             death = self._death(dimension, death_id)
             if not death or death["status"] != "pending":
@@ -3917,10 +3932,20 @@ class WorldResourceMemo:
                 return False
             for name, count in counts.items():
                 recovered[name] = recovered.get(name, 0) + count
+            pickup_at = _finite_float(self._clock() if now is None else now)
+            if pickup_at is not None and "pickup_s" not in death:
+                started = _finite_float(death.get("respawn_at", death["recorded_at"]))
+                if started is not None:
+                    death["pickup_s"] = max(0.0, pickup_at - started)
+            walked = _finite_float(distance)
+            if walked is not None and walked >= 0 and "pickup_dist" not in death:
+                death["pickup_dist"] = walked
             if recovered == death["lost_items"]:
                 death["status"] = "recovered"
             self.checkpoint_revision += 1
             card_hit("C-1102", f"死亡#{death_id}捡回: {counts}")
+            if "pickup_s" in death:
+                card_hit("C-1538", f"死亡#{death_id}从重生存档到捡到 {death['pickup_s']:.1f} 秒，写入台账")
             return True
 
     def should_attempt_corpse_recovery(

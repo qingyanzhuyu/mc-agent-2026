@@ -20,7 +20,10 @@ from .camp_plan import (
 )
 from .field import _grounded, _standable_cell
 from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
-from .mine_return import has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine
+from .mine_return import (
+    _blocks_open_ceiling, _ceiling_cells, _match_ceiling_names,
+    has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine,
+)
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .recipes import craft_table_cooling
 from .sightline import Cell, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, point3, voxel_line_cells
@@ -382,12 +385,78 @@ def stash_trip_due(status: Mapping) -> bool:
     ))
 
 
-def deposit_at_surface(ex: Executor, status: Mapping, camp: Mapping) -> bool:
+def _camp_roof_stand(status: Mapping, camp: Mapping) -> bool:
+    pos = camp.get("pos")
+    if not pos:
+        return False
     x, y, z = block_cell(status["pos"])
-    cx, cy, cz = camp["pos"]
+    cx, cy, cz = pos
     # The known camp roof is surface infrastructure, not evidence of a mine.
-    return ((camp.get("shelter_tier", 0) >= 1 and cy <= y <= cy + 1 and max(abs(x - cx), abs(z - cz)) <= 2)
-            or has_open_mine_ceiling(ex, status["pos"]))
+    return camp.get("shelter_tier", 0) >= 1 and cy <= y <= cy + 1 and max(abs(x - cx), abs(z - cz)) <= 2
+
+
+def deposit_at_surface(ex: Executor, status: Mapping, camp: Mapping) -> bool:
+    return _camp_roof_stand(status, camp) or has_open_mine_ceiling(ex, status["pos"])
+
+
+def stash_surface_stand(state: State, status: Mapping, camp: Mapping) -> bool:
+    """Cache-only surface evidence for a ≤32-block stash trip.
+
+    `_reach_deposit_chest` re-checks the live ceiling before opening anything; this gate
+    only stops dispatching a trip from a stand whose roof is already known to be solid.
+    """
+    if _camp_roof_stand(status, camp):
+        return True
+    view = getattr(state, "terrain_view", None)
+    if view is None:
+        return False
+    cells = _ceiling_cells(*block_cell(status["pos"]))
+    names = view.prefetch_names(cells, cache_only=True)
+    return _match_ceiling_names((names.get(cell) for cell in cells), _blocks_open_ceiling) is False
+
+
+STORAGE_WAIT_BACKOFF_S = 15.0
+_STORAGE_WAITS: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], Cell], float]] = WeakKeyDictionary()
+
+
+def _prune_storage_waits(waits: dict[tuple[tuple[str, int, int], Cell], float], now: float) -> None:
+    for key, until in tuple(waits.items()):
+        if until <= now:
+            del waits[key]
+
+
+def note_storage_wait(state: State) -> None:
+    """Short cell-scoped backoff after a `_DepositDeferred` so the same stand cannot retry at 0 s."""
+    st = state.st if isinstance(state.st, Mapping) else {}
+    pos = st.get("pos")
+    if not pos:
+        return
+    try:
+        cell = block_cell(pos)
+    except Replan:
+        return
+    waits = _STORAGE_WAITS.setdefault(state, {})
+    now = monotonic()
+    waits[(state.world_scope(), cell)] = now + STORAGE_WAIT_BACKOFF_S
+    _prune_storage_waits(waits, now)
+
+
+def storage_wait_active(state: State) -> bool:
+    """Whether this exact stand just deferred storage; moving to another cell clears the wait."""
+    waits = _STORAGE_WAITS.get(state)
+    if not waits:
+        return False
+    st = state.st if isinstance(state.st, Mapping) else {}
+    pos = st.get("pos")
+    if not pos:
+        return False
+    now = monotonic()
+    _prune_storage_waits(waits, now)
+    try:
+        cell = block_cell(pos)
+    except Replan:
+        return False
+    return now < waits.get((state.world_scope(), cell), 0.0)
 
 
 def deposit_short_approach_worthwhile(plan: Sequence[tuple[str, int]]) -> bool:

@@ -39,7 +39,9 @@ from .sightline import (
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
 from .tunnel_seal import TunnelSeal, protected_tunnel_seal, tunnel_hostile_isolated
 from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
-from .world_memo import is_water_bucket_source, memo_for, nearest_water_source
+from .world_memo import (
+    BIOME_BLOCK_FINGERPRINTS, is_water_bucket_source, memo_for, nearest_water_source,
+)
 
 if TYPE_CHECKING:
     from ..runtime import Executor, InWallHurt, State
@@ -85,6 +87,24 @@ _SHORELESS_COOLDOWN_S = 60.0
 _SHORELESS_MAX_COOLDOWN_S = 300.0
 _RESURFACE_RADIUS = 2.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
+_SPAWN_LAST_RESORT_LEGS = 4  # Blind legs without any lead before the recorded respawn platform is admissible again.
+_SPAWN_BANK_RADIUS = 2  # The recorded respawn cell can sit at a corner of its own platform.
+_SPAWN_BANK_COOLDOWN_S = 120.0  # A failed ladder or Y=64 pathfind must not re-target the platform every dispatch.
+# The offshore radar only sees 16 m of water.  Beyond it the memo already knows
+# where the explored land is; a camp/bed/table or a land-biome landmark is a
+# verified-observation bearing, not a guessed coordinate (see `_memo_land_bearing`).
+_MEMO_LAND_MIN_DIST = 16.0
+_MEMO_LAND_MAX_DIST = 96.0
+_MEMO_LAND_MAX_RISE = 24  # A land record inside a deep cave is not a swim target.
+_MEMO_LAND_MAX_DROP = 6
+_MEMO_LAND_RECHECK_S = 5.0
+_MEMO_LAND_ARRIVE_DIST = 3.0
+_MEMO_LAND_SWITCH_RATIO = 1.5  # Keep the current bearing unless another lead is much closer.
+_MEMO_LAND_PLATFORM_RADIUS = 6  # Same-platform records share the floating slab's footprint.
+_MEMO_LAND_LANDMARK_KINDS: tuple[str, ...] = tuple(sorted(
+    (set(BIOME_BLOCK_FINGERPRINTS) - {"warm_ocean_ruins"})
+    | {"village", "pillager_outpost", "bee_nest"},
+))
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
 _NIGHT_OPEN_WATER_RADIUS = 5
 _NIGHT_SWIM_EXTRA_PULSES = 30
@@ -154,6 +174,9 @@ class _OpenWaterSearch:
     scope: tuple[str, int, int]
     blind_yaw: float = 0.0
     blind_pulses: int = 0
+    blind_legs: int = 0
+    spawn_last_resort: bool = False
+    spawn_failed_until: float = 0.0
     detour_idx: int = 0
     scan_origin: tuple[float, float, float] | None = None
     rescan_at: float = 0.0
@@ -162,6 +185,8 @@ class _OpenWaterSearch:
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
     bypassed_shore: Cell | None = None
+    memo_guide: Cell | None = None
+    memo_recheck_at: float = 0.0
     shoreless_origin: tuple[float, float, float] | None = None
     shoreless_until: float = 0.0
     shoreless_delay_s: float = 0.0
@@ -1048,12 +1073,145 @@ def _above_water(state: "State", pos: tuple[float, float, float]) -> bool:
     )
 
 
+def _standable_spawn(ex: "Executor", cache: Any, dim: str, spawn: Cell) -> bool:
+    """The recorded respawn cell is land only if its own column still has a solid floor and air."""
+    x, y, z = spawn
+    cells = ((x, y - 1, z), (x, y, z), (x, y + 1, z))
+    try:
+        blocks = terrain_blocks(ex.client, cells, cache=cache, dimension=dim,
+                                force=True, reason="回游出生石台前复核承重")
+    except ApiError:
+        return False
+    return (is_safe_solid_floor(blocks.get(cells[0]))
+            and all(_covered_block_name(blocks.get(cell)) in _COVERED_AIR for cell in cells[1:]))
+
+
+def _spawn_bank(state: "State", dim: str, shore: Cell) -> bool:
+    """A shore cell on the recorded respawn platform, the last known land after a lost shore."""
+    spawn = memo_for(state).get_spawn(dimension=dim)
+    return (spawn is not None and shore[1] == spawn[1]
+            and abs(shore[0] - spawn[0]) <= _SPAWN_BANK_RADIUS
+            and abs(shore[2] - spawn[2]) <= _SPAWN_BANK_RADIUS)
+
+
+def _spawn_bank_ladder(
+    ex: "Executor", st: dict, cache: Any, dim: str, shore: Cell,
+) -> Optional[tuple[Cell, Cell]]:
+    """Two water cells for a staircase under a floating respawn platform edge.
+
+    `shore` is the Y=64 feet cell on top of the Y=63 platform. A straight pathfinder
+    move there cannot climb from the water (ep-001017: 24 timeouts, then the retreat
+    dug out the spawn platform from below). Placing block 1 against the platform's
+    bottom face and block 2 beside it gives a Y=63 tread: one normal +1 step to the
+    platform. Both cells must be open water; the caller abandons the bank if either
+    place fails, because a bottom-face placement is not guaranteed by the gateway.
+    """
+    if dim != "overworld" or shore[1] != SEA_SURFACE_Y + 1:
+        return None
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None or st.get("submerged") is not False:
+        return None
+    sx, sy, sz = shore
+    anchor = (sx, sy - 2, sz)
+    if anchor[1] != SEA_SURFACE_Y - 1 or anchor[1] != block_cell(pos)[1]:
+        return None  # The ladder height only matches a surface swimmer at the waterline.
+    platform = (sx, sy - 1, sz)
+    if is_protected_cell(platform) or is_protected_cell(anchor):
+        return None
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        chain(
+            ((sx + dx, anchor[1] + h, sz + dz) for dx, dz in _CARDINALS for h in (0, 1, 2)),
+            (platform, anchor),
+        ),
+        reason="出生浮台贴顶台阶的底块、水面与净空", fresh=True, opaque=False,
+    )
+    if not _covered_floor(read(platform)) or _covered_block_name(read(anchor)) not in _WATER_BLOCKS:
+        return None
+    best = None
+    for dx, dz in sorted(
+        _CARDINALS,
+        key=lambda d: (sx + d[0] + 0.5 - pos[0]) ** 2 + (sz + d[1] + 0.5 - pos[2]) ** 2,
+    ):
+        step = (sx + dx, anchor[1], sz + dz)
+        if step in (anchor, platform) or nav.overlaps_player_aabb(pos, step) or is_protected_cell(step):
+            continue
+        if (_covered_block_name(read(step)) not in _WATER_BLOCKS
+                or _covered_block_name(read((sx + dx, anchor[1] + 1, sz + dz))) not in _COVERED_AIR
+                or _covered_block_name(read((sx + dx, anchor[1] + 2, sz + dz))) not in _COVERED_AIR):
+            continue
+        best = (anchor, step)
+        break
+    return best
+
+
+def _memo_land_bearing(
+    state: "State", dim: str, pos: tuple[float, float, float], search: _OpenWaterSearch,
+    tried: set[Cell], *, bypassed: Cell | None,
+) -> Cell | None:
+    """Nearest recorded surface land from the memo, used as a swim bearing.
+
+    The 16 m offshore radar cannot see a real beach across open water, so without
+    this the swim falls back to a golden-angle blind leg or the isolated respawn
+    platform.  Mid-game the memo already holds the camp and land-biome landmarks
+    (ep-001017: 262 s around a 3x3 slab while savanna records sat 70-83 m away).
+    Candidates are surface records only: camp/bed/table, the confirmed respawn
+    bed, and land-biome landmarks.  Nothing on the platform just bypassed, and
+    nothing further than 96 m, because that is no longer a swim destination.
+    """
+    now = time.monotonic()
+    guide = search.memo_guide
+    gap: float | None = None
+    if guide is not None:
+        gap = math.hypot(guide[0] + 0.5 - pos[0], guide[2] + 0.5 - pos[2])
+        if not _MEMO_LAND_ARRIVE_DIST <= gap <= _MEMO_LAND_MAX_DIST:
+            search.memo_guide = guide = None
+            gap = None
+        elif now < search.memo_recheck_at:
+            return guide
+    fx, fy, fz = block_cell(pos)
+    memo = memo_for(state)
+    raw: list[Any] = []
+    if (camp := memo.get_camp(dimension=dim)) is not None:
+        raw.extend(camp.get(key) for key in ("pos", "bed", "crafting_table"))
+    if (bed := memo.get_respawn_bed(dimension=dim)) is not None:
+        raw.extend((bed.get("pos"), bed.get("foot")))
+    for kind in _MEMO_LAND_LANDMARK_KINDS:
+        raw.extend(memo.landmarks(kind, dimension=dim))
+    best, best_sq = None, _MEMO_LAND_MAX_DIST ** 2
+    seen: set[Cell] = set()
+    for value in raw:
+        vec = _valid_vec3(value)
+        if vec is None:
+            continue
+        x, y, z = block_cell(vec)
+        if (x, z) == (fx, fz) or (x, y, z) in tried:
+            continue
+        if not fy - _MEMO_LAND_MAX_DROP <= y <= fy + _MEMO_LAND_MAX_RISE:
+            continue
+        if (bypassed is not None
+                and (x - bypassed[0]) ** 2 + (z - bypassed[2]) ** 2 <= _MEMO_LAND_PLATFORM_RADIUS ** 2):
+            continue  # A record sharing the bypassed platform is not new land.
+        seen.add((x, y, z))
+        dsq = (x - fx) ** 2 + (z - fz) ** 2
+        if _MEMO_LAND_MIN_DIST ** 2 <= dsq < best_sq:
+            best, best_sq = (x, y, z), dsq
+    if guide is not None and gap is not None and guide in seen and (
+        best is None or best_sq * _MEMO_LAND_SWITCH_RATIO ** 2 >= gap ** 2
+    ):
+        best = guide  # Keep the current bearing unless the new lead is much closer.
+    search.memo_guide, search.memo_recheck_at = best, now + _MEMO_LAND_RECHECK_S
+    return best
+
+
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
     *, submerged: bool, local_bank: Cell | None = None,
 ) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"], Cell | None]:
     search = _open_water_search(state)
+    if time.monotonic() < search.spawn_failed_until:
+        search.spawn_last_resort = False  # The ladder/pathfind just failed; swim out before retrying.
 
     if pos is not None:
         fy = math.floor(pos[1])
@@ -1077,7 +1235,10 @@ def _open_water_heading(
 
         shore = local_bank or (search.shore if search.shore not in tried_shores else None)
         bypassed = search.bypassed_shore
-        if bypassed is not None and shore is not None and _floating_ocean_bank(ex, cache, dim, shore):
+        spawn_platform = (search.spawn_last_resort and shore is not None
+                          and _spawn_bank(state, dim, shore))
+        if (bypassed is not None and shore is not None and not spawn_platform
+                and _floating_ocean_bank(ex, cache, dim, shore)):
             tried_shores.add(shore)
             card_hit("C-566", "离岛后忽略雷达发现的悬空高岸")
             shore = None
@@ -1089,11 +1250,31 @@ def _open_water_heading(
         if submerged and footing is not None and footing[1] > fy + 2:
             footing = None
         spawn = memo_for(state).get_spawn(dimension=dim) if shore is None and footing is None else None
+        if spawn is not None and time.monotonic() < search.spawn_failed_until:
+            spawn = None  # After a failed ladder, do not turn back to the same floating bank during cooldown.
+        guide = None
+        if shore is None and footing is None:
+            guide = _memo_land_bearing(state, dim, pos, search, tried_shores, bypassed=bypassed)
+            if guide is not None:
+                # A recorded camp or land landmark outranks the isolated respawn
+                # platform: it is real explored land, not a guessed coordinate.
+                spawn = None
         if bypassed is not None and spawn is not None and (
             spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
         ):
-            card_hit("C-566", "远离悬空高岸后不再折返同一浮台的出生点")
-            spawn = None
+            # C-566 keeps the next dispatch away from the platform it just bypassed.
+            # Once several blind legs found no other lead, however, the recorded respawn
+            # cell is the only known land: a verified solid column there is admissible
+            # again instead of circling open water forever (ep-000898: 373 s, 100 runs).
+            if (not submerged and search.blind_legs >= _SPAWN_LAST_RESORT_LEGS
+                    and time.monotonic() >= search.spawn_failed_until
+                    and _standable_spawn(ex, cache, dim, spawn)):
+                card_hit("C-1466", "盲游多段仍无岸，回游已核实的出生石台落脚")
+                search.spawn_last_resort = True
+            else:
+                card_hit("C-566", "远离悬空高岸后不再折返同一浮台的出生点")
+                search.spawn_last_resort = False
+                spawn = None
         target = shore or footing or spawn
         if target is not None:
             dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
@@ -1123,9 +1304,22 @@ def _open_water_heading(
                     "spawn" if spawn is not None else "shore"
                 ), (target if spawn is None else None)
 
+        if guide is not None:
+            # No radar stance, no recent footing and no admissible respawn cell:
+            # swim the recorded land bearing instead of a blind golden-angle leg.
+            dx, dz = guide[0] + 0.5 - pos[0], guide[2] + 0.5 - pos[2]
+            if math.hypot(dx, dz) >= 1.0:
+                if search.detour_idx:
+                    card_hit("C-1535", "朝记忆陆地直游未推进，侧向绕开水面障碍")
+                else:
+                    card_hit("C-1535", "16m 雷达无岸，按记忆中的营地/陆地地标游向真实岛岸")
+                return (math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search,
+                        "shore", None)
+
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
         search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
         search.blind_pulses = 0
+        search.blind_legs += 1
         card_hit("C-388", "没有陆地线索，跨派发短程试游后换向")
     # Count before yielding so aborting this generator cannot restart the leg.
     search.blind_pulses += 1
@@ -2612,6 +2806,54 @@ def escape_water_to_shore(
             "place", lambda: ex.place(block, pos=step_pos), on_ok=remember_step, item=block, pos=step_pos,
         ))
 
+    def retire_spawn_bank(bank: Cell) -> None:
+        # ep-001017: after the platform was admitted as a last resort, every dispatch
+        # pathfound to Y=64, timed out, dived under the slab and dug out the spawn
+        # platform. Clear the admission and swim out before trying that bank again.
+        search = _open_water_search(state)
+        search.spawn_last_resort = False
+        search.spawn_failed_until = time.monotonic() + _SPAWN_BANK_COOLDOWN_S
+        search.blind_legs = 0
+        search.bypassed_shore = bank
+
+    def swim_toward_spawn_step(cell: Cell) -> Generator[dict, None, bool]:
+        nonlocal st
+        pos = _valid_vec3(st.get("pos"))
+        if pos is None:
+            return False
+        dx, dz, dist = nav_control._unit(pos, (cell[0] + 0.5, pos[1], cell[2] + 0.5))
+        if dist < 0.6 or not nav_control._swim_lane(ex, pos, dx, dz, min(1.5, dist)):
+            return False
+        yaw = math.atan2(-dx, -dz)
+        card_hit("C-1466", "出生石台台阶还差一点，沿已验证水道靠近")
+        ok, _ = yield from _control_step(
+            ex, forward=True, jump=not st.get("submerged"), yaw=yaw, ms=600,
+        )
+        st = _refresh_status(ex, state)
+        after = _valid_vec3(st.get("pos"))
+        if not ok or after is None:
+            return False
+        advance = -(after[0] - pos[0]) * math.sin(yaw) - (after[2] - pos[2]) * math.cos(yaw)
+        return advance >= _SPAWN_MIN_SWIM_ADVANCE
+
+    def place_spawn_bank_ladder(anchor: Cell, step: Cell) -> Generator[dict, None, bool]:
+        nonlocal st
+        for cell in (anchor, step):
+            state.refresh_inventory(ex.client)
+            if total_placeable(state) < 1:
+                return False
+            block, pos = pick_placeable(state), list(cell)
+            tried_places.add(cell)
+            ok = yield from _exec_step(
+                "place", lambda b=block, p=pos: ex.place(b, pos=p),
+                on_ok=lambda c=cell: _remember_water_step(state, cache, dim, c),
+                item=block, pos=pos, reason="spawn_bank_ladder",
+            )
+            if not ok:
+                return False
+            st = _refresh_status(ex, state)
+        return True
+
     def can_try_pillar(under_fire: bool) -> bool:
         return (not (shore_only or pillar_attempted or control_unsupported)
                 and (night_surface or st.get("is_day") is False or under_fire)
@@ -2757,6 +2999,9 @@ def escape_water_to_shore(
             if not shore_only and shore is not None and cur_fy is not None and shore[1] > cur_fy + 2:
                 high_bank, shore = shore, None
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
+            spawn_bank = (shore is not None and _open_water_search(state).spawn_last_resort
+                          and time.monotonic() >= _open_water_search(state).spawn_failed_until
+                          and _spawn_bank(state, dim, shore))
             if not shore_climbable and st.get("submerged") and not shore_only:
                 if under_solid_roof():
                     card_hit("C-368", "水下无可直接登岸点，先走已验证的有顶水路")
@@ -2783,6 +3028,70 @@ def escape_water_to_shore(
             step_cell = soft_dig = None
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)
+                if spawn_bank and st.get("submerged") is False:
+                    if total_placeable(state) < 2:
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生石台搭阶不足两块垫块，清最后兜底并外游冷却")
+                        continue
+                    ladder = _spawn_bank_ladder(ex, st, cache, dim, shore)
+                    if ladder is None:
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生浮台边没有可搭的两格台阶，清最后兜底并外游冷却")
+                        continue
+                    anchor, step = ladder
+                    spawn_pos = _valid_vec3(st.get("pos"))
+                    reachable = (
+                        spawn_pos is not None
+                        and not nav.overlaps_player_aabb(spawn_pos, anchor)
+                        and can_reach_block(ex, st, anchor, reach=PLACE_EYE_REACH, check_los=False)
+                        and _water_place_reachable(ex, st, spawn_pos, step)
+                    )
+                    if not reachable:
+                        # The platform is still too far for a bottom-face placement.
+                        # Close the water gap instead of pathfinding to its Y=64 top.
+                        if (yield from swim_toward_spawn_step(step)):
+                            continue
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生石台台阶不可达，清最后兜底并外游冷却")
+                        continue
+                    if not (yield from place_spawn_bank_ladder(anchor, step)):
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生石台贴顶搭阶放置失败，放弃该岸并外游冷却")
+                        continue
+                    card_hit("C-1466", "出生石台贴顶搭 Y=62 两格台阶")
+                    step_feet = (step[0], step[1] + 1, step[2])
+                    if not (yield from _move_to_bounded(
+                        ex, [step_feet[0] + 0.5, float(step_feet[1]), step_feet[2] + 0.5],
+                        rng=0.4, timeout=5.0, stop_on=("hurt", "death"),
+                    )):
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生石台台阶登岸超时，清最后兜底并外游冷却")
+                        continue
+                    st = _refresh_status(ex, state)
+                    if check_landing() is not True:
+                        retire_spawn_bank(shore)
+                        tried_shores.add(shore)
+                        shore = None
+                        card_hit("C-1466", "出生石台台阶未确认干地，清最后兜底并外游冷却")
+                        continue
+                    if (yield from _move_to_bounded(
+                        ex, [shore[0] + 0.5, float(shore[1]), shore[2] + 0.5],
+                        rng=0.4, timeout=2.2, stop_on=("hurt", "death"),
+                    )):
+                        st = _refresh_status(ex, state)
+                        check_landing()
+                        card_hit("C-1466", "出生石台台阶登上台面")
+                    return True
                 if total_placeable(state) >= 1:
                     if (high_bank is None and shore is None and not (shore_only or st.get("submerged"))
                             and p_cur is not None and cur_cell is not None):
@@ -2854,6 +3163,12 @@ def escape_water_to_shore(
                     try_control=shore_climbable and shore != failed_shore, under_hostile_fire=under_hostile_fire,
                     stop_on=stop_on, retry_busy=retry_busy,
                 )
+                if spawn_bank and shore_error in ("timeout", "path_not_found"):
+                    retire_spawn_bank(shore)
+                    tried_shores.add(shore)
+                    shore = None
+                    card_hit("C-1466", "出生石台直接登岸失败，清最后兜底并外游冷却")
+                    continue
                 approach = p_cur or shore
                 landing = yield from finish_shore(approach, advance=not keep_tread)
                 if landing is not None:
@@ -2915,6 +3230,7 @@ def escape_water_to_shore(
                     return False  # Do not swim back into an unobserved pocket after finding air.
                 if (cooling_resurface_from is None and stop_at_open_water
                         and mode in ("blind", "spawn") and dim == "overworld"
+                        and not (mode == "spawn" and search.spawn_last_resort)
                         and p_cur is not None and SEA_SURFACE_Y - 2 <= p_cur[1] < SEA_SURFACE_Y + 1
                         and cur_cell is not None and _over_deep_water(ex, cache, dim, cur_cell)
                         and _breathing_at_surface(ex, st)):

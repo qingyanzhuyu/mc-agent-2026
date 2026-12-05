@@ -102,10 +102,9 @@ class SideMaterialsTests(unittest.TestCase):
         self.assertTrue(GatherLeather.blocked(state))
         world.assert_exhausted()
 
-    def test_redstone_requires_known_nearby_ore_and_iron_pick(self):
+    def test_redstone_requires_known_ore_and_iron_pick(self):
         ore = (1, 65, 0)
         for pick, known in (("stone_pickaxe", {ore: "redstone_ore"}),
-                            ("iron_pickaxe", {(21, 65, 0): "redstone_ore"}),
                             ("iron_pickaxe", {})):
             with self.subTest(pick=pick, known=known):
                 world = _dry_world({pick: 1}, {ore: "redstone_ore"})
@@ -115,6 +114,15 @@ class SideMaterialsTests(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, "已知红石矿"):
                     drive(GatherRedstone(count=1), ex, state)
                 self.assertEqual(ex.acts, [])
+
+    def test_redstone_memo_point_beyond_twenty_blocks_stays_a_candidate(self):
+        # C-1532: the memo query now reaches 48; a 21-block entry is a real supply lead.
+        ore = (21, 65, 0)
+        world = _dry_world({"iron_pickaxe": 1}, {})
+        ex, state = world.session()
+        _remember_ores(state, {ore: "redstone_ore"})
+        self.assertEqual(GatherRedstone.blocked(state), "")
+        self.assertTrue(GatherRedstone(count=1).can_start(state))
 
     def test_sealed_mine_follows_recorded_treads_to_redstone_fifteen_blocks_away(self):
         ore = (15, 25, 1)
@@ -163,6 +171,48 @@ class SideMaterialsTests(unittest.TestCase):
         self.assertEqual(state.pos, [0.5, 24, 0.5])
         self.assertEqual(world.blocks[plug], "cobblestone")
         world.assert_exhausted()
+
+    def test_sealed_mine_tunnel_reaches_redstone_thirty_blocks_away(self):
+        # C-1532: the memo point is 30 blocks down the level, well outside the old 20-block
+        # sweep. Each dispatch cuts a bounded enclosed batch; the next one resumes from the
+        # newly recorded tread until the ore is within eye reach.
+        plug, ore = (-1, 25, 0), (0, 25, 30)
+        blocks = {(x, y, z): "stone" for x in (-2, -1, 0, 1, 2)
+                  for y in range(22, 28) for z in range(-2, 32)}
+        blocks[(0, 24, 0)] = blocks[(0, 25, 0)] = "air"
+        blocks[ore] = "redstone_ore"
+        blocks[plug] = "cobblestone"
+        world = _dry_world({"iron_pickaxe": 1}, blocks)
+        world.st.update(pos=[0.5, 24.0, 0.5], is_day=True)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "mine", "scope": state.world_scope(), "dim": "overworld",
+            "pos": (0, 24, 0), "cap": plug, "mine_cells": {(0, 24, 0): None},
+            "work_air": ((0, 24, 0), (0, 25, 0)),
+            "exit_plan": {"seal_cells": (plug,)}, "breach_plugs": (), "exit_pick_uses": 1,
+        })
+        _remember_ores(state, {ore: "redstone_ore"})
+        self.assertEqual(GatherRedstone.blocked(state), "")
+
+        def dig(pos, collect=True, **kwargs):
+            cell = tuple(pos)
+            name = world.blocks.pop(cell, "air")
+            world.calls.append(("dig", {"pos": list(pos), "collect": collect}))
+            if name in ("redstone_ore", "deepslate_redstone_ore") and collect:
+                world.items["redstone"] = world.items.get("redstone", 0) + 4
+                return {"dug": name, "gained": {"redstone": 4}}
+            return {"dug": name}
+
+        world.dig = dig
+        gather = GatherRedstone(count=4)
+        for _ in range(6):
+            drive(gather, ex, state)
+            if state.count("redstone") >= 4:
+                break
+        self.assertEqual(state.count("redstone"), 4)
+        self.assertEqual(state.pos[1], 24.0)
+        self.assertTrue(any(cell[2] >= 29 for cell in state.get_sealed_shelter()["mine_cells"]))
+        self.assertEqual(world.blocks[plug], "cobblestone")
 
     def test_redstone_repeats_safe_cuts_only_until_stock_target(self):
         blocks = {(-1, 65, 0): "deepslate_redstone_ore", (0, 65, 1): "redstone_ore", (1, 65, 0): "redstone_ore"}

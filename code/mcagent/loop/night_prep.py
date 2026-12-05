@@ -106,6 +106,11 @@ class FoodSearchBudget:
     _relocate_none_log_after: dict[tuple[str, str, str | None], float] = field(
         default_factory=dict, init=False, repr=False, compare=False,
     )
+    # Last dispatcher verdict per relocation skill: the staged-food fallback must know that the
+    # ordinary scout/survey paths were offered and rejected, not only that they have a cooldown.
+    relocation_none: dict[str, tuple[str, str | None]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
 
     def needs_wide_search(self, state) -> bool:
         scope = state.world_scope()
@@ -161,6 +166,7 @@ class FoodSearchBudget:
         self.ordinary_food_misses = scope, 2 if previous and previous[0] == scope else 1
 
     def record_none(self, source: str, why: str, **details) -> None:
+        self.relocation_none[source] = (why, details.get("blocker"))
         emit = self.on_relocate_none
         if emit is None:
             return
@@ -174,6 +180,9 @@ class FoodSearchBudget:
         emit(rec("relocate_none", {"source": source, "why": why, **details}))
         if source == "factory":
             card_hit("C-1055", "外迁工厂返回空时记录拦截原因")
+
+    def clear_none(self, source: str) -> None:
+        self.relocation_none.pop(source, None)
 
     def record_survey_result(self, now: float, next_sector: int | None) -> None:
         self.survey_retry_sector = next_sector
@@ -243,8 +252,6 @@ def choose_dawn_departure_scout(rules, state):
 
 def try_relocation_skill(rules, state, name, args):
     budget = rules._food_search
-    if budget.on_relocate_none is None:
-        return rules._try_make(name, args, state)
 
     def blocked(why, detail=""):
         if (why == "can_start" and name == SurveyIsland.name and "retry_sector" not in args
@@ -400,6 +407,7 @@ def choose_food_scout(rules, state, st):
     scout = try_relocation_skill(rules, state, "scout_island", {"radius": 12})
     if scout is not None:
         budget.scout_attempts += 1
+        budget.clear_none("scout_island")
         backoff = _FOOD_SCOUT_BACKOFF_S
         if budget.scout_attempts >= 2:
             backoff = _FOOD_SCOUT_REPEAT_BACKOFF_S
@@ -436,6 +444,7 @@ def choose_food_survey(rules, state, st):
         args["retry_sector"] = budget.survey_retry_sector
     survey = try_relocation_skill(rules, state, SurveyIsland.name, args)
     if survey is not None:
+        budget.clear_none(SurveyIsland.name)
         if retry_bearing:
             shortfalls.popleft()
             card_hit("C-1406", "C-1405：扇区连败停滞一分钟后，按下一方向重试寻粮")
@@ -452,9 +461,20 @@ def choose_stalled_food_relocation(rules, state, minimum_distance: float):
     budget = rules._food_search
     dim, now = state.world_scope()[0], rules._clock()
     scout, survey = budget.scout_retry, budget.survey_retry
-    if (budget.long_relocation_used or scout is None or scout[0] != dim or now >= scout[1]
-            or not ((survey is not None and survey[0] == dim and now < survey[1])
-                    or len(budget.survey_shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT)):
+    # Both ordinary routes must be demonstrably unavailable this tick. A survey that was blocked
+    # before it ever reserved a retry (env/terrain on the first attempt) records no survey_retry,
+    # and the old gate then never permitted the breakout trip.
+    scout_blocked = (
+        (scout is not None and scout[0] == dim and now < scout[1])
+        or "scout_island" in budget.relocation_none
+        or (rules.breakout is not None and rules.breakout.skill_held("scout_island", chunk_of(state), now))
+    )
+    survey_blocked = (
+        (survey is not None and survey[0] == dim and now < survey[1])
+        or len(budget.survey_shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT
+        or SurveyIsland.name in budget.relocation_none
+    )
+    if budget.long_relocation_used or not scout_blocked or not survey_blocked:
         return None
     st = state.snapshot()
     if _food_search_blocker(state, st, dim) or not hostile_clear(st, 12.0):
@@ -465,7 +485,10 @@ def choose_stalled_food_relocation(rules, state, minimum_distance: float):
             or (rules.breakout is not None and rules.breakout.skill_held(skill.name, chunk_of(state), now))):
         return None
     budget.long_relocation_used = True
-    card_hit("C-1406", "C-1405：两条寻粮路线均在冷却，单次派发至少 32 格的干地外迁")
+    if survey is None or survey[0] != dim or now >= survey[1]:
+        card_hit("C-1549", "扇区外迁未写下冷却（首次派发即被地形/环境拦住），短探与扇区都不可用，单次外迁脱困")
+    else:
+        card_hit("C-1406", "C-1405：两条寻粮路线均在冷却，单次派发至少 32 格的干地外迁")
     return skill
 
 

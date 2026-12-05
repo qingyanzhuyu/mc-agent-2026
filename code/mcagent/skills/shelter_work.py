@@ -489,6 +489,9 @@ def _seal_cells(info):
 
 
 def shelter_seals_intact(ex, state, info):
+    if info.get("wall_gap") or info.get("seal_unverified"):
+        card_hit("C-1541", "洞壁壁龛回收后未回填，封口复核判为未封严")
+        return False
     if info.get("kind") == "spawn_shelter":
         from .spawn_shelter import spawn_shelter_seals_intact
 

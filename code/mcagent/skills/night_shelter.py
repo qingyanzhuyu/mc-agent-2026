@@ -93,6 +93,12 @@ _MINE_REFUGE_HOSTILE_RADIUS = 8
 #: A creeper only swells at 3 blocks; keep the fuse out of reach even behind a verified wall.
 _CREEPER_FACE_DIST = 3.5
 _MINE_REFUGE_RECHECK_S = 4.0
+#: C-1541: inside a sealed shelter a hostile this close without a solid wall between is a breach.
+_WAIT_BREACH_HOSTILE_RANGE = 2.5
+#: A health drop is blamed on a hostile only when one this near has an unobstructed ray.
+_WAIT_DAMAGE_HOSTILE_RANGE = 16.0
+#: Environmental damage is handled by shelter_hazard / the exit path, not by a wall-breach handoff.
+_WAIT_ENV_HURTS = frozenset({"starve", "hunger", "in_wall", "suffocation", "fallingblock", "falling_anvil"})
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -668,6 +674,86 @@ def _mine_refuge_hostiles_isolated(
         else:
             card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
     return isolated
+
+
+def _unblocked_close_hostile(ex: "Executor", state: "State", st: Mapping[str, Any], *,
+                             max_dist: float = _WAIT_BREACH_HOSTILE_RANGE) -> str:
+    """Name a hostile within melee range with both eye and torso rays free of solid blocks."""
+    hostile = st.get("nearest_hostile")
+    client = getattr(ex, "client", None)
+    if not isinstance(hostile, Mapping) or not callable(getattr(client, "get_entities", None)):
+        return ""
+    dist = _hostile_dist(hostile, st.get("pos"))
+    if dist is None or dist > max_dist:
+        return ""
+    try:
+        response = client.get_entities(radius=max(3, math.ceil(max_dist)), types=["hostile"])
+    except (ApiError, TimeoutError):
+        return ""
+    mobs = response.get("entities") if isinstance(response, Mapping) else None
+    if not isinstance(mobs, list) or not mobs or len(mobs) >= 40:
+        return ""
+    px, py, pz = feet_pos(st)
+    eye, body = eye_pos(st), (px, py + 0.85, pz)
+    rays: list[tuple[str, list[Cell], list[Cell]]] = []
+    for mob in mobs:
+        if not isinstance(mob, Mapping):
+            continue
+        name = bare(mob.get("name"))
+        try:
+            mx, my, mz = point3(mob.get("pos"))
+        except Replan:
+            continue
+        if not name or math.dist((px, py, pz), (mx, my, mz)) > max_dist:
+            continue
+        rays.append((
+            name,
+            voxel_line_cells(eye, (mx, my + 1.5, mz))[1:-1],
+            voxel_line_cells(body, (mx, my + 0.5, mz))[1:-1],
+        ))
+    if not rays:
+        return ""
+    cells = tuple(dict.fromkeys(chain.from_iterable(ray for _, head, torso in rays for ray in (head, torso))))
+    try:
+        observed = _terrain(client, cells, dimension=state.world_scope()[0], force=True,
+                            reason="复核封口等待近敌是否被实心墙隔开")
+    except (ApiError, Replan):
+        return ""
+
+    def blocked(ray: Sequence[Cell]) -> bool:
+        # Adjacent entities have no intermediate cell; a solid ray is what keeps them out.
+        return bool(ray) and all(_is_solid_stable(observed.get(cell, {})) for cell in ray)
+
+    for name, head, torso in rays:
+        if not blocked(head) and not blocked(torso):
+            return name
+    return ""
+
+
+def _shelter_wait_breach(ex: "Executor", state: "State", st: Mapping[str, Any], *,
+                         hp_guard: Optional[float]) -> str:
+    hurt = state.get_recent_hurt(max_age_s=2.5)
+    if hurt:
+        source = bare(hurt.get("source")).strip().lower()
+        if source not in _WAIT_ENV_HURTS:
+            return f"受击({source or 'unknown'})"
+    hp = st.get("health")
+    dropped = (_is_finite_num(hp) and _is_finite_num(hp_guard) and hp < hp_guard - 0.05)
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+    close = dist is not None and dist <= _WAIT_BREACH_HOSTILE_RANGE
+    # A health drop with no hostile near the sealed stance is starvation/mining damage,
+    # not proof that something climbed in; the food and hazard paths already cover it.
+    if not (dropped or close):
+        return ""
+    name = _unblocked_close_hostile(
+        ex, state, st, max_dist=_WAIT_DAMAGE_HOSTILE_RANGE if dropped else _WAIT_BREACH_HOSTILE_RANGE,
+    )
+    if not name:
+        return ""
+    if dropped:
+        return f"掉血 {float(hp_guard):.1f}->{float(hp):.1f} 且 {name} 无实心墙隔开"
+    return f"近身 {name} 未被实心墙隔开"
 
 
 def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
@@ -4055,6 +4141,7 @@ class NightShelter(Skill):
         hungry_until = None
         cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         self._mining_safe_sample = None
+        hp_guard: Optional[float] = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
@@ -4074,6 +4161,18 @@ class NightShelter(Skill):
             mine = info.get("kind") == "mine"
             if mine and (info.get("opening") or mine_shelter_hazard(state, st, info)):
                 return "emergency"
+            gap = info.get("wall_gap") or info.get("seal_unverified")
+            if gap:
+                state.set_sealed_shelter(None)
+                card_hit("C-1541", f"封口等待发现洞壁壁龛 {gap} 未回填，标记未封严并中止等待")
+                raise Replan("封口避难所洞壁壁龛未回填，退出等待交回重封")
+            breach = _shelter_wait_breach(ex, state, st, hp_guard=hp_guard)
+            if breach:
+                state.set_sealed_shelter(None)
+                card_hit("C-1541", f"封口等待中{breach}，标记洞壁未封严并中止纯等待")
+                raise Replan(f"封口等待中{breach}，避难所已不封闭")
+            if _is_finite_num(st.get("health")):
+                hp_guard = float(st["health"])
             recovering = stalled_cover_recovery_pending(state, st, info)
             if info.get("stalled_recovery") and not state.is_in_sealed_shelter():
                 return "emergency"

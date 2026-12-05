@@ -27,9 +27,11 @@ from .night_shelter import (
     deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
-from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
+from .ore_ledger import (
+    IRON_OR_BETTER_PICK_ORDER, REDSTONE_STOCK_TARGET, mine_reachable_ores_and_record, query_harvestable_memo_ores,
+)
 from .shelter_terrain import needs_dry_state, shelter_blocks
-from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, foot_center
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, foot_center
 from .surface_return import confirmed_surface, has_surface_exemption
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
@@ -946,6 +948,32 @@ def mine_enclosed_branch(
             in_place_hostile_safe=lambda status: not _night_mine_hostile_blocker(state, status, ex.client, 12.0),
         ))) or 0
 
+    def credit_local_redstone():
+        # C-1532: redstone shares the deep mine levels; a recorded face beside this tread is
+        # free stock for the compass/bullseye/crafter chain. The radar already memoed it.
+        if state.count('redstone') >= REDSTONE_STOCK_TARGET:
+            return
+        candidates = tuple(query_harvestable_memo_ores(
+            state, ('redstone_ore',), dimension='overworld', max_dist=DIG_EYE_REACH, origin=state.st,
+        ))
+        if not candidates:
+            return
+        before = state.count('redstone')
+        try:
+            yield from guarded(mine_reachable_ores_and_record(
+                ex, state, candidates=candidates,
+                eligible_ores=('redstone_ore', 'deepslate_redstone_ore'),
+                allowed_picks=_picks(state, reserve, picks), before_dig=before_cut,
+                skip_ore=lambda cell: not candidate(cell), max_mine=1, collect_on_dig='redstone',
+                in_place_hostile_safe=lambda status: not _night_mine_hostile_blocker(state, status, ex.client, 12.0),
+            ))
+        except MineStepUnsafe:
+            # An optional side face must not abort the batch that was dispatched for diamonds.
+            card_hit('C-1532', '近旁红石面未通过封口复核，保留矿段继续主目标')
+            yield from repair_mine_cut(ex, state, info)
+        if state.count('redstone') > before:
+            card_hit('C-1532', f'封口矿道就地顺采红石，库存 {state.count("redstone")}')
+
     def credit_local_iron():
         if before_pickup is None or block_cell(state.pos)[1] > SHELTER_DESCENT_Y:
             return
@@ -1078,6 +1106,9 @@ def mine_enclosed_branch(
             parent = info['mine_cells'].get(parent)
         return None
 
+    # Spend a redstone face already beside the entry tread before any movement changes it.
+    if before_pickup is not None and not full_without_pickup_stack(state, ('redstone',)):
+        yield from credit_local_redstone()
     retreat_left = True
     if descent_only:
         # Descend a bounded batch, then let the regular planner reconsider iron,

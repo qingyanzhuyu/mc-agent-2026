@@ -425,6 +425,73 @@ class MemoLavaBankTests(unittest.TestCase):
                     self.assertEqual(ex.acts, [])
 
 
+class LongBucketExpeditionTests(unittest.TestCase):
+    @staticmethod
+    def _world(**kwargs):
+        world = BankWorld(**kwargs)
+        world.items.update(stick=8, crafting_table=1)
+        return world
+
+    def test_long_bucket_trip_refits_stone_picks_repeatedly_and_keeps_iron_wear(self):
+        world = self._world(y=-20, start_x=0, source_x=80, uses=40, stone_uses=10, cobblestone=64)
+        crafts, tools = [], []
+        dig = world.dig
+
+        def tracked_dig(pos, collect=True, *, tool=None, stop_on=None):
+            tools.append(tool)
+            return dig(pos, collect, tool=tool, stop_on=stop_on)
+
+        def craft_spare(ex, state, **_):
+            crafts.append(state.count("cobblestone"))
+            world.items["stone_pickaxe"] = 1
+            world.stone_uses = 131
+            world.items["cobblestone"] -= 3
+            world.items["stick"] -= 2
+            state.invalidate_inventory()
+            if False:
+                yield {}
+            return True
+
+        ex, state = world.start_expedition()
+        with patch.object(world, "dig", side_effect=tracked_dig), patch(
+                "mcagent.skills.lava_expedition.try_craft_spare_stone_pick", side_effect=craft_spare):
+            drive(_fill_expedition(ex, state), ex, max_steps=800)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(world.uses, 40)
+        self.assertGreaterEqual(len(crafts), 2)
+        self.assertEqual(set(tools), {"stone_pickaxe"})
+
+    def test_long_bucket_trip_without_refit_materials_is_refused_before_digging(self):
+        world = BankWorld(y=-20, start_x=0, source_x=60, uses=20, stone_uses=0, cobblestone=0)
+        ex, state = world.start_expedition()
+        with self.assertRaisesRegex(EnvBlocked, "出发前预算不足"):
+            drive(_fill_expedition(ex, state), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.uses, 20)
+        self.assertEqual(state.count("lava_bucket"), 0)
+
+    def test_route_estimate_walks_a_recorded_descent_instead_of_cutting_it(self):
+        from mcagent.skills.lava_expedition import _route_cut_estimate
+
+        start, source = (0, 46, 0), (70, -60, 0)
+        shaft = [(70, 46 - i, 0) for i in range(105)]
+        self.assertEqual(_route_cut_estimate(start, source), 3 * (106 + 70))
+        self.assertLessEqual(_route_cut_estimate(start, source, shaft), 3 * 2)
+
+    def test_refit_capacity_counts_stone_sticks_and_the_reclaimed_table(self):
+        from mcagent.skills.lava_expedition import _refit_capacity
+
+        world = BankWorld(y=-20, stone_uses=0, cobblestone=9)
+        world.items.update(stick=2, oak_planks=4)
+        ex, state = world.start_expedition()
+        self.assertEqual(_refit_capacity(state), 1)
+        world.items["stick"] = 0
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        self.assertEqual(_refit_capacity(state), 0)
+
+
 class FarLavaApproachTests(unittest.TestCase):
     def test_far_blocked_bank_route_tries_one_anchor_per_pool_without_cooling_the_rest(self):
         world = GridWorld(pos=(0.5, 64.0, 0.5))

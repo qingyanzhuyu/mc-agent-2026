@@ -61,6 +61,9 @@ ORE_CATEGORIES: tuple[str, ...] = (
     "iron_ore", "lapis_ore", "redstone_ore", "coal_ore", "copper_ore", "quartz_ore",
 )
 
+#: 一次补足后够指南针/靶子/合成器/侦测器共用的红石库存；低于它才值得为支线再跑一趟。
+REDSTONE_STOCK_TARGET = 8
+
 OVERWORLD_ALL_ORES: tuple[str, ...] = (
     "diamond_ore", "deepslate_diamond_ore",
     "emerald_ore", "deepslate_emerald_ore",

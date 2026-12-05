@@ -17,8 +17,9 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _escape_covered_water, _flee_hostile, _observed_roof, _solid_overhead, escape_hazard_step,
-    escape_water_to_shore, open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _memo_land_bearing, _observed_roof, _open_water_heading,
+    _open_water_search, _solid_overhead, escape_hazard_step, escape_water_to_shore,
+    open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -961,6 +962,229 @@ class TestEscapeWater(unittest.TestCase):
         self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)[0])
         self.assertLess(state.pos[2], before)
         self.assertEqual(world.move_requests, [])
+
+    def test_stranded_swimmer_returns_to_verified_spawn_after_blind_legs(self) -> None:
+        def heading(legs, *, support="stone"):
+            world = EscapeWorld(pos=(3.5, 62.7, 0.5), blocks=_floating_ocean_blocks(), in_water=True)
+            world.st["on_ground"] = False
+            if support is not None:
+                world.blocks[(0, 63, 0)] = support
+            ex, state = world.session()
+            memo_for(state).set_spawn([0, 64, 0])
+            search = _open_water_search(state)
+            search.bypassed_shore = (1, 64, 0)
+            search.shore = (1, 64, 0)
+            search.scan_origin = state.pos
+            search.rescan_at = time.monotonic() + 60
+            search.blind_legs = legs
+            yaw, _, mode, _ = _open_water_heading(
+                ex, state, voxel_cache_for(state), "overworld", tuple(state.pos), None, set(), submerged=False,
+            )
+            return yaw, mode, tuple(state.pos)
+
+        yaw, mode, pos = heading(3)
+        self.assertEqual(mode, "blind")  # C-566 still keeps the fresh bypass out of the target set.
+        # Four blind legs without a shore make the verified respawn column the only lead.
+        yaw, mode, pos = heading(4)
+        self.assertEqual(mode, "spawn")
+        self.assertAlmostEqual(
+            math.remainder(yaw, math.tau),
+            math.remainder(math.atan2(-(0.5 - pos[0]), -(0.5 - pos[2])), math.tau), places=3,
+        )
+        # A recorded spawn without solid support under its own feet is not land.
+        _, mode, _ = heading(8, support="water")
+        self.assertEqual(mode, "blind")
+
+    def test_low_spawn_platform_is_a_landing(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-12, 13) for z in range(-12, 13) for y in range(55, 63)}
+        blocks.update({(x, 62, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(0.5, 62.3, 3.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 63, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 63, 1)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        search.spawn_last_resort = True
+
+        def path(dest):
+            if dest[1] >= 64.0:
+                raise ApiError("path_not_found", "a Y=63 platform has no Y=64 top")
+            world.st.update(pos=list(dest), in_water=False, on_ground=True, submerged=False)
+
+        world.on_move = path
+        self.assertTrue(_drive_result(escape_water_to_shore(ex, state, max_steps=4), ex)[0])
+        self.assertEqual([call for call in world.calls if call[0] == "place"], [])
+        self.assertFalse(world.st["in_water"])
+        self.assertTrue(world.st["on_ground"])
+
+    def test_failed_direct_spawn_approach_cools_down(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-12, 13) for z in range(-12, 13) for y in range(55, 63)}
+        blocks.update({(x, 62, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(0.5, 62.3, 3.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 63, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 63, 1)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        search.spawn_last_resort = True
+
+        def path(dest):
+            raise ApiError("path_not_found", "the direct climb failed")
+
+        world.on_move = path
+        self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)[0])
+        self.assertFalse(search.spawn_last_resort)
+        self.assertGreater(search.spawn_failed_until, time.monotonic())
+        self.assertEqual(search.blind_legs, 0)
+
+    def test_floating_spawn_platform_places_two_step_ladder_then_climbs(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-10, 11) for z in range(-10, 11) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(2.5, 62.3, 2.5), blocks=blocks, in_water=True, items={"cobblestone": 4})
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 64, 1)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        search.spawn_last_resort = True
+        wet_moves: list[list[float]] = []
+        dry_moves: list[list[float]] = []
+
+        def path(dest):
+            # Real pathfinding cannot climb the +1.7 block water-to-Y64 step.
+            if world.st["in_water"] and dest[1] >= 64.0:
+                raise ApiError("path_not_found", "cannot climb a floating platform from water")
+            (wet_moves if world.st["in_water"] else dry_moves).append(list(dest))
+            world.st.update(pos=list(dest), in_water=False, on_ground=True, submerged=False)
+
+        world.on_move = path
+        self.assertTrue(_drive_result(
+            escape_water_to_shore(ex, state, max_steps=8, stop_at_open_water=True), ex,
+        )[0])
+        places = [call for call in world.calls if call[0] == "place"]
+        self.assertEqual([call[1]["pos"] for call in places], [[1, 62, 1], [2, 62, 1]])
+        self.assertEqual(wet_moves, [[2.5, 63.0, 1.5]])
+        self.assertEqual([dest[1] for dest in dry_moves], [64.0])
+        self.assertFalse(world.st["in_water"])
+        self.assertEqual(world.st["pos"][1], 64.0)
+
+    def test_floating_spawn_ladder_closes_the_water_gap_before_placing(self) -> None:
+        # ep-001017 geometry: platform [7687..7689,63,28167..28169] over water, spawn Y=64.
+        blocks = {(x, y, z): "water" for x in range(7680, 7700) for z in range(28155, 28180) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in range(7687, 7690) for z in range(28167, 28170)})
+        world = EscapeWorld(pos=(7685.7, 62.8, 28163.7), blocks=blocks, in_water=True,
+                            items={"cobblestone": 8})
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([7688, 64, 28168])
+        search = _open_water_search(state)
+        search.bypassed_shore = (7688, 64, 28168)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        search.spawn_last_resort = True
+
+        def swim(req):
+            x, y, z = world.st["pos"]
+            step = 1.3 if req.get("forward") else 0.0
+            yaw = req.get("yaw", 0.0)
+            world.st.update(pos=[x - math.sin(yaw) * step, 62.5, z - math.cos(yaw) * step],
+                            in_water=True, on_ground=False, submerged=False)
+
+        def path(dest):
+            if world.st["in_water"] and dest[1] >= 64.0:
+                raise ApiError("path_not_found", "cannot climb a floating platform from water")
+            world.st.update(pos=list(dest), in_water=False, on_ground=True, submerged=False)
+
+        world.on_control = swim
+        world.on_move = path
+        self.assertTrue(_drive_result(
+            escape_water_to_shore(ex, state, max_steps=10, stop_at_open_water=True), ex,
+        )[0])
+        self.assertTrue(world.control_requests)  # The anchor was 4.6 blocks away; swim one lane first.
+        places = [call for call in world.calls if call[0] == "place"]
+        self.assertEqual([call[1]["pos"] for call in places],
+                         [[7687, 62, 28167], [7687, 62, 28166]])
+        self.assertEqual([request["pos"] for request in world.move_requests],
+                         [[7687.5, 63.0, 28166.5], [7687.5, 64.0, 28167.5]])
+        self.assertFalse(world.st["in_water"])
+        self.assertEqual(world.st["pos"], [7687.5, 64.0, 28167.5])
+
+    def test_failed_floating_spawn_ladder_cools_down_and_swims_away(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-10, 11) for z in range(-10, 11) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(2.5, 62.3, 2.5), blocks=blocks, in_water=True)  # no placeables
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 64, 1)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        search.spawn_last_resort = True
+
+        self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)[0])
+        self.assertEqual(world.move_requests, [])
+        self.assertFalse(search.spawn_last_resort)
+        self.assertGreater(search.spawn_failed_until, time.monotonic())
+        self.assertEqual(search.blind_legs, 0)
+
+        def heading(*, failed_until):
+            search.spawn_failed_until = failed_until
+            search.shore = None
+            search.recent_shore = None
+            search.bypassed_shore = (1, 64, 1)
+            search.scan_origin = state.pos
+            search.rescan_at = time.monotonic() + 60
+            search.blind_legs = 4
+            search.spawn_last_resort = False
+            _, _, mode, _ = _open_water_heading(
+                ex, state, voxel_cache_for(state), "overworld", tuple(state.pos), None, set(), submerged=False,
+            )
+            return mode
+
+        self.assertEqual(heading(failed_until=time.monotonic() + 60), "blind")
+        self.assertEqual(heading(failed_until=0.0), "spawn")
+
+    def test_last_resort_spawn_swim_is_not_aborted_over_deep_water(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-16, 17) for z in range(-16, 17) for y in range(55, 63)}
+        blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        world = EscapeWorld(pos=(12.5, 62.3, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        search = _open_water_search(state)
+        search.bypassed_shore = (1, 64, 0)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+        search.blind_legs = 4
+        world.on_control = lambda req: self.assertTrue(req.get("forward") and req.get("jump"))
+
+        self.assertFalse(_drive_result(
+            escape_water_to_shore(ex, state, max_steps=2, stop_at_open_water=True), ex,
+        )[0])
+        self.assertTrue(world.control_requests)  # C-730's no-shore budget guard does not veto the verified target.
+        dx, dz = 0.5 - state.pos[0], 0.5 - state.pos[2]
+        self.assertAlmostEqual(
+            math.remainder(world.control_requests[0]["yaw"], math.tau),
+            math.remainder(math.atan2(-dx, -dz), math.tau), places=3,
+        )
 
     def test_deep_water_route_rejects_unknown_or_unsafe_water_support(self) -> None:
         # The third cell below the start or every adjacent lane is not water.
@@ -1958,6 +2182,120 @@ class TestEscapeWater(unittest.TestCase):
             self.assertFalse(ok)
             self.assertGreater(world.st["pos"][2], before + 0.9)
         self.assertEqual(world.move_requests, [])
+
+    def test_memo_camp_guides_open_water_swim_before_blind_or_spawn(self) -> None:
+        # Both when the spawn platform was just bypassed and when the near spawn
+        # cell is otherwise admissible, the recorded camp bearing wins.
+        for bypassed in ((1, 64, 0), None):
+            with self.subTest(bypassed=bypassed):
+                world = EscapeWorld(pos=(3.5, 62.3, 0.5), blocks=_floating_ocean_blocks(), in_water=True)
+                world.st["on_ground"] = False
+                world.find_blocks_reply = {"blocks": []}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_spawn([0, 64, 0])
+                memo.set_camp([40, 63, 0])
+                search = _open_water_search(state)
+                search.bypassed_shore = bypassed
+                search.scan_origin = state.pos
+                search.rescan_at = time.monotonic() + 60
+
+                yaw, search, mode, swim_shore = _open_water_heading(
+                    ex, state, voxel_cache_for(state), "overworld", tuple(state.pos), None, set(),
+                    submerged=False,
+                )
+
+                self.assertEqual(mode, "shore")
+                self.assertIsNone(swim_shore)  # A recorded bearing, not a pathfinder destination.
+                self.assertEqual(search.memo_guide, (40, 63, 0))
+                dx, dz = 40.5 - state.pos[0], 0.5 - state.pos[2]
+                self.assertAlmostEqual(
+                    math.remainder(yaw, math.tau), math.remainder(math.atan2(-dx, -dz), math.tau), places=3,
+                )
+
+    def test_memo_landmark_guides_but_same_platform_or_far_records_do_not(self) -> None:
+        def bearing(landmark, *, start=(3.5, 62.3, 0.5), bypassed=(1, 64, 0)):
+            world = EscapeWorld(pos=start, blocks=_floating_ocean_blocks(), in_water=True)
+            world.st["on_ground"] = False
+            ex, state = world.session()
+            memo_for(state).record_landmark("savanna", list(landmark))
+            search = _open_water_search(state)
+            search.bypassed_shore = bypassed
+            return _memo_land_bearing(
+                state, "overworld", tuple(state.pos), search, set(), bypassed=bypassed,
+            )
+
+        # ep-001017: the savanna records were 70-83 m away while the 16 m radar saw only water.
+        self.assertEqual(bearing((40, 69, 0)), (40, 69, 0))
+        # A record sharing the bypassed floating platform is not mainland; 6 m is its footprint.
+        self.assertIsNone(bearing((12, 68, 0), start=(30.5, 62.3, 0.5), bypassed=(6, 64, 0)))
+        self.assertEqual(bearing((13, 69, 0), start=(30.5, 62.3, 0.5), bypassed=(6, 64, 0)), (13, 69, 0))
+        # A cave record and a 96 m-plus mainland record cannot be swum to from the surface.
+        self.assertIsNone(bearing((40, 30, 0)))
+        self.assertIsNone(bearing((103, 69, 0)))
+
+    def test_memo_camp_heading_survives_radar_rescans_inside_the_window(self) -> None:
+        world = EscapeWorld(pos=(3.5, 62.3, 0.5), in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": []}
+        world.on_control = lambda req: _swim_one_block(world, req)
+        ex, state = world.session()
+        memo_for(state).set_camp([40, 63, 0])
+        search = _open_water_search(state)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() - 1  # Rescan the 16 m radar on every dispatch.
+
+        for _ in range(6):
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+            self.assertFalse(ok)
+
+        self.assertGreater(world.st["pos"][0], 8.0)
+        self.assertEqual(world.move_requests, [])
+        # Every dispatch keeps the memo bearing instead of blind-turning off it.
+        self.assertTrue(world.control_requests)
+        self.assertTrue(all(req["yaw"] < -1.5 for req in world.control_requests))
+
+    def test_memo_land_guide_swims_to_the_real_island_shore(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-9, 41) for z in range(-9, 10) for y in (61, 62)}
+        blocks.update({(x, 60, z): "stone" for x in range(-9, 41) for z in range(-9, 10)})
+        blocks.update({(x, y, z): "sand" for x in range(40, 45) for z in range(-9, 10) for y in (62, 63)})
+        blocks.update({(x, y, z): "air" for x in range(40, 45) for z in range(-9, 10) for y in (64, 65)})
+        world = EscapeWorld(pos=(0.5, 62.0, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn([0, 64, 0])
+        memo.set_camp([40, 63, 0])
+        search = _open_water_search(state)
+        search.scan_origin = state.pos
+        search.rescan_at = time.monotonic() + 60
+
+        def radar(types=None, radius=16, limit=32, properties=None, mature=None):
+            x, _, z = world.st["pos"]
+            if math.hypot(40.5 - x, 0.5 - z) > 16:
+                return {"blocks": []}
+            return {"blocks": [{"name": "sand", "pos": [40, 63, 0]}]}
+
+        def move(dest):
+            world.st.update(pos=[float(dest[0]), 64.0, float(dest[2])], in_water=False,
+                            submerged=False, on_ground=True)
+
+        world.find_blocks = radar
+        world.on_control = lambda req: _swim_one_block(world, req)
+        world.on_move = move
+
+        ok = False
+        for _ in range(6):
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=10), ex)
+            if ok:
+                break
+
+        self.assertTrue(ok)
+        self.assertFalse(state.st["in_water"])
+        self.assertGreaterEqual(state.pos[0], 39.0)
+        self.assertGreaterEqual(len(world.control_requests), 20)
+        self.assertTrue(all(req["yaw"] < -1.5 for req in world.control_requests))
+        self.assertGreaterEqual(world.move_requests[-1]["pos"][0], 40.0)
 
     def test_near_spawn_swims_out_from_under_reef_before_trying_to_surface(self) -> None:
         start = (-0.5, 61.2, -0.5)

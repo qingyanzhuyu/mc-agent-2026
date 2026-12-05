@@ -45,6 +45,10 @@ _RELOCATION_LIMIT = 6
 _REPAIR_LIMIT = 2
 _CLOSE_HOSTILE_DIST = 4.0
 _SAFETY_RETRY_S = 15.0
+# A return that climbs one or two treads and is interrupted again by the same
+# nearby mob is still the same encounter; keep the streak instead of demanding
+# an identical foot cell.
+_SAFETY_REPEAT_S = 30.0
 _ROCK_COVER = SOLID_SUPPORT | {OCCLUDED}
 _REPAIR_ERRORS = steps.MOVE_ERRORS | mine_return._STEP_PLACE_ERRORS | {
     "replan", "missing_item", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
@@ -416,12 +420,17 @@ def _safety_retry_remaining(state, mine, st):
     if mine is None or (stop := mine.safety_stop) is None:
         return None
     remaining = stop.at + _SAFETY_RETRY_S - monotonic()
-    cell = _rest_cell(st)
-    if remaining <= 0 or (cell is not None and cell != stop.cell):
+    if remaining <= 0:
         mine.safety_stop = None
-    elif stop.repeated and cell == stop.cell and _near_return_hostile(state, st):
-        return remaining
-    return None
+        return None
+    # A repeated stop is about the ongoing encounter, not one exact foot cell:
+    # the ascent moved one or two treads and the mob is still in flee range.
+    return remaining if stop.repeated and _near_return_hostile(state, st) else None
+
+
+def safety_retry_remaining(state) -> float | None:
+    """Remaining retreat after repeated near-hostile interruptions of one ascent."""
+    return _safety_retry_remaining(state, _mine(state), state.st)
 
 
 def confirmed_surface(state) -> Cell | None:
@@ -887,7 +896,7 @@ class _Guard:
         self.unconfirmed_tread_digs = 0
         self._high_landings: set[Cell] = set()
         self.mine = mine
-        self.start_cell = _rest_cell(state.st) if mine is not None else None
+        self.last_cell = _rest_cell(state.st) if mine is not None else None
         self.breach_rims = {} if mine is None else mine.breach_rims
         self.landed_on_cap = False
 
@@ -922,10 +931,10 @@ class _Guard:
             raise Replan("返表遇险，交还安全调度") from ApiError("interrupted", cause, {"cause": cause})
         if starvation_tick and loss > 0:
             card_hit("C-925", "已核验饥饿小额扣血，更新返表血量基线并继续")
-        if self.mine is not None:
-            self.mine.safety_stop = None
-            if (cell := _rest_cell(st)) is not None and cell != self.start_cell:
-                self.start_cell = None
+        if (cell := _rest_cell(st)) is not None:
+            # A safe tick between two hostile interrupts must not erase the
+            # encounter streak; only movement updates the last known foot cell.
+            self.last_cell = cell
         self.hp, self.hurt_seq = hp, hurt_seq
         return st
 
@@ -933,13 +942,17 @@ class _Guard:
         if self.mine is None:
             return
         previous, self.mine.safety_stop = self.mine.safety_stop, None
-        if not hostile_only or self.start_cell is None or _rest_cell(st) != self.start_cell:
+        cell = _rest_cell(st) or self.last_cell or (previous.cell if previous is not None else None)
+        if not hostile_only or cell is None:
             return
         now = monotonic()
-        repeated = previous is not None and previous.cell == self.start_cell and now - previous.at < _SAFETY_RETRY_S
-        self.mine.safety_stop = _SafetyStop(self.start_cell, now, repeated)
+        repeated = previous is not None and now - previous.at < _SAFETY_REPEAT_S
+        self.mine.safety_stop = _SafetyStop(cell, now, repeated)
         if repeated:
-            card_hit("C-951", "原脚格两次仅因敌怪中断返表，退避15秒")
+            card_hit("C-951", "两次仅因敌怪中断返表，退避15秒")
+            card_hit("C-1544", "短窗口内再次仅因近敌中断返表，记录 15s 退避")
+        else:
+            card_hit("C-1544", "仅因近敌中断返表，记录停止格等待连续判定")
 
     def landing(self):
         extended_delay = 0.30

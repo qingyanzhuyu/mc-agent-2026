@@ -195,7 +195,9 @@ class TestProactiveFoodReserve(unittest.TestCase):
             planner.record_environment_block(retry, still_empty.exception, state)
 
             now = 9.999
-            world.entities = [{"id": 19, "type": "animal", "name": "sheep", "pos": [32.5, 64.0, 0.5]}]
+            # C-1549：沿途扫描新登记的食源动物地标在 64 格内即算证据；这里把远点放到 64 格外，
+            # 仍验证「远猎物本身不足以在 24 格外唤醒」。
+            world.entities = [{"id": 19, "type": "animal", "name": "sheep", "pos": [80.5, 64.0, 0.5]}]
             loop = MainLoop(world, state, ex, planner, config=LoopConfig(), log=lambda _: None)
             loop._maybe_roadside_scan(force=True)
             self.assertIsNone(planner.select(state, []).skill)

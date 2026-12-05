@@ -31,7 +31,9 @@ from ..skills.survival_food import (
 )
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
-from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
+from .night_prep import (
+    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, choose_food_scout, choose_food_survey,
+)
 
 _EDIBLE_CARRIED = (*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS)
 DESPERATE_HP = 6.0
@@ -290,8 +292,20 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
         card_hit("C-1515", "残血无粮又无法安全补粮，就地挖洞封口")
         return PlanDecision(cover, "rule", "残血无粮先封口，天亮且 16 格无敌再补粮", objective_deferred=True)
     if st.get("is_day") is True:
+        # Cover prechecks can fail at run time after dispatch. Before waiting on food_recheck,
+        # offer the two relocation routes the ordinary planner would use; a blocked survey must
+        # not leave only a bare idle that never escalates.
+        if (scout := choose_food_scout(rules, state, st)) is not None:
+            card_hit("C-1549", "残血无粮且封口不可行，先短程换位寻粮")
+            return PlanDecision(scout, "rule", "残血无粮：封口不可行，换站位继续寻粮",
+                                objective_deferred=True, environment_recovery=True)
+        if (survey := choose_food_survey(rules, state, st)) is not None:
+            card_hit("C-1549", "残血无粮，短探仍不可用，派扇区外迁寻粮")
+            return PlanDecision(survey, "rule", "残血无粮：短探不可用，分扇区外迁寻粮",
+                                objective_deferred=True, environment_recovery=True)
+        card_hit("C-1549", "残血无粮：封口不可行且两条外迁路线都不可用，标记环境停滞等脱困")
         card_hit("C-1515", "残血无粮：封口暂不可行，暂停外出作业短等")
         return PlanDecision(None, "idle", "残血无粮：暂停挖矿采木探索，等待补粮或封口条件",
-                            objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE,
+                            objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
                             cooldown_remaining_s=FOOD_RECHECK_S)
     return None  # 夜间或日相未知：交回现有夜间避险/安全层，不改它原有优先级。

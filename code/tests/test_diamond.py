@@ -5479,7 +5479,9 @@ class DiamondTests(unittest.TestCase):
         cuts = [((0, y + 1, z), (0, y, z)) for z in (1, 2, 3)]
         walls = {(x, by, z): "deepslate" for x in range(-2, 3)
                  for by in range(y - 1, y + 3) for z in range(-1, 6)}
-        for stock, wear, bonus_count in ((0, 30, 2), (2, 30, 1), (6, 30, 0), (0, 16, 0)):
+        # C-1532: the stock target is 8 and one sweep may spend four blocks, so a 2-stock
+        # bot takes both faces and a 6-stock bot takes one (6 + 4 >= 8). Wear still vetoes.
+        for stock, wear, bonus_count in ((0, 30, 2), (2, 30, 2), (6, 30, 1), (0, 16, 0)):
             with self.subTest(stock=stock, wear=wear):
                 world = DiamondWorld(
                     items={IRON: 1, "diamond": 3, "lapis_lazuli": 14, "redstone": stock},
@@ -5536,6 +5538,37 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(state.count("redstone"), int(y == 15))
                 self.assertEqual(ore in world.blocks, y == 16)
                 world.assert_exhausted()
+
+    def test_night_enclosed_redstone_quota_digs_a_face_beside_a_sealed_mine_tread(self):
+        # C-1532: at night the open-sky redstone quota stays closed, but a sealed mine tread
+        # may spend it; the ore sits at head height two blocks from the stance.
+        ore = (2, -52, 0)
+        for enclosed in (False, True):
+            with self.subTest(enclosed=enclosed):
+                world = PackedDiamondWorld(
+                    free_slots=2, items={IRON: 1}, held=IRON, picks={IRON: 20},
+                    blocks={(0, -54, 0): "stone", ore: "redstone_ore"}, exposed=(ore,),
+                )
+                world.st.update(is_day=False, time_of_day=16000)
+                ex, state = world.session()
+                state.set_sealed_shelter({
+                    "kind": "mine", "scope": state.world_scope(), "dim": "overworld",
+                    "pos": (0, -53, 0), "cap": (0, -52, 1), "mine_cells": {(0, -53, 0): None},
+                    "work_air": ((0, -53, 0), (0, -52, 0)),
+                    "exit_plan": {"seal_cells": ((0, -52, 1),)}, "breach_plugs": (), "exit_pick_uses": 1,
+                })
+                self.assertTrue(state.is_in_sealed_shelter())
+                if enclosed:
+                    world.queue("dig", _dig("redstone"))
+                steps = drive(collect_bonus_ores(
+                    ex, state, max_blocks=0, lapis_quota=False, redstone_quota=True,
+                    keep_last_pick=True, night_enclosed=enclosed,
+                ), ex)
+                self.assertEqual(state.count("redstone"), int(enclosed))
+                self.assertEqual(ore in world.blocks, not enclosed)
+                if enclosed:
+                    self.assertTrue(any(step and step["op"] == "dig" for step in steps))
+                    world.assert_exhausted()
 
     def test_bonus_checks_room_again_before_the_second_ore(self):
         world = PackedDiamondWorld(
@@ -6802,6 +6835,40 @@ class DiamondCampTests(unittest.TestCase):
                          [[3, -1, 0], [3, -2, 0]])
         self.assertEqual(world.st["pos"], [2.5, -2.0, 0.5])
 
+
+    def test_camp_tunnel_digs_redstone_beside_its_tread_before_cutting_on(self):
+        # C-1532: redstone shares the diamond layer, so the camp round spends one nearby
+        # recorded face before cutting the lane toward its diamond.
+        redstone = (2, -1, 1)
+        blocks = {(x, y, z): "deepslate" for x in range(2, 6) for y in (-3, -2, -1, 0) for z in (-1, 0, 1)}
+        blocks[(2, -3, 0)] = "deepslate"
+        blocks[(2, -1, 0)] = "air"  # The camp's own head cell: the face the ore is exposed through.
+        blocks[redstone] = "deepslate_redstone_ore"
+        world = ProspectWorld(start=(2.5, -2.0, 0.5), blocks=blocks, exposures={},
+                              side_drops={redstone: "redstone"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(CAMP_ENTRY, lowest_y=-2, lowest_pos=CAMP_POS, heading=(1, 0), route=CAMP_ROUTE)
+        _seed_camp(state)
+        memo.record_exposed_ore("redstone_ore", "deepslate_redstone_ore", redstone, dimension="overworld")
+        memo.record_exposed_ore("diamond_ore", "deepslate_diamond_ore", (5, -2, 0), dimension="overworld")
+
+        moved = None
+
+        def flow():
+            nonlocal moved
+            moved = yield from camp_tunnel_round(
+                ex, state, state.st, memo.get_diamond_camp(), steps=1,
+            )
+
+        drive(flow(), ex, state)
+
+        self.assertEqual(moved, 1)
+        digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+        self.assertEqual(digs[0], redstone)
+        self.assertEqual(state.count("redstone"), 1)
+        self.assertEqual(world.st["pos"], [2.5, -2.0, 0.5])
+        world.assert_exhausted()
 
     def test_camp_route_alone_makes_night_work_dispatchable(self):
         start, ore = (0.5, -40, 0.5), (1, -40, 0)

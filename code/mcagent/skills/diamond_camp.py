@@ -26,6 +26,7 @@ from .mine_return import _stair_edge, is_in_known_mine
 from .mine_shaft import horizontal_step, saved_shaft_route
 from .mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable
 from .mining_terrain import mining_blocks
+from .ore_ledger import REDSTONE_STOCK_TARGET, mine_reachable_ores_and_record, query_harvestable_memo_ores
 from .sightline import block_cell
 from .world_memo import memo_for
 
@@ -40,6 +41,8 @@ CAMP_TUNNEL_START_Y = -40
 CAMP_TUNNEL_STEPS = 8
 CAMP_TUNNEL_LIMIT = 48
 CAMP_TARGET_RADIUS = 64.0
+CAMP_REDSTONE_RADIUS = 4  # One eye-reach face; keep the tunnel cut as the trip's real work.
+REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
 KIT_FOOD_RESTORE = 24  # Four portions of any edible item (raw meat and bread included).
 KIT_FOOD_PORTIONS = 2  # With a near-full bar two bites already buy the walk back.
 KIT_FED_FOOD = 17
@@ -565,6 +568,30 @@ def _tunnel_targets(memo, cell: Cell, *, radius: float = CAMP_TARGET_RADIUS) -> 
     return out
 
 
+def camp_redstone_sweep(ex, state, *, protected: Collection[Cell] = ()) -> Generator[dict, None, int]:
+    """C-1532: dig a recorded redstone face beside a covered camp tread before cutting on.
+
+    Redstone shares the diamond layer, so every camp trip is also a free Y<=15 supply run.
+    Only a memo ore within one eye reach is verified and dug; farther faces wait for a tread
+    that brings them into reach, so the trip keeps cutting toward its diamond.
+    """
+    if state.count("redstone") >= REDSTONE_STOCK_TARGET:
+        return 0
+    candidates = tuple(query_harvestable_memo_ores(
+        state, ("redstone_ore",), dimension="overworld", max_dist=CAMP_REDSTONE_RADIUS, origin=state.st or state.pos,
+    ))
+    if not candidates:
+        return 0
+    before = state.count("redstone")
+    mined = yield from mine_reachable_ores_and_record(
+        ex, state, candidates=candidates, eligible_ores=REDSTONE_ORES, allowed_picks=_IRON_OR_BETTER,
+        max_mine=1, excluded=protected, collect_in_place=True,
+    )
+    if mined and state.count("redstone") > before:
+        card_hit("C-1532", f"钻石层营地横巷顺手采红石，库存 {state.count('redstone')}")
+    return int(mined or 0)
+
+
 def camp_tunnel_round(
     ex, state, st: Mapping | None, camp: Mapping | None, *, picks=frozenset(STONE_OR_BETTER_PICKS),
     steps: int = CAMP_TUNNEL_STEPS, deadline: float | None = None, radar=None,
@@ -591,6 +618,8 @@ def camp_tunnel_round(
     tried = {heading}
     limit = max(1, int(steps))
     made = 0
+    yield from camp_redstone_sweep(ex, state, protected=route)
+    here = _stance(state.refresh_status(ex.client, max_age_s=0)) or here
     while made < limit:
         if deadline is not None and monotonic() >= deadline:
             break
@@ -629,6 +658,8 @@ def camp_tunnel_round(
         here = landed
         if radar is not None:
             radar.scan(ex, state, state.refresh_status(ex.client, max_age_s=0))
+        yield from camp_redstone_sweep(ex, state, protected=route)
+        here = _stance(state.refresh_status(ex.client, max_age_s=0)) or here
         if any(abs(ore[1] - here[1]) <= CAMP_TUNNEL_DY and dist(ore, here) <= 4.0
                for ore in _tunnel_targets(memo, here, radius=4.5)):
             break

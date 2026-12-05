@@ -32,7 +32,7 @@ from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
-from ..skills.corpse_recovery import VALUABLE_RECOVER_DIST, defer_corpse_for_safety
+from ..skills.corpse_recovery import defer_corpse_for_safety
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
@@ -119,7 +119,7 @@ from ..skills.spawn_shelter import (
 )
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining,
+    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -2053,6 +2053,13 @@ class RulePlanner:
     def _choose_surface_return(
         self, state: State, reason: str, *, safety_return: bool = False, recheck_mine_work: bool = False,
     ) -> PlanDecision:
+        if (retreat := safety_retry_remaining(state)) is not None:
+            # The safety stop was recorded inside the skill; do not hand the
+            # ascent straight back to the same nearby mob.
+            card_hit("C-1544", "返表连续近敌中断，短退避优先于立即重派")
+            return PlanDecision(None, "idle", f"返表近敌短暂退避：{reason}", objective_deferred=True,
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True,
+                                cooldown_remaining_s=retreat, brake_safety_return=safety_return)
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
@@ -3681,9 +3688,9 @@ class RulePlanner:
                     and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state,
                                                   ignore_cooldown=True))
                     and corpse.corpse_plan.death_id == respawn[2]
-                    and (not corpse.corpse_plan.delayed
-                         or (corpse.corpse_plan.must_recover
-                             and corpse.corpse_plan.dist <= VALUABLE_RECOVER_DIST))):
+                    and (not corpse.corpse_plan.delayed or corpse.corpse_plan.valuable_rush)):
+                if corpse.corpse_plan.valuable_rush and corpse.corpse_plan.delayed:
+                    card_hit("C-1538", f"重生首拍按剩余时间预算回收延后的贵重掉落，{corpse.corpse_plan.dist:.0f}格")
                 if corpse.corpse_plan.must_recover:
                     card_hit("C-1516", "重生第一拍优先回收钻石镐/黑曜石/钻石掉落，夜里也去")
                 respawn_recovery = corpse
@@ -6672,6 +6679,17 @@ class RulePlanner:
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化",
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             exhausted = self.targets_exhausted(state)
+            focus_ids = set() if self._autonomous_target else set(normalize_goal_ids(self.target_goal))
+            suspended = sorted(focus_ids & set(self._hub_suspensions))
+            if not exhausted and suspended:
+                # 主线聚焦目标只会被枢纽机制临时挂起，不记 EnvBlocked；挂起只在冷却到期或
+                # 水平位移 >= hub_wake_dist 时解除。原地无唤醒死等两个条件都满足不了，
+                # 会一直等到冷却到期（ep-001032 el=674..1217 共 333.6s / 18.5% 在 0 分上）。
+                # 补 15 秒复核并把空转标成环境停滞，交执行层定时外迁解锁。
+                card_hit("C-1552", f"聚焦目标 {suspended[0]} 仅被枢纽挂起，补 15 秒复核与环境停滞信号")
+                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，复核位移或冷却解锁",
+                                    blocked_goal_id=suspended[0], env_stalled=True,
+                                    idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             return PlanDecision(
                 None,
                 "idle",

@@ -253,23 +253,53 @@ class SurfaceReturnThreatTest(unittest.TestCase):
                 _, ex, state = self._stair(name=name, dy=dy, dist=distance, wall=None)
                 self.assertFalse(surface_return._danger(state, state.st, ex=ex))
 
-    def test_repeated_hostile_stops_back_off_until_movement_or_expiry(self):
-        for move in (False, True):
-            with self.subTest(move=move):
-                world, ex, state = self._stair(wall=None)
-                with patch.object(surface_return, "monotonic", return_value=100.0) as clock:
-                    for reason in ("", "返表遇敌短暂退避"):
-                        with self.assertRaisesRegex(Replan, "返表遇险"):
-                            drive(surface_return.ReturnToSurface(), ex, state)
-                        self.assertEqual(surface_return.ReturnToSurface.blocked(state), reason)
-                    self.assertEqual(surface_return.landing_retry_remaining(state), 15.0)
-                    if move:
-                        world.st["pos"] = [1.5, 41, 0.5]
-                        state.set_status(world.status())
-                    else:
-                        clock.return_value = 115.0
-                    self.assertIsNone(surface_return.landing_retry_remaining(state))
-                    self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+    def test_repeated_hostile_stops_back_off_across_a_tread_move(self):
+        world, ex, state = self._stair(wall=None)
+        with patch.object(surface_return, "monotonic", return_value=100.0):
+            for reason in ("", "返表遇敌短暂退避"):
+                with self.assertRaisesRegex(Replan, "返表遇险"):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+                self.assertEqual(surface_return.ReturnToSurface.blocked(state), reason)
+            # One or two safe treads in the same encounter must not clear the retreat.
+            world.st["pos"] = [0.5, 41, 0.5]
+            state.set_status(world.status())
+            self.assertEqual(surface_return.safety_retry_remaining(state), 15.0)
+            self.assertEqual(surface_return.ReturnToSurface.blocked(state), "返表遇敌短暂退避")
+            world.st.pop("nearest_hostile")
+            state.set_status(world.status())
+            self.assertIsNone(surface_return.safety_retry_remaining(state))
+            self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+
+    def test_repeated_hostile_stops_expire_after_the_retry_window(self):
+        _, ex, state = self._stair(wall=None)
+        with patch.object(surface_return, "monotonic", return_value=100.0) as clock:
+            for _ in range(2):
+                with self.assertRaisesRegex(Replan, "返表遇险"):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+            clock.return_value = 115.0
+            self.assertIsNone(surface_return.safety_retry_remaining(state))
+            self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+
+    def test_hostile_stop_after_a_safe_tread_still_starts_the_retreat(self):
+        world, ex, state = self._stair(wall=None)
+        mine = surface_return._mine(state, create=True)
+        hostile = world.st.pop("nearest_hostile")
+        with patch.object(surface_return, "monotonic", return_value=100.0):
+            surface_return._Guard(ex, state, mine=mine).check()  # Safe tick, no stop yet.
+            world.st["nearest_hostile"] = dict(hostile)
+            world.st["pos"] = [0.5, 41, 0.5]
+            world.st["on_ground"] = True
+            state.set_status(world.status())
+            with self.assertRaisesRegex(Replan, "返表遇险"):
+                surface_return._Guard(ex, state, mine=mine).check()
+            self.assertIsNone(surface_return.safety_retry_remaining(state))
+            world.st["pos"] = [1.5, 41, 0.5]
+            world.st["on_ground"] = True
+            state.set_status(world.status())
+            with self.assertRaisesRegex(Replan, "返表遇险"):
+                surface_return._Guard(ex, state, mine=mine).check()
+            self.assertEqual(surface_return.safety_retry_remaining(state), 15.0)
+            self.assertEqual(surface_return.ReturnToSurface.blocked(state), "返表遇敌短暂退避")
 
     def test_non_hostile_interrupt_breaks_the_backoff_streak(self):
         for status in ({"in_water": True}, {"in_lava": True}, {"food": 0}, {"health": 19}):
