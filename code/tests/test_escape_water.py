@@ -490,13 +490,16 @@ class TestEscapeWater(unittest.TestCase):
             state.set_status(world.status())
         self.assertEqual(len([req for req in world.control_requests if req.get("jump")]), 2)
         self.assertEqual(world.move_requests, [])
-        with self.assertRaisesRegex(Replan, "登岸未完成：仍处于水中"):
+        # 第三次：同格已失手两次，先改走最近的干地（C-1598）；走不通时 C-1630 的浅水解困再短控跳一次
+        with self.assertRaisesRegex(Replan, "登岸未完成：未确认干地落脚"):
             _drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)
         self.assertEqual([(req["pos"], req["rng"]) for req in world.move_requests], [([0.5, 65.0, -0.5], 1)])
+        self.assertEqual(len([req for req in world.control_requests if req.get("jump")]), 3)
+        world.st.update(pos=[0.5, 64.0, 0.5], in_water=True, on_ground=True)
+        state.set_status(world.status())
 
         world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
         self.assertTrue(_drive_result(EmergencyEscape(intent="surface").run(ex, state), ex)[0])
-        self.assertEqual(len([req for req in world.control_requests if req.get("jump")]), 2)
         self.assertEqual(world.move_requests[-1]["pos"], [3.5, 64.0, 0.5])
 
     def test_surface_jump_at_full_bank_tangent_sends_pure_jump(self) -> None:

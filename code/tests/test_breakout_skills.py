@@ -443,12 +443,9 @@ class BreakoutTests(unittest.TestCase):
             yield {"op": "blocked_shore"}
             return False
 
+        # C-1630 起浅水登岸第一次受阻就清开低顶岸口（原先要攒满三次失败）
+        world.landings.append(((1.5, 65, 0.5), False))
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=blocked_shore):
-            for _ in range(2):
-                with self.assertRaisesRegex(Replan, "仍处于水中"):
-                    drive(EmergencyEscape(intent="surface"), ex, state)
-                self.assertFalse(world.digs)
-            world.landings.append(((1.5, 65, 0.5), False))
             drive(EmergencyEscape(intent="surface"), ex, state)
         self.assertEqual(world.digs, [((0, 66, 0), "stone_pickaxe", False)])
         self.assertEqual(world.presses, [(True, -1)])
@@ -465,14 +462,11 @@ class BreakoutTests(unittest.TestCase):
             yield {"op": "blocked_shore"}
             return False
 
+        # C-1630 起不再按格累计失败次数：换到另一格水里，第一次受阻就在这一格清开低顶岸口
+        world.st["pos"][2] = 4.5
+        state.refresh_status(world, max_age_s=0)
+        world.landings = [((1.5, 65, 4.5), False)]
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=blocked_shore):
-            for z in (0.5, 0.5, 4.5, 4.5):
-                world.st["pos"][2] = z
-                state.refresh_status(world, max_age_s=0)
-                with self.assertRaisesRegex(Replan, "仍处于水中"):
-                    drive(EmergencyEscape(intent="surface"), ex, state)
-            self.assertFalse(world.digs)
-            world.landings = [((1.5, 65, 4.5), False)]
             drive(EmergencyEscape(intent="surface"), ex, state)
         self.assertEqual(world.digs, [((0, 66, 4), "hand", False)])
 

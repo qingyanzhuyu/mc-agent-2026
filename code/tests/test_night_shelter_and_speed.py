@@ -102,6 +102,14 @@ class _ShelterGridWorld(GridWorld):
         self.st["offhand" if slot == "off-hand" else "held"] = {"name": item}
         return res
 
+    def inventory(self, timeout: float = 10) -> dict:
+        # C-1618 起避难所挖硬方块会点名最省的镐并核对 /inventory 的 held；把 equip 后手上的镐如实回报
+        inv = super().inventory(timeout)
+        held = ((self.st.get("held") or {}).get("name") or "").removeprefix("minecraft:")
+        if held and "held" not in inv:
+            inv["held"] = next((dict(row) for row in inv["items"] if row["name"] == held), {"name": held})
+        return inv
+
     def get_block(self, pos, *, use_cache=True) -> dict:
         return super().get_block(pos)
 
