@@ -3,8 +3,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop import CampaignPlanner, GOAL_MAP
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop import CampaignPlanner, GOAL_MAP, LoopConfig, MainLoop
+from mcagent.loop.policy import PlanDecision, RulePlanner
 from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
@@ -13,6 +13,7 @@ from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.nether import MineObsidian
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.world_memo import memo_for
 from test_diamond_push import IRON_TOOLS, SMELTED, state_with
 from test_nether import NetherWorld, _craft_igniter, _departure_supplies, _dig, _equip, _gravel_drop, _move
@@ -306,6 +307,30 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual((state.count("flint_and_steel"), state.count("obsidian")), (1, 1))
         world.assert_exhausted()
+
+    def test_portal_cooldown_at_tier_two_threshold_keeps_the_mine(self):
+        world = NetherWorld(items={"diamond_pickaxe": 1, "cooked_beef": 4})
+        world.st.update(pos=[0.5, -23, 0.5], on_ground=True)
+        ex, state = world.session()
+        remember_underground(state)
+        memo_for(state).record_seen("obsidian", "obsidian", (43, -24, 0))
+        planner = CampaignPlanner(strategy="rule")
+        waits = []
+        loop = MainLoop(world, state, ex, planner, config=LoopConfig(enable_monitor=False, idle_sleep_s=30),
+                        sleep=waits.append, log=lambda *_: None)
+        loop._failure_tier = loop._idle_spin_count = 1
+        loop._idle_spin_pos = tuple(world.st["pos"])
+        stalled = PlanDecision(None, "idle", "黑曜石冷却", blocked_goal_id="form_obsidian",
+                               cooldown_blocked=True, idle_wake_on="cooldown")
+        stop = PlanDecision(None, "idle", "测试结束", stop_episode=True)
+        key = MineObsidian().cooldown_key(state)
+        with (patch.dict(_COOLDOWN, {key: time.time() + 2}, clear=True),
+              patch.object(world, "wait_ready", side_effect=world.status, create=True),
+              patch.object(planner, "select", side_effect=(stalled, stop)),
+              patch.object(planner, "make_relocate_skill", side_effect=AssertionError("不应外迁"))):
+            self.assertEqual(loop.run().stop_reason, "goal_stopped_out")
+        self.assertTrue(waits and 0 < sum(waits) <= 2, waits)
+        self.assertNotIn("relocate", loop.failure_escalations)
 
     def test_portal_goal_dispatches_build_after_stocking_frame_and_igniter(self):
         world = NetherWorld(items=_departure_supplies())

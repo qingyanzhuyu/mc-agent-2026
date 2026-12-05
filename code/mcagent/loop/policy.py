@@ -73,7 +73,7 @@ from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import BuildAndEnterPortal, MineObsidian
 from ..skills import nether_open
-from ..skills.nether_mining import obsidian_cast_missing_buckets
+from ..skills.nether_mining import obsidian_cast_missing_buckets, underground_obsidian_lead
 from ..skills.nether_portal import (
     NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
@@ -2107,6 +2107,42 @@ class RulePlanner:
             and is_underground(state)
         )
 
+    def choose_local_obsidian_retry(self, state: State, *, blocked_goal_id: str | None = None) -> Optional[PlanDecision]:
+        st = state.st
+        if (not is_underground(state) or return_pending(state) or state.in_safe_mode
+                or state.hp < 12 or st.get("food", 20) < 6 or self._mine_food_return_needed(state, st)
+                or not diamond_pick_available(state) or mine_shelter_retreat(state, st)
+                or safety_retry_remaining(state) is not None
+                or _extract_escape_intent(state, record_night_water=False) is not None):
+            return None
+        completed = self.completed_advancements | state.completed_advancements
+        memo = memo_for(state)
+        for gid, count in (("enter_the_nether", memo.portal_obsidian_target()), ("form_obsidian", 1)):
+            goal = self.ledger_map.get(gid)
+            if (goal not in self.active_goals or gid in self._abandoned_goals or gid in self._hub_suspensions
+                    or is_goal_achieved(goal, state, completed)
+                    or (gid == "enter_the_nether" and memo.has_active_portal(dimension="overworld"))
+                    or state.count("obsidian") >= count):
+                continue
+            if not underground_obsidian_lead(state):
+                return None
+            owner = blocked_goal_id or ("form_obsidian" if state.count("obsidian") == 0
+                                        and "minecraft:story/form_obsidian" not in completed else gid)
+            if gid == "enter_the_nether" and count == PORTAL_OBSIDIAN_COUNT:
+                count = self._portal_obsidian_gather_count(state)
+            args = {"count": count}
+            skill, _, remaining = self._diagnose_skill(MineObsidian.name, args, state)
+            if skill is not None:
+                return self._goal_decision(skill, "留井开采已知黑曜石或复核岩浆岸", for_goal_id=owner)
+            if remaining is None:
+                scope = MineObsidian(**args).cooldown_key(state)
+                if (error := self.environment_block(scope)) is not None:
+                    remaining = self._env_cooldown_remaining(error)
+            return PlanDecision(None, "idle", "留井等待黑曜石作业冷却", objective_deferred=True,
+                                blocked_goal_id=owner, cooldown_blocked=True, idle_wake_on=MINE_RETRY_WAKE,
+                                cooldown_remaining_s=min(15.0, remaining) if remaining and remaining > 0 else 5.0)
+        return None
+
     def _choose_surface_return(
         self, state: State, reason: str, *, safety_return: bool = False, recheck_mine_work: bool = False,
     ) -> PlanDecision:
@@ -2117,6 +2153,9 @@ class RulePlanner:
             return PlanDecision(None, "idle", f"返表近敌短暂退避：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True,
                                 cooldown_remaining_s=retreat, brake_safety_return=safety_return)
+        if not safety_return and (local := self.choose_local_obsidian_retry(state)) is not None:
+            card_hit("C-1624", "已知矿下黑曜石或岩浆池，取代非安全返表")
+            return local
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
@@ -2355,10 +2394,14 @@ class RulePlanner:
             if skill.name in _SURFACE_TRIP_SKILLS or skill.name == DecoratedPotSherds.name:
                 card_hit("C-1161", f"地下暂不派发地表任务 {skill.name}，交由返表门控")
             food_return = self._mine_food_return_needed(state, state.st)
-            gated = (None if choice.safety_escape else
-                     self._night_mine_surface_wait(state, skill.name, food_return=food_return))
+            gated = (None if choice.safety_escape or food_return else self.choose_local_obsidian_retry(state))
+            if gated is not None:
+                card_hit("C-1624", f"留井续采黑曜石，阻止 {skill.name} 抢占")
+            elif not choice.safety_escape:
+                gated = self._night_mine_surface_wait(state, skill.name, food_return=food_return)
             if gated is None:
-                gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位", safety_return=food_return)
+                gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位",
+                                                    safety_return=food_return or choice.safety_escape)
         elif choice.source == "llm":
             # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
             gated = self._required_surface_return(state)
@@ -2396,6 +2439,7 @@ class RulePlanner:
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
             cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
+            blocked_goal_id=gated.blocked_goal_id or choice.blocked_goal_id,
             goal_work_for=gated.goal_work_for, brake_safety_return=gated.brake_safety_return,
             night_mine_surface_hold=gated.night_mine_surface_hold,
         )
@@ -3274,7 +3318,8 @@ class RulePlanner:
             bound["count"] = min(bound["count"], quota)
         if (name == MineObsidian.name and not fill_only and state.world_scope()[0] == "overworld"
                 and self._post_diamond_quota(state) is not None and state.count("obsidian") < bound["count"]
-                and not obsidian_work_evidence(state)):
+                and not obsidian_work_evidence(state)
+                and not (is_underground(state) and underground_obsidian_lead(state))):
             return None, "先确认现成黑曜石或带水桶赴已知岩浆点", None
         if pickaxe_prep or local_prep:
             inst = cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
@@ -7729,6 +7774,8 @@ class CampaignPlanner:
             return None
         if wake == HELD_LOOP_WAKE and not immediate:
             return None  # Held-loop planning already tried the filler against its exclusion set.
+        if wake == MINE_RETRY_WAKE and idle.blocked_goal_id in PORTAL_CHAIN_GOALS:
+            return None  # Preserve the local obsidian retry deadline.
         if immediate and wake not in (None, "cooldown", HELD_LOOP_WAKE):
             # 有明确冷却期限的等待可以派安全短工；避险/天光/矿道等待保留各自的唤醒逻辑。
             return None

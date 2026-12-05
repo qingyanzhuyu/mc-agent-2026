@@ -82,7 +82,7 @@ from .flee_retry import (
     mark_fast_flee_stall, record_flee_result, stalled_counter_target, stalled_flee_ready,
 )
 from .gear_table_wait import observe_gear_table_wait
-from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
+from .goals import GOAL_MAP, PORTAL_CHAIN_GOALS, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .handoff import HandoffComplete, checkpoint_for_handoff, complete_handoff, handoff_between_skills, handoff_request
 from .heartbeat import LoopHeartbeat
 from .mine_cooldown import MINE_RETRY_WAKE
@@ -2797,6 +2797,18 @@ class MainLoop:
                         stop_reason = "goal_stopped_out"
                         break
 
+                    current = decision.objective or getattr(self.planner, "current_objective", None)
+                    portal_block = decision.blocked_goal_id or getattr(current, "goal_id", None)
+                    rules = getattr(self.planner, "rules", self.planner)
+                    if (portal_block in PORTAL_CHAIN_GOALS and decision.idle_wake_on != MINE_RETRY_WAKE
+                            and (decision.cooldown_blocked or decision.env_stalled or "冷却" in decision.reason)
+                            and isinstance(rules, RulePlanner) and not decision.brake_safety_return
+                            and (local := rules.choose_local_obsidian_retry(
+                                self.state, blocked_goal_id=portal_block)) is not None):
+                        card_hit("C-1624", "下界目标井下仍有近场线索，留井短等或续采而不升级外迁")
+                        decision = replace(local, objective=current, objective_source=decision.objective_source,
+                                           objective_trigger=decision.objective_trigger)
+
                     decision = self._retry_tier3_relocation(decision)
                     env_stalled = getattr(decision, "env_stalled", False)
                     goal_explore_exhausted = getattr(decision, "routine_goal_explore_exhausted", False)
@@ -2936,7 +2948,9 @@ class MainLoop:
                             if night_recheck_at is None or night_retry_due:
                                 night_recheck_at = now + _NIGHT_HOLD_RETRY_S
                             idle_sleep_s = min(idle_sleep_s, max(0.0, night_recheck_at - now))
-                        if (decision.idle_wake_on in _IDLE_SLEEP_WAKES
+                        if ((decision.idle_wake_on in _IDLE_SLEEP_WAKES
+                             or (decision.idle_wake_on == MINE_RETRY_WAKE
+                                 and decision.blocked_goal_id in PORTAL_CHAIN_GOALS))
                                 and (remaining := decision.cooldown_remaining_s) is not None
                                 and 0 < remaining < idle_sleep_s):
                             if decision.idle_wake_on == ROUTINE_EXPLORE_WAKE:
