@@ -327,8 +327,12 @@ class _Expedition:
         stock = total_placeable(state)
         if ((cheap or refits) and refits <= self.refits_left
                 and stock >= _SEAL_RESERVE + refit_blocks):
-            self.reserve_iron = True
-            card_hit("C-1547", f"长距装桶远征预计开凿 {cuts} 次：铁镐保留，石镐 {cheap} 次+就地补 {refits} 把")
+            if self._has_exit_pick_backup():
+                if state.count("iron_pickaxe"):
+                    card_hit("C-1628", "高阶镐覆盖出口与修路耐久，长距装桶远征不扣留铁镐")
+            else:
+                self.reserve_iron = True
+                card_hit("C-1547", f"长距装桶远征预计开凿 {cuts} 次：铁镐保留，石镐 {cheap} 次+就地补 {refits} 把")
             return
         if _pick_uses(state, {"iron_pickaxe"}) >= need + self.exit_uses:
             return  # The only iron pick still covers the whole trip and the shelter exit.
@@ -336,9 +340,14 @@ class _Expedition:
         raise _pause(f"地下岩浆远征出发前预算不足：预计开凿 {cuts} 次，石镐最多 {cheap} 次"
                      f"（可就地补 {self.refits_left} 把），保留唯一铁镐", delay=60.0)
 
+    def _has_exit_pick_backup(self):
+        return (_pick_uses(self.state, ("diamond_pickaxe", "netherite_pickaxe"))
+                >= self.exit_uses + _REPAIR_RESERVE)
+
     def _retreat_budget(self, trail_len, cuts, *, allow_refit=False):
         # A verified tread can be walked again; only reserve wear for repairs and the shelter exit.
         repair = min(_REPAIR_RESERVE, max(4, trail_len // 4))
+        reserve_iron = self.reserve_iron and not self._has_exit_pick_backup()
         inv = self.state.inventory
         offhand = (inv.get("offhand") or {}).get("slot")
         allowed = set()
@@ -349,17 +358,19 @@ class _Expedition:
                 continue
             if (left := stack_remaining_durability(row) or 0) <= 0:
                 continue
-            if self.reserve_iron and name == "iron_pickaxe":
+            if reserve_iron and name == "iron_pickaxe":
                 reserved_iron += left
                 if not self._iron_reserve_hit:
                     self._iron_reserve_hit = True
                     card_hit("C-1547", f"长距装桶远征把铁镐剩余 {left} 次耐久移出普通开凿预算")
                 continue
+            if self.reserve_iron and not reserve_iron and name == "iron_pickaxe" and name not in allowed:
+                card_hit("C-1628", "复核高阶镐足够返程，铁镐纳入巷道开凿预算")
             allowed.add(name)
             total += left
             best = max(best, left)
-        need = cuts + repair + (0 if self.reserve_iron else self.exit_uses)
-        if self.reserve_iron:
+        need = cuts + repair + (0 if reserve_iron else self.exit_uses)
+        if reserve_iron:
             need += max(0, self.exit_uses - reserved_iron)
         stock = total_placeable(self.state)
         if total < need or stock < _SEAL_RESERVE:
