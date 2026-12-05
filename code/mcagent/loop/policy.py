@@ -100,8 +100,9 @@ from ..skills.night_shelter import (
 )
 from ..skills.ocean_departure import DepartOceanSpawn, OceanDepartureBlocked
 from ..skills.pick_budget import (
-    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, bucket_kit_priority, iron_pick_count, iron_pick_replacement_due,
-    iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
+    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, bucket_kit_priority, iron_pick_count, iron_pick_entries,
+    iron_pick_replacement_due, iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status,
+    pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES, _ingredient_items
@@ -6158,6 +6159,21 @@ class RulePlanner:
         card_hit("C-817", f"地下等待复核 {retry[0]} 仅短冷却，留井待恢复")
         return _mine_retry_decision(retry)
 
+    def _release_local_diamond_hold(self, state: State) -> bool:
+        key = MineDiamond.failure_scope(MineDiamond.goal, state)
+        block = self._environment_blocks.get(key)
+        failure = block.active_failure if block is not None else None
+        current = _environment_position(state.st)
+        if (failure is None or failure.error.wake_on != "chunk_moved"
+                or failure.error.missing_predicate != "reachable_diamond"
+                or failure.position is None or current is None or failure.position[0] != current[0]):
+            return False
+        block.release_active()
+        if block.pending is None and not block.blocked_cells:
+            del self._environment_blocks[key]
+        card_hit("C-1621", "井下首镐缺钻，解除本区采钻换区块挂起")
+        return True
+
     def _choose_explore_fallback(
         self,
         state: State,
@@ -6183,6 +6199,19 @@ class RulePlanner:
                 ):
                     card_hit("C-986", "地下无事时先地下活再返表")
                 return prior
+            local_mine_ready = not return_pending(state) and not self._mine_food_return_needed(state, state.st)
+            retain_shaft = (
+                local_mine_ready and state.count("diamond_pickaxe") == 0 and state.count("diamond") < 3
+                and state.hp >= 12 and state.st.get("food", 20) >= 6
+                and any(left is not None and left >= 15 for _, _, left in iron_pick_entries(
+                    state, include_offhand=False,
+                ))
+            )
+            released_diamond_hold = retain_shaft and self._release_local_diamond_hold(state)
+            if released_diamond_hold:
+                if (mine := self._try_make(MineDiamond.name, {"count": 3}, state)) is not None:
+                    card_hit("C-1621", "解除同区挂起后原井续挖首镐缺钻")
+                    return PlanDecision(mine, "rule", "同区采钻挂起解除，原井续挖", objective_deferred=True)
             if not return_pending(state) and can_resume_primary_diamond_branch(state):
                 if self.target_goal:
                     mine, _ = self.expand_objective_skill(state)
@@ -6194,16 +6223,29 @@ class RulePlanner:
                     card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
                     return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
             wait = self._wait_for_underground_cooldown(state)
-            if wait is not None and night_surface_hold is None and not self._surface_dispatch_deferred(state):
+            if (not retain_shaft and wait is not None and night_surface_hold is None
+                    and not self._surface_dispatch_deferred(state)):
                 return wait
-            if not return_pending(state) and not self._mine_food_return_needed(state, state.st):
-                if (work := self._choose_mine_supply(state, None)) is not None:
+            if local_mine_ready:
+                shelter = shelter_at_stance(state, state.st) if retain_shaft else None
+                if (work := self._choose_mine_supply(state, shelter)) is not None:
                     if wait is not None:
                         card_hit("C-1340", "返表暂缓且主矿务冷却，先派可用的矿内补料")
+                        if retain_shaft:
+                            card_hit("C-1621", "首镐缺钻，优先派矿内补料而非等待")
                     card_hit("C-986", "地下无事时先地下活再返表")
                     if night_surface_hold is not None:
                         card_hit("C-1604", "夜间矿道暂缓返表，改派井下补料或支道")
                     return work
+            if retain_shaft:
+                if wait is not None or night_surface_hold is not None:
+                    return wait or night_surface_hold
+                if not released_diamond_hold and (mine := self._try_make(MineDiamond.name, {"count": 3}, state)) is not None:
+                    card_hit("C-1621", "地表探索兜底改为原井补齐首镐钻石")
+                    return PlanDecision(mine, "rule", "原井续挖首镐缺钻", objective_deferred=True)
+                card_hit("C-1621", "首镐缺钻且矿务暂不可派，留井短等而非返表")
+                return PlanDecision(None, "idle", "留井复核采钻或支道", idle_wake_on=MINE_RETRY_WAKE,
+                                    cooldown_remaining_s=15.0, cooldown_blocked=True, objective_deferred=True)
             return wait or night_surface_hold or self._choose_surface_return(
                 state, "地下不能用地表探索兜底", recheck_mine_work=True,
             )

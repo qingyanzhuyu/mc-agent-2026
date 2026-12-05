@@ -32,7 +32,7 @@ from .diamond_site import (
     _above, _approach,
     _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
     _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
-    _standing, _standing_with, cave_tread, ensure_stable_diamond_stance,
+    _standing, _standing_with, approach_below_tread, cave_tread, ensure_stable_diamond_stance,
 )
 from .diamond_trip import (
     DIAMOND_SHAFT_RESUME_Y, DIAMOND_SHAFT_RETURN_RADIUS, DiamondTrip, consume_diamond_resume,
@@ -3617,6 +3617,21 @@ class MineDiamond(Skill):
                         stand = yield from clear_reachable_ore(status, origin, ore)
                         if stand is not None and night_work:
                             card_hit("C-654", "夜间封闭干燥矿道内清出钻矿视线")
+                        if (stand is None and not night_work and origin == path[-1]
+                                and origin[1] <= _DIAMOND_MAX_GEN_Y and ore[1] < origin[1]
+                                and eye_to_block_dist(status, ore) <= 4.0):
+                            def check_detour(st, cell):
+                                check_ore_action(st, cell)
+                                if night_work:
+                                    raise Replan("入夜后不沿未封闭邻阶近接钻矿")
+
+                            stand = yield from within_budget(approach_below_tread(
+                                ex, state, ore, origin, protected=path, known_air=known_work_air(),
+                                check=check_detour, landed=record_advance,
+                            ), preserve_prospect=True)
+                            if stand is not None:
+                                status, origin = stand, _cell(stand["pos"])
+                                card_hit("C-1621", "保留原踏步承重，从相邻干阶露出近场钻矿")
                         if stand is None:
                             if vc is not None and ore in memo_ore_cells:
                                 vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
@@ -4247,6 +4262,9 @@ class MineDiamond(Skill):
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
                             if descent_reasons else "")
         wait_for_retry = shallow_stopped and not shallow_entry_cooled
+        deep_retry = lowest_y <= _DIAMOND_MAX_GEN_Y and not diamond_entry_cooled and collected < goal_qty
+        if deep_retry and not dig_sync_stall:
+            card_hit("C-1621", "深层续探受阻，保留井道并短冷却，不锁区块")
         if dig_sync_stall:
             next_step = "本位四向开凿多数被服务端拒绝确认（站位不同步），保留井道与断点，稍后从本位重试"
         elif diamond_entry_cooled and origin[1] <= 0:
@@ -4269,8 +4287,8 @@ class MineDiamond(Skill):
             missing_predicate="dig_stance_sync" if dig_sync_stall else "reachable_diamond",
             searched_volume=f"半径 {_SCAN_RADIUS} 格暴露面，Y={start_y} 至 {lowest_y}，"
                             f"{stairs}/{descent_depth} 级阶梯，{len(tried_ores)} 个已采矿点{descent_evidence}",
-            wake_on="cooldown" if (wait_for_retry or dig_sync_stall) else "chunk_moved",
-            retry_after_s=(_DIG_UNCONFIRMED_RETRY_S if dig_sync_stall
+            wake_on="cooldown" if (deep_retry or wait_for_retry or dig_sync_stall) else "chunk_moved",
+            retry_after_s=(_DIG_UNCONFIRMED_RETRY_S if dig_sync_stall else 15.0 if deep_retry
                            else self.cooldown_s if wait_for_retry else 0.0),
         )
 

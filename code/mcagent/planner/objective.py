@@ -292,6 +292,10 @@ def _defer_until_core_stage(
     if diamond_before_lava and candidate.goal_id in LAVA_OPPORTUNITY_GOALS:
         card_hit("C-1608", "战略暂缓岩浆与铸门，先完成钻石护体和钻石镐")
         return "diamond_stage_blocked_or_done", "钻石护体或钻石镐仍可推进，暂缓岩浆与铸门"
+    if (diamond_before_lava and candidate.goal_id == "tactical_fishing"
+            and state.count("diamond_pickaxe") == 0 and state.count("diamond") < 3):
+        card_hit("C-1621", "首把钻石镐缺钻，活鱼机会也暂缓")
+        return "diamond_stage_blocked_or_done", "未凑齐钻石镐所需钻石，暂缓捞鱼"
     if diamond_before_lava and candidate.goal_id == "tactical_fishing" and (
         candidate.progression_priority != QUICK_OPPORTUNITY_PRIORITY
         or not tactical_fishing_live_fish_seen(state, status, memo)

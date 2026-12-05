@@ -552,3 +552,61 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected, kno
     if missed_stance:
         card_hit("C-777", "已试尽钻矿观察站位，交回上层换矿或退避")
     return None
+
+
+def approach_below_tread(ex, state, target: Cell, origin: Cell, *, protected, known_air, check, landed):
+    """Take at most three observed dry steps; never cut a tread to reach the face."""
+    def neighbors(cell):
+        x, y, z = cell
+        return ((x + dx, y + dy, z + dz) for dy in (0, -1) for dx, dz in CARDINALS)
+
+    def dry_step(source, cell, *, force=False):
+        return (_standing(ex, cell, force=force)
+                and (cell[1] == source[1]
+                     or _dry_name(mining_block(ex, _above(cell, 2), force=force)) in _PATCH_AIR)
+                and not cave_tread(ex, cell, known_air))
+
+    def exposes(cell, route):
+        return (_in_reach(ex, {"pos": foot_center(cell)}, target, reach=DIG_EYE_REACH)
+                and _safe_excavation(ex, cell, (target,), [*protected, *route[1:-1]]))
+
+    frontier = [(origin,)]
+    seen = {origin}
+    route = None
+    for _ in range(3):
+        following = []
+        for prefix in frontier:
+            for cell in neighbors(prefix[-1]):
+                if cell in seen or not dry_step(prefix[-1], cell):
+                    continue
+                seen.add(cell)
+                candidate = (*prefix, cell)
+                if exposes(cell, candidate):
+                    route = candidate[1:]
+                    break
+                following.append(candidate)
+            if route is not None:
+                break
+        if route is not None:
+            break
+        frontier = following
+    if route is None:
+        return None
+
+    source = origin
+    for cell in route:
+        def check_start(status):
+            check(status, source)
+            if not dry_step(source, cell, force=True):
+                raise DiamondStanceUnconfirmed("绕开踏步前未确认邻阶仍然干燥可走")
+
+        yield from move_local(ex, state, foot_center(cell), rng=0, max_distance=2, retries=0,
+                              stop_on=("hurt", "death"), check_start=check_start)
+        status = _safe_status(ex, state, "overworld", force=True)
+        check(status, cell)
+        landed(status["pos"])
+        source = cell
+    if not (_in_reach(ex, status, target, reach=DIG_EYE_REACH)
+            and _safe_excavation(ex, source, (target,), protected)):
+        raise DiamondStanceUnconfirmed("绕开踏步后矿面未通过视线与承重复核")
+    return status
