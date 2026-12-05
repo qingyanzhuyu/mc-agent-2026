@@ -3,14 +3,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import test_nether as fixture
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.skills.iron_lava import _fill_source, try_fill_mine_lava
 from mcagent.skills.nether import BuildAndEnterPortal, MineObsidian
 from mcagent.skills.nether_mining import _pour_and_recover
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
+from tests import test_nether as fixture
 
 
 class LavaAndObsidianTests(unittest.TestCase):
@@ -143,6 +143,30 @@ class LavaAndObsidianTests(unittest.TestCase):
                 self.assertNotIn("interact", ex.acts)
                 self.assertFalse(memo_for(state).query("obsidian"))
                 world.assert_exhausted()
+
+    def test_waterless_goal_uses_memo_deposit_beyond_live_scan_before_fetching_water(self):
+        ore = (36, 64, 0)
+        ground = {(x, 63, z): "stone" for x in range(40) for z in range(-2, 3)}
+        world = fixture.NetherWorld(items={"diamond_pickaxe": 1, "bucket": 1},
+                                    extra={**ground, ore: "obsidian"})
+        world.st.update(is_day=True, time_of_day=6000)
+        world.move_to = lambda *args, **kw: GridWorld.move_to(world, *args, **kw)
+        world.queue("equip", fixture._equip)
+        world.queue("dig", fixture._dig)
+        ex, state = world.session()
+        memo_for(state).record_seen("obsidian", "obsidian", ore)
+        planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],)).for_objective("form_obsidian")
+
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, MineObsidian, reason)
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [ore])
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("bucket"), 1)
+        self.assertFalse(any(op == "interact" or op == "find_blocks" and "water" in args["types"]
+                             for op, args in world.calls))
+        world.assert_exhausted()
 
     def test_builds_with_stock_plus_dry_obsidian_and_one_source_on_site(self):
         ore, lava = (2, 63, 1), (3, 63, 0)

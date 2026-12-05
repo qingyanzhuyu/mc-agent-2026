@@ -511,11 +511,13 @@ def _require_cast_water(ex, state):
             raise EnvBlocked("装水需要一格空位拆分空桶堆叠",
                              missing_predicate="water_bucket_space", searched_volume="背包空位",
                              wake_on="cell_or_inventory_changed")
-    underground = _obsidian_underground(ex, state)
-    if underground and (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
-                                               mine_local=True, restore_stance=True)):
-        card_hit("C-1616", "出井前从 24 格内已核验的干路静水源装桶")
-        return
+    if _obsidian_underground(ex, state):
+        if (yield from _try_memo_cast_water(ex, state, local_only=True)):
+            return
+        if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
+                                    mine_local=True, restore_stance=True)):
+            card_hit("C-1616", "出井前从 24 格内已核验的干路静水源装桶")
+            return
     if (yield from _try_memo_cast_water(ex, state)):
         return
     if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
@@ -523,6 +525,7 @@ def _require_cast_water(ex, state):
         if _obsidian_underground(ex, state):
             card_hit("C-1067", "地下浇铸前就地舀水并确认水桶入包")
         return
+    underground = _obsidian_underground(ex, state)
     from_surface = not underground
     remembered = remembered_water(state)
     reason = "未确认可通行的出井路线，无法搜索地表水源"
@@ -1219,8 +1222,9 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
         yield from _cast_mine_source(ex, state, status, pos, water)
         if state.count(OBSIDIAN) >= goal_qty:
             return
-    # A single pour can cool several sources. Take now-safe blocks before moving on.
-    yield from _mine_nearby_obsidian(ex, state, goal_qty, "overworld", underground=True)
+    if not state.count("water_bucket"):
+        # A failed recovery can leave multiple cooled blocks; take them before fetching more water.
+        yield from mine_local_dry_obsidian(ex, state, goal_qty, underground=True)
 
 
 def _cast_expedition(ex, state, goal_qty, sweep, tried):
@@ -1562,7 +1566,7 @@ def _visit_memo_obsidian(ex, state, cells, goal_qty):
             def final_stands(cur):
                 if abs(cur[1] - pos[1]) > 6:
                     return []  # Follow the surface grade instead of a final hop across a cliff.
-                return _obsidian_stands(ex, {**status, "pos": cur}, pos, wet=True)
+                return _work_target_stands(ex, {**status, "pos": cur}, pos, wet=True, reach=3.75)
 
             try:
                 yield from walk_to_landmark_anchor(
