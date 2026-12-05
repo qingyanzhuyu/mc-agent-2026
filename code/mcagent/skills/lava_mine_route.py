@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import (
+    EnvBlocked,
     Replan,
     _move_coordinate,
     _move_position,
@@ -548,6 +549,13 @@ def walk_recorded_lava_route(
                     follow_surface_grade=True,
                 ))
             except (LandmarkRouteBlocked, NavRouteBlocked):
+                return False
+            except EnvBlocked as err:
+                if err.missing_predicate != "walkable_surface_departure":
+                    raise
+                # A deep start in a stair well has no surface pocket to leave; let the
+                # caller's expedition take the same shaft instead of aborting the goal.
+                card_hit("C-1486", "复走矿道从地下起脚时地表离坑检查失败只记路线未达，交给远征续挖")
                 return False
             status, here = standing()
             entry_only = True

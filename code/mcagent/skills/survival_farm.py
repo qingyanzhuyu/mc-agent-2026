@@ -823,11 +823,25 @@ def farm_food_wheat(ex, state, *, deadline: float, camp=None) -> Generator[dict,
     return planted, bool(candidates)
 
 
+def _camp_anchor(state):
+    """营地锚点；C-1515 小田只在营地外缘 3~10 格内选地。"""
+    camp = memo_for(state).get_camp(dimension="overworld")
+    if not isinstance(camp, dict) or not camp.get("pos"):
+        return None
+    try:
+        return block_cell(camp["pos"])
+    except Replan:
+        return None
+
+
 @register
 class PlantSeed(Skill):
     name = "plant_seed"
     goal = "goal:plant_seed"
     description = "选可达地块并种下符合进度判据的种子"
+    params = {
+        "camp_field": Param(bool, "只种在营地水源旁的小田", default=False, internal=True),
+    }
     verified = "live"
 
     @classmethod
@@ -903,7 +917,13 @@ class PlantSeed(Skill):
                 else:
                     card_hit("C-1234", "有界采种不足三粒，使用已实收种子继续播种")
                 seed = _WHEAT
-        yield from _plant_crop(ex, state, seed)
+        camp = None
+        if self.args.get("camp_field"):
+            camp = _camp_anchor(state)
+            if camp is None:
+                raise Replan("营地台账未记录，无法定位营地小田")
+            card_hit("C-1515", "按营地台账在营地外缘小田播种")
+        yield from _plant_crop(ex, state, seed, camp=camp)
         yield rec("verify_crop", {"crop": _CROPS[seed],
                                  "advancement_confirmed": _has_progress(ex, _PLANT_PROGRESS)})
 

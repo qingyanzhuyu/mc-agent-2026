@@ -7,7 +7,7 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.corpse_kit import prepare_starter_kit, starter_kit_possible
-from mcagent.skills.corpse_recovery import plan_corpse_recovery
+from mcagent.skills.corpse_recovery import must_recover_loot, plan_corpse_recovery
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shelter import can_seal_mine
 from mcagent.skills.testing import GridWorld, drive
@@ -22,8 +22,16 @@ class CorpseWorld(GridWorld):
         self.drops = list(drops)
         self.armor = {}
         self.hostile_on_arrival = None
+        self.hostile_on_arrival_name = "zombie"
+        self.hostile_count_on_arrival = 1
+        self.hostiles = []
 
     def get_entities(self, radius=32, types=None):
+        if types and "hostile" in types:
+            return {"entities": [
+                {**entity, "type": "hostile", "name": entity.get("name", "zombie")}
+                for entity in self.hostiles if math.dist(entity["pos"], self.st["pos"]) <= radius
+            ]}
         return {"entities": [
             {"id": entity_id, "type": "item", "name": "item", "pos": pos, "item": f"{item}x1"}
             for entity_id, item, pos in self.drops if math.dist(pos, self.st["pos"]) <= radius
@@ -38,7 +46,11 @@ class CorpseWorld(GridWorld):
                 self.items[drop[1]] = self.items.get(drop[1], 0) + 1
                 self.drops.remove(drop)
         if self.hostile_on_arrival == tuple(pos):
-            self.st["nearest_hostile"] = {"id": 30, "name": "zombie", "dist": 4.0, "pos": [pos[0] + 4, pos[1], pos[2]]}
+            self.st["nearest_hostile"] = {"id": 30, "name": self.hostile_on_arrival_name, "dist": 4.0,
+                                          "pos": [pos[0] + 4, pos[1], pos[2]]}
+            self.hostiles = [{"id": 30 + i, "name": self.hostile_on_arrival_name,
+                              "pos": [pos[0] + 4 + i, pos[1], pos[2]]}
+                             for i in range(self.hostile_count_on_arrival)]
         return receipt
 
     def inventory(self, timeout=10):
@@ -54,7 +66,8 @@ class CorpseWorld(GridWorld):
 
 class StarterCorpseWorld(CorpseWorld):
     DEATH = (12, 60, 0)
-    LOST = {"diamond_pickaxe": 1, "iron_chestplate": 1}
+    # The bounded starter-kit path applies to ordinary valuable loot, not the must-recover set.
+    LOST = {"iron_pickaxe": 1, "iron_chestplate": 1}
 
     def __init__(self, *, nearby_wood=True, items=None):
         super().__init__(
@@ -175,6 +188,15 @@ def recovery_chosen(state, *, target=None):
 
 
 class CorpseRecoveryTests(unittest.TestCase):
+    def test_must_recover_covers_diamond_tools_obsidian_and_the_lava_kit(self):
+        for item in ("diamond_pickaxe", "obsidian", "diamond", "diamond_chestplate",
+                     "lava_bucket", "flint_and_steel", "netherite_sword"):
+            with self.subTest(item=item):
+                self.assertTrue(must_recover_loot({item: 1}))
+        for item in ("iron_pickaxe", "iron_chestplate", "bucket", "water_bucket", "cobblestone"):
+            with self.subTest(item=item):
+                self.assertFalse(must_recover_loot({item: 1}))
+
     def assert_recovers(self, decision):
         self.assertEqual(decision.skill.name, "manage_camp_chest")
         self.assertEqual(decision.skill.args, {"mode": "recover_corpse"})
@@ -605,25 +627,41 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertFalse(any(op == "craft" for op, _ in world.calls))
         self.assertEqual(memo_for(state).get_last_death()["recovered_items"], world.LOST)
 
-    def test_starter_kit_stops_before_the_next_action_at_either_deadline(self):
-        for loaded, elapsed, reason in ((0, 35, "补给已用完时间预算"), (239, 31, "30秒止损线")):
-            with self.subTest(loaded=loaded):
-                world = StarterCorpseWorld()
-                ex, state = world.respawn(age=loaded)
-                memo = memo_for(state)
-                started = time.monotonic()
-                if loaded:
-                    memo.observe_death_position(None)
-                    memo.observe_death_position(state.pos, now=started - loaded)
-                    memo.observe_death_position(state.pos, now=started)
-                skill = ManageCampChest(mode="recover_corpse")
-                with patch("mcagent.skills.corpse_recovery.monotonic", return_value=started) as clock:
-                    self.assertFalse(skill.step(ex, state))
-                    self.assertEqual(skill.last["op"], "move_to")
-                    clock.return_value += elapsed
-                    with self.assertRaisesRegex(Replan, reason):
-                        skill.step(ex, state)
-                self.assertEqual(ex.acts, ["move_to"])
+    def test_starter_kit_stops_before_the_next_action_at_the_kit_deadline(self):
+        world = StarterCorpseWorld()
+        ex, state = world.respawn()
+        started = time.monotonic()
+        skill = ManageCampChest(mode="recover_corpse")
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=started) as clock:
+            self.assertFalse(skill.step(ex, state))
+            self.assertEqual(skill.last["op"], "move_to")
+            clock.return_value += 35
+            with self.assertRaisesRegex(Replan, "补给已用完时间预算"):
+                skill.step(ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_close_corpse_keeps_going_past_the_thirty_second_cutoff(self):
+        world = StarterCorpseWorld()
+        ex, state = world.respawn(age=239)
+        memo = memo_for(state)
+        started = time.monotonic()
+        memo.observe_death_position(None)
+        memo.observe_death_position(state.pos, now=started - 239)
+        memo.observe_death_position(state.pos, now=started)
+        skill = ManageCampChest(mode="recover_corpse")
+        skill.corpse_plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+        self.assertIsNotNone(skill.corpse_plan)
+        self.assertFalse(skill.corpse_plan.delayed)
+        self.assertLess(skill.corpse_plan.dist, 20)
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=started) as clock:
+            self.assertFalse(skill.step(ex, state))
+            clock.return_value += 31
+            # 12 blocks from the corpse: the old 30-second reserve no longer abandons the run.
+            self.assertFalse(skill.step(ex, state))
+            clock.return_value += 31
+            with self.assertRaisesRegex(Replan, "补给已用完时间预算|剩余时间"):
+                skill.step(ex, state)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
 
     def test_nondry_surface_death_falls_back_to_dry_ground_and_collects_nearby_drop(self):
         death = (6, 64, 0)
@@ -706,6 +744,7 @@ class CorpseRecoveryTests(unittest.TestCase):
                     for hostile in failures:
                         world.st["pos"] = [17.5 if hostile else 0.5, 64, 0.5]
                         world.hostile_on_arrival = bank if hostile else None
+                        world.hostile_on_arrival_name = "creeper"
                         state.set_status(world.status())
                         decision = recovery_chosen(state)
                         self.assert_recovers(decision)
@@ -924,10 +963,11 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertCountEqual(steps[-1]["result"]["recovered"], items)
         self.assertTrue(any(call.args[0] == "C-1305" for call in hits.call_args_list))
 
-    def test_threat_on_arrival_prevents_pickup(self):
+    def test_creeper_on_arrival_prevents_pickup(self):
         world = CorpseWorld(floor=[(x, 64, 0) for x in range(9)], items={"apple": 1},
                             drops=[(1, "iron_pickaxe", (8.5, 64, 0.5))])
         world.hostile_on_arrival = (5.5, 64, 0.5)
+        world.hostile_on_arrival_name = "creeper"
         ex, state = world.session()
         record_loss(state, (5, 64, 0))
         failed_at = time.monotonic()
@@ -942,3 +982,106 @@ class CorpseRecoveryTests(unittest.TestCase):
         state.set_status(world.status())
         self.assert_recovery_deferred(state, failed_at, 30)
         self.assert_skips(recovery_chosen(state))
+
+    def _valuable_respawn(self, world, pos, *, loaded_s=0):
+        ex, state = world.session()
+        state._record_death()
+        death = memo_for(state).record_death(pos, now=time.monotonic() - 5,
+                                             lost_items={"diamond_pickaxe": 1})
+        state.respawn_corpse = (state.death_epoch, state.world_scope()[0], death["id"])
+        if loaded_s:
+            memo = memo_for(state)
+            now = time.monotonic()
+            memo.observe_death_position(None)
+            memo.observe_death_position(state.pos, now=now - loaded_s)
+            memo.observe_death_position(state.pos, now=now)
+        return ex, state, death
+
+    def test_night_valuable_respawn_recovers_before_refuge_and_skips_starter_kit(self):
+        from mcagent.skills.night_shelter import night_respawn_eligible
+
+        world = CorpseWorld(night=True, floor=[(x, 64, 0) for x in range(40)],
+                            drops=[(1, "diamond_pickaxe", (35.5, 64, 0.5))])
+        ex, state, death = self._valuable_respawn(world, (35, 64, 0))
+        state.night_deaths_streak = 1
+        self.assertTrue(night_respawn_eligible(state))
+
+        decision = recovery_chosen(state)
+
+        self.assert_recovers(decision)
+        self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+        self.assertTrue(decision.skill.corpse_plan.must_recover)
+        self.assertFalse(decision.skill.corpse_plan.needs_starter_kit)
+        steps = drive(decision.skill, ex, state)
+        self.assertFalse(any(op == "craft" for op, _ in world.calls))
+        self.assertEqual(steps[-1]["result"]["recovered"], ["diamond_pickaxe"])
+        self.assertEqual(memo_for(state).get_last_death()["status"], "recovered")
+
+    def test_single_zombie_at_corpse_still_recovers_valuable_loot(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(8)],
+                            drops=[(1, "diamond_pickaxe", (5.5, 64, 0.5))])
+        ex, state, _ = self._valuable_respawn(world, (5, 64, 0), loaded_s=100)
+        world.hostile_on_arrival = (5.5, 64, 0.5)
+        world.hostile_on_arrival_name = "zombie"
+
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        steps = drive(decision.skill, ex, state)
+
+        self.assertEqual(steps[-1]["result"]["recovered"], ["diamond_pickaxe"])
+        self.assertEqual(memo_for(state).get_last_death()["status"], "recovered")
+
+    def test_close_pickup_with_twenty_five_seconds_still_runs(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(14)],
+                            drops=[(1, "iron_pickaxe", (12.5, 64, 0.5))])
+        ex, state = world.session()
+        death = memo_for(state).record_death((12, 64, 0), now=time.monotonic() - 5,
+                                             lost_items={"iron_pickaxe": 1})
+        memo = memo_for(state)
+        now = time.monotonic()
+        memo.observe_death_position(None)
+        memo.observe_death_position(state.pos, now=now - 275)
+        memo.observe_death_position(state.pos, now=now)
+        self.assertAlmostEqual(memo.corpse_remaining("overworld", death["id"]), 25)
+
+        plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+        self.assertIsNotNone(plan)
+        self.assertLess(plan.dist, 20)
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        steps = drive(decision.skill, ex, state)
+        self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
+
+    def test_two_zombies_at_corpse_defer_without_abandoning(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(9)],
+                            drops=[(1, "diamond_pickaxe", (5.5, 64, 0.5))])
+        ex, state, death = self._valuable_respawn(world, (5, 64, 0))
+        world.hostile_on_arrival = (5.5, 64, 0.5)
+        world.hostile_count_on_arrival = 2
+        failed_at = time.monotonic()
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at):
+            with self.assertRaisesRegex(Replan, "多只敌怪守尸"):
+                drive(ManageCampChest(mode="recover_corpse"), ex, state)
+        entry = memo_for(state).get_last_death()
+        self.assertEqual(entry["id"], death["id"])
+        self.assertEqual(entry["status"], "pending")
+        self.assertGreater(entry["recovery_retry_at"], failed_at)
+
+    def test_valuable_loot_retries_after_an_old_defer_without_supplies(self):
+        for lost, expected in (({"diamond_pickaxe": 1}, True), ({"iron_pickaxe": 1}, False)):
+            with self.subTest(lost=lost):
+                world = CorpseWorld(floor=[(x, 64, 0) for x in range(40)],
+                                    drops=[(1, next(iter(lost)), (35.5, 64, 0.5))])
+                _, state = world.session()
+                memo = memo_for(state)
+                death = memo.record_death((35, 64, 0), now=time.monotonic() - 301, lost_items=lost)
+                memo.defer_corpse_recovery("overworld", death["id"], "苦力怕守尸", now=time.monotonic())
+                plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+                if not expected:
+                    self.assertIsNone(plan)  # Ordinary loot still waits for a pick, sword or four food.
+                    continue
+                self.assertIsNotNone(plan)
+                self.assertTrue(plan.delayed and plan.must_recover)
+                with patch("mcagent.skills.corpse_recovery.card_hit") as hits:
+                    self.assert_recovers(recovery_chosen(state))
+                self.assertTrue(any(call.args[0] == "C-1516" for call in hits.call_args_list))

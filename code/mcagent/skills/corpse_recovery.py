@@ -46,6 +46,11 @@ _NIGHT_UNGEARED_DIST = 64
 _RUSH_WINDOW_S = 60
 _APPROACH_RESERVE_S = 30
 _HOSTILE_DIST = 10.0
+_CLOSE_PICKUP_DIST = 20.0
+VALUABLE_RECOVER_DIST = 48.0
+_CORPSE_HOSTILE_DIST = 6.0
+# Losing any of these to death is worth walking back for even at night and without starter supplies.
+_MUST_RECOVER_ITEMS = frozenset({"diamond_pickaxe", "obsidian", "diamond", "lava_bucket", "flint_and_steel"})
 _SURFACE_SPEED = 4.0
 _STAIR_SPEED = 2.5
 _CUT_S_PER_TREAD = 8.0
@@ -73,6 +78,54 @@ class _CorpseShoreFound(Replan):
 def _night_distance(state):
     return (_NIGHT_GEARED_DIST if has_equipped_armor(state) or any(state.count(s) for s in SWORD_ORDER)
             else _NIGHT_UNGEARED_DIST)
+
+
+def must_recover_loot(items: Mapping[str, int]) -> bool:
+    """Diamond tools, obsidian, diamonds, lava kit and diamond gear are walked back for unconditionally."""
+    for name, count in items.items():
+        if not isinstance(count, int) or count <= 0:
+            continue
+        item = bare(name)
+        if item in _MUST_RECOVER_ITEMS or item.startswith(("diamond_", "netherite_")):
+            return True
+    return False
+
+
+def _hostile_name_dist(st):
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping) or not hostile:
+        return "", math.inf
+    name = bare(hostile.get("name"))
+    try:
+        dist = float(hostile.get("dist", math.inf))
+    except (TypeError, ValueError):
+        dist = math.inf
+    return name, dist if math.isfinite(dist) else math.inf
+
+
+def _corpse_hostile_blocks(client, st, target, remaining) -> str:
+    """A single ordinary mob may be bypassed/fought; creepers or a pack still stop the approach."""
+    name, dist = _hostile_name_dist(st)
+    if not name or dist >= _HOSTILE_DIST:
+        return ""
+    if name == "creeper":
+        return "苦力怕守尸"
+    if client is None:
+        return "敌怪数量未确认"
+    try:
+        rows = client.get_entities(radius=_HOSTILE_DIST, types=["hostile"]).get("entities") or ()
+    except ApiError:
+        return "敌怪数量未确认"
+    near = [entity for entity in rows
+            if isinstance(entity, Mapping) and entity.get("pos")
+            and math.dist(point3(entity["pos"]), target) <= _CORPSE_HOSTILE_DIST]
+    if any(bare(entity.get("name")) == "creeper" for entity in near):
+        return "苦力怕守尸"
+    if len(near) >= 2:
+        return "多只敌怪守尸"
+    if near and remaining <= _RUSH_WINDOW_S:
+        return "剩余不足60秒且近敌未清"
+    return ""
 
 
 def _direct_height_ok(origin, cell):
@@ -109,6 +162,7 @@ class CorpseRoute:
     rush: bool
     pad: bool
     needs_starter_kit: bool = False
+    must_recover: bool = False
 
 
 def _saved_route(shaft):
@@ -300,7 +354,7 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
                 card_hit("C-1305", "死亡台账确认为岩浆死亡，拒绝回收")
             if rejection == "too_far":
                 memo.defer_corpse_recovery(dim, ident, "超出台账回收400格", now=now)
-            if rejection == "recovery_deferred" and math.dist(origin, _foot_center(death["pos"])) > _NEAR_RNG:
+            if rejection == "recovery_deferred" and math.dist(origin, _foot_center(death["pos"])) > _CLOSE_PICKUP_DIST:
                 memo.abandon_corpse_approach(dim, ident, cutoff=_APPROACH_RESERVE_S)
             continue
 
@@ -311,9 +365,12 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
         target = _foot_center(cell)
         distance = math.dist(origin, target)
         remaining = CORPSE_DESPAWN_S - death["loaded_s"]
-        if distance > _NEAR_RNG and remaining < _APPROACH_RESERVE_S:
+        must = must_recover_loot(death["lost_items"])
+        if distance > _CLOSE_PICKUP_DIST and remaining < _APPROACH_RESERVE_S:
             memo.abandon_corpse_approach(dim, ident, cutoff=_APPROACH_RESERVE_S)
             continue
+        if distance <= _CLOSE_PICKUP_DIST and remaining < _APPROACH_RESERVE_S:
+            card_hit("C-1516", "离尸体不足20格，剩余不足30秒也继续冲过去捡")
         critical_window = (index == 0 and distance <= _MAX_IMMEDIATE_DIST and remaining > _RUSH_WINDOW_S
                            and now <= death["recorded_at"] + CORPSE_DESPAWN_S
                            and any(death["lost_items"].get(item, 0) > death["recovered_items"].get(item, 0)
@@ -327,17 +384,27 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
             if not death.get("deferred_reason"):
                 defer("死亡已超过五分钟，等待延后回收")
             delayed = True
-        if not healthy or not clear:
-            defer("血量或落脚不安全" if not healthy else "10格内有敌怪")
+        if not healthy:
+            defer("血量或落脚不安全")
             continue
+        if not clear:
+            # A single ordinary mob beside the corpse is bypassed or fought; only a pack or a
+            # creeper warrants giving up the current approach.
+            blocked = _corpse_hostile_blocks(client, status, target, remaining) if must else "10格内有敌怪"
+            if blocked:
+                defer(blocked)
+                continue
         night_limit = _night_distance(state)
         if night and distance > night_limit:
             defer(f"夜间死亡点超过{night_limit}格")
             continue
         if delayed and not rush and (late or not supplied):
-            if not death.get("deferred_reason"):
-                defer("等待安全白天和镐、剑或随身补粮")
-            continue
+            if must and distance <= VALUABLE_RECOVER_DIST:
+                card_hit("C-1516", f"贵重掉落距{distance:.0f}格，不再等补镐补粮，立即回收")
+            else:
+                if not death.get("deferred_reason"):
+                    defer("等待安全白天和镐、剑或随身补粮")
+                continue
 
         hazard, wet = _death_site(state, dim, cell, origin, client)
         if hazard:
@@ -346,7 +413,7 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
         route = _mine_path(death, saved)
         landing, excavate, probe_column, pad = cell, False, False, False
         needs_starter_kit = False
-        if route and rush and not wet and not descent_budget_ready(state):
+        if route and rush and not wet and not must and not descent_budget_ready(state):
             needs_starter_kit = starter_kit_possible(state, origin, client)
             if needs_starter_kit:
                 card_hit("C-1401", "已知矿道空手重生，计划下井前就地补起步装备")
@@ -357,11 +424,13 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
                 route = () if late else _entry_prefix(state, shaft, saved, entries, origin, cell)
                 budget_ready = descent_budget_ready(state)
                 direct = not route and (rush or not late and critical_window) and _direct_height_ok(origin, cell)
-                needs_starter_kit = ((route or direct) and rush and not budget_ready
+                # Valuable loot is walked to immediately; gathering a whole starter kit first burns
+                # most of the five-minute budget and is done only after the pickup attempt.
+                needs_starter_kit = ((route or direct) and rush and not budget_ready and not must
                                      and starter_kit_possible(state, origin, client))
                 if needs_starter_kit and route:
                     card_hit("C-1401", "旧矿梯井口空手重生，放行先补起步装备再下井")
-                if not ((route or direct) and (budget_ready or needs_starter_kit)):
+                if not ((route or direct) and (budget_ready or needs_starter_kit or must)):
                     defer("地下无安全开凿条件，缺少可达井口或新矿梯的封口和返程余量")
                     continue
                 excavate = True
@@ -383,14 +452,16 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
         direct = excavate and not route
         loaded_eta, unloaded_eta = _travel_eta(origin, target, _foot_center(landing), route, excavate and not direct)
         # A new cut has no reliable per-tread ETA before observations; the live stop-loss still applies.
-        if not direct and distance > _NEAR_RNG and remaining < loaded_eta + _APPROACH_RESERVE_S:
+        # Inside 20 blocks the only useful policy is to run for the corpse and pick it up.
+        if (not direct and distance > _CLOSE_PICKUP_DIST
+                and remaining < loaded_eta + _APPROACH_RESERVE_S):
             defer("剩余加载时间不足以到达")
             continue
         if state.world_scope() != scope:
             return None
         return CorpseRoute(target, _foot_center(landing), ident, death["recorded_at"], distance, route,
                            remaining, unloaded_eta, delayed and not rush, excavate, probe_column, rush, pad,
-                           needs_starter_kit=needs_starter_kit)
+                           needs_starter_kit=needs_starter_kit, must_recover=must)
     return None
 
 
@@ -434,7 +505,9 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
     started = monotonic()
     # Bound the attempt independently of the ledger timer (which stops outside loaded chunks).
     deadline = started + plan.remaining_s + plan.unloaded_eta
-    approach_deadline = deadline - _APPROACH_RESERVE_S
+    # Inside 20 blocks there is no useful 30-second reserve: run for the corpse and pick it up.
+    close_run = plan.dist <= _CLOSE_PICKUP_DIST
+    approach_deadline = deadline if close_run else deadline - _APPROACH_RESERVE_S
     epoch = ex._preempt_epoch
     approaching = True
     safe_pos, retreat = feet_pos(status), None
@@ -453,14 +526,15 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
     def check(st):
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("回收装备途中角色状态变化或安全抢占")
-        if (approaching and math.dist(feet_pos(st), plan.target) > _NEAR_RNG
+        if (approaching and math.dist(feet_pos(st), plan.target) > _CLOSE_PICKUP_DIST
                 and memo.abandon_corpse_approach(dim, plan.death_id, cutoff=_APPROACH_RESERVE_S,
                                                 deadline_reached=monotonic() >= approach_deadline)):
             raise Replan("回收装备途中触及30秒止损线")
         if (not _dry_and_healthy(state, st) or monotonic() >= deadline
                 or memo.corpse_status(dim, plan.death_id) in (None, "expired", "abandoned")
                 or ((plan.delayed or (plan.stairs and (plan.excavate or not plan.rush and not late_on_dispatch)))
-                    and is_mine_night_window(st))
+                    and is_mine_night_window(st)
+                    and not (plan.must_recover and plan.dist <= VALUABLE_RECOVER_DIST))
                 or (is_night_shelter_window(st) and
                     (plan.dist > _night_distance(state) or wet_approach))):
             raise Replan("回收装备途中落脚、血量、时段或剩余时间已不安全")
@@ -477,23 +551,29 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
         st = state.refresh_status(ex.client, max_age_s=0)
         check(st)
         if not hostile_clear(st, _HOSTILE_DIST):
-            cooldown = _HOSTILE_RETRY_S
-            try:
-                pos = feet_pos(st)
-                haven = safe_pos if block_cell(pos) != block_cell(safe_pos) else retreat
-                if haven is not None:
-                    try:
-                        yield from move_local(ex, state, haven, rng=0.4, max_distance=12, retries=0,
-                                              stop_on=("hurt", "death"))
-                    except LocalMoveMiss:
-                        haven = None
-                if haven is None:
-                    from .escape import escape_hazard_step
+            remaining = memo.corpse_remaining(dim, plan.death_id)
+            blocked = _corpse_hostile_blocks(
+                ex.client, st, plan.target, plan.remaining_s if remaining is None else remaining,
+            )
+            if blocked:
+                cooldown = _HOSTILE_RETRY_S
+                try:
+                    pos = feet_pos(st)
+                    haven = safe_pos if block_cell(pos) != block_cell(safe_pos) else retreat
+                    if haven is not None:
+                        try:
+                            yield from move_local(ex, state, haven, rng=0.4, max_distance=12, retries=0,
+                                                  stop_on=("hurt", "death"))
+                        except LocalMoveMiss:
+                            haven = None
+                    if haven is None:
+                        from .escape import escape_hazard_step
 
-                    yield from escape_hazard_step(ex, state, "flee")
-            finally:
-                card_hit("C-1036", "途中遇近敌，停止接近死亡点")
-            raise _CorpseApproachHostile("回收装备途中遇近敌，停止拾取")
+                        yield from escape_hazard_step(ex, state, "flee")
+                finally:
+                    card_hit("C-1036", "途中遇近敌，停止接近死亡点")
+                raise _CorpseApproachHostile(f"回收装备途中遇近敌，停止拾取（{blocked}）")
+            card_hit("C-1516", "尸体 6 格内只有单只普通怪，继续绕行或交给反击")
         pos = feet_pos(st)
         if ((probe_column or recheck_site)
                 and math.hypot(pos[0] - plan.target[0], pos[2] - plan.target[2]) <= _RECHECK_SITE_DIST):
@@ -582,8 +662,11 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
                 except StopIteration:
                     break
                 except RequestDeadlineExceeded as exc:
-                    reason = ("回收装备途中触及30秒止损线" if monotonic() >= approach_deadline
-                              else "捡尸起步补给已用完时间预算")
+                    if monotonic() >= approach_deadline:
+                        reason = ("回收装备途中剩余时间已用完" if close_run
+                                  else "回收装备途中触及30秒止损线")
+                    else:
+                        reason = "捡尸起步补给已用完时间预算"
                     raise Replan(reason) from exc
                 yield step
         # Starter materials are not loot; keep any valuable items picked up on the way.
@@ -599,6 +682,11 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             raise Replan("死亡点有顶板且缺少可逆的新矿梯开凿条件")
         refresh_inventory(ex, state)
         if not descent_budget_ready(state):
+            if plan.must_recover:
+                # Gathering a pick, planks and a table eats most of the five minutes;
+                # valuable loot is worth the walk first and supply afterwards.
+                card_hit("C-1516", "贵重掉落不先补起步装备，缺开凿材料则本次止损待下轮")
+                raise Replan("贵重掉落优先赶到尸点，缺少可逆开凿的封口和返程材料")
             if not plan.rush or math.dist(start, kit_origin) > STARTER_KIT_RADIUS:
                 raise Replan("死亡点有顶板且缺少可逆的新矿梯开凿条件")
             card_hit("C-1368", "地下抢救缺镐或封口圆石，先就地补起步装备")
@@ -758,7 +846,7 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             now = monotonic()
             if approaching and ex._preempt_epoch == epoch and now >= approach_deadline:
                 pos = state.pos
-                if pos is not None and math.dist(pos, plan.target) > _NEAR_RNG:
+                if pos is not None and math.dist(pos, plan.target) > _CLOSE_PICKUP_DIST:
                     memo.abandon_corpse_approach(dim, plan.death_id, cutoff=_APPROACH_RESERVE_S,
                                                 deadline_reached=True)
             route_blocked = isinstance(err, NavRouteBlocked) and not isinstance(

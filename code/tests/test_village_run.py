@@ -7,12 +7,14 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner
-from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available, is_goal_achieved, rank_actionable_goals
+from mcagent.loop.goals import (
+    GOAL_MAP, eval_item_expr, goal_opportunity_available, is_goal_achieved, rank_actionable_goals,
+)
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.t2_workstations import BrewPotion, TradeVillager
 from mcagent.skills.testing import drive
-from mcagent.skills.village_run import VillageRun
+from mcagent.skills.village_run import VillageRun, village_run_anchor
 from mcagent.skills.world_memo import memo_for
 from test_village_trade import VillageWorld, offer
 
@@ -613,11 +615,31 @@ class VillageRunTests(unittest.TestCase):
                     self.assertEqual(caught.exception.wake_on, "day" if reason == "night" else "cooldown")
                 self.assertEqual(ex.acts, [])
 
-    def test_cached_village_beyond_160_blocks_is_not_a_trade_destination(self):
+    def test_cached_village_beyond_short_run_stays_a_trade_destination(self):
         world = ChecklistWorld()
         world.st["pos"] = [-16.5, 64, 0.5]
         _, state, _ = world.start()
-        self.assertFalse(goal_opportunity_available(GOAL_MAP["trade"], state))
+        # 161m is outside the direct trade-run radius but inside the directed trip.
+        self.assertIsNone(village_run_anchor(state, state.st))
+        self.assertTrue(goal_opportunity_available(GOAL_MAP["trade"], state))
+        self.assertTrue(eval_item_expr(state, "@trade_village_nearby")[0])
+
+    def test_far_remembered_village_241m_walks_out_and_trades(self):
+        world = VillageWorld(items={"coal": 20}, offers=[offer(0, "coal", 15)])
+        for x in range(-16, 241):
+            for z in range(-16, 17):
+                world.blocks[(x, 63, z)] = "stone"
+        world.blocks[(240, 64, 0)] = "bell"
+        world.st["pos"] = [0.5, 64, 0.5]
+        world.villagers[0]["pos"] = [236.5, 64, 0.5]
+        ex, state = world.session()
+        memo_for(state).record_landmark("village", (240, 64, 0), meta={"block": "bell"})
+
+        trade = TradeVillager()
+        drive(trade, ex, state)
+
+        self.assertEqual(trade.verify_done(state), "")
+        self.assertEqual(state.count("emerald"), 1)
 
     def test_daylight_loss_during_outbound_route_stops_before_second_leg(self):
         world = ChecklistWorld()

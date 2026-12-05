@@ -483,6 +483,7 @@ def walk_to_landmark_anchor(
     cross_gap: Callable[[dict], Generator[dict, None, bool]] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
     stance_ready: Callable[[dict], bool] | None = None,
+    max_legs: int | None = None,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = (approach is not None and not surface) or final_stands is not None
@@ -503,7 +504,7 @@ def walk_to_landmark_anchor(
     failed_final = saved.failed_final if saved else None
     pending = saved.pending if saved else None
     minor_hurt = False
-    max_legs = 16 if follow_surface_grade else _MAX_LEGS
+    leg_limit = max_legs if max_legs is not None else (16 if follow_surface_grade else _MAX_LEGS)
     # A second waypoint can still be testing the same trapped departure, not a later leg.
     first_cell = None
     check_departure = field_travel and scope[0] == "overworld" and (buried is None or surface)
@@ -573,7 +574,7 @@ def walk_to_landmark_anchor(
 
     def repair(status: dict, guide: Point3) -> Generator[dict, None, dict | None]:
         nonlocal repairs_left, repair_reason
-        if (not repair_surface or not repairs_left or leg + 1 >= max_legs
+        if (not repair_surface or not repairs_left or leg + 1 >= leg_limit
                 or feet_pos(status)[1] - anchor_dest[1] >= _DEEP_VERTICAL_GAP):
             return None
         repairs_left -= 1
@@ -610,7 +611,7 @@ def walk_to_landmark_anchor(
             searched_volume="地标路线断点", wake_on="health_or_clear_area",
         )
     # At most one attempt spends a resume, and only once the departure guard passes.
-    for leg in range(min(next_leg, max_legs - 1), max_legs):
+    for leg in range(min(next_leg, leg_limit - 1), leg_limit):
         check_interruption()
         if field_travel and st.get("on_ground") is False:
             landed = _sample_landmark_landing(ex, state, st, check_interruption)
@@ -641,7 +642,7 @@ def walk_to_landmark_anchor(
         if resuming:
             state._landmark_resume.pop(resume_key)
             saved = None
-            if resumes >= _MAX_RESUMES or next_leg >= max_legs:
+            if resumes >= _MAX_RESUMES or next_leg >= leg_limit:
                 card_hit("C-1080", f"地标 {label} 续走预算耗尽，冷却锚点")
                 raise cool(st)
             resumes += 1
@@ -711,7 +712,7 @@ def walk_to_landmark_anchor(
                     card_hit("C-1138", "无航点退出前短时复读确认落地")
             check_damage(st, after)
             after = yield from guard(after)
-            if surface and cross_gap is not None and leg + 1 < max_legs:
+            if surface and cross_gap is not None and leg + 1 < leg_limit:
                 crossing, cross_gap = cross_gap, None
                 crossed = yield from crossing(after)
                 after = state.refresh_status(ex.client, max_age_s=0)
@@ -807,11 +808,11 @@ def walk_to_landmark_anchor(
             if not final:
                 attempted.add(block_cell(target))
                 stalled_hops += 1
-                if stalled_hops < 2 and leg + 1 < max_legs:
+                if stalled_hops < 2 and leg + 1 < leg_limit:
                     card_hit("C-695", f"地标 {label} 中段受阻，排除航点后改走偏移航点")
                     st = after
                     continue
-            elif (failed_final is None and arrival_rng < 2 and leg + 1 < max_legs
+            elif (failed_final is None and arrival_rng < 2 and leg + 1 < leg_limit
                   and not (pinned_approach and exact)):
                 # A caller-pinned exact entry cannot be replaced by a nearby stance.
                 failed_final = block_cell(target)
@@ -1138,6 +1139,7 @@ def walk_or_excavate_landmark(
     strict_cave_entry: bool = False, check_status: Callable[[dict], None] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
     stance_ready: Callable[[dict], bool] | None = None,
+    max_legs: int | None = None,
 ) -> Generator[dict, None, bool]:
     """Use buried routing in a mine; otherwise try walking before a buried approach."""
     dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
@@ -1156,7 +1158,7 @@ def walk_or_excavate_landmark(
         yield from walk_to_landmark_anchor(
             ex, state, st, cell, label=label, rng=rng, approach=approach, passive_geode=passive_geode,
             cool_on_failure=not may_dig, resume_key=resume_key, check_status=check_status,
-            anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready,
+            anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready, max_legs=max_legs,
         )
     except Replan as err:
         if not may_dig or not (isinstance(err, LandmarkRouteBlocked) or is_buried_route_failure(err)):
@@ -1197,6 +1199,7 @@ def goto_known_landmark_or_biome(
     check_status: Callable[[dict], None] | None = None,
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
     stance_ready: Callable[[dict], bool] | None = None,
+    max_legs: int | None = None,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
@@ -1264,7 +1267,7 @@ def goto_known_landmark_or_biome(
                 resume_key=resume_key,
                 check_status=check_status,
                 strict_cave_entry=strict_cave_entry,
-                anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready,
+                anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready, max_legs=max_legs,
             ))
     if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo):
         check_anchor_cooldown()
@@ -1298,7 +1301,7 @@ def goto_known_landmark_or_biome(
                 resume_key=resume_key,
                 strict_cave_entry=strict_cave_entry,
                 check_status=check_status,
-                anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready,
+                anchor_cooldown_s=anchor_cooldown_s, stance_ready=stance_ready, max_legs=max_legs,
             ))
         except LandmarkRouteBlocked as err:
             blocked = err

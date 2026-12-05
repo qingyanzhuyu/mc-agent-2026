@@ -560,13 +560,27 @@ def _neighbors(cell: Cell, offsets: Iterable[Cell] = _FACES) -> Iterator[Cell]:
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in offsets)
 
 
+def _occupied_span(low: float, high: float) -> range:
+    """Cells whose interior overlaps [low, high]; touching a face is not a collision."""
+    def snap(value: float) -> float:
+        nearest = round(value)
+        return float(nearest) if abs(value - nearest) <= 1e-9 else value
+
+    low, high = snap(low), snap(high)
+    span = math.floor(low), math.ceil(high)
+    if span != (math.floor(low - 0.0001), math.ceil(high + 0.0001)):
+        card_hit("C-1486", "脚底 0.6 宽包络只贴住台阶立面时按实际重叠取格，干燥踏格不再被邻格岩体否决")
+    return range(*span)
+
+
 def _footprint(src: Point3, dest: Point3) -> Iterator[Cell]:
-    # Sweep the 0.6-wide player box, including off-center entry and return.
+    # Sweep the 0.6-wide player box, including off-center entry and return; a box
+    # that only touches a face does not collide with the cell behind it.
     x, y, z = src
     xx, _, zz = dest
     return ((bx, math.floor(y), bz)
-            for bx in range(math.floor(min(x, xx) - 0.3001), math.floor(max(x, xx) + 0.3001) + 1)
-            for bz in range(math.floor(min(z, zz) - 0.3001), math.floor(max(z, zz) + 0.3001) + 1))
+            for bx in _occupied_span(min(x, xx) - 0.3, max(x, xx) + 0.3)
+            for bz in _occupied_span(min(z, zz) - 0.3, max(z, zz) + 0.3))
 
 
 def _floor(pos: Point3) -> set[Cell]:

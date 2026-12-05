@@ -6,11 +6,16 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
-from mcagent.skills.iron import IRON_ORES, SmeltIron, _OreExclusions
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron import (
+    IRON_ORES, SmeltIron, _IRON_BRANCH_ROUNDS, _OreExclusions, _iron_route_cooling, _spent_shallow_shaft,
+)
+from mcagent.skills.mine_shaft import shaft_entry_cooling
 from mcagent.skills.mining import mine_step
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class ProspectWorld(GridWorld):
@@ -167,6 +172,76 @@ class IronStairScanTests(unittest.TestCase):
                 self.assertEqual([args["tool"] for op, args in world.calls if op == "dig"
                                   and tuple(args["pos"]) == cut], ["stone_pickaxe"] * (1 if late_break else 2))
                 self.assertEqual(world.st["pos"], [0.5, 16.0, direction + 0.5])
+
+
+SHALLOW_ROUTE = [(x, 20 - x, 0) for x in range(5)]  # (0,20,0) -> (4,16,0)
+SHALLOW_ENTRY, SHALLOW_BOTTOM = SHALLOW_ROUTE[0], SHALLOW_ROUTE[-1]
+SURFACE_STANCE = (0.5, 20.0, 4.5)
+
+
+class ShallowShaftWorld(ScriptedWorld):
+    """一口已采空的 Y=16 浅铁井：井梯干燥可走，井底没有可采的暴露铁矿。"""
+
+    def __init__(self, *, branch_index=None):
+        blocks = {(x, y - 1, z): "stone" for x, y, z in SHALLOW_ROUTE}
+        super().__init__(SURFACE_STANCE, blocks=blocks, items={"stone_pickaxe": 2})
+        self.st["held"] = {"name": "stone_pickaxe"}
+        self.branch_index = dict(branch_index or {})
+
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
+        return {"blocks": []}
+
+    def get_entities(self, radius=32, types=None):
+        return {"entities": []}
+
+
+class SpentShallowShaftTests(unittest.TestCase):
+    """C-1487：Y=16 鱼骨耗尽后不要每次唤醒都白走 40 秒回同一死井底。"""
+
+    def open_shaft(self, world):
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(
+            SHALLOW_ENTRY, lowest_pos=SHALLOW_BOTTOM, branch_index=world.branch_index,
+            route=[list(cell) for cell in SHALLOW_ROUTE],
+        )
+        return ex, state
+
+    @staticmethod
+    def prospect(ex, state):
+        return SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+
+    @staticmethod
+    def walked(world):
+        return [block_cell(args["pos"]) for op, args in world.calls if op == "move_to" and args.get("pos")]
+
+    def test_empty_y16_branch_cools_the_mouth_after_rewalking_the_old_shaft(self):
+        world = ShallowShaftWorld()
+        ex, state = self.open_shaft(world)
+        self.assertFalse(shaft_entry_cooling(state, SHALLOW_ENTRY, dimension="overworld"))
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(self.prospect(ex, state), ex)
+
+        self.assertIn("铁层支道搜索未发现", str(raised.exception))
+        # 回归点：复走旧井底到 Y=16 后 searched_layer 为真，旧分支会跳过冷却。
+        self.assertIn(SHALLOW_BOTTOM, self.walked(world))
+        self.assertTrue(shaft_entry_cooling(state, SHALLOW_ENTRY, dimension="overworld"))
+        self.assertTrue(_iron_route_cooling(state, SHALLOW_ENTRY, "overworld"))
+
+    def test_exhausted_y16_mouth_is_not_rewalked_before_the_next_trip(self):
+        world = ShallowShaftWorld(branch_index={"16": _IRON_BRANCH_ROUNDS})
+        ex, state = self.open_shaft(world)
+        self.assertEqual(
+            _spent_shallow_shaft(state, memo_for(state).get_mine_shaft(), "overworld"), SHALLOW_ENTRY,
+        )
+
+        with self.assertRaises(EnvBlocked):
+            drive(self.prospect(ex, state), ex)
+
+        walked = set(self.walked(world))
+        self.assertFalse(walked.intersection(SHALLOW_ROUTE))
+        self.assertEqual(block_cell(state.pos), (0, 20, 4))
+        self.assertFalse(shaft_entry_cooling(state, SHALLOW_ENTRY, dimension="overworld"))
 
 
 class MineStepRecoveryTests(unittest.TestCase):

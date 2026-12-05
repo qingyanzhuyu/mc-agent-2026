@@ -6,14 +6,15 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available
+from mcagent.loop.goals import GOAL_MAP, eval_item_expr, goal_opportunity_available
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF, village_lead
 from mcagent.skills.expedition_water import cross_water
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.landmark_nav import LandmarkRouteBlocked
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from mcagent.skills.sightline import block_cell, eye_to_block_dist
+from mcagent.skills.t2_workstations import TradeVillager
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.village_run import village_run_anchor
 from mcagent.skills.world_memo import memo_for
@@ -624,6 +625,54 @@ class VillageApproachTests(unittest.TestCase):
         skill, why = RulePlanner(ledger=(trade,), target_goal="trade").expand_objective_skill(state)
         self.assertIsNotNone(skill, why)
         self.assertEqual(skill.name, "trade_villager")
+
+    def test_far_remembered_village_dispatches_expedition_then_trade(self):
+        ex, state, village = self._road(240)
+        trade = GOAL_MAP["trade"]
+        planner = RulePlanner(ledger=(trade,), target_goal="trade", recon_interval_s=0)
+        self.assertTrue(goal_opportunity_available(trade, state))
+        self.assertTrue(OverworldExpedition(destination="village").can_start(state))
+        self.assertFalse(eval_item_expr(state, "@trade_village_nearby")[0])
+
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, OverworldExpedition, why)
+        self.assertEqual(skill.args["destination"], "village")
+        drive(skill, ex, state)
+        self.assertLessEqual(eye_to_block_dist(state.st, village), VILLAGE_HANDOFF)
+
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, why)
+        self.assertEqual(skill.name, "trade_villager")
+
+    def test_far_village_iron_armor_without_pick_dispatches_expedition(self):
+        _, state, _ = self._road(240, gear="iron_chestplate")
+        self.assertTrue(OverworldExpedition(destination="village").can_start(state))
+        skill, why = RulePlanner(ledger=(GOAL_MAP["trade"],), target_goal="trade").expand_objective_skill(state)
+        self.assertIsInstance(skill, OverworldExpedition, why)
+        self.assertEqual(skill.args["destination"], "village")
+
+    def test_far_village_without_expedition_supplies_dispatches_direct_trade(self):
+        ex, state, village = self._road(240, gear="stone_pickaxe")
+        trade = GOAL_MAP["trade"]
+        self.assertFalse(OverworldExpedition(destination="village").can_start(state))
+        self.assertTrue(eval_item_expr(state, "@trade_village_nearby")[0])
+        skill, why = RulePlanner(ledger=(trade,), target_goal="trade").expand_objective_skill(state)
+        self.assertIsInstance(skill, TradeVillager, why)
+
+        drive(goto_known_landmark_or_biome(
+            ex, state, "village", only_anchor=village, min_dist=0, max_legs=12,
+        ), ex)
+        self.assertLessEqual(eye_to_block_dist(state.st, village), 8)
+
+    def test_far_village_night_holds_trade_goal_instead_of_stop_loss(self):
+        _, state, _ = self._road(240, is_day=False, time_of_day=14000)
+        trade = GOAL_MAP["trade"]
+        planner = RulePlanner(ledger=(trade,), target_goal="trade", recon_interval_s=0)
+        self.assertFalse(goal_opportunity_available(trade, state))
+        blocked = planner.blocked_targets(state, "trade")
+        self.assertIn("trade", blocked)
+        self.assertEqual(blocked["trade"].wake_on, "day")
+        self.assertFalse(planner.targets_exhausted(state))
 
 
 if __name__ == "__main__":

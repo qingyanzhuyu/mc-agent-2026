@@ -61,6 +61,11 @@ _PREFERRED_TUNNEL_DROP = 7  # Three digs per descending column leaves room in th
 _MAX_SLOPE_STEPS = 12
 _MAX_SLOPE_PROBES = 64
 _ROUTE_COOLDOWN_S = 300.0
+# A far walk that fails before the bank says nothing about the other source cells of the
+# same pool; retrying each one re-walks the same blocked approach for 0.1 s each.
+_FAR_ROUTE_MIN_DIST = 16.0
+_FAR_CLUSTER_RADIUS = 12.0
+_FAR_CLUSTER_HEIGHT = 6
 _BUCKET_EYE_REACH = 3.75
 _MINE_LAVA_RADIUS = 24
 _MINE_LAVA_RISE = 6
@@ -697,6 +702,11 @@ def _cool_lava_anchor(memo, anchor, dimension, *, error_code="route_blocked"):
         card_hit("C-933", "岩浆锚点路线确认受阻，冷却 300 秒")
 
 
+def _same_lava_cluster(left, right):
+    """One pool bank: close horizontally and within a short drop, not another level's lava."""
+    return (abs(left[1] - right[1]) <= _FAR_CLUSTER_HEIGHT
+            and math.hypot(left[0] - right[0], left[2] - right[2]) <= _FAR_CLUSTER_RADIUS)
+
 
 def _cross_lava_gap(ex, state, status, anchor):
     """Board only from at most three dry steps away and with a checked landing."""
@@ -774,6 +784,7 @@ def _rescan_landmark(ex, state, status, start, observed):
     candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE
                   and (dimension != "overworld" or cell in surface_anchors or _in_local_range(status, cell)))
     last_blocked = None
+    failed_clusters = []
     ordered = sorted(candidates, key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell)))
     for anchor in available_landmark_anchors(memo, ordered, dimension=dimension):
         surface = anchor in surface_anchors
@@ -783,6 +794,10 @@ def _rescan_landmark(ex, state, status, start, observed):
             continue
         local = _in_local_range(status, anchor) and (not surface or gap <= 6)
         if not local and (is_night_shelter_window(status) or dimension == "overworld" and not surface):
+            continue
+        far_route = not local and eye_to_block_dist(status, anchor) > _FAR_ROUTE_MIN_DIST
+        if far_route and any(_same_lava_cluster(anchor, blocked) for blocked in failed_clusters):
+            card_hit("C-1434", f"远距路线已在同簇受阻，跳过相邻岩浆锚点 {anchor}，不逐格重走")
             continue
         if local:
             if anchor in observed or (approach := _choose_approach(ex, status, start, (anchor,), rescan=True)) is None:
@@ -812,6 +827,9 @@ def _rescan_landmark(ex, state, status, start, observed):
             # raised by the higher-level goto_known_landmark_or_biome entry point.
             if lava_underground(state, ex):
                 return None
+            if far_route:
+                failed_clusters.append(anchor)
+                card_hit("C-1434", f"远距岩浆路线在 {anchor} 受阻，本簇不再逐格重走，只冷却该代表格")
             _cool_lava_anchor(memo, anchor, dimension)
             card_hit("C-1304", "地标路线受阻仅冷却所选岩浆格，继续找备选")
             last_blocked = err
@@ -828,6 +846,9 @@ def _rescan_landmark(ex, state, status, start, observed):
             ):
                 if lava_underground(state, ex):
                     return None
+                if far_route:
+                    failed_clusters.append(anchor)
+                    card_hit("C-1434", f"远距岩浆接近在 {anchor} 失败，本簇不再逐格重走，只冷却该代表格")
                 _cool_lava_anchor(memo, anchor, dimension)
                 card_hit("C-1304", "岩浆接近失败仅冷却目标格")
                 last_blocked = err

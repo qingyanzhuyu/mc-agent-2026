@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Executor, Replan, State
+from ..runtime import Executor, Replan, State, in_dusk_food_window, is_mine_night_window
 from . import nav_control
 from .camp_plan import (
     INTERACT_EYE_REACH, SWORD_ORDER, classify_chest_role, compute_deposit_plan, compute_withdraw_plan,
@@ -40,6 +40,9 @@ _START_RADIUS_SQ = 12.0 ** 2
 _MAX_TRIP = 64.0
 _DEPOSIT_HEIGHT = 3.0
 _DEPOSIT_RADIUS = 12.0
+# Excess valuables are worth a deliberate short trip before nightfall or a mine descent.
+STASH_TRIP_RADIUS = 32.0
+_STASH_TRIP_HEIGHT = 6.0
 
 
 class ChestGeometry(NamedTuple):
@@ -344,7 +347,39 @@ def deposit_local_chests(state: State, status: Mapping, chests: dict[str, Cell])
               and math.hypot(x - cell[0] - 0.5, z - cell[2] - 0.5) <= _DEPOSIT_RADIUS}
     if nearby and state.world_scope()[0] == "overworld" and is_in_known_mine(state, origin):
         return {}
-    return nearby
+    if nearby:
+        return nearby
+    return stash_trip_chests(state, status, chests)
+
+
+def stash_trip_chests(state: State, status: Mapping, chests: Mapping[str, Cell]) -> dict[str, Cell]:
+    """Camp chests worth walking to (≤32 blocks) purely to drop off excess valuables."""
+    if state.world_scope()[0] != "overworld" or not chests or not stash_trip_due(status):
+        return {}
+    origin = _deposit_origin(state, status)
+    if origin is None or is_in_known_mine(state, origin):
+        return {}
+    x, y, z = origin
+    pockets: dict[str, Cell] = {}
+    for role, cell in chests.items():
+        if abs(y - cell[1]) > _STASH_TRIP_HEIGHT:
+            continue
+        horizontal = math.hypot(x - cell[0] - 0.5, z - cell[2] - 0.5)
+        if not _DEPOSIT_RADIUS < horizontal <= STASH_TRIP_RADIUS:
+            continue  # Close chests keep the existing observed-access dispatch.
+        if withdraw_on_backoff(state, "overworld", cell, origin):
+            continue
+        if not withdraw_route_allowed(state, status, "overworld", cell, origin, max_eye_dist=STASH_TRIP_RADIUS):
+            continue
+        pockets[role] = cell
+    return pockets
+
+
+def stash_trip_due(status: Mapping) -> bool:
+    """A deliberate stash trip is for the dusk/night or mine departure window, not all-day housekeeping."""
+    return bool(isinstance(status, Mapping) and (
+        in_dusk_food_window(status) or is_night_shelter_window(status) or is_mine_night_window(status)
+    ))
 
 
 def deposit_at_surface(ex: Executor, status: Mapping, camp: Mapping) -> bool:

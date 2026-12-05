@@ -316,6 +316,52 @@ class WorldMemoIngestAndQueryTests(unittest.TestCase):
         self.assertTrue(memo.water_source_blocked((2, 35, 1), dimension="overworld"))
         self.assertNotIn(deep, {e.pos for e in memo.query("water")})
 
+    def test_water_route_retirement_is_finite_and_revives_after_reload(self):
+        cell = (4, 63, 4)
+        memo = self.memo
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "water", "pos": cell, "properties": {"level": 0}}]},
+            radar_tags={"water": ()},
+        )
+        for _ in range(3):
+            memo.fail_water_source(cell)
+            self.now[0] += 1000
+        self.now[0] -= 1000  # Leave the last miss's 900 s cooldown running.
+        entry = next(e for e in memo._water_entries("overworld") if e.pos == cell)
+        self.assertEqual(entry.status, "unreachable")
+        self.assertTrue(memo.water_source_blocked(cell, dimension="overworld"))
+        self.assertNotIn(cell, {e.pos for e in memo.query("water")})
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            memo.save_checkpoint(path)
+            restored = WorldResourceMemo(clock=lambda: self.now[0])
+            self.assertTrue(restored.load_checkpoint(path))
+        # The session blacklist is not persisted; only the finite cooldown survives.
+        self.assertTrue(restored.water_source_blocked(cell, dimension="overworld"))
+        self.now[0] += 901
+        self.assertFalse(restored.water_source_blocked(cell, dimension="overworld"))
+        self.assertIn(cell, {e.pos for e in restored.query("water")})
+
+    def test_legacy_depleted_water_checkpoint_becomes_retryable(self):
+        cell = (6, 63, 6)
+        self.memo.ingest_find_blocks(
+            {"blocks": [{"name": "water", "pos": cell, "properties": {"level": 0}}]},
+            radar_tags={"water": ()},
+        )
+        entry = next(e for e in self.memo._water_entries("overworld") if e.pos == cell)
+        entry.status, entry.error_code, entry.attempts = "depleted", "water_route_blocked", 3
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            self.memo.save_checkpoint(path)
+            self.now[0] += 5000
+            restored = WorldResourceMemo(clock=lambda: self.now[0])
+            self.assertTrue(restored.load_checkpoint(path))
+        entry = next(e for e in restored._water_entries("overworld") if e.pos == cell)
+        self.assertEqual(entry.status, "unreachable")
+        self.assertFalse(restored.water_source_blocked(cell, dimension="overworld"))
+        self.assertIn(cell, {e.pos for e in restored.query("water")})
+
     def test_water_classifies_observed_geometry_without_claiming_access(self):
         cells = [(x, 63, z) for x in range(5) for z in range(5)]
         cells += [(x, 63, 0) for x in range(16, 21)]

@@ -1622,6 +1622,27 @@ def _near_high_shaft(state: State, shaft: dict | None, cur: Cell) -> bool:
                      or (not shaft.get("route") and cur in checkpoint_iron_route(shaft)))))
 
 
+def _spent_shallow_shaft(state: State, shaft: dict | None, dim: str) -> Cell | None:
+    """浅铁井同层鱼骨已耗尽或井口仍在冷却时返回该井口，否则 None（C-1487）。
+
+    `lowest_y <= SHALLOW_IRON_Y` 的井已经没有阶梯预算：复走一次只会在 Y=16 各层
+    0/0 级空跑。`branch_index` 落盘在世界台账里，比进程内的井口冷却更耐用。
+    """
+    if shaft is None:
+        return None
+    low_y = int(shaft["lowest_y"])
+    if low_y > SHALLOW_IRON_Y:
+        return None
+    entry = block_cell(shaft["entry"])
+    branches = shaft.get("branch_index")
+    rounds = branches.get(str(low_y), 0) if isinstance(branches, dict) else 0
+    if isinstance(rounds, int) and rounds >= _IRON_BRANCH_ROUNDS:
+        return entry
+    if shaft_entry_cooling(state, entry, dimension=dim) or _iron_route_cooling(state, entry, dim):
+        return entry
+    return None
+
+
 def _high_iron_context(state: State, cur: Cell) -> bool:
     dim = state.world_scope()[0]
     return dim == "overworld" and (cur[1] >= _HIGH_SHAFT_Y or _near_high_shaft(
@@ -3509,6 +3530,13 @@ class SmeltIron(Skill):
             x, y, z = shaft["entry"]
             return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
 
+        spent_entry = _spent_shallow_shaft(state, existing_shaft, dim)
+        if spent_entry is not None:
+            # C-1487：同层鱼骨已耗尽、复走只会 0/0 级空跑，不再回这口浅井，就地另起探矿阶梯。
+            card_hit("C-1487", "浅铁井同层鱼骨已耗尽，跳过复走该井口")
+            avoid_entry = spent_entry
+            existing_shaft = None
+
         cur = block_cell(st0.get("pos") or state.pos)
         redirect_route = (recorded_workings(state, st0["pos"])
                           if self.shaft_redirect and not new_shaft and iron_reentry_stance_safe(st0) else ())
@@ -4602,14 +4630,19 @@ class SmeltIron(Skill):
         incomplete_high = False
         # Reaching the old tail is not progress on a new stair. Keep the exit trail,
         # but do not let a surface chunk change send prospecting back to this dead end.
+        # 浅铁井鱼骨已耗尽且一个阶梯都没下探，同样只是复走旧井底（Y=16 的 0/0 级空跑）。
+        spent_tail = (resumed_shaft is not None and start == end == resumed_shaft[1]
+                      and shaft_steps == 0 and branch_empty and end[1] <= _IRON_BRANCH_MAX_Y)
         if (resumed_shaft is not None and start == end == resumed_shaft[1]
-                and shaft_steps == 0 and not (searched_layer or local_blocked)
+                and shaft_steps == 0 and (spent_tail or not (searched_layer or local_blocked))
                 and iron_reentry_stance_safe(state.st)):
             _check_ore_context(ex, state, prospect_epoch, trail_scope)
             shaft_entry = resumed_shaft[0]
             cool_shaft_entry(state, shaft_entry, dimension=dim)
             _cool_iron_route(state, shaft_entry, dim)
             card_hit("C-770", "续探旧井底零推进，冷却已走井口")
+            if spent_tail:
+                card_hit("C-1487", "浅铁井同层鱼骨耗尽且零下探，冷却井口不再复走该井")
             if end[1] <= _IRON_BAND_TOP + 4:
                 exhausted_shafts.update((start_chunk, (end[0] // 16, end[2] // 16),
                                          (shaft_entry[0] // 16, shaft_entry[2] // 16)))
@@ -5497,6 +5530,19 @@ class SmeltIron(Skill):
                 raise _missing_iron_furnace(nearby_radius=nearby_radius, mine_local=mine_local is True)
             station_item = "furnace"
         st = _furnace_stance(ex, state, dim)
+        if st.get("in_water") or st.get("submerged"):
+            # check_stance 只接受干燥站位：水坑里放炉会在第一个动作前就抛中断，整轮原地空转。
+            card_hit("C-1496", "临时炉站位在水中，先登上近处干岸再选炉位")
+            try:
+                st = yield from _land_for_prospect(ex, state, st)
+            except EnvBlocked as exc:
+                if exc.missing_predicate != "dry_ground":
+                    raise
+                raise EnvBlocked(
+                    "临时熔炉站位在浅水中，附近没有可站立的干燥岸边", missing_predicate="dry_ground",
+                    searched_volume=f"{_SHORE_RADIUS} 格内已观察的干燥落脚",
+                    wake_on="chunk_moved",
+                ) from exc
         hp, hurt_at = state.hp, state.last_hurt_at
         if st.get("on_ground") is not True:
             _check_ore_context(ex, state, epoch, scope)

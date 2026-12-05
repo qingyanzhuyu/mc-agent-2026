@@ -34,6 +34,8 @@ _SECTOR_COOLDOWN_S = 180.0
 _SectorDeadlines = dict[tuple[tuple[int, int], tuple[int, int]], float]
 _SECTOR_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], _SectorDeadlines]] = WeakKeyDictionary()
 _DISTANCE, _LEG, _HOP = 288, 48, 12
+# A directed village trip can spend one full 288m expedition and still hand off at 32m.
+VILLAGE_TRAVEL_RADIUS = _DISTANCE + VILLAGE_HANDOFF
 _MIN_SURFACE_Y = 58
 _MOVE_MISSES = (*NAV_FAIL_CODES, "timeout")
 _STOP_ON = ("hurt", "death")
@@ -73,8 +75,8 @@ def village_lead(state, st, memo=None, *, max_distance=_VILLAGE_RADAR_RADIUS,
     return nearest
 
 
-def village_lead_distance(state, st, memo=None):
-    village = village_lead(state, st, memo)
+def village_lead_distance(state, st, memo=None, *, max_distance=_VILLAGE_RADAR_RADIUS):
+    village = village_lead(state, st, memo, max_distance=max_distance)
     return eye_to_block_dist(st, village) if village is not None else None
 
 
@@ -307,7 +309,11 @@ class OverworldExpedition(Skill):
         if self.blocked(state, destination=destination):
             return False
         if destination == "village":
-            return (village_lead_distance(state, state.snapshot()) or 0) > VILLAGE_HANDOFF
+            # A remembered village beyond radar range is still a valid directed trip.
+            distance = village_lead_distance(
+                state, state.snapshot(), max_distance=VILLAGE_TRAVEL_RADIUS,
+            )
+            return (distance or 0) > VILLAGE_HANDOFF
         return True
 
     def run(self, ex, state):
@@ -327,8 +333,11 @@ class OverworldExpedition(Skill):
         seen = memo.biomes() | {bare(st.get("biome")).strip().lower()}
         known = {kind: memo.landmarks(kind) for kind in _STRUCTURES}
         used = {block_cell(pos)}
-        village = village_lead(state, st, memo) if destination == "village" else None
-        short_approach = False
+        village = (
+            village_lead(state, st, memo, max_distance=VILLAGE_TRAVEL_RADIUS)
+            if destination == "village" else None
+        )
+        short_approach = directed_village = False
         if destination == "village":
             if village is None:
                 raise Replan("村庄远征缺少可用地标")
@@ -336,6 +345,9 @@ class OverworldExpedition(Skill):
             if distance <= VILLAGE_HANDOFF:
                 return
             short_approach = distance <= VILLAGE_APPROACH_RADIUS
+            directed_village = True
+            if distance > _VILLAGE_RADAR_RADIUS:
+                card_hit("C-1517", "定向交易目标派出远距赴村远征")
 
         def record_biome(st, point):
             memo.mark_grid_visited(point)
@@ -345,8 +357,10 @@ class OverworldExpedition(Skill):
         def survey(st, point, *, scan):
             record_biome(st, point)
             discovered = _discover(ex, state, point, memo, known, scan=scan)
-            if short_approach:
-                return False  # Record other discoveries, but finish the known-village escort first.
+            if directed_village:
+                if not short_approach and (memo.biomes() - seen):
+                    card_hit("C-1517", "远距赴村途中发现新群系仍先完成已知村庄")
+                return False  # Record other discoveries, but finish the known-village visit first.
             if found_biomes := memo.biomes() - seen:
                 card_hit("C-258", f"远征到访新群系 {', '.join(sorted(found_biomes))} 并交权")
                 return True

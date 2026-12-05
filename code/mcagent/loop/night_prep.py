@@ -2,7 +2,7 @@
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from math import dist, inf
+from math import dist, floor, inf
 from time import monotonic
 
 from ..cardhit import card_hit
@@ -45,6 +45,30 @@ _RELOCATE_NONE_LOG_INTERVAL_S = 15.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
 FOOD_RELOCATION_DISTANCE = 32
+FOOD_REGION_SIZE = 64
+FOOD_REGION_COOLDOWN_S = 600.0
+FOOD_REGION_URGENT_FOOD = 8.0
+
+
+def food_region(pos) -> tuple[int, int]:
+    """Aligned 64-block food-search region; the cooldown follows the bot, not the world."""
+    return floor(pos[0] / FOOD_REGION_SIZE), floor(pos[2] / FOOD_REGION_SIZE)
+
+
+def _day_stamp(st) -> int | None:
+    tod = st.get("time_of_day")
+    if st.get("is_day") is not True or not isinstance(tod, (int, float)) or isinstance(tod, bool):
+        return None
+    return int(tod) // 24000
+
+
+def _food_input_counts(state) -> tuple[int, ...]:
+    """Counts whose increase means new edible/plantable stock could change the answer."""
+    return (
+        sum(state.count(item) for item in _CARRIED_FOODS),
+        state.count("wheat"), state.count("wheat_seeds"), state.count("kelp"),
+        state.count("string"), state.count("stick"), state.count("hay_block"),
+    )
 
 
 def food_sensitive_departure(skill, state, *, critical=False) -> bool:
@@ -77,6 +101,8 @@ class FoodSearchBudget:
     on_relocate_none: Callable[[dict], None] | None = None
     ordinary_food_misses: tuple[tuple[str, int, int], int] | None = None
     preempted_wide_scope: tuple[str, int, int] | None = None
+    region_misses: tuple[tuple[str, int, int], int] | None = None
+    region_cooldown: tuple[tuple[str, int, int], float, tuple[int, ...], int | None] | None = None
     _relocate_none_log_after: dict[tuple[str, str, str | None], float] = field(
         default_factory=dict, init=False, repr=False, compare=False,
     )
@@ -85,17 +111,51 @@ class FoodSearchBudget:
         scope = state.world_scope()
         return self.preempted_wide_scope == scope or self.ordinary_food_misses == (scope, 2)
 
+    def record_food_region_miss(self, state) -> None:
+        scope, region = state.world_scope(), food_region(state.pos)
+        previous = self.region_misses
+        misses = 2 if previous is not None and previous[0] == (scope[0], *region) else 1
+        self.region_misses = ((scope[0], *region), misses)
+        if misses >= 2:
+            self.region_cooldown = (
+                (scope[0], *region), monotonic() + FOOD_REGION_COOLDOWN_S,
+                _food_input_counts(state), _day_stamp(state.snapshot()),
+            )
+            card_hit("C-1515", f"同区域连续 {misses} 次未见食源，该区域补粮冷却 {int(FOOD_REGION_COOLDOWN_S)} 秒")
+
+    def region_search_blocked(self, state) -> bool:
+        """One foodless area must not keep dispatching blind searches; the 8-point line still forces it."""
+        cooldown = self.region_cooldown
+        if cooldown is None:
+            return False
+        (dim, rx, rz), until, inputs, day_stamp = cooldown
+        if monotonic() >= until:
+            return False
+        if state.world_scope()[0] != dim or food_region(state.pos) != (rx, rz):
+            return False
+        if any(current > old for current, old in zip(_food_input_counts(state), inputs)):
+            return False  # New edible or plantable stock can change the answer.
+        stamp = _day_stamp(state.snapshot())
+        if stamp is not None and stamp != day_stamp:
+            return False  # A new day is a fresh search.
+        return float(state.st.get("food", 20)) > FOOD_REGION_URGENT_FOOD
+
     def record_gather_result(self, state, skill, *, missing_food: bool) -> None:
-        if isinstance(skill, GatherFood) and skill.wide_search:
-            self.preempted_wide_scope = None
-            return
         if isinstance(skill, GatherFood) and skill.local_search:
             return  # A missed opportunistic top-up does not call for a wider search.
-        if skill.attempted_scope != GatherFood.goal:
+        if isinstance(skill, GatherFood) and skill.wide_search:
+            self.preempted_wide_scope = None
+        elif skill.attempted_scope != GatherFood.goal:
             return
         if not missing_food:
             self.ordinary_food_misses = None
+            self.region_misses = None
             return
+        if not isinstance(skill, GatherFood):
+            return
+        self.record_food_region_miss(state)
+        if skill.wide_search:
+            return  # A wide miss does not also raise the ordinary-to-wide escalation count.
         scope = state.world_scope()
         previous = self.ordinary_food_misses
         self.ordinary_food_misses = scope, 2 if previous and previous[0] == scope else 1
@@ -121,6 +181,13 @@ class FoodSearchBudget:
             self.survey_shortfalls.append(now)
 
     def observe(self, state):
+        cooldown = self.region_cooldown
+        if cooldown is not None:
+            (dim, rx, rz), until, _inputs, _stamp = cooldown
+            if (monotonic() >= until or state.world_scope()[0] != dim
+                    or food_region(state.pos) != (rx, rz)):
+                self.region_cooldown = None
+                self.region_misses = None
         if self.ordinary_food_misses is None and self.preempted_wide_scope is None and not self.scout_attempts:
             return
         has_food = not state.inventory_dirty and any(state.count(item) for item in _CARRIED_FOODS)
@@ -260,10 +327,13 @@ def choose_day_food(rules, state, st):
     if (eat := rules._try_make("eat_food", {}, state)) is not None:
         card_hit("C-969", "白天饱食不足 18，先吃随身食物")
         return PlanDecision(eat, "rule", "白天先吃到回血饱食线", objective_deferred=True)
+    region_cooled = rules._food_search.region_search_blocked(state)
+    if region_cooled:
+        card_hit("C-1515", "同区域两次未见食源，冷却期内 food>8 不盲派补粮")
     if opportunistic and not _day_food_seen(state, st):
         return None
     low_hp = state.hp < 6
-    if (safe_for_night_work(state, st, clear_dist=12, min_hp=0 if low_hp else 6)
+    if (not region_cooled and safe_for_night_work(state, st, clear_dist=12, min_hp=0 if low_hp else 6)
             and not rules.brake_blocks(GatherFood.name, state) and not GatherFood.blocked(state)):
         resume = rules._food_search.preempted_wide_scope == state.world_scope()
         candidate = (GatherFood.for_local_search() if opportunistic

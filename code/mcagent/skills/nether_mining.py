@@ -67,6 +67,9 @@ _LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
 _WATER_PREP_COOLDOWN_S = 90.0
 _WATER_SCOOP = "water_scoop"
+# A surface water errand walks at the current layer; deeper ledger water belongs to
+# the mining route, not to a surface walk that ends in "walkable_surface_departure".
+_CAST_WATER_DROP = 12
 
 
 def _durable_pick(state):
@@ -428,6 +431,10 @@ def _try_memo_cast_water(ex, state, *, local_only=False):
     cell = source.pos
     if memo.is_blocked(cell, dimension="overworld", category=_WATER_SCOOP):
         return False
+    underground = _obsidian_underground(ex, state)
+    if not underground and cell[1] < y - _CAST_WATER_DROP:
+        card_hit("C-1497", f"地表备水跳过低 {y - cell[1]:g} 格的台账水源，改走同层扫描")
+        return False
     if _near(status, cell, radius=_WATER_PREP_RADIUS):
         card_hit("C-1193", "先复核近处水源台账，不发近场取水扫描")
         if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
@@ -438,7 +445,6 @@ def _try_memo_cast_water(ex, state, *, local_only=False):
             memo.fail_water_source(cell)
         return False
 
-    underground = _obsidian_underground(ex, state)
     buried = source.water_access == "mine" or (source.water_access != "surface" and underground
                                                 and abs(cell[1] - y) <= _ANCHOR_CLUSTER_HEIGHT)
     if underground and not buried:
@@ -491,8 +497,8 @@ def _require_cast_water(ex, state):
 
     if not underground:
         departure = state.st
-        surface = (p for p in remembered if p[1] >= SURFACE_LAVA_MIN_Y or
-                   abs(p[1] - departure["pos"][1]) <= 6)
+        # Only same-layer or higher ledger water can be reached by a surface walk.
+        surface = (p for p in remembered if p[1] >= departure["pos"][1] - _CAST_WATER_DROP)
         filled = yield from _visit_water_anchors(ex, state, surface)
         if not filled:
             sources = scan_surface_water(ex, state)
@@ -555,6 +561,11 @@ def _visit_water_anchors(ex, state, anchors, *, buried=False, scanned=False, led
                 arrived = True
         except (LandmarkRouteBlocked, NavRouteBlocked):
             pass
+        except EnvBlocked as exc:
+            if exc.missing_predicate != "walkable_surface_departure":
+                raise
+            # One trapped bank must not end the whole water errand.
+            card_hit("C-1497", "水源岸起脚受困，仅冷却该岸并试下一处")
         except Replan as exc:
             code, detail = failure(exc)
             if code not in NAV_FAIL_CODES + ("timeout", "read_timeout") or (

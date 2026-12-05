@@ -33,7 +33,7 @@ from .sightline import (
 from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
 from .village_run import (
-    VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR,
+    VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR, VILLAGE_TRAVEL_RADIUS,
     VillageDeparturePaused, VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
 )
 from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
@@ -49,6 +49,8 @@ _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_LABEL = "村民或流浪商人"
 _RANGED_TRADE_ITEMS = ("crossbow", "bow", "arrow", "fishing_rod")
 _MERCHANT_RECHECK_RADIUS = 8
+# 12 × landmark_nav's 28m leg cap > the 320m directed village radius.
+_VILLAGE_ROUTE_LEGS = 12
 _MERCHANT_RETRY_S = 45.0
 _MERCHANT_NO_WINDOW_RETRY_S = 120.0
 _UNAVAILABLE_MERCHANT_UNTIL: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], int], float]] = WeakKeyDictionary()
@@ -430,7 +432,7 @@ class TradeVillager(Skill):
     @classmethod
     def blocked(cls, state) -> str:
         status = state.snapshot()
-        if (anchor := village_run_anchor(state, status)) is not None:
+        if (anchor := village_run_anchor(state, status, max_distance=VILLAGE_TRAVEL_RADIUS)) is not None:
             return "" if village_plan_ready(state, status, anchor) else VILLAGE_RUN_BLOCKED
         if any(isinstance(row, dict) and int(row.get("count", 0)) >= 1
                for row in (state.inventory or {}).get("items") or ()):
@@ -445,8 +447,12 @@ class TradeVillager(Skill):
         scan_radius = radius
         villages = ()
         if scope[0] == "overworld" and status.get("pos"):
-            villages = tuple(block_center(cell) for cell in memo_for(state).landmarks("village")
-                             if eye_to_block_dist(status, cell) <= VILLAGE_RUN_DISTANCE)
+            cells = [cell for cell in memo_for(state).landmarks("village")
+                     if eye_to_block_dist(status, cell) <= VILLAGE_TRAVEL_RADIUS]
+            villages = tuple(block_center(cell) for cell in cells)
+            far_village = any(eye_to_block_dist(status, cell) > VILLAGE_RUN_DISTANCE for cell in cells)
+        else:
+            far_village = False
         cooled_local = village_run_anchor(state, status, include_blocked=True)
         if cooled_local is not None and (
             eye_to_block_dist(status, cooled_local) > VILLAGE_RADIUS
@@ -498,11 +504,13 @@ class TradeVillager(Skill):
             return []
 
         try:
+            if far_village:
+                card_hit("C-1517", "交易技能向远征航程内的已知远村直接出发")
             ordered = yield from search_entities(
                 ex, state, _MERCHANTS, radius, f"未发现{_MERCHANT_LABEL}", "villager",
-                landmarks="village|villager|wandering_trader", max_distance=VILLAGE_RUN_DISTANCE,
+                landmarks="village|villager|wandering_trader", max_distance=VILLAGE_TRAVEL_RADIUS,
                 select=select, before_travel=before_travel, at_empty_anchor=at_empty_anchor,
-                on_travel_leg=on_travel_leg,
+                on_travel_leg=on_travel_leg, max_legs=_VILLAGE_ROUTE_LEGS,
             )
         except EnvBlocked as err:
             # Cool an empty merchant destination, not supplies in a village we already occupy.
