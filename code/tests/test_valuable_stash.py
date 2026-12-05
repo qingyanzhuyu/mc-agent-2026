@@ -8,6 +8,13 @@ from mcagent.skills.world_memo import memo_for
 from test_sprint1_camp_base import CampGridWorld
 
 
+class _OpenSkyView:
+    """Cache-only ceiling names the dispatch gate reads before a stash trip."""
+
+    def prefetch_names(self, cells, **_kwargs):
+        return {tuple(cell): "air" for cell in cells}
+
+
 def dusk_chest_world(*, distance=20, items=None):
     chest = (distance, 64, 0)
     blocks = {(x, 63, 0): "stone" for x in range(distance + 2)}
@@ -17,6 +24,7 @@ def dusk_chest_world(*, distance=20, items=None):
                           blocks=blocks)
     world.st.update(is_day=True, time_of_day=11500, nearest_hostile=None)
     ex, state = world.session()
+    state.terrain_view = _OpenSkyView()
     memo_for(state).set_camp(chest, chest=chest, shelter_tier=1)
     return world, ex, state, chest
 

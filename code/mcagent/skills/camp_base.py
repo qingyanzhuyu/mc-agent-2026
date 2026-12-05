@@ -16,7 +16,8 @@ from .camp_access import (
     CHEST_ACCESS_BACKOFF_S, CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests,
     chest_approach_cells, chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
     deposit_local_chests, deposit_short_approach_worthwhile, home_storage_room, local_restart_table, observe_chest_geometry,
-    observed_deposit_access, recheck_deposit_stand, restart_deposit_site, stash_trip_chests, STASH_TRIP_RADIUS,
+    observed_deposit_access, recheck_deposit_stand, restart_deposit_site, stash_trip_chests, stash_surface_stand,
+    storage_wait_active, note_storage_wait, STASH_TRIP_RADIUS,
     _DEPOSIT_RADIUS,
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
@@ -1161,6 +1162,9 @@ class ManageCampChest(Skill):
                 return False
             if mode == "deposit" and _pressure_deposit_candidates(state, _state_snap(state), chests):
                 return True
+            if mode in ("deposit", NETHER_BACKUP_MODE) and storage_wait_active(state):
+                card_hit("C-1546", "同一站位刚抛出存仓等待，短窗内不重派营地存仓")
+                return False
             if not chests or not (plan := _deposit_plan(state, mode)):
                 return False
             capacity = _DEPOSIT_CAPACITY.get(state, {}).get(dim)
@@ -1176,20 +1180,31 @@ class ManageCampChest(Skill):
                     card_hit("C-217", "尚未返表或不在营地近场，保留待存物资而不派发")
                 return False
             if "home_room" in camp:
-                full = _full_cells(capacity) if not (capacity and capacity.retry_at) else ()
-                return any(not deposit_chest_fused(state, cell) and cell not in full for cell in local.values())
+                if home_storage_room(state, st) is None:
+                    card_hit("C-1546", "据点返家路线不可用，不用附近异位箱顶替存仓")
+                else:
+                    full = _full_cells(capacity) if not (capacity and capacity.retry_at) else ()
+                    return any(not deposit_chest_fused(state, cell) and cell not in full for cell in local.values())
             access = observed_deposit_access(state, st)
             allow_short = mode == "deposit" and deposit_short_approach_worthwhile(plan)
             if any(cell in access and (access[cell] is None or allow_short) for cell in local.values()):
                 return True
             # Before nightfall or a mine descent a ≤32-block detour to the camp chest is worthwhile
             # even without a pre-sampled one-step opening stand.
-            return bool(mode == "deposit" and allow_short and stash_trip_chests(state, st, chests))
+            if not (mode == "deposit" and allow_short and stash_trip_chests(state, st, chests)):
+                return False
+            if not stash_surface_stand(state, st, camp):
+                card_hit("C-1546", "32 格内专程存仓缺少地表证据，不派发")
+                return False
+            return True
         return mode == "recover_corpse" and plan_corpse_recovery(state, _state_snap(state)) is not None
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
         if not getattr(self, "_waiting_for_storage", False):
             super().mark_failed(cooldown_s=cooldown_s)
+            return
+        if getattr(self, "_deferred_storage", False) and (state := getattr(self, "_deposit_state", None)) is not None:
+            note_storage_wait(state)
 
     def _run_setup(self, ex: "Executor", state: "State", dim: str, memo: Any):
         from .home_room import ensure_home_fixture
@@ -1387,6 +1402,7 @@ class ManageCampChest(Skill):
         chests = deposit_local_chests(state, status, all_chests)
         if not chests:
             self._waiting_for_storage = True
+            self._deferred_storage = True
             if _deposit_origin(state, status) is None:
                 raise _DepositDeferred("当前状态不宜进行营地存仓")
             if all_chests:
@@ -1481,6 +1497,7 @@ class ManageCampChest(Skill):
                     card_hit("C-325", "观察确认有待存物资放不下，记录仓位容量不足")
             if not moved and access_blocks and not tried:
                 self._waiting_for_storage = all(isinstance(exc, _DepositDeferred) for exc in access_blocks.values())
+                self._deferred_storage = self._waiting_for_storage
                 raise next(iter(access_blocks.values()))
             if full and not local_backup:
                 expanded = (yield from _expand_camp_storage(ex, state, dim, known)) if "home_room" not in camp else None
@@ -1512,6 +1529,7 @@ class ManageCampChest(Skill):
     def run(self, ex: "Executor", state: "State"):
         self._op_result: Optional[dict[str, Any]] = None
         self._waiting_for_storage = False
+        self._deferred_storage = False
         mode, status = self.args["mode"], state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is False or status.get("alive") is False:
             raise Replan("世界未就绪或角色未存活，无法执行营地操作")
@@ -1524,6 +1542,7 @@ class ManageCampChest(Skill):
             yield from self._run_field_stash(ex, state, status, dim, memo)
             return
         if mode in ("deposit", NETHER_BACKUP_MODE):
+            self._deposit_state = state
             yield from self._run_deposit(ex, state, status, dim, memo)
             return
         if mode == "deposit_restart":
