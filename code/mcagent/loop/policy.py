@@ -6679,6 +6679,17 @@ class RulePlanner:
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化",
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             exhausted = self.targets_exhausted(state)
+            focus_ids = set() if self._autonomous_target else set(normalize_goal_ids(self.target_goal))
+            suspended = sorted(focus_ids & set(self._hub_suspensions))
+            if not exhausted and suspended:
+                # 主线聚焦目标只会被枢纽机制临时挂起，不记 EnvBlocked；挂起只在冷却到期或
+                # 水平位移 >= hub_wake_dist 时解除。原地无唤醒死等两个条件都满足不了，
+                # 会一直等到冷却到期（ep-001032 el=674..1217 共 333.6s / 18.5% 在 0 分上）。
+                # 补 15 秒复核并把空转标成环境停滞，交执行层定时外迁解锁。
+                card_hit("C-1552", f"聚焦目标 {suspended[0]} 仅被枢纽挂起，补 15 秒复核与环境停滞信号")
+                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，复核位移或冷却解锁",
+                                    blocked_goal_id=suspended[0], env_stalled=True,
+                                    idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             return PlanDecision(
                 None,
                 "idle",
