@@ -817,7 +817,7 @@ def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
     allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
     deadline: float | None = None, max_direct_dy: float | None = None,
-    on_near_retry=None, near_direct_only=False,
+    on_near_retry=None, near_direct_only=False, relaxed_waypoints: bool = False,
 ):
     """One bounded approach; an explicit deadline is shared by all recovery stages.
 
@@ -967,7 +967,8 @@ def move_or_fallback(
                         max_hop=4.0 if short_ascent else 10.0,
                         deadline=path_deadline,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
-                        shore_on_wet=False, reached=reached, **segmented_options,
+                        shore_on_wet=False, reached=reached, relaxed_waypoints=relaxed_waypoints,
+                        **segmented_options,
                     )
                     result = {"pos": segment_status["pos"]}
                 except nav.NavRouteBlocked as exc:
@@ -1112,7 +1113,7 @@ def move_or_fallback(
                         yield from nav.move_segmented(
                             ex, state, goal, rng=0, max_hop=6, max_hops=3, hop_timeout=min(6, budget),
                             deadline=stage_deadline, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
-                            **segmented_options,
+                            relaxed_waypoints=relaxed_waypoints, **segmented_options,
                         )
                     except nav.NoObservedWaypoint:
                         if not (yield from _short_climb_approach(ex, state, goal, check, stage_deadline)):

@@ -8,9 +8,12 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, is_night_shelter_window
 from . import nav, nav_control
 from .action_cell_backoff import cell_action_blocked
-from .base import Skill, rec
+from .base import Skill, failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
-from .items import AIR, bare, best_pickaxe, pick_placeable, standing_cells, total_placeable
+from .items import (
+    AIR, bare, best_pickaxe, is_clear_space, is_safe_solid_floor, pick_placeable, standing_cells, total_placeable,
+)
 from .night_shelter import (
     BURY_MODE, NightShelter, _box_wall_matches, _bury_cells, _bury_full, _bury_stock, _plan_emergency_barehand_bury,
     _in_spawn_column, hostile_clear, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
@@ -48,6 +51,38 @@ def _horizontal(a, b):
     return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
+# C-1554: a last-resort route only stops for an observed liquid, fire or the unreadable
+# void. Every other qualm is a guess the running action can prove wrong.
+_LIQUID_OR_FIRE = frozenset({
+    "water", "flowing_water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass",
+    "lava", "flowing_lava", "fire", "soul_fire", "campfire", "soul_campfire", "magma_block",
+    "powder_snow",
+})
+_PLAIN_FLOOR_BANNED = _DRY_AIR | _LIQUID_OR_FIRE | {None, "", "occluded"}
+
+
+def _plain_stance(blocks, cell):
+    """Any observed solid floor under clear feet/head; no dry-support whitelist (C-1554)."""
+    feet, head, floor = (blocks.get(p, {}) for p in nav._hop_stance(cell))
+    floor_name = bare(floor.get("name"))
+    if not floor_name or floor_name in _PLAIN_FLOOR_BANNED or not is_safe_solid_floor(floor):
+        return False
+    info = BLOCK_TABLE.get(floor_name)
+    if info is not None and info.collision != "block":
+        return False  # a torch/flower/rail is not a standing surface, only an unread cell is
+    if not (is_clear_space(feet) and is_clear_space(head)):
+        return False
+    return not any(bare(b.get("name")) in _LIQUID_OR_FIRE for b in (feet, head))
+
+
+def _escape_hazard(block) -> bool:
+    """Only an observed liquid, fire or void bare floor vetoes one forced step."""
+    name = bare(block.get("name")) if isinstance(block, dict) else None
+    if name is None:
+        return False  # read once more; an unread cell is not evidence of lava
+    return name in _LIQUID_OR_FIRE or name == "void_air"
+
+
 def safety_intent_blocks_breakout(intent) -> bool:
     """Only an explicitly soft intent is advisory; unknown intents still block."""
     return bool(intent) and not (isinstance(intent, dict) and intent.get("severity") == "soft")
@@ -83,6 +118,11 @@ def _observed_blocks(ex, state, cells, *, reason, **kwargs):
 def _dry_at(ex, state, cell):
     blocks = _observed_blocks(ex, state, standing_cells((cell,)), reason="突围复核脚头净空和干燥承重", force=True)
     return nav._dry_stance(blocks, cell, shore=True)
+
+
+def _plain_at(ex, state, cell):
+    blocks = _observed_blocks(ex, state, standing_cells((cell,)), reason="突围复核普通实心落点", force=True)
+    return _plain_stance(blocks, cell)
 
 
 def _clear_bearing(start, dest, points, margin):
@@ -129,9 +169,10 @@ def _section_stances(ex, columns):
             and names.get((cell[0], cell[1] - 1, cell[2])) in _GROUND)
 
 
-def _pick_stance(ex, state, candidates):
+def _pick_stance(ex, state, candidates, *, relaxed=False):
     seen = set()
     probed = 0
+    fallback = None
     for cell in candidates:
         if cell in seen:
             continue
@@ -139,11 +180,16 @@ def _pick_stance(ex, state, candidates):
         blocks = _observed_blocks(ex, state, standing_cells((cell,)), reason="突围核验计划落点",
                                   max_age_s=15)
         if nav._dry_stance(blocks, cell, shore=True):
-            return cell
+            return cell, False
+        if relaxed and fallback is None and _plain_stance(blocks, cell):
+            fallback = cell
         probed += 1
         if probed == 32:
             break
-    return None
+    if fallback is not None:
+        card_hit("C-1554", "突围落点无已观察干地，按实心承重+头顶两格净空放行")
+        return fallback, True
+    return None, False
 
 
 def _landmarks(memo, origin):
@@ -234,14 +280,18 @@ class BreakoutTravel(Skill):
             cells = observed.union(_section_stances(ex, columns))
             options = sorted((cell for cell in cells if math.dist(cell, anchor) <= _LANDMARK_RADIUS),
                              key=lambda p: (math.dist(p, anchor), math.dist(_center(p), origin), p))
-            return _pick_stance(ex, state, (p for p in options if local(p)))
+            target, relaxed = _pick_stance(ex, state, (p for p in options if local(p)), relaxed=True)
+            self._relaxed_target |= relaxed
+            return target
 
         # A dense typed scan returns nearest matches first and can saturate well before the annulus.
         # Only then sparsely probe bearings in the loaded window; never turn a blind bearing into a move.
         def pick(stances):
             options = sorted((p for p in stances if in_annulus(p)),
                              key=lambda p: (_horizontal(origin, _center(p)), abs(p[1] - base[1]), p))
-            return _pick_stance(ex, state, (p for p in options if local(p)))
+            target, relaxed = _pick_stance(ex, state, (p for p in options if local(p)), relaxed=True)
+            self._relaxed_target |= relaxed
+            return target
 
         if (dest := pick(observed)) is not None:
             return dest
@@ -258,6 +308,7 @@ class BreakoutTravel(Skill):
         self.arrived = False
         self.traveled = 0.0
         self.target = self.landmark_target = None
+        self._relaxed_target = False
         st = _fresh(ex, state)
         if not _dry_landed(st) or st.get("is_day") is False or is_night_shelter_window(st):
             raise Replan("突围远行只在白天干地出发")
@@ -294,7 +345,7 @@ class BreakoutTravel(Skill):
                 st = yield from nav.move_segmented(
                     ex, state, (ax, current[1], az), rng=0, max_hops=32, deadline=deadline,
                     shore_on_wet=False, track_move_cells=True, reached=near_landmark,
-                    waypoint_allowed=self._waypoint_filter(ex, state, current),
+                    waypoint_allowed=self._waypoint_filter(ex, state, current), relaxed_waypoints=True,
                 )
                 current = tuple(st["pos"])
             target = self.target = self._plan(ex, state, current, anchor=anchor)
@@ -308,14 +359,19 @@ class BreakoutTravel(Skill):
             yield from nav.move_segmented(
                 ex, state, _center(target), rng=0, max_hops=32, deadline=deadline, shore_on_wet=False,
                 track_move_cells=True, reached=check_hop,
-                waypoint_allowed=self._waypoint_filter(ex, state, current),
+                waypoint_allowed=self._waypoint_filter(ex, state, current), relaxed_waypoints=True,
             )
             st = _fresh(ex, state, scope)
         finally:
             if state.world_scope() == scope and (pos := state.st.get("pos")):
                 self.traveled = _horizontal(origin, pos)
-        if not (_dry_landed(st) and block_cell(st["pos"]) == target and _dry_at(ex, state, target)
-                and (self.landmark or self.traveled >= self.minimum)):
+        landed = _dry_landed(st) and block_cell(st["pos"]) == target
+        if landed and not _dry_at(ex, state, target):
+            if not (self._relaxed_target and _plain_at(ex, state, target)):
+                landed = False
+            else:
+                card_hit("C-1554", "突围目的地按普通实心地面确认抵达，不再要求干燥白名单")
+        if not (landed and (self.landmark or self.traveled >= self.minimum)):
             raise Replan("突围移动未确认抵达干燥目标")
         memo.mark_grid_visited(st["pos"])
         if self.landmark_target is not None:
@@ -751,6 +807,116 @@ def _leave_spawn_column(ex, state, st, scope, spawn, protected):
     return st
 
 
+def _forced_step(ex, state, st, scope, protected):
+    """C-1554: one last-resort hand cut/pad step. Only an observed liquid, fire or void vetoes."""
+    from . import mine_exit_steps as steps
+    from .mine_return import _STEP_DIG_ERRORS, _STEP_PLACE_ERRORS, _is_preemption
+
+    if not nav_control.available(ex):
+        return False
+    origin = block_cell(st["pos"])
+    x, y, z = origin
+    state.refresh_inventory(ex.client)
+    placeable = total_placeable(state) > 0
+
+    def act(op, call, cell):
+        try:
+            result = call()
+        except Replan as err:
+            if _is_preemption(err):
+                raise
+            code, _ = failure(err)
+            if code not in (_STEP_DIG_ERRORS if op == "dig" else _STEP_PLACE_ERRORS):
+                raise
+            yield rec(op, pos=list(cell), error_code=code, reason="breakout_forced_escape")
+            return False
+        yield rec(op, result, pos=list(cell), reason="breakout_forced_escape")
+        return True
+
+    def pad(cell):
+        state.refresh_inventory(ex.client)
+        item = pick_placeable(state)
+        if not item:
+            return False
+        ok = yield from act("place", lambda: ex.place(item, pos=list(cell), stop_on=_STOP, retries=0), cell)
+        if ok:
+            voxel_cache_for(state).invalidate(cell, dimension=scope[0])
+        return ok
+
+    def landed(cell):
+        if not (yield from nav_control.control_step_to(ex, state, _center(cell), max_steps=1,
+                                                       protected_fn=protected, stop_on=lambda: _STOP)):
+            return False
+        fresh = _fresh(ex, state, scope)
+        return block_cell(fresh["pos"]) == cell
+
+    def hazards(cells, cuts):
+        # A cut must not open onto an observed liquid/fire behind the face (C-1554 keeps those).
+        probe = set(cells) | {p for cell in cells for p in steps.faces(cell)} - set(cells)
+        blocks = _observed_blocks(ex, state, sorted(probe), reason="C-1554 脱困前只读一次目标格", force=True)
+        if any(_escape_hazard(blocks.get(c)) for c in cells):
+            return None
+        if any(_escape_hazard(blocks.get(p)) for cell in cuts for p in steps.faces(cell) if p not in cuts):
+            return None
+        return blocks
+
+    sides = [((x + dx, y, z + dz), (x + dx, y + 1, z + dz), (x + dx, y - 1, z + dz))
+             for dx, dz in steps.CARDINALS]
+    for dest, head, floor in sides:
+        if any(protected(c) for c in (dest, head, floor)):
+            continue
+        read = (dest, head, floor)
+        blocks = _observed_blocks(ex, state, read, reason="C-1554 脱困前只读一次目标格", force=True)
+        cuts = tuple(c for c in (head, dest) if steps.name(blocks.get(c, {})) not in _DRY_AIR)
+        if cuts:
+            blocks = hazards(read, cuts)
+            if blocks is None:
+                continue
+        else:
+            if any(_escape_hazard(blocks.get(c)) for c in read):
+                continue
+        if steps.name(blocks.get(floor, {})) in _DRY_AIR and not placeable:
+            continue
+        if any(blocks.get(cell, {}).get("diggable") is False for cell in cuts):
+            continue
+        ok = True
+        for cell in cuts:
+            if not (yield from act("dig", lambda: ex.dig(list(cell), collect=False, stop_on=_STOP, retries=0), cell)):
+                ok = False
+                break
+            voxel_cache_for(state).invalidate(cell, dimension=scope[0])
+        if not ok:
+            continue
+        if steps.name(blocks.get(floor, {})) in _DRY_AIR and not (yield from pad(floor)):
+            continue
+        if (yield from landed(dest)):
+            card_hit("C-1554", "地形预检只是未确认：直接侧挖/垫脚脱困")
+            return True
+        return False
+
+    # Straight down, only when the column below is observed diggable and the base is solid or paddable.
+    below, base = (x, y - 1, z), (x, y - 2, z)
+    if any(protected(c) for c in (below, base)):
+        return False
+    blocks = _observed_blocks(ex, state, (below, base), reason="C-1554 下挖一格前只读一次", force=True)
+    if (any(_escape_hazard(blocks.get(c)) for c in (below, base))
+            or steps.name(blocks.get(below, {})) in _DRY_AIR
+            or steps.name(blocks.get(base, {})) in _DRY_AIR and not placeable):
+        return False
+    blocks = hazards((below, base), (below,))
+    if blocks is None or blocks.get(below, {}).get("diggable") is False:
+        return False
+    if not (yield from act("dig", lambda: ex.dig(list(below), collect=False, stop_on=_STOP, retries=0), below)):
+        return False
+    voxel_cache_for(state).invalidate(below, dimension=scope[0])
+    if steps.name(blocks.get(base, {})) in _DRY_AIR and not (yield from pad(base)):
+        return False
+    if (yield from landed(below)):
+        card_hit("C-1554", "地形预检只是未确认：向下挖一格脱困")
+        return True
+    return False
+
+
 class BreakoutTerrain(Skill):
     """Leave a stalled stance without retrying pathfinding, or build a strictly local night seal."""
 
@@ -812,6 +978,12 @@ class BreakoutTerrain(Skill):
         if (tactic is None and st is not None and is_night_shelter_window(st) and not protected(block_cell(st["pos"]))
                 and (yield from _seal_pit(ex, state, st, scope, night_work=self.shelter_only))):
             tactic = "落位并封好两格竖坑"
+        if tactic is None and not self.shelter_only:
+            st = _fresh(ex, state, scope)
+            if _dry_landed(st) and block_cell(st["pos"]) == block_cell(origin):
+                if (yield from _forced_step(ex, state, st, scope, protected)):
+                    st = _fresh(ex, state, scope)
+                    tactic = "强制侧挖、垫脚或下挖一格脱困"
         if tactic is None:
             raise EnvBlocked("未证实可安全脱困的地形动作", missing_predicate="breakout:terrain",
                              searched_volume="当前脚列、邻格及局部岸线", wake_on="cell_or_inventory_changed")

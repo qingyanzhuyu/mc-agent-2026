@@ -13,13 +13,18 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State, in_dusk_food_window, is_mine_night_window
 from . import nav_control
+from .action_cell_backoff import cell_action_blocked
+from .block_table import BLOCK_TABLE
 from .camp_plan import (
     INTERACT_EYE_REACH, SWORD_ORDER, classify_chest_role, compute_deposit_plan, compute_withdraw_plan,
     full_without_pickup_stack,
-    deposit_chest_fused, fused_deposit_chests, observe_fused_deposit_geometry, restart_chest, restart_kit_for, state_snap,
+    deposit_chest_fused, fused_deposit_chests, is_protected_cell, observe_fused_deposit_geometry,
+    restart_chest, restart_kit_for, state_snap,
 )
 from .field import _grounded, _standable_cell
-from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
+from .items import (
+    PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
+)
 from .mine_return import (
     _blocks_open_ceiling, _ceiling_cells, _match_ceiling_names,
     has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine,
@@ -36,6 +41,13 @@ if TYPE_CHECKING:
 CONTAINERS = ("chest", "trapped_chest", "barrel")
 # Only known solid full blocks prove a lid obstruction; glass and slabs do not.
 _LID_BLOCKERS = frozenset(PLACEABLE_BLOCKS) | {"grass_block", "stone_bricks", "deepslate", "bedrock", "obsidian"}
+#: 规范开箱距离：4.5 格眼距内任何普通可站格都算开箱站位（不再要求开窗几何）
+OPEN_CHEST_EYE_REACH = 4.5
+_OPEN_STAND_RADIUS = 4
+_OPEN_STAND_HAZARDS = frozenset({
+    "water", "flowing_water", "lava", "flowing_lava", "bubble_column",
+    "fire", "soul_fire", "magma_block", "campfire", "soul_campfire",
+})
 CHEST_ACCESS_BACKOFF_S = 120.0
 _REPEATED_ROUTE_BACKOFF_S = 30.0
 _RECHECK_S = 5.0
@@ -493,7 +505,59 @@ def clear_deposit_approach(state: State, cell: Cell) -> None:
         probe.site = None
 
 
-def chest_in_opening_reach(ex: Executor, status: Mapping, cell: Cell) -> bool:
+def _open_hazard(block: object) -> bool:
+    if not isinstance(block, Mapping):
+        return False
+    if (block.get("properties") or {}).get("waterlogged") in (True, "true"):
+        return True
+    return bare(block.get("name")) in _OPEN_STAND_HAZARDS
+
+
+def _relaxed_stance_cells(pos: Point3) -> tuple[Cell, Cell, Cell]:
+    x, y, z = block_cell(pos)
+    return (x, y - 1, z), (x, y, z), (x, y + 1, z)
+
+
+def _relaxed_stance_ok(ex: Executor, pos: Point3) -> bool:
+    """普通站姿：实心落地 + 净空脚/头 + 三格都不是水/岩浆/火。"""
+    cells = _relaxed_stance_cells(pos)
+    try:
+        blocks = get_cached_blocks(ex, cells)
+    except ApiError:
+        return False
+    floor, feet, head = (blocks.get(c, {}) for c in cells)
+    return (is_safe_solid_floor(floor) and is_clear_space(feet) and is_clear_space(head)
+            and not any(_open_hazard(b) for b in (floor, feet, head)))
+
+
+def _solid_before_chest(ex: Executor, status: Mapping, cell: Cell) -> bool:
+    """Only already-read opaque solid blocks block the face; unknown cells are not a veto."""
+    try:
+        ray = voxel_line_cells(eye_pos(status), block_center(cell))
+        blocks = get_cached_blocks(ex, tuple(c for c in dict.fromkeys(ray) if c != cell))
+    except (ApiError, Replan):
+        return False
+    for block in blocks.values():
+        name = bare(block.get("name")) if isinstance(block, Mapping) else ""
+        info = BLOCK_TABLE.get(name) if name else None
+        if info is not None and info.collision == "block" and not info.transparent:
+            return True
+    return False
+
+
+def chest_in_opening_reach(ex: Executor, status: Mapping, cell: Cell, *, relaxed: bool = False) -> bool:
+    if relaxed:
+        if eye_to_block_dist(status, cell) > OPEN_CHEST_EYE_REACH:
+            return False
+        # 站位本身是水/岩浆/火照旧拒绝；未读到的格子不否决。
+        try:
+            stance = _relaxed_stance_cells(status["pos"])
+            stance_blocks = get_cached_blocks(ex, stance)
+        except (ApiError, KeyError):
+            stance_blocks = {}
+        if any(_open_hazard(stance_blocks.get(c, {})) for c in stance):
+            return False
+        return not _solid_before_chest(ex, status, cell)
     return eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH and fresh_chest_sightline(ex, status, cell)
 
 
@@ -649,6 +713,7 @@ def _observe_restart_site(ex: Executor, state: State) -> None:
 
 def chest_approach_cells(
     ex: Executor, status: Mapping, cell: Cell, *, short_step: bool = False, preferred: Cell | None = None,
+    relaxed: bool = False,
 ):
     x, y, z = cell
     origin = point3(status.get("pos"))
@@ -659,13 +724,36 @@ def chest_approach_cells(
          if (dx, dy, dz) != (0, 1, 0)),  # Do not path onto the container we intend to open.
         key=lambda pos: (pos != preferred_stand, math.dist(origin, pos)),
     )
-    cache = {}
+    cache, seen = {}, set()
     for pos in stands:
         if ((not short_step or _within_deposit_step(origin, pos))
                 and eye_to_block_dist(pos, cell) <= INTERACT_EYE_REACH
                 and _standable_cell(ex, pos)
                 and can_reach_block(ex, pos, cell, reach=INTERACT_EYE_REACH, cache=cache)):
+            seen.add(block_cell(pos))
             yield pos
+    if not relaxed:
+        return
+    # 放宽来源：箱心水平切比雪夫 4 格内任何普通可站格，排在原有开窗站位之后。
+    state = getattr(ex, "state", None)
+    extras = sorted(
+        ((x + dx + 0.5, y + dy, z + dz + 0.5)
+         for dy in (-2, -1, 0, 1)
+         for dx in range(-_OPEN_STAND_RADIUS, _OPEN_STAND_RADIUS + 1)
+         for dz in range(-_OPEN_STAND_RADIUS, _OPEN_STAND_RADIUS + 1)),
+        key=lambda pos: math.dist(origin, pos),
+    )
+    for pos in extras:
+        key = block_cell(pos)
+        if (key in seen or key == cell or (key[0], key[1] - 1, key[2]) == cell
+                or (short_step and not _within_deposit_step(origin, pos))
+                or eye_to_block_dist(pos, cell) > OPEN_CHEST_EYE_REACH
+                or is_protected_cell(key)
+                or (state is not None and cell_action_blocked(state, "move_to", pos))
+                or not _relaxed_stance_ok(ex, pos)):
+            continue
+        seen.add(key)
+        yield pos
 
 
 def fresh_chest_sightline(ex: Executor, status: Mapping, cell: Cell) -> bool:

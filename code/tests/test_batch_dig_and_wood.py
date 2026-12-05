@@ -325,10 +325,39 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(state.count("oak_log"), 3)
         self.assertEqual(world.drop_observations, 0)
 
-    def test_two_stationary_stalled_clusters_block_wood_routes_and_cache_full_volume_for_120s(self):
+    def test_relaxed_wood_route_reaches_second_log_after_stalled_cluster(self):
         first, same_cluster, second, third = (7, 64, 1), (8, 66, 0), (15, 66, 0), (22, 66, 0)
         world = BatchWorld(dict.fromkeys((first, same_cluster, second, third), "oak_log"))
         world.move_failures.update({first: "stalled", second: "stalled"})
+        ex, state = world.session()
+        cache = voxel_cache_for(state)
+        with (patch.object(nav, "recover_move", return_value=iter(())) as recovery,
+              patch.object(cache, "_clock", return_value=0.0) as clock):
+            drive(GatherWood(count=1), ex, state)
+
+            # 第一棵直达 stalled 后，放宽分段沿原木顶上的普通实心格接近并砍到第二棵。
+            recovery.assert_called_once()
+            self.assertEqual(world.digs, [(second, True)])
+            self.assertEqual(state.count("oak_log"), 1)
+            self.assertEqual(world.moves[0][0], first)
+            self.assertIn((7.5, 65, 1.5), [pos for pos, _ in world.moves])
+            self.assertIn((15.5, 66, 0.5), [pos for pos, _ in world.moves])
+            self.assertTrue(all(0 < seconds <= 12 for _, seconds in world.moves))
+
+            # 第一棵仍记录真正的 stalled 冷却；第二棵由放宽分段走到，不再误记。
+            cache.clear_stance_blacklist_if_moved([100, 64, 100])
+            clock.return_value = 119.9
+            self.assertTrue(all(cache.is_unreachable("gather_wood", (first[0] + dx, first[1] + dy, first[2] + dz))
+                                for dx in range(-2, 3) for dy in range(-4, 5) for dz in range(-2, 3)))
+            self.assertFalse(cache.is_unreachable("gather_wood", third))
+            clock.return_value = 120.0
+            self.assertFalse(cache.is_unreachable("gather_wood", first))
+            self.assertFalse(cache.is_unreachable("gather_wood", same_cluster))
+
+    def test_stationary_stalled_log_cools_full_volume_for_120s_when_no_route_exists(self):
+        target = (15, 66, 0)
+        world = BatchWorld({target: "oak_log"})
+        world.move_failures[target] = "stalled"
         ex, state = world.session()
         cache = voxel_cache_for(state)
         with (patch.object(nav, "recover_move", return_value=iter(())) as recovery,
@@ -338,14 +367,11 @@ class BatchDigAndWoodTests(unittest.TestCase):
             self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
             self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
             recovery.assert_called_once()
-            self.assertEqual([pos for pos, _ in world.moves], [first, second])
-            self.assertTrue(all(0 < seconds <= 12 for _, seconds in world.moves))
-            self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
+            self.assertEqual([pos for pos, _ in world.moves], [target])
+            x, y, z = target
             cache.clear_stance_blacklist_if_moved([100, 64, 100])
             clock.return_value = 119.9
-            for x, y, z in (first, second):
-                self.assertTrue(all(cache.is_unreachable("gather_wood", (x + dx, y + dy, z + dz))
-                                    for dx in range(-2, 3) for dy in range(-4, 5) for dz in range(-2, 3)))
-            self.assertFalse(cache.is_unreachable("gather_wood", third))
+            self.assertTrue(all(cache.is_unreachable("gather_wood", (x + dx, y + dy, z + dz))
+                                for dx in range(-2, 3) for dy in range(-4, 5) for dz in range(-2, 3)))
             clock.return_value = 120.0
-            self.assertFalse(cache.is_unreachable("gather_wood", same_cluster))
+            self.assertFalse(cache.is_unreachable("gather_wood", target))

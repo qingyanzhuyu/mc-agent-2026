@@ -23,6 +23,7 @@ from ..runtime import Fatal, Replan
 from . import nav_control
 from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import failure, rec
+from .block_table import BLOCK_TABLE
 from .furnace_lease import has_active_furnace_lease
 from .items import (
     AIR,
@@ -181,6 +182,37 @@ def _dry_stance(
             and all(bare(b.get("name")) in _DRY_AIR if shore else is_clear_space(b) for b in (feet, head)))
 
 
+#: 放宽落脚时仍必须拒绝的流体/火格（普通实心地面不等于干地白名单）
+_LANDING_HAZARD_BLOCKS = frozenset({
+    "water", "flowing_water", "lava", "flowing_lava", "bubble_column",
+    "fire", "soul_fire", "magma_block", "campfire", "soul_campfire",
+})
+
+
+def _landing_hazard(block: dict) -> bool:
+    return _wet_block(block) or bare(block.get("name")) in _LANDING_HAZARD_BLOCKS
+
+
+def _ordinary_stance(blocks: dict, cell: tuple[int, int, int]) -> bool:
+    """放宽落脚：任何可用实心地面 + 净空脚/头，不要求干地白名单。"""
+    feet, head, floor = (blocks.get(p, {}) for p in _hop_stance(cell))
+    name = bare(floor.get("name"))
+    info = BLOCK_TABLE.get(name) if name else None
+    return (is_safe_solid_floor(floor) and (info is None or info.collision == "block")
+            and is_clear_space(feet) and is_clear_space(head)
+            and not any(_landing_hazard(b) for b in (floor, feet, head)))
+
+
+def _relaxed_landing_ok(blocks: dict, cell: tuple[int, int, int]) -> bool:
+    """精确到达：未读到的格子放行；已读到的落地格必须是实心地面，流体/火照旧拒绝。"""
+    feet, head, floor = (blocks.get(p, {}) for p in _hop_stance(cell))
+    if any(_landing_hazard(b) for b in (feet, head, floor)):
+        return False
+    if bare(floor.get("name")):
+        return is_safe_solid_floor(floor)
+    return True
+
+
 def _stance_sections(ex, dim, candidates, *, reason):
     return section_names(ex.client, (p for cell in candidates for p in _hop_stance(cell)),
                          reason=reason, dimension=dim)
@@ -189,7 +221,7 @@ def _stance_sections(ex, dim, candidates, *, reason):
 def _stand_waypoint(
     ex: "Executor", state: "State", dim: str, candidates: list[tuple[int, int, int]], *, shore: bool = False,
     support: frozenset[str] = _HOP_SUPPORT, names: Mapping[tuple[int, int, int], str] | None = None,
-    reason: str = "沿分段走廊批量观察候选落点",
+    reason: str = "沿分段走廊批量观察候选落点", relaxed: bool = False,
 ) -> Optional[Pos]:
     cache = voxel_cache_for(state)
     pending = [cell for cell in candidates
@@ -211,7 +243,19 @@ def _stand_waypoint(
             )
             if _dry_stance(blocks, cell, shore=shore, support=support):
                 return _hop_center(cell)
+    else:
+        for start in range(0, len(pending), 8):
+            group = pending[start:start + 8]
+            blocks = terrain_blocks(
+                ex.client, [p for cell in group for p in _hop_stance(cell)], names=names, dimension=dim,
+                cache=cache, reason=reason,
+            )
+            for cell in group:
+                if _dry_stance(blocks, cell, shore=shore, support=support):
+                    return _hop_center(cell)
+    if not relaxed:
         return None
+    # 第二次从同一候选集里挑普通实心地面：不要求干地白名单，允许 1 格落差（走廊 grade 已带下落）。
     for start in range(0, len(pending), 8):
         group = pending[start:start + 8]
         blocks = terrain_blocks(
@@ -219,7 +263,8 @@ def _stand_waypoint(
             cache=cache, reason=reason,
         )
         for cell in group:
-            if _dry_stance(blocks, cell, shore=shore, support=support):
+            if _ordinary_stance(blocks, cell):
+                card_hit("C-1554", "分段近点无已观察干地，按普通实心地面+1格落差放行")
                 return _hop_center(cell)
     return None
 
@@ -326,6 +371,7 @@ def move_segmented(
     track_move_cells: bool = False,
     widen_dry_corridor: bool = False,
     waypoint_allowed: Callable[[tuple[int, int, int]], bool] | None = None,
+    relaxed_waypoints: bool = False,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -374,8 +420,17 @@ def move_segmented(
                     reason="分段终点的脚格、头格与承重", opaque=rng >= 1,
                     need_props=WATERLOGGABLE_OR_SNOW_PROPS,
                 )
-                if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
-                       ) or (rng < 1 and not _dry_stance(blocks, cell)):
+                blocked = any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava")
+                              for b in blocks.values())
+                if relaxed_waypoints:
+                    # 放宽只豁免「没观察到干地/开窗几何」；水、岩浆、火读到照旧拒绝，未读到放行。
+                    blocked = blocked or any(_landing_hazard(b) for b in blocks.values())
+                    permitted = rng >= 1 or _relaxed_landing_ok(blocks, cell)
+                    if rng < 1 and permitted and not _dry_stance(blocks, cell):
+                        card_hit("C-1554", "分段近点无已观察干地，按普通实心地面+1格落差放行")
+                else:
+                    permitted = rng >= 1 or _dry_stance(blocks, cell)
+                if blocked or not permitted:
                     raise UnsafeSegmentedRoute(f"分段目标不是干燥落点: {cell}")
             target = point
         else:
@@ -387,7 +442,7 @@ def move_segmented(
                 if len(open_cells) != len(candidates):
                     card_hit("C-783", "分段接近熔炉时跳过退避中的落点")
                 candidates = open_cells
-            target = _stand_waypoint(ex, state, dim, candidates)
+            target = _stand_waypoint(ex, state, dim, candidates, relaxed=relaxed_waypoints)
             if target is None and widen_dry_corridor:
                 banks = _corridor_waypoints(cur, point, limit, grade, offsets=(-2, 2, -3, 3))
                 if waypoint_allowed is not None:

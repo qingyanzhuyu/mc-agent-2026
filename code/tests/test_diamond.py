@@ -2725,7 +2725,8 @@ class DiamondTests(unittest.TestCase):
         self.addCleanup(skill.abort)
         self.assertFalse(skill.step(ex, state))
         self.assertEqual(skill.last["op"], "dig")
-        world.st["nearest_hostile"] = {"name": "zombie", "dist": 10}
+        # C-1554: >8 blocks no longer pauses night work; an in-range unproven foe still does.
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 7.0}
 
         with self.assertRaises(EnvBlocked) as paused:
             drive(skill, ex, state)

@@ -29,6 +29,12 @@ _AIR = AIR - {"void_air"}
 _FOOTING = SOLID_SUPPORT | {"bedrock"}
 
 
+def _unread(block) -> bool:
+    """C-1554: no name (or the occluded/void placeholders) is unconfirmed, not solid."""
+    name = bare((block or {}).get("name"))
+    return not name or name in ("occluded", "unknown", "void_air")
+
+
 class CoveredMining:
     """One restricted prospecting run and the return cells it must not cut."""
 
@@ -94,7 +100,7 @@ class CoveredMining:
         """Cuts may join only observed interior air, never an unverified cavity."""
         return self._enclosure(cuts, origin, stair=stair) is not None
 
-    def _enclosure(self, cuts, origin, *, stair=False, level=False):
+    def _enclosure(self, cuts, origin, *, stair=False, level=False, relaxed=False):
         x, y, z = origin
         if any(c == (x, y - 1, z) or c in self.reserved or is_protected_cell(c) for c in cuts):
             return None
@@ -104,13 +110,19 @@ class CoveredMining:
         if stair or level:
             lx, ly, lz = cuts[0]
             roof = (lx, ly + len(cuts), lz)
-            if bare(blocks.get((lx, ly - 1, lz), {}).get("name")) not in SOLID_SUPPORT:
+            landing_support = blocks.get((lx, ly - 1, lz), {})
+            landing_name = bare(landing_support.get("name"))
+            if landing_name not in SOLID_SUPPORT and not (relaxed and _unread(landing_support)):
                 return None
-            if stair and bare(blocks.get(roof, {}).get("name")) not in SOLID_SUPPORT:
+            roof_block = blocks.get(roof, {})
+            roof_name = bare(roof_block.get("name"))
+            if stair and roof_name not in SOLID_SUPPORT and not (relaxed and _unread(roof_block)):
                 return None
         for cell in boundary:
             block = blocks.get(cell, {})
             name = bare(block.get("name"))
+            if relaxed and _unread(block):
+                continue
             # A new level tread needs full walls, not just obstacles such as fences.
             solid = _bury_full(block) if level and name not in _FOOTING else _is_solid_stable(block)
             if not (solid or (
@@ -121,6 +133,8 @@ class CoveredMining:
         for cell in cuts:
             block = blocks.get(cell, {})
             name = bare(block.get("name"))
+            if relaxed and _unread(block):
+                continue
             if name not in _AIR and not (name in SOLID_SUPPORT and _is_solid_stable(block)
                                          and block.get("diggable") is not False):
                 return None
@@ -149,7 +163,7 @@ class CoveredMining:
         card_hit("C-1498", f"普通岩层保留出口 {reserve} 耐久后改用石/铜镐")
         return allowed_picks | frozenset(CONSERVATION_PICKS)
 
-    def _step(self, st, *, allowed_picks):
+    def _step(self, st, *, allowed_picks, relaxed=False):
         origin = x, y, z = block_cell(st["pos"])
         self.visited.add((x, z))
         # Always try every descending direction first. Level entry is confined to
@@ -162,16 +176,17 @@ class CoveredMining:
                     continue
                 body = ((lx, y, lz), (lx, y + 1, lz))
                 cuts = body if level else ((lx, y - 1, lz), *body)
-                blocks = self._enclosure(cuts, origin, stair=not level, level=level)
+                blocks = self._enclosure(cuts, origin, stair=not level, level=level, relaxed=relaxed)
                 if blocks is None:
                     continue
                 roof = bare(blocks[lx, y + 2, lz].get("name")) if level else None
                 picks = self._terrain_picks(cuts, blocks, allowed_picks)
-                if (yield from self._advance(st, origin, cuts, allowed_picks=picks, level_roof=roof)):
+                if (yield from self._advance(st, origin, cuts, allowed_picks=picks, level_roof=roof,
+                                             relaxed=relaxed)):
                     return True
         return False
 
-    def _advance(self, st, origin, cuts, *, allowed_picks, level_roof):
+    def _advance(self, st, origin, cuts, *, allowed_picks, level_roof, relaxed=False):
         first = self.from_shelter and origin == self.origin
         level = level_roof is not None
         landing = cuts[0]
@@ -187,9 +202,10 @@ class CoveredMining:
                 self.state, current, active, client=self.ex.client,
             )):
                 raise Replan("封口下矿安全状态变化，停止交接")
-            blocks = self._enclosure(cuts, origin, stair=not level, level=level)
-            if blocks is None or (level and target is None
-                                  and any(bare(blocks[c].get("name")) not in _AIR for c in cuts)):
+            blocks = self._enclosure(cuts, origin, stair=not level, level=level, relaxed=relaxed)
+            if blocks is None or (level and target is None and any(
+                    bare(blocks[c].get("name")) not in _AIR
+                    and not (relaxed and _unread(blocks[c])) for c in cuts)):
                 raise MineStepUnsafe("cut", "覆盖矿道的围护、净空或支撑已变化")
             if target is not None:
                 if not can_reach_block(self.ex, current, target, reach=DIG_EYE_REACH, reject_waterlogged=True):
@@ -274,7 +290,15 @@ class CoveredMining:
                                               before_pickup=before_pickup)
                     if state.count(drop) >= target:
                         return
-            if (step == steps or origin[1] <= min_y or not (yield from self._step(st, allowed_picks=allowed_picks))):
+            if step == steps or origin[1] <= min_y:
+                break
+            stepped = yield from self._step(st, allowed_picks=allowed_picks)
+            if not stepped:
+                # C-1554: retry only unconfirmed terrain once before giving up the covered stair.
+                stepped = yield from self._step(st, allowed_picks=allowed_picks, relaxed=True)
+                if stepped:
+                    card_hit("C-1554", "覆盖矿道四向只有未确认读格，挑石/土方向直接开凿")
+            if not stepped:
                 break
             if on_landing is not None:
                 on_landing()

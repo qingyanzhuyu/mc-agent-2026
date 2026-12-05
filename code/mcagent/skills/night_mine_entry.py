@@ -20,7 +20,7 @@ from .mine_shaft import saved_shaft_route, shaft_entry_cooling
 from .mine_shelter import (
     BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, SHELTER_DESCENT_Y, MineSealUnavailable,
     _boundary_open, _picks, _read as _seal_blocks, _seal_plan, _solid_side, can_seal_mine, check_mine_seals,
-    mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, mine_work_safe, seal_mine,
+    lenient_descent_step, mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, mine_work_safe, seal_mine,
 )
 from .mining import (
     CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
@@ -449,7 +449,25 @@ class _Descent:
                 directions = ((dx, dz), *(d for d in CARDINALS if d != (dx, dz)))
                 break
             else:
-                break
+                # C-1554: four strict probes only lacked confirmation; cut one read rock/dirt step.
+                landing = yield from lenient_descent_step(
+                    ex, state, origin, protected=tuple(apron), visited=tuple(visited),
+                    directions=directions, allowed_picks=_picks(state, 3 + _NEW_MINE_PLUGS),
+                    guard=lambda status, cell, cuts: self.check(status, origin),
+                )
+                if landing is None:
+                    break
+                self.stance(landing)
+                if not dry_footing(ex, landing, SOLID_SUPPORT):
+                    raise Replan('未确认新矿梯安全落脚')
+                route.append(landing)
+                self.record(route)
+                cuts = (landing, _up(landing), _up(landing, 2))
+                known_air.update(cuts)
+                visited.add((landing[0], landing[2]))
+                card_hit('C-1554', '四向下阶只有未确认读格，挑石/土方向直接开凿')
+                dx, dz = landing[0] - x, landing[2] - z
+                directions = ((dx, dz), *(d for d in CARDINALS if d != (dx, dz)))
         return route
 
 
@@ -947,7 +965,7 @@ class NightShelterDescent(Skill):
         try:
             progressed = yield from mine_enclosed_branch(
                 ex, state, info, ores=SHORT_IRON_ORES, picks=STONE_OR_BETTER_PICKS,
-                deadline=monotonic() + 90.0, descent_only=True,
+                deadline=monotonic() + 90.0, descent_only=True, lenient_descent=True,
             )
         except EnvBlocked:
             raise
@@ -981,7 +999,7 @@ class NightShelterDescent(Skill):
             if (yield from _side_pocket(ex, state, info)):
                 progressed = yield from mine_enclosed_branch(
                     ex, state, info, ores=SHORT_IRON_ORES, picks=STONE_OR_BETTER_PICKS,
-                    deadline=monotonic() + 90.0, descent_only=True,
+                    deadline=monotonic() + 90.0, descent_only=True, lenient_descent=True,
                 )
         if not progressed:
             card_hit('C-1522', '四向与侧向分叉均未找到下阶，20 秒后复核而不是原地干等 60 秒')

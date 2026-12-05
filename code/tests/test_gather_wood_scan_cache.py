@@ -100,6 +100,8 @@ class GatherWoodScanCacheTests(unittest.TestCase):
     def test_stationary_failures_exhaust_both_radii_without_rescanning(self):
         a, b, c, d, e = [(x, 64, 0) for x in (8, 16, 36, 44, 52)]
         world = WoodWorld([a, b, c, d, e], failed_moves=[a, b, c, d, e])
+        # 原木悬空且上方是伤害性整块：放宽分段也找不到普通可站落点，仍按真无路挂起。
+        world.blocks.update({(x, 65, 0): "cactus" for x in (8, 16, 36, 44, 52)})
         ex, state = world.session()
 
         with self.assertRaises(EnvBlocked) as caught:

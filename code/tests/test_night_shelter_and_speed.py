@@ -893,8 +893,11 @@ class NightShelterSkillTests(unittest.TestCase):
                 ), ex, state)
                 self.assertEqual(state.pos, [3.5 if accepted else 0.5, 64.0, 0.5])
 
-    def test_emergency_bury_does_not_treat_snow_as_full(self) -> None:
-        self.assertFalse(_bury_full({"name": "snow_block"}))
+    def test_emergency_bury_treats_snow_as_full_but_not_gravity(self) -> None:
+        # C-1554 reverses C-959: a full snow block is solid; sand/gravel stay off the cap list.
+        self.assertTrue(_bury_full({"name": "snow_block"}))
+        self.assertFalse(_bury_full({"name": "sand"}))
+        self.assertFalse(_bury_full({"name": "gravel"}))
 
     def test_unsealable_snow_column_still_searches_nearby_for_shelter(self) -> None:
         blocks = dict.fromkeys(_flat_terrain(), "snow_block")

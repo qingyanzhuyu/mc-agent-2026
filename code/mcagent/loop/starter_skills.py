@@ -4251,6 +4251,7 @@ class GatherWood(Skill):
                             purpose=self.name, rng=0.4 if approach is not None else 3, timeout=_STARTER_HOP_S,
                             reached=None if approach is not None else lambda st: _can_dig_wood(ex, st, target),
                             allow_direct_after_segments=direct_retry, shore_on_wet=False,
+                            relaxed_waypoints=True,
                         )
                         if not result["ok"]:
                             raise result["error"]
