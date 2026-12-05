@@ -56,25 +56,10 @@ def diamond_layer_lava_opportunity(state, status):
     return rows[0] if rows else None
 
 
-def _sealed_mine_corridor(state, status=None) -> bool:
-    """C-1574: inside a sealed mine the recorded treads are the only dry retreat."""
-    info = state.get_sealed_shelter()
-    status = state.st if status is None else status
-    pos = status.get("pos")
-    return bool(
-        isinstance(info, dict) and info.get("kind") == "mine" and pos
-        and info.get("scope") == state.world_scope()
-        and block_cell(pos) in (info.get("mine_cells") or {})
-    )
-
-
-def bucket_kit_blocker(state, status=None) -> str:
+def bucket_kit_blocker(state) -> str:
     if state.count("bucket"):
         return ""
     if state.count("water_bucket") or state.count("iron_ingot") >= _BUCKET_INGOTS:
-        if state.count("water_bucket") and _sealed_mine_corridor(state, status):
-            card_hit("C-1574", "封口矿道内保留水桶，不倒水淹没唯一退路")
-            return "封口矿道内倒水会淹没唯一退路，需先离开或另备空桶"
         return ""
     return "没有空桶、水桶或三块铁锭"
 
@@ -89,7 +74,7 @@ def opportunistic_lava_blocker(state, status) -> str:
         return "不在钻石层"
     if state.count("lava_bucket"):
         return "已有岩浆桶"
-    if reason := bucket_kit_blocker(state, status):
+    if reason := bucket_kit_blocker(state):
         return reason
     if diamond_layer_lava_opportunity(state, status) is None:
         return "钻石层 24 格内没有已确认静止岩浆源"
@@ -100,11 +85,6 @@ def _empty_water_bucket(ex, state):
     """Pour the spare water onto checked dry ground so its bucket can hold lava."""
     status = state.refresh_status(ex.client, max_age_s=0)
     if not status.get("pos") or state.count("water_bucket") < 1:
-        return False
-    if _sealed_mine_corridor(state, status):
-        # C-1574: a poured source spreads along the one-wide tread and wets the stance,
-        # then the recorded retreat cannot be walked or unsealed.
-        card_hit("C-1574", "封口矿道内不倒空水桶，保留唯一退路")
         return False
     stance = block_cell(status["pos"])
     sx, sy, sz = stance

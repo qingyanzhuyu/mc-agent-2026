@@ -132,18 +132,6 @@ class LavaOpportunityTests(unittest.TestCase):
         cell = world.poured[0]
         self.assertEqual(world.blocks[(cell[0], cell[1] - 1, cell[2])], "stone")
 
-    def test_sealed_mine_keeps_the_water_bucket_instead_of_flooding_its_retreat(self):
-        world = EmptyBucketWorld()
-        ex, state = world.session()
-        cell = block_cell(state.st["pos"])
-        state.set_sealed_shelter({"kind": "mine", "pos": cell, "scope": state.world_scope(),
-                                  "mine_cells": {cell: None}})
-
-        self.assertIn("淹没唯一退路", opportunistic_lava_blocker(state, state.st))
-        drive(ensure_opportunity_bucket(ex, state), ex, state)
-        self.assertEqual(world.poured, [])
-        self.assertEqual(state.count("water_bucket"), 1)
-
     def test_diamond_layer_source_with_bucket_dispatches_tunnel_fill(self):
         world = ExpeditionWorld((0, -10, 0), _SOURCE, bucket=1, iron_pickaxe=1)
         # A dry open branch two cells before the source: the trip should stop with one gap.
