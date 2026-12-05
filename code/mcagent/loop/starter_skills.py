@@ -76,7 +76,7 @@ from ..skills.scout_breakout import (
 )
 from ..skills.scout_escape import scout_escape_step, scout_has_close_hostile
 from ..skills.scout_recovery import scout_local_exit, scout_trapped
-from ..skills.scout_terrain import safe_wood_stance, sample_outer_land, scout_for_wood, wood_wait_for_day
+from ..skills.scout_terrain import sample_outer_land
 from ..skills.shelter_work import (
     MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table, shelter_mining_allowed,
     craft_shelter_exit_pick,
@@ -89,7 +89,6 @@ from ..skills.spawn_shelter import recorded_spawn_shelter, spawn_shelter_shell_c
 from ..skills.survival import _on_ground
 from ..skills.supply_route import place_one_cell_bridge
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
-from ..skills.tree_planting import plant_carried_sapling
 from ..skills.voxel_cache import has_batch_get_blocks, track_local_mutation
 from ..skills.workstations import (
     TEMP_STATION_PASSABLE, TempStationUnavailable, is_station_block, require_temp_station_clear,
@@ -3867,8 +3866,6 @@ class GatherWood(Skill):
                 raise wood_digs.last_unconfirmed
             if skipped_across_water:
                 raise wood_across_water_blocked()
-            if not candidates and is_night_shelter_window(st):
-                raise wood_wait_for_day()
             raise Replan("短程补木未找到可安全触及的原木")
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
@@ -3928,9 +3925,6 @@ class GatherWood(Skill):
         state.refresh_inventory(ex.client)
         if not nav._wet(st):
             yield from self._maybe_craft_axe(ex, state)
-        planted = not underground and (yield from plant_carried_sapling(
-            ex, state, protected=lambda cell: _is_protected(cell, state=state),
-        ))
         start_logs, want, memo, vc = total_logs(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
 
         preferred_species: Optional[str] = next((lg for lg in ALL_LOGS if state.count(lg) >= 1), None)
@@ -3957,7 +3951,6 @@ class GatherWood(Skill):
         waterline = Waterline(ex, state, _dim_of(st))
         skipped_across_water = False
         bridged_water = False
-        scouted_for_wood = False
 
         def buried_log(pos: Sequence[float]) -> bool:
             nonlocal underground, mine_site
@@ -4034,10 +4027,6 @@ class GatherWood(Skill):
                 cands = [b for b in cands if not canopy_cooling(b["pos"])]
 
             memo_fallback = not wet and not cands
-            if (memo_fallback and not (underground or skipped_across_water or last_nav_err)
-                    and is_night_shelter_window(st)):
-                raise wood_wait_for_day()
-            cooled_wood = False
             expand_high = not wet and bool(cached_near_blocks) and all(
                 isinstance(b, dict) and _is_valid_pos3(b.get("pos")) and b["pos"][1] > cur[1] + _WOOD_EXPAND_ABOVE
                 for b in cached_near_blocks
@@ -4080,48 +4069,18 @@ class GatherWood(Skill):
                         card_hit("C-1540", "跳过 96 格外未验证可达的记忆原木")
                         continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
-
-            if not cands:
-                if wet and wood_digs.last_unconfirmed is None and total_logs(state) == start_logs:
-                    raise _dry_wood_shore_blocked()
-                if not (underground or skipped_across_water or last_nav_err) and is_night_shelter_window(st):
-                    raise wood_wait_for_day()
-                if (not scouted_for_wood and not underground and last_nav_err is None and not bad_positions
-                        and not skipped_across_water and total_logs(state) == start_logs and safe_wood_stance(state, st)):
-                    scouted_for_wood = True
-                    if cached_r64_blocks == []:
-                        scan_distant_wood(ex, state, memo, dim, skip_log=buried_log)
-                    radar = wooded_radar(memo, cur, dim)
-                    breakout = memo.get_scout_breakout(dimension=dim)
-                    angle = math.radians((breakout.heading or 0) if breakout else 0)
-                    direction = radar.direction if radar else (math.cos(angle), math.sin(angle))
-
-                    def observe_new_wood(status):
-                        nonlocal st, cur, scan_pos, scan_time, scan_dim, scan_wet
-                        nonlocal cached_near_blocks, cached_r64_blocks
-                        st, cur = status, status["pos"]
-                        scan_pos, scan_time, scan_dim, scan_wet = tuple(cur), time.monotonic(), dim, False
-                        cached_near_blocks = scan_logs(32)
-                        cached_r64_blocks = None
-                        resolved_bases.clear()
-                        candidates, _ = _collect_live_woods(
-                            ex, st, cur, dim, memo, vc, block_cell(cur), bad_positions,
-                            cached_near_blocks, resolved_bases, buried_log=buried_log,
-                        )
-                        return any(not canopy_cooling(row["pos"]) for row in candidates)
-
-                    observed = yield from scout_for_wood(ex, state, st, direction=direction, observe=observe_new_wood)
-                    state.refresh_inventory(ex.client)
-                    if observed:
-                        continue
-                if (cooled_wood and block_cell(cur) == cur_cell and not skipped_submerged
-                        and not skipped_across_water and last_nav_err is None and not bad_positions
+                if (not cands and cooled_wood and not skipped_submerged and not skipped_across_water and last_nav_err is None
+                        and not bad_positions
                         and stalled_site is None and total_logs(state) == start_logs):
                     card_hit("C-496", "原木候选仍在寻路冷却，等待区块外迁后再试")
                     raise EnvBlocked(
                         "原木候选仍在寻路冷却", missing_predicate="reachable_log_route",
                         searched_volume="半径 64 内可见原木和共享台账", wake_on="chunk_moved",
                     )
+
+            if not cands:
+                if wet and wood_digs.last_unconfirmed is None and total_logs(state) == start_logs:
+                    raise _dry_wood_shore_blocked()
                 break
 
             if preferred_species is None:
@@ -4608,13 +4567,11 @@ class GatherWood(Skill):
                 ) from last_nav_err
             if skipped_across_water:
                 raise wood_across_water_blocked()
-            if not scouted_for_wood and cached_r64_blocks == []:
+            if cached_r64_blocks == []:
                 scan_distant_wood(ex, state, memo, _dim_of(state.st), skip_log=buried_log)
             if total_logs(state) == 0 and bare(dim) == "overworld":
                 memo.arm_scout_breakout(dimension=dim)
             raise _no_wood_blocked()
-        if not planted and not underground:
-            yield from plant_carried_sapling(ex, state, protected=lambda cell: _is_protected(cell, state=state))
         memo.set_scout_breakout(None, dimension=dim)
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:

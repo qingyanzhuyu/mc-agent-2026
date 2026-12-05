@@ -86,11 +86,11 @@ class DeclutterTests(unittest.TestCase):
         bind_reservation_book(state, book)
         junk = dict(select_junk(state, book))
         self.assertEqual(sum(junk.pop(name, 0) for name in ("cobblestone", "cobbled_deepslate")), 184)
-        self.assertEqual(junk, {"dirt": 39, "sand": 1, "rotten_flesh": 8,
+        self.assertEqual(junk, {"dirt": 39, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
                                 "dandelion": 2, "poppy": 3})
         self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
             "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
-            "raw_copper": 32, "rotten_flesh": 16,
+            "raw_copper": 32, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
             "dandelion": 6, "poppy": 7,
         })
 
