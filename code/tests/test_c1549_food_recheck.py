@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from mcagent.loop.hunger_guard import choose_hunger_guard
 from mcagent.loop.night_prep import (
-    FOOD_RECHECK_WAKE, choose_food_scout, choose_food_survey, choose_stalled_food_relocation,
+    choose_food_scout, choose_food_survey, choose_stalled_food_relocation,
 )
 from mcagent.loop.policy import RulePlanner
 from mcagent.skills.base import _COOLDOWN
@@ -150,16 +150,18 @@ class HungerGuardFoodRecheckTests(unittest.TestCase):
         self.assertIsNotNone(decision.skill, decision.reason)
         self.assertEqual(decision.skill.name, "scout_island", decision.reason)
 
-    def test_blocked_relocation_routes_mark_the_recheck_idle_env_stalled(self):
+    def test_blocked_relocation_routes_do_not_leave_a_day_safe_food_recheck_idle(self):
+        """C-1555 接管本分支：白天 16 格无敌、补粮/换位/外迁都派不出时交回砍树/做工具，不再空等。
+
+        C-1549 原本在此返回带 env_stalled 的 15 秒 idle；用户卡明确要求饱食 >0 时不因补粮受阻
+        停手（白天 16 格无敌照常作业），该 idle 由本卡交回的常规规划取代。
+        """
         _, state, rules = self._world()
         rules._food_search.scout_retry = ("overworld", 60.0)
         rules._food_search.survey_retry = ("overworld", 60.0)
         with patch("mcagent.loop.hunger_guard._cover_skill", return_value=None):
             decision = choose_hunger_guard(rules, state)
-        self.assertIsNotNone(decision)
-        self.assertIsNone(decision.skill)
-        self.assertTrue(decision.env_stalled)
-        self.assertEqual(decision.idle_wake_on, FOOD_RECHECK_WAKE)
+        self.assertIsNone(decision, getattr(decision, "reason", ""))
 
 
 if __name__ == "__main__":
