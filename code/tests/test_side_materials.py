@@ -70,7 +70,8 @@ class SideMaterialsTests(unittest.TestCase):
 
         def observe(w, *, types, radius):
             self.assertEqual(types, ["cow"])
-            self.assertLessEqual(radius, 20)
+            # C-1310 把共享牛群线索半径扩到 32 格，复核扫描上限随之到 40 格。
+            self.assertLessEqual(radius, 40)
             self.assertEqual(ex.acts, [])
             return {"entities": [cow]}
 

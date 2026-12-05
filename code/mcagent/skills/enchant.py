@@ -44,9 +44,11 @@ _NEAR_RADIUS = 8
 _NEAR_LIMIT = 5
 _KNOWN_TABLE_RADIUS = 16.0
 _REACH = STATION_EYE_REACH
-_CANE_RADIUS = 24
-_COW_RADIUS = 12
+_CANE_RADIUS = 48
+_COW_RADIUS = 32
 _COW_SCAN_RADIUS = _COW_RADIUS + 8  # Check for hostiles at both ends of the approach.
+_BOOK_CLUE_RADIUS = 48.0  # Observed shelves are one bounded local detour, never a survey.
+_BOOK_LANDMARK_RADIUS = 96.0  # Matches the village/trial_chambers walk in acquire_books_without_sugarcane.
 _COW_SIGHTING_S = 15.0
 _COW_SCAN_TYPES = ("cow", "hostile")
 _COW_OBSERVATION_TYPES = frozenset({"cow", "animal", "passive"})
@@ -521,6 +523,7 @@ def mine_bookshelf_for_books(ex, state, needed=1):
             before = state.count("book")
             result = ex.dig(pos, collect=True)
             yield rec("dig", result, pos=pos)
+            memo_for(state).mark_depleted(pos, dimension=state.world_scope()[0], category="bookshelf")
             state.refresh_inventory(ex.client)
             delta = state.count("book") - before
             if delta > 0:
@@ -673,6 +676,32 @@ def _harvest_sugar_cane_for_book(ex, state, needed_cane=3, *, anchors=()):
         yield from _collect_dry_book_drops(ex, state, "sugar_cane", short, radius=4)
 
 
+def _approach_ledger_block(ex, state, cell, name):
+    """Walk once to a persisted shelf/grindstone anchor, then let the near scan re-verify it."""
+    status = _site_state(ex, state)
+    for dy in (0, -1, 1):
+        for dx, dz in _ADJACENT:
+            stand = (cell[0] + dx, cell[1] + dy, cell[2] + dz)
+            if not _standable_cell(ex, stand):
+                continue
+            feet = (stand[0] + 0.5, float(stand[1]), stand[2] + 0.5)
+            if (math.dist(status["pos"], feet) > int(_BOOK_CLUE_RADIUS) + 2
+                    or not can_reach_block(ex, {"pos": feet, "sneaking": status.get("sneaking")}, cell, reach=_REACH)):
+                continue
+            try:
+                yield from move_local(ex, state, feet, rng=0, max_distance=int(_BOOK_CLUE_RADIUS) + 2,
+                                      retries=0, stop_on=_STOP_ON_HARM)
+            except LocalMoveMiss:
+                status = _site_state(ex, state)
+                continue
+            status = _site_state(ex, state)
+            if (bare(_observed_block(ex, cell).get("name")) == name
+                    and _face_reachable(ex, status, cell)):
+                card_hit("C-1310", f"走到台账 {name} 旁补附魔用书")
+                return True
+    return False
+
+
 def acquire_books_without_sugarcane(ex, state, needed=1, memo_nav=True):
     """先试近场现成书，再补齐造纸材料，最后到地标复扫书架。"""
     state.refresh_inventory(ex.client)
@@ -681,6 +710,19 @@ def acquire_books_without_sugarcane(ex, state, needed=1, memo_nav=True):
     gained = yield from mine_bookshelf_for_books(ex, state, needed=needed)
     if state.count("book") < needed and _disenchantable_book(state.inventory) is not None:
         gained += yield from disenchant_book_at_grindstone(ex, state, needed=needed)
+        if state.count("book") < needed:
+            grindstone = find_known_station(None, state, "grindstone", max_dist=_BOOK_CLUE_RADIUS, verify=False)
+            if grindstone is not None and (yield from _approach_ledger_block(ex, state, grindstone, "grindstone")):
+                gained += yield from disenchant_book_at_grindstone(ex, state, needed=needed)
+    missing = needed - state.count("book")
+    if missing <= 0:
+        return gained
+    for cell in _ledger_shelf_cells(state, state.pos)[:3]:
+        if state.count("book") >= needed:
+            break
+        if not (yield from _approach_ledger_block(ex, state, cell, "bookshelf")):
+            continue
+        gained += yield from mine_bookshelf_for_books(ex, state, needed=needed)
     missing = needed - state.count("book")
     if missing <= 0:
         return gained
@@ -780,10 +822,46 @@ def _seen_cows(state, origin):
     return tuple(eid for _, eid in sorted(candidates))
 
 
+def _remembered_cows_nearby(state, origin) -> bool:
+    """A persisted cow/flock anchor is a re-scan clue, never a blind chase target."""
+    dim = state.world_scope()[0]
+    return any(
+        abs(cell[1] - origin[1]) <= 2 and math.dist(origin, block_center(cell)) <= _COW_RADIUS
+        for cell in memo_for(state).entity_landmark_positions(("cow", "cow_flock"), dimension=dim)
+    )
+
+
 def _seen_cane(state, origin):
     dim = state.world_scope()[0]
-    return tuple(cell for cell in memo_for(state).landmarks("sugar_cane", dimension=dim)
-                 if math.dist(origin, block_center(cell)) <= _CANE_RADIUS)
+    memo = memo_for(state)
+    cells = set(memo.landmarks("sugar_cane", dimension=dim))
+    cells.update(entry.pos for entry in memo.query("sugar_cane", dimension=dim, origin=origin))
+    return tuple(cell for cell in cells if math.dist(origin, block_center(cell)) <= _CANE_RADIUS)
+
+
+def _ledger_shelf_cells(state, origin) -> list[tuple[int, int, int]]:
+    dim = state.world_scope()[0]
+    if dim != "overworld" or not origin:
+        return []
+    return [entry.pos for entry in memo_for(state).query("bookshelf", dimension=dim, origin=origin)
+            if math.dist(origin, block_center(entry.pos)) <= _BOOK_CLUE_RADIUS]
+
+
+def _book_sources(state, origin) -> tuple[str, ...]:
+    """Reusable book leads that need no extraneous leather/cane farm."""
+    if not origin or state.world_scope()[0] != "overworld" or state.count("book") >= 1:
+        return ()
+    sources = []
+    if _ledger_shelf_cells(state, origin):
+        sources.append("bookshelf")
+    if (_disenchantable_book(state.inventory) is not None
+            and find_known_station(None, state, "grindstone", max_dist=_BOOK_CLUE_RADIUS, verify=False) is not None):
+        sources.append("grindstone")
+    memo = memo_for(state)
+    if any(math.dist(origin, block_center(cell)) <= _BOOK_LANDMARK_RADIUS
+           for kind in _BOOK_LANDMARKS for cell in memo.landmarks(kind, dimension="overworld")):
+        sources.append("landmark")
+    return tuple(sources)
 
 
 def enchant_book_material_evidence(state) -> tuple[str, ...]:
@@ -794,8 +872,10 @@ def enchant_book_material_evidence(state) -> tuple[str, ...]:
     leather, cane = enchant_book_material_needs(state)
     origin = st["pos"]
     return tuple(item for item, available in (
-        ("leather", leather and not full_without_pickup_stack(state, ("leather",)) and _seen_cows(state, origin)),
+        ("leather", leather and not full_without_pickup_stack(state, ("leather",))
+         and (_seen_cows(state, origin) or _remembered_cows_nearby(state, origin))),
         ("sugar_cane", cane and not full_without_pickup_stack(state, ("sugar_cane",)) and _seen_cane(state, origin)),
+        ("book", bool(_book_sources(state, origin))),
     ) if available)
 
 
@@ -865,7 +945,7 @@ class GatherEnchantBookMaterial(Skill):
         if not any(enchant_book_material_needs(state)):
             return "附魔用书不缺皮革或甘蔗"
         if not enchant_book_material_evidence(state):
-            return "没有附近可收集的已观察成年牛或甘蔗"
+            return "没有附近可收集的已观察成年牛、甘蔗、书架或村庄/试炼密室"
         return ""
 
     def run(self, ex, state):
@@ -874,10 +954,15 @@ class GatherEnchantBookMaterial(Skill):
         _site_state(ex, state)
         if reason := self.blocked(state):
             raise Replan(reason)
-        stock = state.count("leather"), state.count("sugar_cane")
+        stock = state.count("leather"), state.count("sugar_cane"), state.count("book")
         leather, _ = enchant_book_material_needs(state)
         if leather and not full_without_pickup_stack(state, ("leather",)):
             cows = _seen_cows(state, state.pos)
+            if not cows and _remembered_cows_nearby(state, state.pos):
+                scan = scan_entities(ex, state, "cow", radius=_COW_SCAN_RADIUS)
+                if not scan["ready"]:
+                    raise Replan("复核已知牛群时世界尚未就绪")
+                cows = _seen_cows(state, state.pos)
             if cows:
                 yield from _harvest_cow_leather(ex, state, cows, stock[0] + leather)
         _, cane = enchant_book_material_needs(state)
@@ -887,10 +972,15 @@ class GatherEnchantBookMaterial(Skill):
                 yield from _harvest_sugar_cane_for_book(
                     ex, state, needed_cane=state.count("sugar_cane") + cane, anchors=anchors,
                 )
-        if (state.count("leather"), state.count("sugar_cane")) == stock:
-            raise EnvBlocked("已观察的牛或甘蔗未能安全收集入包",
+        if state.count("book") < 1 and any(enchant_book_material_needs(state)) and _book_sources(state, state.pos):
+            card_hit("C-1310", "缺书时改走书架、砂轮或村庄/试炼密室取书")
+            yield from acquire_books_without_sugarcane(ex, state, needed=1)
+            state.refresh_inventory(ex.client)
+        if (state.count("leather"), state.count("sugar_cane"), state.count("book")) == stock:
+            raise EnvBlocked("已观察的牛、甘蔗或书架未能安全收集入包",
                              missing_predicate="enchant_book_material:reachable",
-                             searched_volume="12 格内成年牛及 24 格内干岸甘蔗", wake_on="chunk_moved")
+                             searched_volume="32 格内成年牛、48 格内干岸甘蔗及书架、96 格内村庄/试炼密室",
+                             wake_on="chunk_moved")
 
 
 @register
