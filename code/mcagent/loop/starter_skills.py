@@ -128,6 +128,10 @@ _WOOD_GENTLE_SLOPE_MAX = 0.65
 _WOOD_GENTLE_MAX_RISE = 24
 _WOOD_GENTLE_MIN_HORIZ = 12.0
 _WOOD_HIGH_BASE_LOCAL_COOLDOWN_HORIZ = 16.0
+_WOOD_MEMO_VERIFIED_DIST = 96.0
+_WOOD_LOCAL_PROBE_DIST = 64.0
+_WOOD_ROUTE_FAIL_CODES = frozenset({"path_not_found", "timeout", "read_timeout"})
+_WOOD_ROUTE_FAIL_LIMIT = 3
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
 _MUD_PEEL = ("mud", "muddy_mangrove_roots", "clay", "rooted_dirt")
@@ -4040,6 +4044,10 @@ class GatherWood(Skill):
                         continue
                     if memo.is_blocked(pt, dimension=dim, category="wood"):
                         continue
+                    if eye_to_block_dist(st, pt) > _WOOD_MEMO_VERIFIED_DIST and entry.status != "reachable":
+                        # 未验证可达的远距记忆原木常落在未加载区块，寻路只会打满超时。
+                        card_hit("C-1540", "跳过 96 格外未验证可达的记忆原木")
+                        continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
                 if (not cands and cooled_wood and not skipped_submerged and not skipped_across_water and last_nav_err is None
                         and not bad_positions
@@ -4112,8 +4120,12 @@ class GatherWood(Skill):
 
             dist = eye_to_block_dist(st, target)
             check_log = from_memo and dist <= 36.0
-            check_water = not wet and bare(dim) == "overworld"
-            check_canopy = dist > FAST_DIG_REACH
+            # 远区方块可能未加载：先寻路靠近，本轮不批量探查邻水与树冠。
+            probe_local = dist <= _WOOD_LOCAL_PROBE_DIST
+            if not probe_local:
+                card_hit("C-1540", "64 格外的原木候选不批量读取邻水与树冠方块")
+            check_water = not wet and bare(dim) == "overworld" and probe_local
+            check_canopy = probe_local and dist > FAST_DIG_REACH
             x, y, z = t_key
             names = section_names(
                 ex.client, chain(
@@ -4263,7 +4275,7 @@ class GatherWood(Skill):
                         retry_nearest = True
                         if code == "stalled":
                             stalled_site = move_site
-                        if (code == "path_not_found" and not submerged
+                        if (code in _WOOD_ROUTE_FAIL_CODES and not submerged
                                 and state.world_scope() == move_scope and block_cell(after_pos) == move_cell):
                             path_site = (move_scope, move_cell)
                             no_path_count = no_path_count + 1 if no_path_site == path_site else 1
@@ -4274,6 +4286,13 @@ class GatherWood(Skill):
                             if (blocked := wood_canopy.block_after_path_misses(ex, state, after)) is not None:
                                 card_hit("C-1040", "树冠同格两次原木寻路无路，挂起补木而非试第三条路线")
                                 raise blocked from e
+                        if no_path_count >= _WOOD_ROUTE_FAIL_LIMIT and used_recovery:
+                            # 同一站位已用掉一次恢复仍接连无路或读超时，剩余候选只会重复打满超时。
+                            card_hit("C-1540", "同站位恢复后连续三次原木寻路失败，停止遍历剩余候选")
+                            raise EnvBlocked(
+                                "附近原木均无可达路线，挂起补木并等待外迁", missing_predicate="reachable_log_route",
+                                searched_volume="同站位连续寻路失败的原木候选", wake_on="chunk_moved",
+                            ) from e
                         recover_step = no_path_count == 2 and not used_recovery
                         recover_stance = (code == "stalled" and not used_recovery and not high_target
                                           and state.st.get("on_ground") is not False)

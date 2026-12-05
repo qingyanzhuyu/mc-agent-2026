@@ -106,9 +106,10 @@ class GatherWoodScanCacheTests(unittest.TestCase):
             drive(GatherWood(count=1), ex, state)
 
         self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
+        # 同站位恢复后第三次寻路失败即挂起（C-1540），两个半径仍只扫一次、远区候选不再逐一试。
         self.assertEqual(world.wood_trace(), [
             ("find_blocks", 32), ("move_to", a), ("move_to", b),
-            ("find_blocks", 64), ("move_to", c), ("move_to", d), ("move_to", e),
+            ("find_blocks", 64), ("move_to", c),
         ])
 
     def test_two_path_misses_stop_wood_on_canopy_or_high_perch(self):
