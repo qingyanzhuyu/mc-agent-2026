@@ -4288,19 +4288,9 @@ class NightShelter(Skill):
             wake_deadline = deadline
             bury = info.get("kind") == BURY_MODE
             food_hold = bool(info.get("food_cover")) and not hostile_clear(st, 16.0)
-            isolated = dawn and bury and _bury_exit_hostiles_isolated(ex, state, st, info)
-            if dawn and food_hold and isolated:
-                # C-1515 held the seal for a 16 m ring; the C-1396 voxel proof that the mob is
-                # walled off was unreachable behind it (ep-001058: 1784 s of a 1801 s run).
-                card_hit("C-1568", "残血无粮封口：天亮且近敌经体素遮挡证实隔开，结束坑内死等")
-                food_hold = False
             if dawn and not food_hold:
-                if (mine or not _dawn_should_wait(ex, st) or (bury and isolated)):
-                    if bury and info.get("food_cover") and isolated:
-                        # Same handoff C-969 uses for the night hungry pit: after a verified day
-                        # exit let the planner work instead of re-sealing on the next decision.
-                        _hungry_pit_exits[state] = state.world_scope(), time.monotonic() + _HUNGRY_PIT_EXIT_S
-                        card_hit("C-1568", "白天从残血无粮封口出坑，交回作业窗口不再原地重封")
+                if (mine or not _dawn_should_wait(ex, st)
+                        or (bury and _bury_exit_hostiles_isolated(ex, state, st, info))):
                     return "exit"
                 if not bury:
                     now = time.monotonic()

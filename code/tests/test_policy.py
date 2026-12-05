@@ -6,15 +6,18 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, brake_ledger
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision, RulePlanner
-from mcagent.runtime import Replan, State
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import withdraw_targets
+from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
+from mcagent.skills.night_mine_branch import NightMineBranch
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock
 from tests.test_loop_soak import RichGridWorld
@@ -302,7 +305,7 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.assertIsNotNone(choice.skill, choice.reason)
         self.assertEqual(choice.skill.name, "smelt_shelter_iron")
 
-    def test_surface_only_focus_waits_until_return_area_ban_expires(self):
+    def test_surface_only_focus_rechecks_until_return_area_ban_expires(self):
         world = MineWorld(pick="iron_pickaxe")
         world.st.update(is_day=True, time_of_day=4000)
         _, state = world.underground_session()
@@ -312,11 +315,52 @@ class DeferredMinePolicyTests(unittest.TestCase):
         wait = planner.select(state, [])
 
         self.assertIsNone(wait.skill)
-        self.assertFalse(wait.env_stalled)
-        self.assertEqual(wait.idle_wake_on, MINE_RETURN_WAKE)
-        self.assertAlmostEqual(wait.cooldown_remaining_s, until - self.clock())
-        self.clock.advance(wait.cooldown_remaining_s)
+        self.assertTrue(wait.env_stalled)
+        self.assertFalse(wait.cooldown_blocked)
+        self.assertEqual(wait.idle_wake_on, "cooldown")
+        self.assertEqual(wait.cooldown_remaining_s, 15.0)
+        self.clock.advance(until - self.clock() - 3.0)
+        wait = planner.select(state, [])
+        self.assertIsNone(wait.skill)
+        self.assertEqual(wait.cooldown_remaining_s, 3.0)
+        self.clock.advance(3.0)
         self.assertEqual(planner.select(state, []).skill.name, "return_to_surface")
+
+    def test_blocked_diamond_goal_rechecks_banned_return_or_mines_nearby_ore(self):
+        goal = GOAL_MAP["mine_diamond"]
+        for exposed_ore in (False, True):
+            with self.subTest(exposed_ore=exposed_ore):
+                world = MineWorld(y=32, pick="iron_pickaxe")
+                world.st.update(is_day=True, time_of_day=4000)
+                ex, state = world.underground_session()
+                registry = {cls.name: cls for cls in (MineDiamond, NightMineBranch, surface_return.ReturnToSurface)}
+                rules = RulePlanner(registry=registry, ledger=(goal,), target_goal=goal.id, clock=self.clock)
+                rules.record_environment_block(
+                    MineDiamond(),
+                    EnvBlocked("矿井入口不可达", missing_predicate="reachable_diamond",
+                               searched_volume="当前井口所在区块", wake_on="chunk_moved"),
+                    state,
+                )
+                self.assertIn(goal.id, rules.blocked_targets(state, goal.id))
+                until = self.ban_return(state)
+                if exposed_ore:
+                    world.blocks[0, world.y + 1, -1] = "iron_ore"
+                    voxel_cache_for(state).ingest_find_blocks(world.find_blocks(types=["iron_ore"], radius=5))
+
+                choice = rules.choose(state)
+
+                if exposed_ore:
+                    self.assertIsInstance(choice.skill, NightMineBranch, choice.reason)
+                    drive(choice.skill, ex, state)
+                    self.assertEqual(state.count("raw_iron"), 1)
+                else:
+                    self.assertIsNone(choice.skill)
+                    self.assertTrue(choice.env_stalled)
+                    self.assertFalse(choice.cooldown_blocked)
+                    self.assertEqual(choice.idle_wake_on, "cooldown")
+                    self.assertEqual(choice.cooldown_remaining_s, 15.0)
+                self.assertEqual(brake_ledger.area_ban_remaining(surface_return.ReturnToSurface.name, state,
+                                                                now=self.clock()), until - self.clock())
 
     def test_near_hostile_return_retreat_delays_redispatch(self):
         _, state = MineWorld(pick="iron_pickaxe").underground_session()

@@ -36,7 +36,7 @@ def record_hurt(world, state, source, *, damage=1, **extra):
 
 
 class SurfaceReturnBackoffTest(unittest.TestCase):
-    def test_banned_pending_return_yields_to_mining_and_reports_a_finite_ban(self):
+    def test_banned_pending_return_yields_to_mining_and_rechecks_before_ban_expires(self):
         world, _, state = session()
         world.st.update(food=20, health=20)
         state.set_status(world.status())
@@ -51,7 +51,10 @@ class SurfaceReturnBackoffTest(unittest.TestCase):
         self.assertIsNone(rules._required_surface_return(state))
         self.assertFalse(surface_return.return_pending(state))
         forced = rules._choose_surface_return(state, "地表工作")
-        self.assertEqual(forced.cooldown_remaining_s, ban.until - 100.0)
+        self.assertTrue(forced.env_stalled)
+        self.assertFalse(forced.cooldown_blocked)
+        self.assertEqual(forced.cooldown_remaining_s, 15.0)
+        self.assertTrue(brake_ledger.area_banned("return_to_surface", state, now=100.0))
 
     def test_drop_junk_and_furnace_do_not_wake_a_released_hold(self):
         from unittest.mock import patch

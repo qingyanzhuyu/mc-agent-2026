@@ -2081,18 +2081,24 @@ class RulePlanner:
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
             )
-            retry_after = remaining or route_retry_remaining(state)
+            if remaining > 0:
+                # MINE_RETURN_WAKE bypasses same-position idle escalation in the loop.
+                card_hit("C-1572", "返表区域禁用，改交同位停滞升级并短期复核")
+                return PlanDecision(None, "idle", f"地下返表区域暂禁：{reason}",
+                                    objective_deferred=True, env_stalled=True, idle_wake_on="cooldown",
+                                    cooldown_remaining_s=min(remaining, _IDLE_RECHECK_S))
+            retry_after = route_retry_remaining(state)
             if not safety_return and retry_after is None and has_usable_pick(state):
                 card_hit("C-1344", "返表缺少唤醒期限，标为环境受阻（C-886）")
                 card_hit("C-1406", "C-1400：无退避期限的返表挂起改为十秒复核")
                 return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}",
                                     objective_deferred=True, env_stalled=True, idle_wake_on=MINE_RETURN_WAKE,
                                     cooldown_remaining_s=10.0)
-            card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
+            card_hit("C-1049", "返表暂缓时等待矿道重查期限或证据变化")
             cooldown_blocked = retry_after is not None
             if not safety_return and (retry_after is None or recheck_mine_work):
                 retry_after = min(15.0, max(5.0, retry_after or 0.0))
-                card_hit("C-1340", "常规返表暂缓，限时复检区域禁用和矿道作业")
+                card_hit("C-1340", "常规返表暂缓，限时复检矿道作业")
             return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=cooldown_blocked,
                                 cooldown_remaining_s=retry_after, brake_safety_return=safety_return)
@@ -6704,7 +6710,11 @@ class RulePlanner:
                     card_hit("C-704", "聚焦睡眠仅等待时间窗口，不离开已知床位外迁")
                     return PlanDecision(None, "idle", "等待睡眠窗口开放", idle_wake_on=pause.wake_on)
                 if is_underground(state):
-                    return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
+                    reason = "聚焦目标挂起，地下不能外迁探索"
+                    if self.brake_blocks(ReturnToSurface.name, state):
+                        card_hit("C-1572", "聚焦目标及返表均受阻，转入已有井下作业兜底")
+                        return self._choose_explore_fallback(state, scout_radius=36, scout_reason=reason)
+                    return self._choose_surface_return(state, reason)
                 if (len(blocked) == 1 and isinstance(trade_pause := blocked.get("trade"), VillageDeparturePaused)
                         and trade_pause.wake_on == "day" and not is_night_shelter_window(state.st)):
                     card_hit("C-1214", "避难窗口已过但天未亮，定向交易等待而不外迁")
