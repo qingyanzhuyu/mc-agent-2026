@@ -482,8 +482,6 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
     from ..skills.nether_return import overworld_return_needed
 
     returning = bool(goal.requires_landmarks and overworld_return_needed(goal, state))
-    if returning and goal.skill == "brew_potion":
-        return ""  # The fortress supplies the rod; the brewing station is not a fortress target.
     if returning:
         dim = "overworld"
     origins = memo.active_portals(dimension=dim) if returning else (origin,)

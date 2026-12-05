@@ -306,6 +306,7 @@ def brew_batch(
     ex: Executor, state: State, stand_pos, *, bottle_item: str, ingredient: str,
     fuel_item: str = "blaze_powder", max_polls: int = 12, poll_sleep_s: float = 2.0,
     sleep_fn=time.sleep,
+    bottle_potion: str | None = None,
 ) -> Generator[dict, None, dict]:
     """Load fuel/bottle/ingredient into a brewing stand, poll until brewed, and take potion."""
     pos = _cell(stand_pos)
@@ -338,7 +339,7 @@ def brew_batch(
             ),
         )
 
-    bottle_res = yield from put_window_item(ex, state, target, bottle_item, 1, "bottles")
+    bottle_res = yield from put_window_item(ex, state, target, bottle_item, 1, "bottles", potion=bottle_potion)
     before_sig = _bottle_sig(bottle_res["view"])
     before_entries = set(before_sig)
 

@@ -153,7 +153,7 @@ def _positive_count(count: int) -> None:
 def put_window_item(
     ex: Executor, state: State, target: dict, item: str, count: int, to: str, *,
     slot: int | None = None, verify: WindowVerifier | None = None, view: dict | None = None,
-    allow_partial: bool = False,
+    allow_partial: bool = False, potion: str | None = None,
 ) -> Generator[dict, None, dict]:
     """Put and verify items; opting into partial transfer adds the confirmed count to the result."""
     _positive_count(count)
@@ -162,6 +162,8 @@ def put_window_item(
     op = {"op": "put", "item": item, "count": count, "to": to}
     if slot is not None:
         op["slot"] = slot
+    if potion is not None:
+        op["potion"] = potion
     receipt, actual = yield from _put_with_count(ex, state, target, op, allow_partial=allow_partial)
     view = yield from window_view(ex, target)
     # A custom verifier can replace the full-put check, but not proof of partial storage.

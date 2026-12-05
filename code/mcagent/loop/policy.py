@@ -3358,6 +3358,8 @@ class RulePlanner:
                 card_hit("C-1227", "射箭缺真箭，背包虽有烟花仍派发补箭")
         if goal.id == "sleep_in_bed" and name == CraftIronGear.name and args.get("item") == "shears":
             card_hit("C-1272", "备床目标缺羊毛，以余铁先派发剪刀")
+        if goal.id == "brew_potion" and name in ("gather_redstone", "gather_sand", "smelt_glass"):
+            card_hit("C-1415", f"为制水瓶与酿造派发缺料步骤 {name}")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(

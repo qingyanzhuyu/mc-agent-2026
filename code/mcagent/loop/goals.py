@@ -46,6 +46,7 @@ from ..skills.pick_budget import (
 )
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
+from ..skills.side_glass import glass_lease_state
 from ..skills.sightline import block_cell, block_center, eye_to_block_dist, feet_pos
 from ..skills.surface_return import is_underground
 from ..skills.stronghold import known_end_entry
@@ -61,6 +62,7 @@ from ..skills.t2_overworld import (
     HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, GatherGlowInk, HarvestHoneyAndWax,
     fishing_bucket_ready, waxed_copper_nearby,
 )
+from ..skills.t2_workstations import CureZombieVillager, brewing_bottle_supplied
 from ..skills.t3_biomes import SpyglassObserve, tadpole_source_ready
 from ..skills.target import bullseye_kit_ready, bullseye_preparation_ready
 from ..skills.village_run import (
@@ -116,6 +118,15 @@ _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 _WAX_ON_READY = "@wax_on_ready"
 _ENCHANT_LAPIS_INPUT = "lapis_lazuli>=1"
+_BREW_BOTTLE_INPUT = "@brewing_bottle"
+_BREW_REDSTONE_SUPPLY = ("redstone>=1", "gather_redstone", (("count", 1),))
+_BREW_GLASS_SUPPLY = ("glass>=3", "smelt_glass", (("count", 3),))
+
+
+def _brewing_sand_supply(count):
+    return f"sand|red_sand>={count}", "gather_sand", (("count", count),)
+
+
 _ENCHANT_LAPIS_SUPPLY = (_ENCHANT_LAPIS_INPUT, GatherEnchantLapis.name, ())
 PORTAL_CHAIN_GOALS = frozenset(("form_obsidian", "enter_the_nether"))
 PORTAL_ARMOR_RETRY_S = 60.0
@@ -292,6 +303,13 @@ class GoalSpec:
             if self.id == "obtain_blaze_rod":
                 inputs = (*inputs, _SHIELD_INPUT)
             return replace(self, prereq_items=inputs)
+        if self.id == "brew_potion":
+            redstone = _BREW_REDSTONE_SUPPLY[0]
+            if brewing_bottle_supplied(state):
+                return replace(self, prereq_items=(redstone,), gather_fallbacks=(_BREW_REDSTONE_SUPPLY,))
+            sand = () if glass_lease_state(state) is not None else (_brewing_sand_supply(3 - state.count("glass")),)
+            return replace(self, prereq_items=(redstone, _BREW_BOTTLE_INPUT),
+                           gather_fallbacks=(_BREW_REDSTONE_SUPPLY, *sand, _BREW_GLASS_SUPPLY))
         if self.prereq_items and (supplies := dynamic_supplies(self.id, state)) is not None:
             return replace(self, gather_fallbacks=supplies)
         if self.id == "use_lodestone" and self.gather_fallbacks and not lodestone_redstone_available(
@@ -1275,13 +1293,15 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="brew_potion",
         skill_args=(("recipe", "mundane"),),
         prereq_goals=("obtain_blaze_rod",),
+        prereq_items=(_BREW_REDSTONE_SUPPLY[0], _BREW_BOTTLE_INPUT),
+        gather_when_blocked=True,
+        gather_fallbacks=(_BREW_REDSTONE_SUPPLY, _brewing_sand_supply(3), _BREW_GLASS_SUPPLY),
         done_advancements=("minecraft:nether/brew_potion",),
         budget_s=300.0,
         max_fails_per_ep=3,
         stop_loss=True,
         est_cost_s=150.0,
         stage="graduated",
-        requires_landmarks=("nether_fortress",),
     ),
     GoalSpec(
         id="cure_zombie_villager",
@@ -1289,14 +1309,12 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T3",
         score=60,
         skill="cure_zombie_villager",
-        prereq_goals=("brew_potion",),
         done_advancements=("minecraft:story/cure_zombie_villager",),
         budget_s=480.0,
         max_fails_per_ep=2,
         stop_loss=True,
         est_cost_s=320.0,
         stage="graduated",
-        requires_landmarks=("village",),
     ),
 
     # ---- Stage 2 Batch 2B：下界核心线（7 goals / 230 pts） ----
@@ -2791,6 +2809,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     elif lhs == "bow|string":
         cur = need if state.count("bow") or state.count("crossbow") else state.count("string")
         label = lhs
+    elif lhs == _BREW_BOTTLE_INPUT:
+        cur = int(brewing_bottle_supplied(state))
+        label = "水瓶、玻璃瓶或三块玻璃"
     elif lhs.startswith("@") and (supplied := supply_predicate(state, lhs)) is not None:
         cur = supplied
         label = lhs
@@ -2837,6 +2858,11 @@ def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
     allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id == "cure_zombie_villager":
+        if CureZombieVillager.opportunity_ready(state, memo):
+            card_hit("C-1415", "持有治疗物资或实见近场目标，不要求酿造进度与地标")
+            return True
+        return False
     if goal.id in _NETHER_FORTRESS_GOALS and in_nether(state.st):
         if state.inventory_dirty:
             return False  # Wait for fresh stock and armor slots before selecting work.
