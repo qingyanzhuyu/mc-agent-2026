@@ -592,6 +592,15 @@ def _step_recover(ex: "Executor", state: "State", target_pos: list[float], *,
                   protect: nav_control.Protect = None, sneak: bool = False,
                   unstick_on_stall: bool = True) -> Iterator[dict]:
     """Try guarded direct movement before the existing one-shot pathfinder."""
+    from . import pillar_descent
+
+    # 孤柱顶不是有效的回退点：向上走只会把 bot 送回“探索全失败”的柱顶（C-1559）。
+    # 同层/向下的落脚是正常脱困方向，保留原有行为。
+    current = state.st.get("pos") if isinstance(state.st, dict) else None
+    if (current is None or block_cell(target_pos)[1] > block_cell(current)[1]) and \
+            pillar_descent.is_isolated_pillar_top(ex, state, target_pos):
+        card_hit("C-1559", "回退点是孤柱顶，不再回柱顶")
+        return
     if fire_landing_blocked(ex, state, block_cell(target_pos), str(state.st.get("dimension") or "overworld")):
         raise NavRouteBlocked(f"局部移动目标为近期火格: {target_pos}")
     if state.st.get("in_water") or state.st.get("submerged"):

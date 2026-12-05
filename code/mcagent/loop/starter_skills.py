@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
-from ..skills import escape, nav, nav_control
+from ..skills import escape, nav, nav_control, pillar_descent
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.camp_plan import full_without_pickup_stack
@@ -1640,6 +1640,18 @@ class ScoutIsland(Skill):
             if not (yield from step_off_blocked_canopy(ex, state, st)):
                 raise Replan("补木脱困未确认相邻干地落脚")
             return
+        if (not self.escape_only and not state.safety_intent and not state.active_escape_intent
+                and not state.in_safe_mode and st.get("on_ground") is True
+                and st.get("alive", True)
+                and not any(st.get(flag) for flag in (
+                    "in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+                and not state.is_in_sealed_shelter()):
+            # 探图从孤柱顶起步时任何 move_to 都会失败；先挖自己的柱子落到地面（C-1559）。
+            pillar_escape = yield from pillar_descent.escape_pillar_top(ex, state, pos=cur, st=st)
+            if pillar_escape is not None:
+                if pillar_escape:
+                    return
+                raise Replan("站在孤柱顶但未确认安全下挖落地")
         dim, memo = _dim_of(st), memo_for(state)
         attempted_water_escape = False
 
