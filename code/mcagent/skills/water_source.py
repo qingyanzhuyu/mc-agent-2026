@@ -9,7 +9,7 @@ from .landmark_nav import SURFACE_LAVA_MIN_Y
 from .mine_return import has_open_mine_ceiling, is_in_known_mine
 from .observations import observe_block
 from .sightline import block_cell, eye_to_block_dist
-from .world_memo import is_water_bucket_source, memo_for, water_source_rank
+from .world_memo import is_proven_water_bank, is_water_bucket_source, memo_for, water_source_rank
 
 WATER_TYPES = ("water", "water_cauldron")
 WATER_SEARCH_RADIUS = 96
@@ -49,15 +49,22 @@ def verified_water_source(ex, state, pos, dimension):
 def remembered_water(state):
     memo, status = memo_for(state), state.st
     dim = state.world_scope()[0]
+    entries = {entry.pos: entry for entry in memo.query("water", dimension=dim)}
+    return _remembered_water(memo, status, dim, entries)
+
+
+def _remembered_water(memo, status, dim, entries):
     y = status["pos"][1]
-    entries = memo.query("water", dimension=dim)
-    exact = sorted((e for e in entries if e.water_confirmed_at is not None and water_source_rank(e, y) < 3),
-                   key=lambda e: (water_source_rank(e, y), eye_to_block_dist(status, e.pos)))
+    exact = sorted(
+        ((rank, e.pos) for e in entries.values() if e.water_confirmed_at is not None
+         and (rank := water_source_rank(e, y)) is not None),
+        key=lambda row: (row[0], eye_to_block_dist(status, row[1])),
+    )
     legacy = sorted(chain(
-        (e.pos for e in entries if e.water_confirmed_at is None),
+        (e.pos for e in entries.values() if e.water_confirmed_at is None),
         memo.biome_or_landmark_positions("water_source|river|ocean|lake|lush_caves|dripstone_caves", dimension=dim),
     ), key=lambda p: eye_to_block_dist(status, p))
-    return dict.fromkeys(chain((e.pos for e in exact),
+    return dict.fromkeys(chain((p for _, p in exact),
                                (p for p in legacy if not memo.water_source_blocked(p, dimension=dim))))
 
 
@@ -85,25 +92,36 @@ def cast_water_floor(departure_y: float) -> int:
 def cast_water_ledger(state):
     """Ledger water a surface errand can walk to, keeping the open-water floor.
 
-    Confirmed same-layer cells stay first (``remembered_water`` already orders them), then
-    a hilltop can still descend to the valley lake instead of declaring the bag undrinkable.
-    A deeper cell only counts with its own surface scan row: mine water and bare cave biome
-    hints keep the recorded-shaft route instead of a doomed surface walk.
+    Try proven banks, then scanned open water, then other hints. A deeper cell
+    still needs its own ledger row: mine water and bare cave biome hints keep
+    the recorded-shaft route instead of a doomed surface walk.
     """
     memo, dim = memo_for(state), state.world_scope()[0]
-    departure_y = state.st["pos"][1]
+    status = state.st
+    departure_y = status["pos"][1]
     floor, same_layer = cast_water_floor(departure_y), int(departure_y) - WATER_SAME_LAYER_DROP
     entries = {entry.pos: entry for entry in memo.query("water", dimension=dim)}
-    reachable = []
-    for cell in remembered_water(state):
-        if cell[1] >= same_layer:
-            reachable.append(cell)
-        elif (cell[1] >= floor and (entry := entries.get(cell)) is not None
-              and entry.water_access != "mine"):
-            reachable.append(cell)
-    if deep := [p for p in reachable if p[1] < same_layer]:
+    proven, scans, other, deep = [], [], [], []
+    for cell in _remembered_water(memo, status, dim, entries):
+        entry = entries.get(cell)
+        if cell[1] < same_layer:
+            if cell[1] < floor or entry is None or entry.water_access == "mine":
+                continue
+            deep.append(cell)
+        if entry is not None and is_proven_water_bank(entry):
+            if scans or other:
+                card_hit("C-1590", "地表备水把已实证水岸提到未实证线索前")
+            proven.append(cell)
+        elif (entry is not None and entry.status == "untested" and entry.water_access is None
+              and entry.tag in ("sea", "lake", "river")):
+            if other:
+                card_hit("C-1590", "地表备水把扫描到的海湖河岸提到其他线索前")
+            scans.append(cell)
+        else:
+            other.append(cell)
+    if deep:
         card_hit("C-1569", f"备水按露天水位线放入 {len(deep)} 个低 {departure_y - min(p[1] for p in deep):g} 格的台账水岸")
-    return reachable
+    return proven + scans + other
 
 
 def surface_water_stands(source):

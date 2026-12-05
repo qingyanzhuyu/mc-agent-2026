@@ -26,9 +26,11 @@ from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.structure_loot import LootStructure, RUINED_PORTAL_CHEST_LOOTED, RUINED_PORTAL_LOOTED
-from mcagent.skills.water_source import WATER_CAST_DROP, cast_water_floor, cast_water_ledger, scan_surface_water
+from mcagent.skills.water_source import (
+    WATER_CAST_DROP, cast_water_floor, cast_water_ledger, remembered_water, scan_surface_water,
+)
 from mcagent.skills.surface_return import remember_underground
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import memo_for, nearest_water_source
 from test_terrain_view import _Gateway
 
 _PICK = "diamond_pickaxe"
@@ -1350,6 +1352,33 @@ class ObsidianTests(unittest.TestCase):
 
         # Old contract dropped everything below Y=84; the lake is a surface walk, mine water is not.
         self.assertEqual(cast_water_ledger(state), [lake])
+
+    def test_water_ledger_prefers_proven_banks_over_closer_scans_of_the_same_rank(self):
+        scanned, bank = (12, 56, 0), (32, 62, 0)
+        for access in ("surface", "local"):
+            with self.subTest(access=access):
+                world = NetherWorld()
+                world.st["pos"] = [0.5, 80, 0.5]
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_water_scan([(scanned, {"level": 0}, None)], dimension="overworld")
+                memo.confirm_water_source(bank, access=access)
+
+                self.assertEqual(list(remembered_water(state)), [bank, scanned])
+                self.assertEqual(nearest_water_source(memo, state.st, "overworld", 80).pos, bank)
+
+    def test_cast_water_ledger_ranks_proven_and_open_scan_banks_before_other_deep_hints(self):
+        world = NetherWorld()
+        world.st["pos"] = [0.5, 80, 0.5]
+        _, state = world.session()
+        memo = memo_for(state)
+        other, scanned, bank, shallow = (8, 67, 0), (20, 56, 0), (32, 62, 0), (44, 79, 0)
+        memo.record_water_scan([(pos, {"level": 0}, None) for pos in (other, scanned, shallow)],
+                               dimension="overworld")
+        memo.record_seen("water", "water", other, tag="groundwater")
+        memo.confirm_water_source(bank, access="local")
+
+        self.assertEqual(cast_water_ledger(state), [bank, shallow, scanned, other])
 
     def test_cast_water_waits_for_an_empty_bucket_without_scanning(self):
         world = NetherWorld(items={"lava_bucket": 1})

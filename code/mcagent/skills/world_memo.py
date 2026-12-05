@@ -4878,26 +4878,43 @@ def is_water_bucket_source(name: str, properties: Any) -> bool:
     return (name == "water" and level == "0") or (name == "water_cauldron" and level == "3")
 
 
-def water_source_rank(entry: ResourceEntry, prefer_layer: float | None) -> int:
+def is_proven_water_bank(entry: ResourceEntry) -> bool:
+    return entry.status == "reachable" and entry.water_access in ("surface", "local")
+
+
+def water_source_rank(entry: ResourceEntry, prefer_layer: float | None) -> tuple[int, bool] | None:
+    """Access tier, then route proof; None is a lead outside the usable tiers."""
+    proven = is_proven_water_bank(entry)
     if prefer_layer is not None and abs(entry.pos[1] - prefer_layer) <= 4:
-        return 0
-    if entry.water_access == "surface" or (entry.water_access is None and entry.pos[1] >= _WATER_UNDERGROUND_Y):
-        return 1
-    return 2 if entry.water_access == "mine" else 3
+        layer = 0
+    elif entry.water_access == "surface" or (
+        entry.pos[1] >= _WATER_UNDERGROUND_Y and (entry.water_access is None or proven)
+    ):
+        layer = 1
+    elif entry.water_access == "mine":
+        layer = 2
+    else:
+        return None
+    if proven:
+        card_hit("C-1590", "水源台账对已实证水岸采用同层级优先键")
+    return layer, not proven
 
 
 def nearest_water_source(
     memo: WorldResourceMemo, pos: Any, dim: str, prefer_layer: float | None,
     *, max_dist: float = math.inf,
 ) -> ResourceEntry | None:
-    """Same layer, then surface leads, then confirmed mine access; nearest within each."""
-    best, best_rank = None, (3, math.inf)
+    """Same layer, then surface leads, then mine access; proven banks beat scans within each."""
+    best, best_key = None, ((3, True), math.inf)
     for entry in memo.query("water", dimension=dim):
-        if entry.water_confirmed_at is None or (rank := water_source_rank(entry, prefer_layer)) == 3:
+        if entry.water_confirmed_at is None:
             continue
-        key = rank, eye_to_block_dist(pos, entry.pos)
-        if key < best_rank and key[1] <= max_dist:
-            best, best_rank = entry, key
+        distance = eye_to_block_dist(pos, entry.pos)
+        if distance > max_dist or (rank := water_source_rank(entry, prefer_layer)) is None:
+            continue
+        key = rank, distance
+        if key < best_key:
+            best, best_key = entry, key
     return best
 
 
