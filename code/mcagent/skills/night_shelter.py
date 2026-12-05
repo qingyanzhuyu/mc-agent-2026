@@ -961,6 +961,9 @@ def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     info = shelter_at_stance(state, st)
     if info is not None and stalled_cover_recovery_pending(state, st, info):
         return False
+    if info is not None and info.get("food_cover") and not hostile_clear(st, 16.0):
+        card_hit("C-1515", "残血无粮封口保留到周边 16 格净空")
+        return False
     mine = info is not None and info.get("kind") == "mine"
     day = not is_mine_night_window(st) if mine else _dawn_reached(st)
     if not state.in_safe_mode and day:
@@ -2931,6 +2934,7 @@ class NightShelter(Skill):
     relocate_shallow_mine = False
     local_cover = False
     relog_cover = False
+    hunger_cover = False  # 残血无粮就地封口：白天也允许挖，等到 16 格净空再开口。
 
     @classmethod
     def for_local_cover(cls, *, before_relog=False):
@@ -2938,6 +2942,15 @@ class NightShelter(Skill):
         skill.local_cover = True
         skill.relog_cover = before_relog
         skill.goal = "safety:local_cover"
+        return skill
+
+    @classmethod
+    def for_food_cover(cls):
+        """C-1515：残血无粮时白天也先封口，不为省时间继续外出作业。"""
+        skill = cls(max_wait_s=0)
+        skill.local_cover = True
+        skill.hunger_cover = True
+        skill.goal = "safety:desperate_food_cover"
         return skill
 
     def _local_cover_ready(self, state, st, *, building=False):
@@ -2950,10 +2963,10 @@ class NightShelter(Skill):
             from .items import total_placeable
 
             return total_placeable(state) >= 2 and not hostile_clear(st, 10)
-        if not self.relog_cover and not building and _dawn_reached(st):
+        if not self.relog_cover and not self.hunger_cover and not building and _dawn_reached(st):
             card_hit("C-1409", "白天不新挖会立刻拆开的临时速埋坑")
             return False
-        if not self.relog_cover and not building and not is_night_shelter_window(st):
+        if not self.relog_cover and not self.hunger_cover and not building and not is_night_shelter_window(st):
             card_hit("C-1392", "非黄昏或夜间，不派普通就地封口")
             return False
         if _shelter_precondition_reason(state) or not hostile_clear(st, _ROCK_HOSTILE_CLEARANCE):
@@ -4074,7 +4087,8 @@ class NightShelter(Skill):
                 self._mining_safe_sample = None
             wake_deadline = deadline
             bury = info.get("kind") == BURY_MODE
-            if dawn:
+            food_hold = bool(info.get("food_cover")) and not hostile_clear(st, 16.0)
+            if dawn and not food_hold:
                 if (mine or not _dawn_should_wait(ex, st)
                         or (bury and _bury_exit_hostiles_isolated(ex, state, st, info))):
                     return "exit"
@@ -5581,6 +5595,7 @@ class NightShelter(Skill):
             "kind": BURY_MODE, "dim": dim, "pos": stand, "cap": cap, "entrance": cap,
             "exit_plan": {**plan, "cap_item": cap_item, "anchor_item": anchor_item},
             "exit_cells": (*plan["dig_cells"][:-1], cap), "exit_pick_uses": 0,
+            "food_cover": self.hunger_cover,
         }
         yield from self._place_cell(ex, state, cap_item, cap, stand_cell=stand, dim=dim,
                                     shelter=info, box_items=())

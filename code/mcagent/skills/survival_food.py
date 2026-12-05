@@ -908,6 +908,7 @@ class GatherFood(Skill):
         "for_wool": Param(bool, "专程狩猎以凑齐三块同色羊毛", default=False),
         "bed_source": Param(str, "已知床料来源", default="sheep", choices=("sheep", "string", "village"), internal=True),
         "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False, internal=True),
+        "convert_only": Param(bool, "只把随身小麦/干草/海带变成即食食物，不外出觅食", default=False, internal=True),
     }
     goal = "survival:gather_food"
     hay_scope = "survival:gather_hay"
@@ -1049,7 +1050,9 @@ class GatherFood(Skill):
         if self.args["shelter_only"]:
             return False
         if not self.args["hunt"]:
-            if not has_cookable_food(state):
+            carried_bake = (self.args["convert_only"]
+                            and (state.count("wheat") >= 3 or state.count("hay_block") >= 1))
+            if not (has_cookable_food(state) or carried_bake):
                 return False
             if _cook_site_cooling(state, st) and not has_ready_food_lease(state):
                 card_hit("C-899", "当前站位熟食炉短期冷却，拒绝立刻派发仅烹煮")
@@ -2338,11 +2341,14 @@ class GatherFood(Skill):
                 card_hit("C-701", "收麦合成面包入包")
                 return
             wheat_available = field_seen or seeds or self._planted_wheat
-            if (self.wide_search and wheat_available) or (not self.wide_search and (wheat_failed or not self._planted_wheat)):
+            if ((self.wide_search and wheat_available)
+                    or (not self.wide_search and not self.args["convert_only"]
+                        and (wheat_failed or not self._planted_wheat))):
                 cool_food_source(state, "wheat", inputs=state.count("wheat_seeds") > 0)
                 if self.wide_search and wheat_available:
                     card_hit("C-969", "小麦未增加面包，冷却本地麦源并切换")
-        if (camp is None and self.args["cook"] and monotonic() < deadline and not food_source_cooling(state, "kelp")
+        if (camp is None and self.args["cook"] and not self.args["convert_only"]
+                and monotonic() < deadline and not food_source_cooling(state, "kelp")
                 and not state.count("kelp") and _has_cooking_fuel(state)):
             yield from harvest_shore_kelp(ex, state, deadline=deadline)
             if state.count("kelp"):
@@ -2640,6 +2646,20 @@ class GatherFood(Skill):
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
+        if self.args["convert_only"]:
+            # 只兑现随身小麦/干草/海带，不播种、不外迁、不冷却本地食源。
+            yield from self._cook_food(ex, state, deadline, defer_if_blocked=True, home_sealed=home_sealed)
+            if self._made_progress(state):
+                return
+            yield from self._craft_hay(ex, state, deadline)
+            if self._made_progress(state):
+                return
+            card_hit("C-1515", "随身小麦/海带未能变成即食食物，挂起至背包变化")
+            raise EnvBlocked(
+                "随身小麦、干草或海带未能制成可食用食物", missing_predicate="carried_food_conversion",
+                searched_volume="背包小麦、干草、海带与近场工作台或熔炉",
+                wake_on="cell_or_inventory_changed",
+            )
         portion_target = self.args["target_cooked"]
         if self.surface_stock:
             if (not _roadside_hay_ready(state, st) or is_underground(state) or state.safety_intent

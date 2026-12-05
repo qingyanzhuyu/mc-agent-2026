@@ -193,6 +193,7 @@ from .goals import (
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     obsidian_pick_ready, portal_frame_supplied, resolve_active_goals,
 )
+from .hunger_guard import choose_carried_food, choose_hunger_guard
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_mine_work import mine_supply_candidates
 from .night_prep import (
@@ -3656,6 +3657,10 @@ class RulePlanner:
                     and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
                     and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
                 respawn_recovery = corpse
+            sleep_pending = (self._sleep_wait.waiting(st, self.station_client)
+                             or self._sleep_wait.awaiting_wake_confirmation(st))
+            if not sleep_pending and (hunger := choose_hunger_guard(self, state, st=st, shelter=None)) is not None:
+                return hunger
             if (respawn_recovery is None and not night_respawn_eligible(state) and not urgent and not hostile_isolated
                     and (not self.target_goal or self._autonomous_target)
                     and (hunt := choose_open_hunt_priority(self, state, st, night_only=True)) is not None):
@@ -4299,6 +4304,8 @@ class RulePlanner:
             if storage is not None:
                 card_hit("C-1343", "并入 C-1248：补粮因满包挂起，先安全就地腾格")
                 return storage
+        if (carried := choose_carried_food(self, state, st)) is not None:
+            return carried
         if (meal := choose_day_food(self, state, st)) is not None:
             return meal
         # Inventory recovery is shared with focused objectives, which skip routine camp banking.
@@ -4519,8 +4526,10 @@ class RulePlanner:
             near_surface_for_camp and day is True and not night and safe_12
             and (_needs_surface_food(food, hp) or (
                 diamond is None and self._has_first_iron(state)
-                and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
+                and (food <= 17.0 or (hp < 18.0 and food < 14.0)
+                     or (has_sword and not (self._hub_suspensions and not self._rank(state))))
             ))
+            and not self._food_search.region_search_blocked(state)
             and not daytime_food_shortage(state, st, force_wide=self._food_search.needs_wide_search(state))
             and not day_food_opportunistic(state, st)
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
@@ -4553,6 +4562,7 @@ class RulePlanner:
                 card_hit("C-584", "井下血量与饱食充足，推迟仅烹煮，不为生肉返表")
         if (not self.target_goal and "gather_food" in self.registry
                 and not day_food_opportunistic(state, st)
+                and not self._food_search.region_search_blocked(state)
                 and (stock := self._ready_restricted_work(GatherFood.for_surface_stock(), state)) is not None):
             card_hit("C-1343", "原 C-1316：白天用可确认食源补足十份熟食")
             return PlanDecision(stock, "rule", "补齐十份随身熟食")
