@@ -51,21 +51,23 @@ def point_block_or_empty(ex, cell, *, force=False):
         raise
 
 
-def point_blocks(client, cells, *, force=False):
+def point_blocks(client, cells, *, force=False, max_age_s=None):
     """Batch the old point reads only for cells a section didn't resolve."""
     if not cells:
         return {}
     if not issubclass(type(client), Client):
         return client_get_blocks_batch(client, cells, use_cache=not force)
-    return client.get_blocks_batch(cells, use_cache=not force, use_sections=False)
+    return client.get_blocks_batch(cells, use_cache=not force, use_sections=False, max_age_s=max_age_s)
 
 
-def shelter_blocks(client, cells, *, dimension=None, force=False, needs_state=None, solid_only=(), reason):
+def shelter_blocks(client, cells, *, dimension=None, force=False, needs_state=None, solid_only=(), reason,
+                   point_max_age_s=None):
     cells = tuple(dict.fromkeys(cells))
     blocks = section_blocks(client, cells, dimension=dimension, force=force,
                             needs_state=needs_state, solid_only=solid_only, reason=reason)
     if len(blocks) < len(cells):
-        blocks.update(point_blocks(client, [p for p in cells if p not in blocks], force=force))
+        blocks.update(point_blocks(client, [p for p in cells if p not in blocks],
+                                   force=force and point_max_age_s is None, max_age_s=point_max_age_s))
     # Sections are grouped spatially; callers may use input order to break ties.
     return {p: blocks.get(p, {}) for p in cells}
 

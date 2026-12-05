@@ -37,13 +37,16 @@ from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shaft import saved_shaft_route
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
 from .mining import MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS, _thin_snow, matches_fluid
-from .mining_terrain import mining_block, mining_blocks, mining_name, section_mining_blocks
+from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_block, mining_blocks, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked, overlaps_player_aabb
 from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .reach import settle_dry_landing
 from .registry import register
-from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos, voxel_line_cells
+from .sightline import (
+    DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
+    voxel_line_cells,
+)
 from .surface_return import _MissingVoxels, _sky_obstruction, is_underground
 from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view
 from .world_memo import is_lava_bucket_source, memo_for
@@ -71,6 +74,7 @@ _MINE_LAVA_RADIUS = 24
 _MINE_LAVA_RISE = 6
 _PLAYER_HALF_WIDTH = 0.3
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_NEIGHBOR_STEPS = tuple((dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1))
 _SOURCE_OFFSETS = tuple(
     (dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if 1 <= dx * dx + dz * dz <= 9
 )
@@ -494,7 +498,7 @@ def mine_lava_worksite(ex, state, status):
     if is_night_shelter_window(status):
         info = mine_shelter_at_stance(state, status)
         if (not info or info.get("building") or info.get("opening") or info.get("retreat")
-                or not state.is_in_sealed_shelter() or not mine_seals_intact(ex, info)):
+                or not state.is_in_sealed_shelter() or not mine_seals_intact(ex, info, state=state)):
             return False
     _, y, _ = block_cell(status["pos"])
     return all(_mine_bank(ex, (x, y, z)) for x, _, z in _support_cells(status["pos"]))
@@ -1133,9 +1137,36 @@ def _observed_mine_source(ex, source):
     return observe_lava_source(ex, ex.state, source)
 
 
-def _mine_source_in_reach(ex, status, source, *, reach=_BUCKET_EYE_REACH):
+def _bank_terrain(ex, status, cells, *, force=False, max_age_s=None):
+    """One section snapshot covering every ray a reach check can walk (C-1525).
+
+    Per-cell ``/get_block`` was issued for each sightline sample; one §3.4.1
+    snapshot answers the whole guard, growing the lane so face fallbacks stay inside.
+    """
+    here = block_cell(status["pos"])
+    lane = {here}
+    for cell in cells:
+        lane.add(cell)
+        lane.update(voxel_line_cells(eye_pos(status), block_center(cell)))
+    grown = {(x + dx, y + dy, z + dz) for x, y, z in lane for dx, dy, dz in _NEIGHBOR_STEPS}
+    terrain = section_mining_blocks(ex, grown, force=force, opaque=grown, need_props=True, max_age_s=max_age_s)
+    if terrain:
+        card_hit('C-1525', '岩浆岸边视线与站位复核改读一次区块段快照，不再逐格 /get_block')
+    return terrain
+
+
+def _bank_block(ex, terrain, cell, *, force=False):
+    """Name from the shared snapshot; only a masked cell still needs its own read."""
+    block = terrain.get(block_cell(cell))
+    if block is not None and bare(block.get("name")) != OCCLUDED:
+        return block
+    return _observe(ex, cell, force=force)
+
+
+def _mine_source_in_reach(ex, status, source, *, reach=_BUCKET_EYE_REACH, snapshot=None):
+    terrain = snapshot if snapshot is not None else _bank_terrain(ex, status, (source,))
     return can_reach_block(ex, status, source, reach=reach, reject_waterlogged=True,
-                           read_block=lambda pos: _observe(ex, pos, force=True))
+                           read_block=lambda pos: mining_block(ex, pos, snapshot=terrain))
 
 
 def stationary_lava_footing(ex, status):
@@ -1154,7 +1185,7 @@ def lava_at_stance_edge(ex, status, *, except_source=None):
     cells = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINALS for dy in (0, 1)
              if (x + dx, y + dy, z + dz) != except_source]
     snapshot = section_mining_blocks(ex, cells, force=True, opaque=cells, need_props=False)
-    return [p for p in cells if mining_name(ex, p, force=True, snapshot=snapshot) in ("lava", "flowing_lava")]
+    return [p for p in cells if mining_name(ex, p, snapshot=snapshot) in ("lava", "flowing_lava")]
 
 
 def _work_guard(ex, state, status):
@@ -1173,15 +1204,17 @@ def _work_guard(ex, state, status):
 
 
 def _safe_bank_cut(ex, status, cell):
-    block = _observe(ex, cell, force=True)
+    terrain = _bank_terrain(ex, status, (cell,), force=True)
+    block = _bank_block(ex, terrain, cell, force=True)
     if (bare(block.get("name")) not in _BANK_CUT or not block.get("diggable")
             or cell in mine_side_trip_seals(ex.state, status)
             or matches_fluid(block) or overlaps_player_aabb(status["pos"], cell)
-            or not can_reach_block(ex, status, cell, reach=_BUCKET_EYE_REACH)):
+            or not can_reach_block(ex, status, cell, reach=_BUCKET_EYE_REACH,
+                                   read_block=lambda pos: mining_block(ex, pos, snapshot=terrain))):
         return False
     x, y, z = cell
     for p in ((x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in _CARDINALS)):
-        neighbor = _observe(ex, p, force=True)
+        neighbor = _bank_block(ex, terrain, p, force=True)
         name = bare(neighbor.get("name"))
         if not name or name == OCCLUDED or matches_fluid(neighbor):
             return False
@@ -1246,8 +1279,10 @@ def plug_lava_flows(ex, state, status, source, valid=None, *, landing=None):
     lane = voxel_line_cells(_foot_center((sx, y, sz)), _foot_center(source))
     rim.extend(p for p in lane if p != source)
     snapshot = section_mining_blocks(ex, rim, force=True, opaque=rim, need_props=False)
-    cells = incoming | {p for p in rim if mining_name(ex, p, snapshot=snapshot, force=True)
-                        in ("lava", "flowing_lava")}
+    cells = incoming | {p for p in rim if mining_name(ex, p, snapshot=snapshot) in ("lava", "flowing_lava")}
+    # One section read answers every reach ray and footing probe below; it may reuse the
+    # stance/rim samples above, so lava still gets its own fresh per-cell read in the loop.
+    terrain = _bank_terrain(ex, status, (*cells, source), max_age_s=MINING_PROBE_MAX_AGE_S)
     flows = []
     for cell in sorted(cells):
         block = _observe(ex, cell, force=True)
@@ -1258,11 +1293,11 @@ def plug_lava_flows(ex, state, status, source, valid=None, *, landing=None):
             if cell in incoming:
                 return False
             continue
-        if not _mine_source_in_reach(ex, status, cell):
+        if not _mine_source_in_reach(ex, status, cell, snapshot=terrain):
             if cell in incoming:
                 return False
             continue
-        if not _dry_support(_observe(ex, _stance_cells(cell)[0], force=True)):
+        if not _dry_support(mining_block(ex, _stance_cells(cell)[0], snapshot=terrain)):
             return False
         flows.append(cell)
     if len(flows) > 2:
@@ -1307,11 +1342,13 @@ def build_lava_bank(ex, state, status, source, *, bucket=False):
                 or eye_to_block_dist(_foot_center(stand), source) > reach):
             continue
         floor, *body = _stance_cells(stand)
-        support = _observe(ex, floor, force=True)
+        terrain = _bank_terrain(ex, status, (floor, source, stand, *body, (x, y + 2, z)),
+                                max_age_s=MINING_PROBE_MAX_AGE_S)
+        support = _bank_block(ex, terrain, floor)
         fill = bare(support.get("name")) in AIR - {"void_air"}
         side_brace = False
         if fill:
-            below = _observe(ex, (floor[0], floor[1] - 1, floor[2]), force=True)
+            below = _bank_block(ex, terrain, (floor[0], floor[1] - 1, floor[2]), force=True)
             if not _dry_support(below):
                 # A level extension can attach to our current solid tread, not to
                 # a liquid, an unloaded cell, or a block in the player's body.
@@ -1320,7 +1357,7 @@ def build_lava_bank(ex, state, status, source, *, bucket=False):
                 side_brace = True
         elif not _dry_support(support):
             continue
-        cuts = [p for p in reversed(body) if bare(_observe(ex, p, force=True).get("name")) not in AIR]
+        cuts = [p for p in reversed(body) if bare(_bank_block(ex, terrain, p, force=True).get("name")) not in AIR]
         target_pose = {**status, "pos": _foot_center(stand)}
         landing_flows = lava_at_stance_edge(ex, target_pose, except_source=source)
         if landing_flows and not bucket:
@@ -1328,9 +1365,11 @@ def build_lava_bank(ex, state, status, source, *, bucket=False):
         if not (fill or cuts or landing_flows):
             continue
         pick = best_pickaxe(state)
-        if (cuts and not pick or stand[1] > y and bare(_observe(ex, (x, y + 2, z), force=True).get("name")) not in AIR
+        if (cuts and not pick
+                or stand[1] > y and bare(_bank_block(ex, terrain, (x, y + 2, z), force=True).get("name")) not in AIR
                 or not can_reach_block(ex, target_pose, source, reach=reach,
-                                       read_block=lambda p: {"name": "air"} if p in cuts else _observe(ex, p))):
+                                       read_block=lambda p: ({"name": "air"} if p in cuts
+                                                             else mining_block(ex, p, snapshot=terrain)))):
             continue
         if fill and not (yield from _restock_dam_blocks(ex, state, status, valid)):
             return False

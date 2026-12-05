@@ -150,6 +150,7 @@ _RADAR_CELL_SIZE = 32
 _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
+_SEALED_IDLE_SLEEP_S = 1.0
 _TIMED_IDLE_WAKES = ("cooldown", FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE, ROUTINE_EXPLORE_WAKE)
 _IDLE_SLEEP_WAKES = (*_TIMED_IDLE_WAKES, "day", MINE_RETURN_WAKE)
 _NIGHT_HOLD_RETRY_S = 10.0
@@ -191,6 +192,18 @@ def _status_dead(st: dict) -> bool:
         card_hit("C-216", "状态血量为零且 alive 尚未同步，阻止派发并等待重生")
         return True
     return False
+
+
+def _sealed_idle_sleep(idle_sleep_s: float, state) -> float:
+    """A confirmed sealed shelter cannot change without an event; stop re-planning five times a second.
+
+    Idle re-planning reads terrain blocks on every pass; inside our own plugged tread there is
+    nothing to re-decide until the next timed wake, a hazard, or a death.
+    """
+    if idle_sleep_s <= 0 or _SEALED_IDLE_SLEEP_S <= idle_sleep_s or not state.is_in_sealed_shelter():
+        return idle_sleep_s
+    card_hit('C-1525', f'封好的洞里无技能可跑，空闲等待放慢到 {_SEALED_IDLE_SLEEP_S:g}s 再重排')
+    return _SEALED_IDLE_SLEEP_S
 
 
 @dataclass
@@ -2910,7 +2923,7 @@ class MainLoop:
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
-                        idle_sleep_s = self.config.idle_sleep_s
+                        idle_sleep_s = _sealed_idle_sleep(self.config.idle_sleep_s, self.state)
                         if decision.idle_wake_on == _NIGHT_RECHECK_WAKE:
                             force_observation = True
                             now = self._clock()

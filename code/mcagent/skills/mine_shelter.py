@@ -47,6 +47,13 @@ _SEALED_DIAMOND_Y = -54
 _DIAMOND_DESCENT_BATCH_STEPS = 8
 _RETREAT_BRANCH_TREADS = 3
 _SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
+# A plugged tread cannot change without an attack or our own edit; one read per tread is enough.
+_SEAL_RECHECK_S = 6.0
+_SEAL_HURT_S = 8.0
+# Section-masked cells fall back to /get_block; a sub-second batch reuse keeps that fallback from
+# repeating the same cells twice in one step (C-1525).
+_SEAL_FALLBACK_AGE_S = 0.35
+_SEAL_READ: 'tuple[tuple, float, bool] | None' = None  # (key, checked_at, intact) for the last intact seal
 
 
 class MineSealUnavailable(Replan):
@@ -81,7 +88,19 @@ def _faces(cell):
 
 def _read(ex, cells, *, masked=()):
     return shelter_blocks(ex.client, cells, dimension='overworld', force=True, needs_state=needs_dry_state,
-                          solid_only=masked, reason='矿道封口复核')
+                          solid_only=masked, reason='矿道封口复核',
+                          point_max_age_s=_SEAL_FALLBACK_AGE_S)
+
+
+def _seal_key(state, info, plugs):
+    """Identify one seal reading: same seal, same tread, same plugs, same world."""
+    pos = state.st.get('pos')
+    here = block_cell(pos) if isinstance(pos, (list, tuple)) and len(pos) >= 3 else None
+    return (info.get('scope'), tuple(info.get('pos') or ()), info.get('entered_at'), here, plugs)
+
+
+def _seal_recent(state):
+    return state.get_recent_hurt(max_age_s=_SEAL_HURT_S) is not None
 
 
 def mine_night_site(state, st, *, shaft_only=False):
@@ -190,13 +209,25 @@ def on_reopened_mine_tread(state, st):
             and memo_for(state).mine_shelter_reopened(state.world_scope(), block_cell(st['pos'])))
 
 
-def mine_seals_intact(ex, info):
-    plugs = info['exit_plan']['seal_cells'] + info['breach_plugs']
-    return all(_box_solid(b) for b in _read(ex, plugs, masked=plugs).values())
+def mine_seals_intact(ex, info, *, state=None, force=False):
+    """Recheck the plugs at most once per tread; a broken seal always re-reads."""
+    global _SEAL_READ
+    plugs = tuple(info['exit_plan']['seal_cells']) + tuple(info['breach_plugs'])
+    key = _seal_key(state, info, plugs) if state is not None else None
+    now = monotonic()
+    if key is not None and not force:
+        cached = _SEAL_READ
+        if (cached is not None and cached[0] == key and cached[2]
+                and now - cached[1] <= _SEAL_RECHECK_S and not _seal_recent(state)):
+            card_hit('C-1525', '封口格未变且无受伤，复用本踩踏点最近一次封口复核')
+            return True
+    intact = all(_box_solid(b) for b in _read(ex, plugs, masked=plugs).values())
+    _SEAL_READ = (key, now, intact) if key is not None and intact else None
+    return intact
 
 
 def check_mine_seals(ex, state, info):
-    if not mine_seals_intact(ex, info):
+    if not mine_seals_intact(ex, info, state=state):
         _mark_retreat(state, info)
         card_hit('C-646', '复核发现原封口失效，改走记录出口撤离')
         return False
