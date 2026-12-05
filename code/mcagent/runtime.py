@@ -294,6 +294,7 @@ class State:
         self._totem_guard: Optional[dict[str, Any]] = None
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.tunnel_seal: TunnelSeal | None = None
+        self.deep_dark_mining_goal: str | None = None
         self.breakout_barrier: tuple | None = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_seq: int | None = None

@@ -78,9 +78,10 @@ READY_SCORE_OPPORTUNITY_GOALS = frozenset({
     "summon_iron_golem", "ol_betsy", "trim_with_any_armor_pattern",
 })
 LAVA_FOLLOWUP_GOALS = frozenset({"form_obsidian", "enter_the_nether"})
-QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | LAVA_FOLLOWUP_GOALS | {
-    "tactical_fishing", "breed_an_animal", "lava_bucket", "shoot_arrow",
-}
+QUICK_OPPORTUNITY_GOALS = (
+    NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | LAVA_FOLLOWUP_GOALS | DEEP_DARK_GOALS
+    | {"tactical_fishing", "breed_an_animal", "lava_bucket", "shoot_arrow"}
+)
 # Sleep has its own timed opportunity.
 IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "tame_an_animal"}
 _ANIMAL_TARGETS = {

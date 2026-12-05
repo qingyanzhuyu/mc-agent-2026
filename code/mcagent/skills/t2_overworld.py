@@ -20,7 +20,7 @@ from .combat_control import entity_dead, world_stamp
 from .deep_dark import (
     AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
     deep_dark_approach_anchor,
-    entry_block as deep_dark_entry_block, underground_trip,
+    entry_block as deep_dark_entry_block, mining_context, underground_trip,
 )
 from .enchant import _craft_plan
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
@@ -3043,6 +3043,9 @@ class BiomeQuickAction(_OverworldSkill):
         state.refresh_status(ex.client, max_age_s=0)
         if reason := deep_dark_entry_block(state, allow_covered=True):
             raise Replan(reason)
+        if mining_context(state, state.st, memo_for(state)):
+            yield from underground_trip(ex, state, AVOID_GOAL, radius=radius, detour=True)
+            return
         if is_underground(state) or covered_avoid_ready(state):
             yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
             return

@@ -72,6 +72,7 @@ from ..skills.wool_hunt import bed_shears_funded
 from ..skills.water_source import remembered_water
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
+from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS, KILL_GOAL, mining_context, mining_detour_target
 from . import subgoals
 from .goal_chest import chest_has_item as _chest_has_item
 from .diamond_push import (
@@ -238,6 +239,10 @@ class GoalSpec:
         return dict(self.skill_args)
 
     def active_prereqs(self, state: State, completed_advs: Collection[str] = ()) -> tuple[str, ...]:
+        if self.id == KILL_GOAL and immediate_opportunity_ready(
+            self.id, state, state.st, memo_for(state), completed_advs=completed_advs,
+        ):
+            return ()  # A hostile kill at the catalyst also earns kill_a_mob.
         if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and iron_pick_lost(state, completed_advs):
             return ("iron_tools",)
         if self.id in (PICKAXE_PREP_GOAL, "upgrade_tools") and mine_pick_prep_item(
@@ -1599,7 +1604,7 @@ GOALS: tuple[GoalSpec, ...] = (
         skill_args=(("action", "avoid_vibration"),),
         done_advancements=("minecraft:adventure/avoid_vibration",),
         budget_s=240.0,
-        max_fails_per_ep=3,
+        max_fails_per_ep=2,
         stop_loss=True,
         est_cost_s=160.0,
         stage="graduated",
@@ -2864,6 +2869,10 @@ def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
     allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id in DEEP_DARK_GOALS:
+        known = memo_for(state) if memo is None else memo
+        if mining_context(state, state.st, known):
+            return immediate_opportunity_ready(goal.id, state, state.st, known, completed_advs=completed_advs)
     if goal.id == "cure_zombie_villager":
         if CureZombieVillager.opportunity_ready(state, memo):
             card_hit("C-1415", "持有治疗物资或实见近场目标，不要求酿造进度与地标")
@@ -3148,6 +3157,8 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         return tuple(goal.requires_landmarks)
     if goal.id == "wax_off" and state is not None and waxed_copper_nearby(state, state.st, memo):
         return ()
+    if goal.id in DEEP_DARK_GOALS and state is not None and mining_detour_target(state, state.st, memo, goal.id):
+        return ()  # A nearby sculk block is evidence even without a deep_dark biome landmark.
     unmet = tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
         requires_biome_visit=goal.requires_biome_visit,
@@ -4051,7 +4062,10 @@ def rank_actionable_goals(
         by_id["iron_tools"] = restore
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
-    status = state.snapshot() if core_active or diamond_ready else None
+    detour = next((gid for gid in DEEP_DARK_GOALS if not target_ids and gid in by_id
+                   and immediate_opportunity_ready(gid, state, state.st, backoff_memo, completed_advs=completed_advs)
+                   and not is_goal_achieved(by_id[gid], state, completed_advs, memo=backoff_memo)), None)
+    status = state.snapshot() if core_active or diamond_ready or detour else None
     scope = goal_env_scope(state)
     env_ranks = {}
     defer_armor_to_recovery = not target_ids and diamond_armor_is_optional(state, completed_advs)
@@ -4289,7 +4303,7 @@ def rank_actionable_goals(
     def defer_armor(step: GoalPlanStep) -> bool:
         return portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR
 
-    if core_active or diamond_ready:
+    if core_active or diamond_ready or detour:
         has_iron_pick = bool(iron_pick_count(state))
         golem_ready = core_active and any(
             prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"

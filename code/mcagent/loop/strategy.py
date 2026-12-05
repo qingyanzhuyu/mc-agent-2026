@@ -19,6 +19,7 @@ from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
+from ..skills.deep_dark import AVOID_GOAL, DIAMOND_DETOUR_GOALS, GOALS as DEEP_DARK_GOALS, KILL_GOAL
 from ..skills.diamond_camp import trial_tunnel_objective_budget_s
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
@@ -846,6 +847,29 @@ class StrategyOrchestrator:
         )
         return trigger
 
+    def _take_deep_dark_opportunity(self, state: State, now: float) -> Optional[str]:
+        previous = self.current_objective
+        if (self.planner.target_goal or (previous is not None and (
+                    previous.goal_id in DEEP_DARK_GOALS or state.deep_dark_mining_goal not in DIAMOND_DETOUR_GOALS))
+                or self._nether_portal_sticky(state)):
+            return None
+        advs = self.planner.rules.completed_advancements
+        goal = KILL_GOAL if "minecraft:adventure/avoid_vibration" in advs else AVOID_GOAL
+        if (f"minecraft:adventure/{goal}" in advs
+                or not immediate_opportunity_ready(goal, state, state.st, memo_for(state), completed_advs=advs)
+                or (candidate := self.rule_objective(state, now=now, direct_goal=goal)) is None):
+            return None
+        if previous is not None:
+            self.record_objective_history(previous, outcome="switched", failure_kind="none", now=now)
+        trigger = "diamond_deep_dark_opportunity"
+        state.deep_dark_mining_goal = state.deep_dark_mining_goal or "mine_diamond"
+        self.release_llm_hold()
+        invalidate_pending_async(self, trigger)
+        self.apply_objective(candidate, now=now)
+        self.emit_objective_telemetry(trigger=trigger, source="rule", obj=candidate, ms=0.0, adopted=True,
+                                      replaced_goal_id=previous.goal_id if previous is not None else None)
+        return trigger
+
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
         current_objective_elapsed_s: Optional[float] = None, now: Optional[float] = None,
@@ -1010,6 +1034,11 @@ class StrategyOrchestrator:
         )
         if not restoring_pick and is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
+        if (spec.id in DEEP_DARK_GOALS and state.deep_dark_mining_goal is not None
+                and not immediate_opportunity_ready(
+                    spec.id, state, state.st, memo_for(state), completed_advs=p.rules.completed_advancements,
+                )):
+            return "diamond_detour_unavailable", "switched", "none"
         if self._side_trip() is not None:
             trip_status = self._side_trip_status(state, now)
             if trip_status == "side_trip_timeout":
@@ -1105,9 +1134,13 @@ class StrategyOrchestrator:
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
         leaving_trip = self._side_trip() is not None
+        leaving_deep_dark = replaced_gid in DEEP_DARK_GOALS and state.deep_dark_mining_goal is not None
         prefer_core = leaving_trip and (trigger in _SIDE_TRIP_EXITS or trigger == "goal_achieved")
         held = self.active_expansion_holds(state, now)
         excluded = set(exclude_goals) | held | self._held_goal_ids(now)
+        if leaving_deep_dark:
+            excluded.add(replaced_gid)
+            self.release_llm_hold()
         if landmark is not None:
             fresh_llm = (
                 deferred and prev_obj is not None and prev_obj.source == "llm"
@@ -1192,7 +1225,7 @@ class StrategyOrchestrator:
 
         # C-1565：目标级边界先把失败原因交给模型，最多等 6 秒；失败或超时才用规则。
         asked_sync = False
-        if p.strategy == "llm" and trigger in _SYNC_OBJECTIVE_TRIGGERS:
+        if not leaving_deep_dark and p.strategy == "llm" and trigger in _SYNC_OBJECTIVE_TRIGGERS:
             asked_sync = True
             ask_failure = (failure_detail if failure_detail is not None
                            else self._last_failure_detail.get(replaced_gid or "", ""))
@@ -1209,6 +1242,17 @@ class StrategyOrchestrator:
 
         timed_out = trigger == "budget_exceeded"
         if landmark is None:
+            rule_obj = None
+        if leaving_deep_dark:
+            # Finish the ordered pair, then go back to the interrupted mining stage.
+            next_goal = KILL_GOAL if replaced_gid == AVOID_GOAL and trigger == "goal_achieved" else None
+            resume = state.deep_dark_mining_goal
+            for gid in (next_goal, resume):
+                if gid is not None and (rule_obj := self.rule_objective(
+                    state, exclude_goals=excluded, now=now, direct_goal=gid,
+                )) is not None:
+                    break
+        if landmark is None and rule_obj is None:
             rule_obj = self.rule_objective(
                 state, exclude_goals=excluded, now=now, prefer_near_term=timed_out, prefer_core=prefer_core,
             )
@@ -1239,7 +1283,7 @@ class StrategyOrchestrator:
             trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
             adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
         )
-        if self._side_trip() is not None or leaving_trip:
+        if leaving_deep_dark or self._side_trip() is not None or leaving_trip:
             invalidate_pending_async(self, "landmark_side_trip")
         elif p.strategy == "llm" and not asked_sync:
             dispatch_async_objective(
@@ -1300,6 +1344,11 @@ class StrategyOrchestrator:
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
         p = self.planner
         self.sync_external_objective()
+        if self.current_objective is not None and self.current_objective.goal_id not in DEEP_DARK_GOALS:
+            state.deep_dark_mining_goal = next(
+                (gid for gid in (self.current_objective.goal_id, getattr(self._objective_step, "id", None))
+                 if gid in DIAMOND_DETOUR_GOALS), None,
+            )
         # Keep the failure evidence before refresh can clear a positional wake.
         self._remember_side_core_miss(state)
         self._objective_skill_name = None
@@ -1386,7 +1435,7 @@ class StrategyOrchestrator:
         if self._side_trip() is None and (trig_info is None or trig_info[0] in (
             "initial", "periodic_review", "landmark_opportunity",
         )):
-            fired_trigger = self._take_taming_opportunity(state, now)
+            fired_trigger = self._take_deep_dark_opportunity(state, now) or self._take_taming_opportunity(state, now)
         if fired_trigger is None and trig_info is not None:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:

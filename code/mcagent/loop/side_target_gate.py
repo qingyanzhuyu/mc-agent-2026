@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan
+from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS, mining_detour_target
 from ..skills.items import bare
 
 SURFACE_ROUTE_LIMIT_M = 64.0
@@ -77,6 +78,8 @@ def side_goal_entry_blocked(
         return f"技能当前不可启动：{reason}"
     if goal.id in _EXACT_TARGETS:
         return ""  # 近场实体目标由 48 格观测门与技能自身的目标搜索负责。
+    if goal.id in DEEP_DARK_GOALS and mining_detour_target(state, status, memo, goal.id):
+        return ""  # Bounded underground detours do not require a surface-to-mine route or biome pin.
     if reason := _route_blocked(
         goal, state, status, memo,
         distance_cap=not side_trip and goal.score <= QUICK_SIDE_MAX_SCORE,

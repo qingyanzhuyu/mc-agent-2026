@@ -77,8 +77,8 @@ class MiningWorld(BiomeWorld):
 
 
 class DeepDarkTests(unittest.TestCase):
-    def test_planner_passes_side_opportunity_and_mining_resumes_at_original_face(self):
-        sx, sy, _ = START
+    def test_mining_records_sculk_for_goal_queue_without_an_untracked_detour(self):
+        _, sy, _ = START
         sensor = (6, int(sy), 0)
         floor = {(x, int(sy) - 1, 0): "stone" for x in range(3)}
         world = DiamondWorld(items={"diamond": 3, IRON: 1}, picks={IRON: 60},
@@ -94,8 +94,7 @@ class DeepDarkTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 4)
         self.assertEqual(state.pos, list(START))
         self.assertIn(sensor, memo_for(state).landmarks("sculk_sensor"))
-        moves = [data["pos"][0] for name, data in world.calls if name == "move_to"]
-        self.assertEqual(moves, [sx + 1, sx + 2, sx + 1, sx])
+        self.assertFalse(any(name == "move_to" for name, _ in world.calls))
 
     def test_registered_anchor_thirty_blocks_away_cuts_a_same_level_branch(self):
         world = MiningWorld(blocks={(1, Y, 0): "stone", (1, Y + 1, 0): "stone",
@@ -261,19 +260,19 @@ class DeepDarkTests(unittest.TestCase):
         self.assertEqual({edit[1] for edit in world.edits}, {(1, Y, 0), (1, Y + 1, 0)})
         self.assertEqual(len(world.attack_positions), 1)
 
-    def test_no_follower_does_not_dispatch_catalyst_trip(self):
-        from mcagent.skills.deep_dark import diamond_opportunity
-
+    def test_standalone_catalyst_requires_a_follower_without_diamond_context(self):
         for entities in ((), ({"id": 1, "name": "zombie", "type": "hostile", "pos": [-2.5, Y, 0.5]},)):
             with self.subTest(entities=entities):
                 world = MiningWorld(blocks={(20, Y, 0): "sculk_catalyst"}, entities=entities)
                 ex, state = world.session()
-                drive(diamond_opportunity(ex, state, {"kill_mob_near_sculk_catalyst"}), ex)
-                self.assertEqual(world.attack_positions, [])
-                self.assertEqual(world.edits, [])
-                if not entities:
-                    self.assertEqual(world.moves, [])
+                memo_for(state).record_landmark("sculk_catalyst", (20, Y, 0))
+                if entities:
+                    self.assertTrue(KillNearSculkCatalyst().can_start(state))
+                else:
                     self.assertFalse(KillNearSculkCatalyst().can_start(state))
+                    with self.assertRaisesRegex(Replan, "敌怪"):
+                        drive(KillNearSculkCatalyst(), ex, state)
+                    self.assertEqual(ex.acts, [])
 
     def test_warden_darkness_or_shriek_retreats_and_seals_then_latches(self):
         for signal in ("warden", "darkness", "shriek", "shrieking"):

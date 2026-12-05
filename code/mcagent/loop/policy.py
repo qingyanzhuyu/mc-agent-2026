@@ -1927,7 +1927,7 @@ class RulePlanner:
         candidates: list[tuple[int, float, str]] = []
         for goal in self.active_goals:
             gid = goal.id
-            if gid in exclude_goals:
+            if gid in exclude_goals or gid in DEEP_DARK_GOALS:
                 continue
             focused_stop = gid in self._stopped_focus_goals
             if focused_stop and (
@@ -5253,6 +5253,9 @@ class RulePlanner:
         # over another goal that happens to use the same skill.
         matched_goal = self.ledger_map.get(selected) if selected else None
         gid = selected if matched_goal is not None and _goal_uses_skill(matched_goal, skill_name) else None
+        if (ok and gid in DEEP_DARK_GOALS and matched_goal.done_advancements
+                and not any(adv in self.completed_advancements for adv in matched_goal.done_advancements)):
+            ok = False  # The action receipt alone cannot prove a scoring detour succeeded.
         if (not ok and gid is not None and gid not in CORE_MAINLINE_GOALS and self._observed_state is not None
                 and record_goal_env_failure(gid, self._observed_state)):
             self._last_selected_goal_id = None

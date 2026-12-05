@@ -24,7 +24,7 @@ from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
 from .deep_dark import (
     CATALYST, KILL_GOAL, deep_dark_target_blocked, entry_block as deep_dark_entry_block,
-    underground_catalyst_ready, underground_trip,
+    mining_context, underground_catalyst_ready, underground_trip,
 )
 from .encounter import _ARROWS, combat_melee, shoot_projectile
 from .entity_search import search_entities
@@ -436,10 +436,11 @@ class KillNearSculkCatalyst(_BiomeSkill):
         st, radius = self._begin(ex, state, check_start=False), self.args["radius"]
         if reason := deep_dark_entry_block(state) or self._weapon_blocked(state):
             raise Replan(reason)
-        if is_underground(state):
-            if not underground_catalyst_ready(state, radius):
+        detour = mining_context(state, st, memo_for(state))
+        if detour or is_underground(state):
+            if not detour and not underground_catalyst_ready(state, radius):
                 raise Replan("地下未发现近场催发体和可引导的敌怪")
-            yield from underground_trip(ex, state, KILL_GOAL, radius=radius)
+            yield from underground_trip(ex, state, KILL_GOAL, radius=radius, detour=detour)
             self._done = True
             return
         cats = yield from _req_blks_or_landmark(

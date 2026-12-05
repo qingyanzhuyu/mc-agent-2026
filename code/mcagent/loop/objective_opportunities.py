@@ -34,6 +34,7 @@ from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.pick_budget import iron_pick_count, iron_pick_reserve
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
+from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS, KILL_GOAL, mining_detour_target
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target, nearby_village_bed
 from ..skills.survival_farm import (
     BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species, local_breeding_supply_radius,
@@ -491,6 +492,11 @@ def immediate_opportunity_ready(
             and not memo.is_blocked(pos, dimension="overworld", category="station")
             for pos in memo.stations("bed", dimension="overworld")
         )
+    if goal_id in DEEP_DARK_GOALS:
+        if (goal_id == KILL_GOAL and "minecraft:adventure/avoid_vibration" not in completed_advs
+                and "minecraft:adventure/avoid_vibration" not in state.completed_advancements):
+            return False
+        return mining_detour_target(state, status, memo, goal_id) is not None
     if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
         return False
     if goal_id == "tactical_fishing":

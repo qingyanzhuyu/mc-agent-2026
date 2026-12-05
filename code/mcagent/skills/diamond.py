@@ -14,7 +14,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State, has_equipped_armor, is_mine_night_window
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count, full_without_pickup_stack
-from .deep_dark import diamond_opportunity
+from .deep_dark import observe_mine_sculk
 from .declutter import DropUnconfirmed, drop_junk_in_place, pickup_backoff_remaining, select_junk
 from .diamond_branch import (
     DEEP_DIAMOND_MIN_CUTS, DEEP_DIAMOND_RIB_LENGTH, DEEP_DIAMOND_RIB_SPACING, DEEP_DIAMOND_Y,
@@ -2900,7 +2900,7 @@ class MineDiamond(Skill):
 
         last_sculk_scan = None
 
-        def try_deep_dark():
+        def scan_deep_dark():
             nonlocal last_sculk_scan
             if not self.deep_dark_goals:
                 return
@@ -2908,16 +2908,11 @@ class MineDiamond(Skill):
             if here[1] > -24 or (last_sculk_scan is not None and math.dist(here, last_sculk_scan) < 8):
                 return
             last_sculk_scan = here
-            yield from diamond_opportunity(
-                ex, state, self.deep_dark_goals, observe_only=night_work or shelter is not None, deadline=deadline,
-                protected=(cell for tread in chain(path, primary_route, map(_cell, dry_waypoints))
-                           for cell in (_above(tread, dy) for dy in (-1, 0, 1, 2))),
-                cut_allowed=lambda: not local_only and _exit_pick_stock(state) > exit_reserve + 16,
-            )
+            observe_mine_sculk(ex, state)
             check_ore_action(_safe_status(ex, state, "overworld"), here)
 
         def branch_scan():
-            yield from try_deep_dark()
+            scan_deep_dark()
             yield from fill_prospect_lava()
 
         def more_branch_room(y):
@@ -3407,7 +3402,7 @@ class MineDiamond(Skill):
                     if near_radar:
                         wall_misses.add((origin, radar_target))
                         radar_target = None
-                    yield from try_deep_dark()
+                    scan_deep_dark()
                     status = state.st
                     yield from fill_prospect_lava(status)
                     if shelter is None and not night_work:

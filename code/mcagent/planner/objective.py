@@ -498,6 +498,7 @@ def collect_objective_candidates(
     from ..loop.goal_environment import goal_env_scope
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
     from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
+    from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
 
@@ -572,19 +573,22 @@ def collect_objective_candidates(
         if g.id == "prep_diamond_pickaxe" and g.id in focused:
             g = goals_mod.gear_preparation_view(g, state, completed_advs)
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo, gear_prereq=gear)
+        mining_detour = g.id in DEEP_DARK_GOALS and immediate_opportunity_ready(
+            g.id, state, status, memo, completed_advs=completed_advs,
+        )
         if armor_is_fallback and any(node.id == FULL_DIAMOND_ARMOR for node in chain):
             continue  # The tactical recovery queue owns optional armor, not a persistent objective.
         estimate = side_trip_estimate(
             g, chain, state, status, memo, telemetry=telemetry,
             failed=(side_trip_fails or {}).get(g.id, 0) or (ep_goal_fails or {}).get(g.id, 0),
             timed_out=g.id in side_trip_timeouts,
-        ) if post_diamond else None
+        ) if post_diamond and not mining_detour else None
         if isinstance(estimate, str):
             card_hit("C-1082", f"{g.id} 不进入支线菜单：{estimate}")
             suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, "", "side_trip_not_ready", estimate))
             continue
         side_trip = estimate is not None
-        if hungry_sides and is_side_goal(g.id, side_trip=side_trip):
+        if hungry_sides and not mining_detour and is_side_goal(g.id, side_trip=side_trip):
             card_hit("C-1537", f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且无存粮，支线 {g.id} 不进入候选")
             suspended.append(SuspendedGoalInfo(
                 g.id, g.title, g.score, "food>=14", "side_hungry",
@@ -641,9 +645,9 @@ def collect_objective_candidates(
                                 diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
         if restoring and focused == {"lava_bucket"}:
             card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
-        if prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
+        if mining_detour or (prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"), completed_advs=completed_advs,
-        ):
+        )):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
         if focus_ids is None and opening_score_ready(g, chain[0], state, status, memo, completed_advs):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
@@ -739,6 +743,8 @@ def collect_objective_candidates(
             eligible = allowed
         if core_priority or restore_pick or any(c.progression_priority == QUICK_OPPORTUNITY_PRIORITY for c in eligible):
             eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+    elif any(c.goal_id in DEEP_DARK_GOALS and c.progression_priority for c in eligible):
+        eligible.sort(key=lambda c: (c.sleep_now, c.progression_priority), reverse=True)
     has_side_trip = post_diamond and any(c.side_trip and c.score > 0 for c in eligible)
     if post_diamond:
         # Preserve the admission margin without immediately recalling the same trip.
@@ -847,6 +853,8 @@ def resolve_objective(
     )
     from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
+    from ..loop.objective_opportunities import immediate_opportunity_ready
+    from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
 
@@ -899,7 +907,11 @@ def resolve_objective(
             return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
     memo = memo_for(state)
     status = state.snapshot()
-    if (not focus_goals and is_side_goal(goal_id, side_trip=diamond_milestone_reached(state, completed_advs))
+    mining_detour = goal_id in DEEP_DARK_GOALS and immediate_opportunity_ready(
+        goal_id, state, status, memo, completed_advs=completed_advs,
+    )
+    if (not focus_goals and not mining_detour
+            and is_side_goal(goal_id, side_trip=diamond_milestone_reached(state, completed_advs))
             and hungry_without_food(state, status)):
         card_hit("C-1537", f"饱食<{HUNGRY_SIDE_MIN_FOOD:g} 且无存粮，拒绝模型选择支线 {goal_id}")
         return None, [f"目标 {goal_id} 是支线，但饱食 <{HUNGRY_SIDE_MIN_FOOD:g} 且背包没有食物，请先补粮再选"]
