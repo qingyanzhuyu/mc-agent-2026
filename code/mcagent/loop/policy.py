@@ -73,7 +73,7 @@ from ..skills.nether import MineObsidian
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
-    nether_blast_block_shortfall, nether_preflight_missing,
+    focused_nether_entry_ready, nether_blast_block_shortfall, nether_preflight_missing,
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
@@ -3291,6 +3291,15 @@ class RulePlanner:
             eff_args["strict_preflight"] = True
 
         missing = nether_preflight_missing(state)
+        if (not self._autonomous_target and self.target_goal
+                and "enter_the_nether" in normalize_goal_ids(self.target_goal)
+                and focused_nether_entry_ready(state)):
+            # C-1426: the directed goal only needs the advancement; a fed bar and 8 HP are
+            # enough for one crossing even when the four cooked-food expedition item is absent.
+            eff_args["strict_preflight"] = False
+            eff_args["build_only"] = False
+            card_hit("C-1426", "定向下界目标仅缺行前熟食，按现有饱食与血量直接铸门进门")
+            return None, "", eff_args
         if not missing:
             attempt = state, state.world_scope()
             if self._nether_backup_attempt != attempt and cls is not None and not cls.blocked(state):

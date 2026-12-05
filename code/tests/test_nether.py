@@ -1972,6 +1972,9 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(world.get_block(_FRAME.ring[-1])["name"], "air")
 
     def test_blocked_food_supply_stages_cast_portal_then_crosses_after_resupply(self):
+        self._cast_and_enter(pool=True, staged=True, staged_low_food=True)
+
+    def test_focused_fed_goal_skips_expedition_food_and_enters_directly(self):
         self._cast_and_enter(pool=True, staged=True)
 
     def test_cast_cools_without_gateway_auto_walk_when_entering_from_positive_side(self):
@@ -2057,7 +2060,7 @@ class PortalTests(unittest.TestCase):
                 world.assert_exhausted()
 
     def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False,
-                        unreachable_pool=False, unmapped_water=False, sand_start=False):
+                        staged_low_food=False, unreachable_pool=False, unmapped_water=False, sand_start=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
         if unreachable_pool and not pool:
             existing = _FRAME.ring[:-1]  # With nine frame blocks, only one carried lava bucket is needed.
@@ -2072,6 +2075,8 @@ class PortalTests(unittest.TestCase):
         if staged:
             world.items.update(water_bucket=1, cooked_beef=0, stone_sword=1)
             world.st.update(is_day=True, time_of_day=1000)
+            if staged_low_food:
+                world.st["food"] = 5
         world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
         if sand_start:
             world.blocks.update({(0, 63, 0): "sand", (0, 62, 0): "sand", (0, 61, 0): "stone"})
@@ -2187,7 +2192,17 @@ class PortalTests(unittest.TestCase):
             self.assertFalse(recovered)
             self.assertEqual(state.count("water_bucket"), 1)
             return
-        if staged:
+        if staged and not staged_low_food:
+            planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether")
+            enter, reason = planner.expand_objective_skill(state)
+            self.assertIsInstance(enter, BuildAndEnterPortal, reason)
+            self.assertFalse(enter.args["build_only"])
+            self.assertFalse(enter.args["strict_preflight"])
+            with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
+                steps = drive(enter, ex, state, max_steps=1200)
+            self.assertEqual(world.st["dimension"], "minecraft:the_nether")
+            self.assertIn("portal_landing", {step["op"] for step in steps})
+        elif staged:
             planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether")
             gather, reason = planner.expand_objective_skill(state)
             self.assertIsNotNone(gather, reason)

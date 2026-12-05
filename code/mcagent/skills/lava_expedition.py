@@ -41,7 +41,10 @@ _COOLDOWN = 600.0
 _RADIUS = 128
 _MAX_SECONDS = 175.0
 _DETOUR_STEPS = 8
-_MIN_HP = 14
+# C-1426: a full-hunger 12.7 HP bot was refused a recorded mine route to lava, so the
+# obsidian supply reported "sources exhausted" with a reachable pool on the ledger.
+# 10 HP matches the regular work floor and still leaves two hits before critical.
+_MIN_HP = 10
 _MIN_FOOD = 6
 _SEAL_RESERVE = 2
 _REFIT_BLOCK_COST = 9  # Three stone, up to four planks for the table and two for sticks.
@@ -121,12 +124,15 @@ def can_depart_for_memo_lava(ex, state, st):
 
 
 def _ready(state, st, ex):
-    return (bare(st.get("dimension")) == "overworld" and st.get("pos") and st.get("ready") is True
-            and st.get("on_ground") is True and st.get("food", 0) >= _MIN_FOOD and st.get("health", 0) >= _MIN_HP
-            and st.get("alive") is not False
-            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
-            and not state.safety_intent and safe_for_night_work(state, st, clear_dist=8.0, min_hp=_MIN_HP,
-                                                               client=ex.client))
+    ready = (bare(st.get("dimension")) == "overworld" and st.get("pos") and st.get("ready") is True
+             and st.get("on_ground") is True and st.get("food", 0) >= _MIN_FOOD and st.get("health", 0) >= _MIN_HP
+             and st.get("alive") is not False
+             and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+             and not state.safety_intent and safe_for_night_work(state, st, clear_dist=8.0, min_hp=_MIN_HP,
+                                                                client=ex.client))
+    if ready and st.get("health", 0) < 14:
+        card_hit("C-1426", "血量 10~13 吃饱且无近敌，仍放行已登记岩浆远征补门框黑曜石")
+    return ready
 
 
 def _pause(reason, *, delay=2.0):
