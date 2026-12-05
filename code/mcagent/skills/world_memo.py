@@ -1075,6 +1075,8 @@ class WorldResourceMemo:
         self._lava = LavaLedger()
         # Keep the segment veto even when capacity eviction drops the observation.
         self._stall_blacklist: dict[tuple[str, str, Cell], str] = {}
+        # Live strike count for water banks; the persisted attempts only size the cooldown.
+        self._water_strikes: dict[tuple[str, Cell], int] = {}
         self._stations: dict[tuple[str, str], list[Cell]] = {}
         self._station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
         self._chests: dict[tuple[str, Cell], _ChestStock] = {}
@@ -1124,6 +1126,7 @@ class WorldResourceMemo:
             self._entries.clear()
             self._lava = LavaLedger()
             self._stall_blacklist.clear()
+            self._water_strikes.clear()
             self._stations.clear()
             self._station_meta.clear()
             self._chests.clear()
@@ -1373,15 +1376,24 @@ class WorldResourceMemo:
         return next((e for e in self._water_entries(dim) if _water_cluster(e.pos) == cluster), None)
 
     def water_source_blocked(self, pos: Cell, *, dimension: str) -> bool:
+        dim = _norm_dim(dimension)
         with self._lock:
-            entry = self._water_cluster_entry(pos, _norm_dim(dimension))
-            return entry is not None and self._is_entry_blocked(entry, self._clock(), self._default_cooldown_s)
+            entry = self._water_cluster_entry(pos, dim)
+            return entry is not None and (
+                self._is_stall_blacklisted(dim, "water", entry.pos)
+                or self._is_entry_blocked(entry, self._clock(), self._default_cooldown_s)
+            )
 
     def confirm_water_source(self, pos: Cell, *, dimension: str = "overworld", access: str) -> None:
         """Promote the exact cell scooped, not an adjacent scan representative."""
         dim, cluster = _norm_dim(dimension), _water_cluster(pos)
         with self._lock:
             entry = self._water_cluster_entry(pos, dim)
+            self._clear_stall_blacklist(dim, "water", pos)
+            self._water_strikes.pop((dim, pos), None)
+            if entry is not None:
+                self._clear_stall_blacklist(dim, "water", entry.pos)
+                self._water_strikes.pop((dim, entry.pos), None)
             if entry is None:
                 chunk = _water_chunk_layer(cluster)
                 peers = [e for e in self._water_entries(dim) if _water_chunk_layer(_water_cluster(e.pos)) == chunk]
@@ -1405,19 +1417,31 @@ class WorldResourceMemo:
             card_hit("C-1193", "舀水确认自然水可达，刷新水源台账")
 
     def fail_water_source(self, pos: Cell, *, dimension: str = "overworld") -> None:
-        """Cool a tried cluster, then retire it after three failures even if scans still see water."""
+        """Cool a tried cluster; a route miss retires it for this session, not forever.
+
+        A water source block is infinite, so a failed route is not evidence that the
+        cluster is gone. After the third miss keep it blacklisted for this run while
+        persisting a finite cooldown, so a later segment can retry the route.
+        """
+        dim = _norm_dim(dimension)
         with self._lock:
-            entry = self._water_cluster_entry(pos, _norm_dim(dimension))
+            entry = self._water_cluster_entry(pos, dim)
             now = self._clock()
             if entry is None or self._is_entry_blocked(entry, now, self._default_cooldown_s):
                 return
+            strike_key = (dim, entry.pos)
+            strikes = self._water_strikes.get(strike_key, 0) + 1
+            self._water_strikes[strike_key] = strikes
             entry.attempts += 1
-            entry.status = "depleted" if entry.attempts >= _WATER_FAILURE_LIMIT else "unreachable"
+            entry.status = "unreachable"
             entry.updated_at = now
             entry.error_code = "water_route_blocked"
-            entry.stall_cooldown_s = _STALL_COOLDOWNS_S[entry.attempts - 1] if entry.status == "unreachable" else 0.0
+            entry.stall_cooldown_s = _STALL_COOLDOWNS_S[min(strikes, len(_STALL_COOLDOWNS_S)) - 1]
             self.checkpoint_revision += 1
-            card_hit("C-1193", "自然水源路线受阻，冷却或淘汰该簇")
+            if strikes >= _WATER_FAILURE_LIMIT:
+                self._stall_blacklist.setdefault((dim, "water", entry.pos), entry.error_code)
+                card_hit("C-1497", "水源路线三次受阻，本段淘汰该簇，下一段按有限冷却重试")
+            card_hit("C-1193", "自然水源路线受阻，冷却该簇")
 
     def forget_seen(self, category: str, pos: Any, *, dimension: str = "overworld") -> None:
         """Remove an observation disproved by a fresh block read."""
@@ -4059,6 +4083,13 @@ class WorldResourceMemo:
                     or (cave_adjacent is not None and (type(cave_adjacent) is not bool or ore_confirmed_at is None))):
                 skipped["resources 矿石确认时间或临洞标记非法"] += 1
                 continue
+            if cat == "water" and status == "depleted":
+                # Legacy water retirement came from route misses, not from the block
+                # disappearing; keep the finite cooldown so a later segment can retry.
+                status = "unreachable"
+                error_code = error_code or "water_route_blocked"
+                stall_cooldown_s = max(stall_cooldown_s, _STALL_COOLDOWNS_S[-1])
+                card_hit("C-1497", "旧台账被淘汰的水源恢复为有限冷却，下一趟可重试")
             if not custom_cooldown_seen and stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
                 card_hit("C-1253", f"接受旧白名单外的检查点冷却 {stall_cooldown_s:g}s")
                 custom_cooldown_seen = True

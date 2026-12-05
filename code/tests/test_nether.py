@@ -11,7 +11,7 @@ from mcagent.loop.goals import GOAL_MAP, diagnose_goal_gap, rank_actionable_goal
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import menu, validate_choice
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
-from mcagent.skills import REGISTRY
+from mcagent.skills import REGISTRY, nether_mining
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, LandmarkTravelPaused, goto_known_landmark_or_biome
@@ -19,6 +19,7 @@ from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_cast import _collect_lava, _cool, _guard, _lava_routes, _source_routes, cast_supplied
 from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
+from mcagent.skills.surface_departure import _local_blocked
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
 from mcagent.skills.nether_site import _stable, _standing
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
@@ -1053,6 +1054,49 @@ class ObsidianTests(unittest.TestCase):
                 self.assertTrue(1 <= retry_move.call_count <= 2)
                 for call in retry_move.call_args_list:
                     self.assertLess(dist(call.kwargs["pos"], clusters[3][0]), 4)
+
+    def test_surface_water_prep_skips_ledger_source_below_the_walk_layer(self):
+        deep, flow = (14, 50, 0), (14, 49, 0)
+        world = NetherWorld(items={_PICK: 1, "bucket": 1}, extra={deep: "water", flow: "water"},
+                            observed=(deep, flow))
+        world.properties.update({deep: {"level": 0}, flow: {"level": 1}})
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo_for(state).record_water_scan(
+            [(deep, {"level": 0}, 14.0), (flow, {"level": 1}, 15.0)], dimension="overworld",
+        )
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(fill_bucket=True), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "water_bucket")
+        moves = [args for name, args in world.calls if name == "move_to"]
+        self.assertFalse(any(args.get("pos") and dist(args["pos"], deep) < 4 for args in moves), moves)
+        self.assertTrue(any(args.get("radius") == 96 for name, args in world.calls if name == "find_blocks"))
+
+    def test_water_prep_tries_next_bank_after_a_trapped_departure(self):
+        first, second = (20, 63, 0), (0, 63, 22)
+        ground = {(x, 63, z): "stone" for x in range(-4, 25) for z in range(-4, 25)}
+        world = NetherWorld(items={_PICK: 1, "bucket": 1}, extra=ground)
+        world.blocks[first] = "water"
+        world.blocks[second] = "water"
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_water_scan(
+            [(first, {"level": 0}, 20.0), (second, {"level": 0}, 22.0)], dimension="overworld",
+        )
+
+        with (patch.object(nether_mining, "walk_to_landmark_anchor",
+                           side_effect=[_local_blocked(), iter(())]),
+              patch.object(nether_mining, "_fetch_water", side_effect=lambda *args, **kwargs: iter(()))):
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(MineObsidian(fill_bucket=True), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "water_bucket")
+        # The trapped first bank is a route miss, not the end of the whole errand.
+        self.assertTrue(memo.water_source_blocked(first, dimension="overworld"))
+        self.assertTrue(memo.water_source_blocked(second, dimension="overworld"))
 
     def test_form_obsidian_fetches_water_on_land_then_casts_underground(self):
         source, flow = (7, 63, 0), (1, 63, -1)
