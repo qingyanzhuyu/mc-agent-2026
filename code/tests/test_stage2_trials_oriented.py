@@ -170,7 +170,8 @@ class UndergroundTrialAccessTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
 
     def test_underground_trial_approach_never_uses_surface_walk_for_unconnected_anchor(self):
-        for target in ((180, -31, 0), (12, -31, 0), (180, -53, 0)):
+        # 高于矿道或没有可开凿的坐标时仍在井下挂起；C-1561 只放宽“已知坐标且能下挖”的情况。
+        for target in ((180, -31, 0), (12, -31, 0)):
             for use_walk_wrapper in (False, True):
                 with self.subTest(target=target, use_walk_wrapper=use_walk_wrapper):
                     world = GridWorld(pos=(0.5, -40.0, 0.5), items={"iron_pickaxe": 1},
@@ -186,6 +187,20 @@ class UndergroundTrialAccessTests(unittest.TestCase):
                     self.assertEqual(blocked.exception.missing_predicate, f"buried_access:{self.kind}")
                     self.assertEqual(blocked.exception.wake_on, "cooldown")
                     self.assertEqual(ex.acts, [])
+
+    def test_deep_unconnected_trial_anchor_opens_a_mine_stair_instead_of_surfacing(self):
+        """C-1561：已知试炼密室在更深处时，从当前矿道直接开阶梯，不再先要同层接入。"""
+        target = (180, -53, 0)
+        world = GridWorld(pos=(0.5, -40.0, 0.5), items={"iron_pickaxe": 1},
+                          blocks={(0, -41, 0): "deepslate", (0, -38, 0): "deepslate"})
+        world.find_blocks = lambda **_: {"blocks": []}
+        ex, state = self._start(world, target)
+        with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                   side_effect=AssertionError("井下不得直走地表航段")), \
+                self.assertRaises(EnvBlocked) as blocked:
+            drive(self._excavate(ex, state, target), ex, max_steps=400)
+        self.assertEqual(blocked.exception.missing_predicate, f"buried_access:{self.kind}")
+        self.assertNotIn("无同层或矿井接入", str(blocked.exception))
 
     def test_isolated_dry_stance_does_not_open_a_long_underground_hop(self):
         target = (20, -39, 0)

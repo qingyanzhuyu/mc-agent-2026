@@ -33,7 +33,7 @@ from .recipes import (
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block,
-    eye_pos, eye_to_block_dist, feet_pos,
+    eye_pos, eye_to_block_dist, feet_pos, voxel_line_cells,
 )
 from .survival import (
     _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach,
@@ -394,6 +394,42 @@ def _cool_sleep_after_missing_far_bed(state, status, memo):
     return True
 
 
+_BED_AWAKE_HOSTILE_M = 8.0
+
+
+def _bed_hostile_in_reach(state, status) -> bool:
+    """C-1561：只有 8 格内、同一层、中间没有已观测实心墙的敌怪才值得先避险。"""
+    hostile = status.get("nearest_hostile")
+    if not isinstance(hostile, Mapping):
+        return False
+    dist = hostile.get("dist")
+    if type(dist) not in (int, float) or not math.isfinite(dist) or dist > _BED_AWAKE_HOSTILE_M:
+        return False
+    pos, mob = status.get("pos"), hostile.get("pos")
+    if not (isinstance(pos, Sequence) and isinstance(mob, Sequence)
+            and len(pos) >= 3 and len(mob) >= 3
+            and all(type(v) in (int, float) and math.isfinite(v) for v in (*pos[:3], *mob[:3]))):
+        return True  # 8 格内但缺坐标：当作可能贴身的敌情。
+    if abs(float(mob[1]) - float(pos[1])) >= 2.0:
+        return False  # 上层或下层的敌怪不在合床这一层的通路上。
+    if math.hypot(float(mob[0]) - float(pos[0]), float(mob[2]) - float(pos[2])) > _BED_AWAKE_HOSTILE_M:
+        return False
+    cache = voxel_cache_for(state)
+    dim = state.world_scope()[0]
+    try:
+        ray = voxel_line_cells(
+            (float(pos[0]), float(pos[1]) + 1.62, float(pos[2])),
+            (float(mob[0]), float(mob[1]) + 1.0, float(mob[2])),
+        )[1:-1]
+    except Replan:
+        return True
+    for cell in ray:
+        name = bare(cache.peek_block(cell, dimension=dim).get("name"))
+        if name and name not in AIR and name not in PASSABLE_COVER:
+            return False  # 已观测到中间的实心墙，这个敌怪没有直线通路。
+    return True
+
+
 def _bed_craft_blocker(state, status):
     if _can_sleep_now(status) is not True:
         return ""
@@ -403,18 +439,17 @@ def _bed_craft_blocker(state, status):
         if not safe_for_night_work(state, status, clear_dist=sleep_clearance(state)):
             return "封口内尚未确认敌怪净空或角色安全"
         return ""
-    # §3.1: nearest_hostile is omitted if there is no hostile within 24 blocks.
-    hostile = status.get("nearest_hostile")
-    if hostile is not None:
-        dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
-        if type(dist) not in (int, float) or not math.isfinite(dist) or dist <= 24:
-            return "24 格内有敌怪，先避险再合成床"
+    if _bed_hostile_in_reach(state, status):
+        card_hit("C-1561", "8 格内同层且有通路的敌怪仍先避险再合床")
+        return "8 格内有同层可接近的敌怪，先避险再合成床"
     from ..loop.subgoals import effective_armor_points
 
     if effective_armor_points(state, status) <= 0.0:
         return "夜间露天无甲，先进入封闭掩体再合成床"
-    if not safe_for_night_work(state, status, clear_dist=24.0):
+    if (state.in_safe_mode or status.get("ready") is False or status.get("alive") is False
+            or any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
         return "角色状态不适合夜间就地合成床"
+    card_hit("C-1561", "合床原地进行，不再要求清空 24 格或其它夜宿条件")
     return ""
 
 

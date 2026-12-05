@@ -444,8 +444,14 @@ class EffectiveArmorTests(unittest.TestCase):
         self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))
         self.wear(self.copper)
         self.assertEqual(_bed_craft_blocker(self.state, status), "")
-        nearby = {**status, "nearest_hostile": {"name": "zombie", "dist": 18}}
-        self.assertIn("24 格内有敌怪", _bed_craft_blocker(self.state, nearby))
+        # C-1561：合床原地进行，18 格外的敌怪不再拦；8 格内同层有通路的才拦。
+        far = {**status, "nearest_hostile": {"name": "zombie", "dist": 18}}
+        self.assertEqual(_bed_craft_blocker(self.state, far), "")
+        close = {**status, "nearest_hostile": {
+            "name": "zombie", "dist": 5.0,
+            "pos": [status["pos"][0], status["pos"][1], status["pos"][2] + 5.0],
+        }}
+        self.assertIn("8 格内", _bed_craft_blocker(self.state, close))
         self.assertIn("角色状态不适合", _bed_craft_blocker(self.state, {**status, "in_water": True}))
         self.state.invalidate_inventory()
         self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))

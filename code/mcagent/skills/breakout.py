@@ -6,7 +6,7 @@ from time import monotonic
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, is_night_shelter_window
-from . import nav, nav_control
+from . import nav, nav_control, pillar_descent
 from .action_cell_backoff import cell_action_blocked
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
@@ -944,9 +944,19 @@ class BreakoutTerrain(Skill):
         protected = _terrain_protection(memo, spawn)
 
         tactic = None
+        if not self.shelter_only and not self.leave_spawn_column:
+            # 站在孤柱顶时 move_to/垫柱都只会继续空转；先挖自己的柱子落地（C-1559）。
+            pillar_escape = yield from pillar_descent.escape_pillar_top(ex, state, pos=st["pos"], st=st)
+            if pillar_escape:
+                card_hit("C-1559", "孤柱顶逐格下挖脱困")
+                tactic = "孤柱顶逐格下挖脱困"
+            elif pillar_escape is not None:
+                raise EnvBlocked("孤柱顶未能确认安全下挖落点", missing_predicate="breakout:terrain",
+                                 searched_volume="当前脚列、脚下落点与四邻地面",
+                                 wake_on="cell_or_inventory_changed")
         if self.leave_spawn_column:
             st = yield from _leave_spawn_column(ex, state, st, scope, spawn, protected)
-        elif not self.shelter_only:
+        elif tactic is None and not self.shelter_only:
             if was_wet:
                 if (yield from _water_exit(ex, state, st, scope, protected)):
                     tactic = "修岸或短控登上干地"

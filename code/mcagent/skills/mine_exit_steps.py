@@ -37,6 +37,9 @@ _SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
 _GRAVITY_CAP = mine_return._FALLING_ROOF
 _NO_PICK = _SOFT | _GRAVITY_CAP
 _MAX_CAP_LAYERS = 2
+# 矿道底可以落在好几格厚的砂砾/沙层上；落脚前沿干燥砂柱向下找到实底为止。
+# 2 格只够发现头顶薄盖层，实测矿道底部是 3~5 格厚的砂砾，故单独给承重探针更深的预算。
+_GRAVITY_SUPPORT_DEPTH = 8
 _STATIC_HARVESTABLE = _SOFT | mine_return._TABLE_RECESS_ROCK | {
     "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block",
     "sandstone", "red_sandstone", "terracotta", "netherrack", "basalt", "smooth_basalt",
@@ -267,16 +270,28 @@ def intact_gravity_footing(read, cell, blocks):
 
 
 def supported_gravity_floor(read, base, block):
-    """Check the dry gravity column below a stance independently of its clearance."""
+    """Check the dry gravity column below a stance independently of its clearance.
+
+    A dug tread often ends on a several-block-thick gravel or sand pocket; the
+    support probe follows that column down to its first non-gravity cell instead
+    of giving up after the two-layer cap probe.  A column that stays solid dry
+    sand/gravel for the whole probe is a deposit, not a thin cap over an air
+    pocket, and is safe to stand or walk on.
+    """
     if not _dry_gravity(block):
         return False
-    column = tuple(above(base, -dy) for dy in range(1, _MAX_CAP_LAYERS + 1))
+    column = tuple(above(base, -dy) for dy in range(1, _GRAVITY_SUPPORT_DEPTH + 1))
     under = read(column)
-    for p in column:
+    for depth, p in enumerate(column, 1):
         block = under[p]
         if not _dry_gravity(block):
-            return floor(block) or (dry(block) and name(block).endswith("_terracotta"))
-    return False
+            if not (floor(block) or (dry(block) and name(block).endswith("_terracotta"))):
+                return False
+            if depth > _MAX_CAP_LAYERS:
+                card_hit("C-1571", f"干燥砂砾/沙柱向下 {depth} 格找到实底，接受为落脚承重")
+            return True
+    card_hit("C-1571", f"干燥砂砾/沙柱连续 {_GRAVITY_SUPPORT_DEPTH} 格，按整片砂矿层承重接受")
+    return True
 
 
 def _surface_gravity_cap(read, cell, sky_open):

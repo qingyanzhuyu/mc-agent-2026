@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
-from ..skills import escape, nav, nav_control
+from ..skills import escape, nav, nav_control, pillar_descent
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.camp_plan import full_without_pickup_stack
@@ -1640,6 +1640,18 @@ class ScoutIsland(Skill):
             if not (yield from step_off_blocked_canopy(ex, state, st)):
                 raise Replan("补木脱困未确认相邻干地落脚")
             return
+        if (not self.escape_only and not state.safety_intent and not state.active_escape_intent
+                and not state.in_safe_mode and st.get("on_ground") is True
+                and st.get("alive", True)
+                and not any(st.get(flag) for flag in (
+                    "in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+                and not state.is_in_sealed_shelter()):
+            # 探图从孤柱顶起步时任何 move_to 都会失败；先挖自己的柱子落到地面（C-1559）。
+            pillar_escape = yield from pillar_descent.escape_pillar_top(ex, state, pos=cur, st=st)
+            if pillar_escape is not None:
+                if pillar_escape:
+                    return
+                raise Replan("站在孤柱顶但未确认安全下挖落地")
         dim, memo = _dim_of(st), memo_for(state)
         attempted_water_escape = False
 
@@ -5632,6 +5644,8 @@ class MineStone(Skill):
     _FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel"})
     _ORDINARY_ROCK = frozenset((*STONE_Targets, "andesite", "diorite", "granite", "tuff"))
     _CHEAP_PICKS = ("stone_pickaxe", "copper_pickaxe")
+    #: 用镐清掉但本来就不掉落的覆盖层；雪原/树冠下开阶几乎每格都会遇到。
+    _NO_PICK_CLEARANCE = frozenset(("snow", "snow_layer", "snow_block", "powder_snow", "leaves"))
 
     def _collected(self, state: "State", start: int) -> int:
         return total_cobble(state) - start + self._upgrade_spent
@@ -5747,7 +5761,14 @@ class MineStone(Skill):
 
     def _check_dig_tool(self, state: "State", result: dict) -> None:
         if result.get("warning"):
-            raise Replan(f"挖掘工具告警，停止采石：{result['warning']}")
+            # 用镐顺带清掉的松软覆盖层（雪层/雪块/细雪/树叶）本来就无掉落，
+            # 服务端 no proper tool 告警不代表镐级不可用；workstations(C-1111)、
+            # mine_return(C-1309) 对同一告警已按"只清覆盖层、不拾取"豁免。
+            dug = bare(result.get("dug"))
+            if dug and (dug in self._NO_PICK_CLEARANCE or dug.endswith("_leaves")):
+                card_hit("C-1560", f"清掉覆盖层 {dug} 的无掉落告警不当作镐废，继续采石")
+            else:
+                raise Replan(f"挖掘工具告警，停止采石：{result['warning']}")
         self._require_pickaxe(state)
 
     @staticmethod

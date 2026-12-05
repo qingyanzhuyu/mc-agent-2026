@@ -2,12 +2,12 @@
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from itertools import chain
-from time import monotonic
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, is_mine_night_window
-from .base import rec
+from .base import failure, rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import full_without_pickup_stack, is_protected_cell
 from .diamond_site import DIAMOND_ORES
@@ -36,7 +36,7 @@ from .shelter_terrain import needs_dry_state, shelter_blocks
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, foot_center
 from .surface_return import confirmed_surface, has_surface_exemption
 from .voxel_cache import track_local_mutation
-from .world_memo import memo_for
+from .world_memo import is_water_bucket_source, memo_for
 
 KIND = 'mine'
 MINE_WORK_MIN_FOOD = 18
@@ -716,9 +716,79 @@ def repair_mine_cut(ex, state, info):
     return cell in info['breach_plugs']
 
 
+def _water_source(block):
+    return is_water_bucket_source(bare((block or {}).get('name')), (block or {}).get('properties'))
+
+
+def _clear_wet_retreat(ex, state, dest):
+    """C-1574: clear water that blocks a recorded retreat tread instead of refusing the only way out."""
+    probes = tuple(dict.fromkeys((dest, *_faces(dest))))
+    blocks = _read(ex, probes)
+    wet = [p for p in (dest, _up(dest)) if bare(blocks.get(p, {}).get('name')) == 'water']
+    if not wet:
+        return False
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not st.get('pos'):
+        return False
+    sources = [p for p in probes
+               if p != _up(dest, -1) and _water_source(blocks.get(p))
+               and not overlaps_player_aabb(st['pos'], p) and can_reach_block(ex, st, p)]
+    sources.sort(key=lambda p: (p != dest, eye_to_block_dist(st, p)))
+    for cell in sources:
+        state.refresh_inventory(ex.client)
+        if state.count('bucket') < 1:
+            break
+        try:
+            with track_local_mutation(ex, state, cell, kind='fluid', dimension='overworld'):
+                receipt = ex.interact(pos=list(cell), item='bucket', stop_on=('hurt', 'death'), retries=0)
+        except Replan as err:
+            if failure(err)[0] == 'interrupted' or '抢占' in str(err):
+                raise
+            yield rec('interact', {'error_code': failure(err)[0]}, pos=list(cell), item='bucket',
+                      reason='mine_shelter_dry_retreat')
+            continue
+        yield rec('interact', receipt, pos=list(cell), item='bucket', reason='mine_shelter_dry_retreat')
+        if receipt.get('interrupted_by') or receipt.get('dimension_changed'):
+            raise Replan('清理封口矿道退路水源时受到安全中断')
+        state.refresh_inventory(ex.client)
+        card_hit('C-1574', '舀走堵在封口矿道退路上的水源，恢复干燥原路')
+        for _ in range(3):
+            if dry_footing(ex, dest, SOLID_SUPPORT):
+                return True
+            sleep(0.2)
+    blocks = _read(ex, probes)
+    wet = [p for p in (dest, _up(dest)) if bare(blocks.get(p, {}).get('name')) == 'water']
+    if not wet:
+        return True
+    # Without an empty bucket only a source cell can be replaced by a block; a flow with its
+    # source out of reach would refill and must stay a clean refusal.
+    if any(not _water_source(blocks.get(p)) for p in wet):
+        return False
+    state.refresh_inventory(ex.client)
+    if state.count(_BUILDING_BLOCK) < len(wet):
+        return False
+    for cell in wet:
+        state.refresh_inventory(ex.client)
+        pick = mine_plug_pick(state)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if pick is None or not st.get('pos') or not _can_place_from(ex, st, cell):
+            return dry_footing(ex, dest, SOLID_SUPPORT)
+        yield from _place(ex, state, st, cell)
+        card_hit('C-1574', '无空桶时用垫块替换封口矿道退路上的水源')
+        with track_local_mutation(ex, state, cell, kind='dig', dimension='overworld'):
+            result = ex.dig(list(cell), tool=pick, collect=False, stop_on=('hurt', 'death'), retries=0)
+        yield rec('dig', result, pos=list(cell), reason='mine_shelter_dry_retreat')
+        if (result.get('interrupted_by') or result.get('dimension_changed')
+                or not is_open_air_block(_read(ex, (cell,))[cell])):
+            raise Replan('清理封口矿道退路水源后未确认挖开')
+    return dry_footing(ex, dest, SOLID_SUPPORT)
+
+
 def _move_inside(ex, state, info, dest):
     if not dry_footing(ex, dest, SOLID_SUPPORT):
-        raise Replan('回封口矿道的原路不再干燥可站')
+        yield from _clear_wet_retreat(ex, state, dest)
+        if not dry_footing(ex, dest, SOLID_SUPPORT):
+            raise Replan('回封口矿道的原路不再干燥可站')
     pos = [dest[0] + 0.5, float(dest[1]), dest[2] + 0.5]
     result = ex.move_to(pos=pos, rng=0, timeout=5, retries=0, stop_on=('hurt', 'death'))
     yield rec('move_to', result, pos=pos)

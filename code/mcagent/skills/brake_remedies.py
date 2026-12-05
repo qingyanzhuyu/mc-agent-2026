@@ -109,6 +109,14 @@ def _standing(read, cell):
             and _standing_with(read, cell))
 
 
+def _gravity_standing(read, cell):
+    """A stance on a dry sand/gravel deposit whose own column reaches a solid floor."""
+    from .mine_exit_steps import intact_gravity_footing
+
+    stance = {p: read(p) for p in (cell, _above(cell, -1), _above(cell, 1))}
+    return intact_gravity_footing(lambda cells: {p: read(p) for p in cells}, cell, stance)
+
+
 def _can_place(ex, st, cell, read, *, reach=DIG_EYE_REACH):
     return (_name(read(cell)) in _AIR and not is_protected_cell(cell)
             and not overlaps_player_aabb(st["pos"], cell)
@@ -378,6 +386,9 @@ def secure_footing(ex, state):
     here = block_cell(st["pos"])
     read = _observe(ex)
     if _standing(read, here):
+        return True
+    if _gravity_standing(read, here):
+        card_hit("C-1571", "干燥砂砾/沙层下方承重已核验，原地站位无需再补脚格")
         return True
     if all(_name(read(_above(here, dy))) in _AIR for dy in (0, 1)) and (
         yield from _take_pad(ex, state, stance, st, _above(here, -1))

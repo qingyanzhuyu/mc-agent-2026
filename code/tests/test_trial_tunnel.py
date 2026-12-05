@@ -92,12 +92,28 @@ class FarTrialTunnelTests(unittest.TestCase):
         self.assertIn("dig", ex.acts)
         self.assertLessEqual(state.pos[1], -19)
 
-    def test_far_anchor_without_camp_or_recorded_mine_still_defers(self):
+    def test_underground_tread_without_camp_or_shaft_now_cuts_the_tunnel(self):
+        """C-1561：已知试炼密室坐标时不再要求先有同层接入，从当前地下站位直接开阶梯。"""
         _, ex, state, target = self._world(camp=False, shaft=False)
-        with self.assertRaises(EnvBlocked) as caught:
+        # 这条新路先按默认 32 格分段推进并保存已确认通路，下一趟从梯端续挖。
+        with self.assertRaises(EnvBlocked) as paused:
             drive(approach_buried_structure(ex, state, state.st, self.kind, target, excavate=True), ex)
-        self.assertIn("无同层或矿井接入", str(caught.exception))
-        self.assertEqual(ex.acts, [])
+        self.assertEqual(paused.exception.retry_after_s, 2.0)
+        [(anchor, path, complete)] = memo_for(state).landmark_accesses(self.kind)
+        self.assertEqual(anchor, target)
+        self.assertFalse(complete)
+        self.assertGreater(len(path), 20)  # 本趟沿矿道推进到分段上限，路线已保存供续挖
+        self.assertTrue(ex.acts)
+
+    def test_anchor_above_the_mine_tread_is_not_cut_upwards(self):
+        """C-1561 不放宽竖直方向：高差超过 3 格仍不向上硬凿。"""
+        _, ex, state, target = self._world(rise=4)
+        self.assertFalse(landmark_nav.trial_mine_tunnel_ready(
+            state, state.st, (0, -20, 0), target, in_mine=True,
+        ))
+        self.assertFalse(trial_tunnel_ready(state, state.st, target))
+        with self.assertRaisesRegex(EnvBlocked, "无同层或矿井接入"):
+            drive(approach_buried_structure(ex, state, state.st, self.kind, target, excavate=True), ex)
 
     def test_sealed_mine_tread_can_start_the_far_tunnel(self):
         _, ex, state, target = self._world(camp=True, shaft=False)

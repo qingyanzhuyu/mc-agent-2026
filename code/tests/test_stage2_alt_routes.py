@@ -290,16 +290,21 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
                 self.assertEqual(_grounded_cell(ex, state.st), stance)
 
     def test_grounded_cell_rejects_blocked_head_and_hazardous_edge(self):
+        # C-1561：只挡真危险——头格实心会窒息、脚格就是岩浆；被草皮盖住的头格放行。
         for pos, blocks in (
-            ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 65, 0): "tall_grass"}),
+            ((0.5, 64, 0.5), {(0, 63, 0): "stone", (0, 65, 0): "stone"}),
             ((0.1, 64, 0.5), {(-1, 63, 0): "stone", (0, 64, 0): "lava"}),
         ):
             with self.subTest(pos=pos, blocks=blocks):
                 ex, state = GridWorld(pos=pos, blocks=blocks).session()
                 with self.assertRaisesRegex(Replan, "脚下承重和净空未确认"):
                     _grounded_cell(ex, state.st)
+        grassy = GridWorld(pos=(0.5, 64, 0.5), blocks={(0, 63, 0): "stone", (0, 65, 0): "tall_grass"})
+        ex, state = grassy.session()
+        self.assertEqual(_grounded_cell(ex, state.st), (0, 64, 0))
 
-    def test_only_observed_thin_dry_snow_counts_as_clear_feet(self):
+    def test_snow_at_the_feet_no_longer_blocks_a_solid_dry_floor(self):
+        # C-1561：雪层不是岩浆/火/水没头，脚下实心且与岩浆隔开就放行装桶。
         for properties in ({"layers": 1}, {"layers": 4}, {}, {"layers": 1, "waterlogged": True}):
             with self.subTest(properties=properties):
                 world = GridWorld(blocks={(0, 63, 0): "stone"})
@@ -312,11 +317,16 @@ class FillLavaBucketAltRoutesTests(unittest.TestCase):
 
                 with patch.object(world, "get_block", with_snow):
                     ex, state = world.session()
-                    if properties == {"layers": 1}:
-                        self.assertEqual(_grounded_cell(ex, state.st), (0, 64, 0))
-                    else:
-                        with self.assertRaisesRegex(Replan, "脚下承重和净空未确认"):
-                            _grounded_cell(ex, state.st)
+                    self.assertEqual(_grounded_cell(ex, state.st), (0, 64, 0))
+
+    def test_ice_or_liquid_underfoot_still_rejects_the_lava_stance(self):
+        for floor in ("ice", "water"):
+            with self.subTest(floor=floor):
+                world = GridWorld(blocks={(0, 63, 0): floor})
+                world.st["dimension"] = "overworld"
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "脚下承重和净空未确认"):
+                    _grounded_cell(ex, state.st)
 
 
 class _BonusDiamondWorld(ScriptedWorld):

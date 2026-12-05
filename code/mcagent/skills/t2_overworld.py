@@ -40,7 +40,7 @@ from .landmark_nav import (
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
 from .nav import PLACE_REACH, NavRouteBlocked, overlaps_player_aabb
-from .night_shelter import hostile_clear, is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
+from .night_shelter import hostile_clear, safe_for_night_work, shelter_at_stance
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
@@ -48,8 +48,8 @@ from .recipes import RECIPES, SIGN_PLANKS, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, foot_center,
-    ray_clear_to_point,
+    block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos,
+    foot_center, ray_clear_to_point,
 )
 from .surface_return import is_underground
 from .t_common import cell_point, find_level_retreat, find_retreat, section_standable_cell
@@ -675,34 +675,59 @@ def _shallow_wading(st) -> bool:
             and not st.get("in_lava") and not st.get("on_fire"))
 
 
-def fishing_stance_safe(state, st):
-    wading = _shallow_wading(st)
-    if (bare(st.get("dimension") or "overworld") != "overworld"
-            or st.get("ready") is not True or st.get("alive") is False
-            or st.get("is_day") is not True
-            or st.get("submerged") or (st.get("on_ground") is not True and not wading)
-            or any(st.get(k) for k in ("is_sleeping", "dimension_changing", "held_controls"))
-            or type(st.get("health")) not in (int, float)
-            or state.safety_intent or state.active_escape_intent or state.get_in_wall()):
+def _point_blank_hostile(st) -> bool:
+    """C-1561：只有真贴身的敌怪才打断捞鱼；距离未知不当作敌情证据。"""
+    hostile = st.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, dict) else None
+    if type(dist) not in (int, float) or not math.isfinite(dist):
         return False
+    return dist < 3.0
+
+
+def _roofed_bank(state, st) -> bool:
+    """C-1561：已知矿道、封口掩体或头顶已观测的实体方块，都算夜间可以钓的“有顶岸边”。"""
     try:
-        origin = feet_pos(st)
+        x, y, z = block_cell(feet_pos(st))
     except Replan:
         return False
-    if (shelter_at_stance(state, st) is not None or is_in_known_mine(state, origin)
-            or state.has_contact_fire(st) or not hostile_clear(st, 6)):
+    if shelter_at_stance(state, st) is not None or is_in_known_mine(state, (x, y, z)):
+        return True
+    cache = voxel_cache_for(state)
+    dim = state.world_scope()[0]
+    for cell in ((x, y + 2, z), (x, y + 3, z)):
+        name = bare(cache.peek_block(cell, dimension=dim).get("name"))
+        if name and name not in AIR:
+            return True
+    return False
+
+
+def fishing_stance_safe(state, st):
+    """C-1561：只挡真危险。白天任何脚下实心的岸边都行；夜里只要求有顶或已知矿道。"""
+    wading = _shallow_wading(st)
+    hp = st.get("health")
+    if (bare(st.get("dimension") or "overworld") != "overworld"
+            or st.get("ready") is not True or st.get("alive") is False
+            or st.get("submerged") or st.get("in_lava") or st.get("on_fire")
+            or (st.get("on_ground") is not True and not wading)
+            or any(st.get(k) for k in ("is_sleeping", "dimension_changing", "held_controls"))
+            or type(hp) not in (int, float) or not math.isfinite(hp) or hp < 6
+            or state.get_in_wall() or state.has_contact_fire(st)):
         return False
-    # Reuse the worksite hazard checks, exempting only wading without submersion.
-    if not safe_for_night_work(state, {**st, "in_water": False} if wading else st, clear_dist=6, min_hp=8):
+    if _point_blank_hostile(st):
         return False
-    if st["health"] < 12 or not hostile_clear(st, 12) or is_night_pickaxe_window(st):
-        card_hit("C-1343", "原 C-1291：地表白天捞鱼采用六格清场与八点生命，不受夜间补镐窗限制")
+    if st.get("is_day") is not True and not _roofed_bank(state, st):
+        card_hit("C-1561", "夜间捞鱼只接受已知矿道或有顶的水边岸位")
+        return False
+    card_hit("C-1561", "脚下实心的干岸或矿道水边即放行捞鱼，不再要求六格清场")
+    if _shallow_wading(st):
+        card_hit("C-1240", "白天在未浸没的水边继续捞鱼")
+        card_hit("C-1531", "白天站在一格浅水里（头在水面之上）举桶捞鱼")
     return True
 
 
 def _require_fishing_stance(state, st):
     if not fishing_stance_safe(state, st):
-        raise Replan("捞鱼需要白天安全的干岸或未浸没水边站位")
+        raise Replan("捞鱼站位不是脚下实心的岸边，或贴身有敌怪")
     if _shallow_wading(st):
         card_hit("C-1240", "白天在未浸没的水边继续捞鱼")
         card_hit("C-1531", "白天站在一格浅水里（头在水面之上）举桶捞鱼")

@@ -305,6 +305,8 @@ class SideQuestTests(unittest.TestCase):
         memo = memo_for(self.state)
         memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, -40, 0))
         memo.record_landmark("deep_dark", (8, -40, 0))
+        # C-1561：深暗支线要有具体幽匿坐标才进候选，不能只凭群系名。
+        memo.record_landmark("sculk_sensor", (8, -40, 0))
         planner = self.planner(HONEY, gid)
         decision = planner.select(self.state, [])
         self.assertEqual(decision.objective.goal_id, gid)
@@ -331,6 +333,7 @@ class SideQuestTests(unittest.TestCase):
             "mine_cells": ((0, Y, 0),),
         })
         memo_for(state).record_landmark("deep_dark", (6, Y, 0))
+        memo_for(state).record_landmark("sculk_sensor", (6, Y, 0))
         decision = self.planner("avoid_vibration").select(state, [])
         drive(decision.skill, ex, state)
         self.assertEqual(state.pos, [0.5, Y, 0.5])

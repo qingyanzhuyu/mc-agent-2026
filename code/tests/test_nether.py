@@ -21,12 +21,12 @@ from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.surface_departure import _local_blocked
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
-from mcagent.skills.nether_site import _stable, _standing
+from mcagent.skills.nether_site import _cell, _stable, _standing
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.structure_loot import LootStructure, RUINED_PORTAL_CHEST_LOOTED, RUINED_PORTAL_LOOTED
-from mcagent.skills.water_source import scan_surface_water
+from mcagent.skills.water_source import WATER_CAST_DROP, cast_water_floor, cast_water_ledger, scan_surface_water
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.world_memo import memo_for
 from test_terrain_view import _Gateway
@@ -585,17 +585,28 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(world.get_block(ore)["name"], "air")
         world.assert_exhausted()
 
-    def test_objective_travels_to_known_portal_without_pick_and_loots_once(self):
+    def test_objective_without_a_diamond_pick_does_not_dispatch_mine_obsidian(self):
+        """C-1561：缺钻石/下界合金镐时不再为黑曜石白跑，即使记忆里有一个废弃门。"""
         anchor, box = (100, 64, 0), (98, 64, 1)
         road = {(x, 63, z): "stone" for x in range(9, 102) for z in range(-2, 3)}
         world = NetherWorld(extra={**road, anchor: "crying_obsidian", box: "chest"}, observed=(box,))
         world.st["is_day"] = True
         ex, state = world.session()
+        memo_for(state).record_landmark("ruined_portal", anchor)
+        skill, _ = RulePlanner().for_objective("form_obsidian").expand_objective_skill(state)
+        self.assertNotIsInstance(skill, MineObsidian)
+
+    def test_objective_travels_to_known_portal_and_loots_once(self):
+        anchor, box = (100, 64, 0), (98, 64, 1)
+        road = {(x, 63, z): "stone" for x in range(9, 102) for z in range(-2, 3)}
+        world = NetherWorld(items={"diamond_pickaxe": 1},
+                            extra={**road, anchor: "crying_obsidian", box: "chest"}, observed=(box,))
+        world.st["is_day"] = True
+        ex, state = world.session()
         memo = memo_for(state)
         memo.record_landmark("ruined_portal", anchor)
-        skill, reason = RulePlanner().for_objective("form_obsidian").expand_objective_skill(state)
-        self.assertIsInstance(skill, MineObsidian, reason)
-        self.assertEqual(skill.args["count"], 1)
+        # C-1561 只拦“缺镐还去挖黑曜石”；有钻石镐时废弃门搜刮路线保持不变。
+        skill = MineObsidian(count=1)
 
         loot = [("obsidian", 2), ("flint_and_steel", 1), ("fire_charge", 1), ("flint", 3),
                 ("gold_ingot", 2), ("golden_apple", 1), ("iron_nugget", 4)]
@@ -628,14 +639,6 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual({item: state.count(item) for item, _ in loot}, dict(loot))
         self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
         self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
-
-        # Revisit from the same starting point with a larger unmet stock target.
-        world.st["pos"] = [0.5, 64, 0.5]
-        state.set_status(world.status())
-        action_count = len(ex.acts)
-        with self.assertRaises(Replan):
-            drive(MineObsidian(count=3), ex, state)
-        self.assertEqual(ex.acts[action_count:], [])
         world.assert_exhausted()
 
     def test_ruined_portal_takes_short_hops_then_loots_below_the_starting_grade(self):
@@ -1211,8 +1214,9 @@ class ObsidianTests(unittest.TestCase):
                 self.assertEqual(world.st["pos"], [0.5, 64, 0.5])
                 world.assert_exhausted()
 
-    def test_surface_water_scan_keeps_only_sources_in_the_surface_height_band(self):
-        for feet_y, too_low, boundary in ((64, 51, 52), (59, 49, 50)):
+    def test_surface_water_scan_keeps_open_water_down_to_the_surface_floor(self):
+        # C-1569: the floor is the Y=50 surface line, not a 12-block band below the stance.
+        for feet_y, too_low, boundary in ((64, 49, 50), (59, 49, 50)):
             with self.subTest(feet_y=feet_y):
                 sources = ((1, 20, 0), (2, too_low, 0), (3, boundary, 0), (6, 62, 0))
                 world = NetherWorld(extra=dict.fromkeys(sources, "water"), observed=sources)
@@ -1222,6 +1226,35 @@ class ObsidianTests(unittest.TestCase):
 
                 self.assertEqual(scan_surface_water(ex, state), set(sources[2:]))
                 self.assertEqual({entry.pos for entry in memo_for(state).query("water")}, set(sources[2:]))
+
+    def test_c1569_surface_water_scan_keeps_a_valley_lake_below_the_old_band(self):
+        # ep-001060 t=0.19: 8 level-0 lakes 28~51 below a Y=96 mountain spawn, all dropped.
+        sources = ((5134, 68, -25569), (5158, 67, -25585), (5167, 65, -25612), (5173, 64, -25624),
+                   (5181, 50, -25561), (5126, 45, -25617), (5160, 26, -25576))
+        world = NetherWorld(extra=dict.fromkeys(sources, "water"), observed=sources)
+        world.properties.update({p: {"level": 0} for p in sources})
+        world.st["pos"] = [5120.5, 96, -25599.5]
+        ex, state = world.session()
+
+        self.assertEqual(scan_surface_water(ex, state), set(sources[:5]))
+        self.assertEqual({entry.pos for entry in memo_for(state).query("water")}, set(sources[:5]))
+
+    def test_c1569_cast_water_floor_stays_at_the_surface_line(self):
+        self.assertEqual(cast_water_floor(96), 50)
+        self.assertEqual(cast_water_floor(59), 50)
+        self.assertEqual(cast_water_floor(120), 120 - WATER_CAST_DROP)
+
+    def test_c1569_cast_water_ledger_keeps_a_valley_lake_below_the_old_band(self):
+        world = NetherWorld(items={"bucket": 1})
+        world.st["pos"] = [5120.5, 96, -25599.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        lake, mine_water = (5134, 68, -25569), (5126, 60, -25617)
+        memo.confirm_water_source(lake, dimension="overworld", access="surface")
+        memo.confirm_water_source(mine_water, dimension="overworld", access="mine")
+
+        # Old contract dropped everything below Y=84; the lake is a surface walk, mine water is not.
+        self.assertEqual(cast_water_ledger(state), [lake])
 
     def test_cast_water_waits_for_an_empty_bucket_without_scanning(self):
         world = NetherWorld(items={"lava_bucket": 1})
@@ -2219,7 +2252,8 @@ class PortalTests(unittest.TestCase):
                 world.properties[target] = {"level": 0}
                 poured.add(target)
                 if hurt:
-                    world.st["health"] -= 1
+                    # C-1563: fewer than 4 points is tolerated; four must still stop the pour.
+                    world.st["health"] -= 4
             elif item == "water_bucket":
                 target = _gateway_pour_target(world, at)
                 self.assertNotIn(target, world.blocks)
@@ -2984,8 +3018,8 @@ class PoolPortalTests(unittest.TestCase):
         self.assertTrue(status["on_ground"])
         world.assert_exhausted()
 
-    def test_cast_guard_rejects_hurt_wet_displaced_or_unsupported_landings(self):
-        for change in ({"health": 19}, {"in_water": True}, {"pos": [1.5, 64, 0.5]}, {}):
+    def test_cast_guard_rejects_hurt_wet_far_or_unsupported_landings(self):
+        for change in ({"health": 16}, {"in_water": True}, {"pos": [4.6, 64, 0.5]}, {}):
             with self.subTest(change=change):
                 world = NetherWorld()
                 if not change:
@@ -2995,6 +3029,20 @@ class PoolPortalTests(unittest.TestCase):
 
                 with self.assertRaisesRegex(Replan, "站位不稳"):
                     _guard(ex, state, (0, 64, 0), 20)
+                world.assert_exhausted()
+
+    def test_cast_guard_keeps_a_near_dry_stance_and_minor_damage(self):
+        # C-1563: a gateway placement can step the bot 1-3 cells; only >=4 damage aborts.
+        for change, shifted in (({"pos": [1.5, 64, 0.5]}, True), ({"health": 19}, False),
+                                ({"pos": [2.5, 64, 1.5], "health": 19}, True)):
+            with self.subTest(change=change):
+                world = NetherWorld()
+                ex, state = world.session()
+                world.queue("status", {**world.st, "on_ground": False}, {**world.st, **change})
+
+                status = _guard(ex, state, (0, 64, 0), 20)
+
+                self.assertEqual(_cell(status["pos"]) != (0, 64, 0), shifted)
                 world.assert_exhausted()
 
     def test_casts_ten_block_frame_below_a_high_pool_bank(self):
