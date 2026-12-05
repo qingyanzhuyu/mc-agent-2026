@@ -119,14 +119,20 @@ class CatchFishSwimTests(unittest.TestCase):
         self.assertEqual(state.count("cod_bucket"), 1)
         self.assertFalse(state.st["in_water"])
 
-    def test_night_enemy_low_hp_and_covered_water_never_launch(self):
-        for options in ({"day": False}, {"enemy": True}, {"hp": 13}, {"roof": True}):
+    def test_night_open_water_and_critically_low_hp_never_launch(self):
+        """C-1561：只挡真危险——夜里没有顶的岸位、生命不足 6、贴身敌怪。"""
+        for options in ({"day": False}, {"hp": 5}):
             with self.subTest(options=options):
                 world = Pool(**options)
                 with self.assertRaises(Replan):
                     self.run_skill(world)
                 self.assertTrue(world.st["on_ground"])
                 self.assertFalse(any(action == "control" for action, _ in world.calls))
+        world = Pool()
+        world.st["nearest_hostile"] = {"id": 12, "name": "drowned", "dist": 2.0}
+        with self.assertRaises(Replan):
+            self.run_skill(world)
+        self.assertFalse(any(action == "control" for action, _ in world.calls))
 
     def test_night_and_drowned_allow_in_reach_shore_catch(self):
         for options in ({"day": False}, {"enemy": True}):

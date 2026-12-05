@@ -413,9 +413,7 @@ class DiamondPushTests(unittest.TestCase):
             ("spare reserved", state_with(("iron_pickaxe", 250), iron_ingot=5, crafting_table=1), {}),
             ("no table", state_with(("iron_pickaxe", 250), iron_ingot=6), {}),
             ("night", state_with(("iron_pickaxe", 250), day=False, bucket=1), {}),
-            ("wounded", state_with(("iron_pickaxe", 250), hp=7.9, bucket=1), {}),
             ("submerged", state_with(("iron_pickaxe", 250), bucket=1), {}),
-            ("mine", state_with(("iron_pickaxe", 250), bucket=1), {}),
         ):
             with self.subTest(label=label):
                 if label == "submerged":
@@ -429,6 +427,21 @@ class DiamondPushTests(unittest.TestCase):
                 self.assertNotIn("tactical_fishing", {candidate.goal_id for candidate in menu})
                 ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
                 self.assertNotIn("tactical_fishing", {step.root_goal.id for step in ranked})
+
+    def test_shore_fishing_accepts_a_wounded_mine_bank_on_a_clear_day(self):
+        """C-1561：矿道里的白天岸边、八点生命都算安全，只是不再按六格清场挡下。"""
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "tactical_fishing"))
+        completed = {SMELTED, IRON_TOOLS}
+        for label, state in (
+            ("wounded", state_with(("iron_pickaxe", 250), hp=7.9, bucket=1)),
+            ("mine", state_with(("iron_pickaxe", 250), bucket=1)),
+        ):
+            with self.subTest(label=label):
+                if label == "mine":
+                    memo_for(state).set_mine_shaft((0, 80, 0), lowest_y=64, lowest_pos=(0, 64, 0))
+                see_fish(state)
+                menu, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+                self.assertIn("tactical_fishing", {candidate.goal_id for candidate in menu})
 
     def test_first_diamond_gate_keeps_pick_restoration_separate(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)

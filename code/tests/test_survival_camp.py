@@ -42,7 +42,8 @@ class SleepCraftSafetyTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
 
     def test_unarmored_open_air_and_armored_near_hostile_each_block_crafting(self):
-        for armor, hostile in ((0, None), (6, 24)):
+        # C-1561：合床只拦 8 格内同层敌怪；24 格外的敌情不再阻止原地合床。
+        for armor, hostile in ((0, None), (6, 5)):
             with self.subTest(armor=armor, hostile=hostile):
                 world = self.world(armor=armor, hostile=hostile)
                 ex, state = world.session()
@@ -84,7 +85,8 @@ class SleepCraftSafetyTests(unittest.TestCase):
         world.queue("find_blocks", {"blocks": [{"name": "crafting_table", "pos": list(table)}]})
 
         def arrive(world, **_):
-            world.st.update(pos=[5.5, 84.0, 0.5], nearest_hostile={"name": "zombie", "dist": 20})
+            # C-1561：只有 8 格内同层的敌怪才中止原地合床。
+            world.st.update(pos=[5.5, 84.0, 0.5], nearest_hostile={"name": "zombie", "dist": 5.0})
             return {"pos": world.st["pos"]}
 
         world.queue("move_to", arrive)

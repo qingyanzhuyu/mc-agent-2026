@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Optional, Sequence
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from ..skills.items import bare
 
@@ -34,6 +35,10 @@ _OVERWORLD_UNDERGROUND = frozenset({
 _DEEP_UNDERGROUND = frozenset({"deep_dark", "ancient_city"})
 # 主线/终局链的支线前哨：已有专门的 stronghold/village 前置与返表逻辑，不按“顺手支线”限距。
 MAINLINE_LANDMARK_GOALS = frozenset({"follow_ender_eye", "trade"})
+# C-1561: `biome_quick_action` 只有记忆里已有具体目标坐标时才选，没有就 0 秒白跑。
+_BIOME_ACTION_TARGETS = {
+    "avoid_vibration": ("sculk_sensor", "calibrated_sculk_sensor", "sculk_catalyst", "sculk_shrieker"),
+}
 # 近场实体目标由各自的 48 格观测门判断，没锚点时不额外拦。
 _EXACT_TARGETS = frozenset({
     "brush_armadillo", "ride_a_boat_with_a_goat", "spyglass_at_parrot", "tadpole_in_a_bucket",
@@ -72,10 +77,27 @@ def side_goal_entry_blocked(
         return f"技能当前不可启动：{reason}"
     if goal.id in _EXACT_TARGETS:
         return ""  # 近场实体目标由 48 格观测门与技能自身的目标搜索负责。
-    return _route_blocked(
+    if reason := _route_blocked(
         goal, state, status, memo,
         distance_cap=not side_trip and goal.score <= QUICK_SIDE_MAX_SCORE,
-    )
+    ):
+        return reason
+    return _biome_action_target_blocked(goal, state, memo)
+
+
+def _biome_action_target_blocked(goal, state, memo) -> str:
+    """C-1561：深暗避震等群系顺手动作要先有具体目标方块坐标，不能只凭群系名入选。"""
+    if getattr(goal, "skill", "") != "biome_quick_action":
+        return ""
+    action = str(goal.args_dict.get("action") or "")
+    tags = _BIOME_ACTION_TARGETS.get(action)
+    if not tags:
+        return ""
+    dim = state.world_scope()[0]
+    if any(memo.landmarks(tag, dimension=dim) for tag in tags):
+        return ""
+    card_hit("C-1561", f"{action} 记忆里没有具体目标坐标，不送进候选")
+    return f"记忆里没有 {action} 的目标坐标，先探索记录再选"
 
 
 def _cannot_start(goal, state, registry: Optional[dict]) -> str:

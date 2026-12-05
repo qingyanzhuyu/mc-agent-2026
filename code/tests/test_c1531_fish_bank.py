@@ -122,17 +122,21 @@ class ShallowAndBankFishingTests(unittest.TestCase):
         self.assertEqual(state.count("axolotl_bucket"), 1)
         self.assertFalse(any(name == "move_to" for name, _ in world.calls))
 
-    def test_travel_check_allows_leaving_a_known_mine_but_blocks_when_submerged(self):
-        """C-1531：出发只拦硬风险；站在自家矿道里不再 0 秒 Replan。"""
-        world = Waters(pos=(0.5, 64.0, 0.5), blocks=_water_pool(3, 10), fish=(6.0, 62.5, 0.5))
-        ex, state = world.session()
+    def test_travel_check_allows_a_roofed_mine_bank_and_blocks_night_open_water(self):
+        """C-1561：有顶矿道岸位夜里也能钓；没有顶的露天岸位夜里仍等天亮。"""
+        roofed = Waters(pos=(0.5, 64.0, 0.5), blocks=_water_pool(3, 10), fish=(6.0, 62.5, 0.5))
+        ex, state = roofed.session()
         memo_for(state).set_mine_shaft((0, 66, 0), lowest_pos=(0, 63, 0),
                                        route=[(0, 66, 0), (0, 65, 0), (0, 64, 0), (0, 63, 0)])
         _require_fishing_travel(state, state.st)  # 不抛：矿道里也能出发去水域
         with self.assertRaises(Replan):
             _require_fishing_travel(state, {**state.st, "submerged": True})
+        _require_fishing_travel(state, {**state.st, "is_day": False, "time_of_day": 16000})
+
+        open_world = Waters(pos=(0.5, 64.0, 0.5), blocks=_water_pool(3, 10), fish=(6.0, 62.5, 0.5))
+        _, night_state = open_world.session()
         with self.assertRaises(EnvBlocked) as night:
-            _require_fishing_travel(state, {**state.st, "is_day": False, "time_of_day": 16000})
+            _require_fishing_travel(night_state, {**night_state.st, "is_day": False, "time_of_day": 16000})
         self.assertEqual(night.exception.wake_on, "day")
 
 

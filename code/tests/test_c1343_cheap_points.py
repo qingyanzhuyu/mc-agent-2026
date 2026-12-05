@@ -257,13 +257,16 @@ class CheapMaterialTests(unittest.TestCase):
 
 class FishingTests(unittest.TestCase):
     def test_safe_at_dusk_and_eight_hp_with_hostile_outside_six(self):
+        # C-1561：白天只挡真危险（贴身敌怪、岩浆/火、浸没）；八点生命与十格敌情不再拦。
         world = CombatWorld()
         world.st.update(is_day=True, time_of_day=11900, health=8,
                         nearest_hostile={"name": "drowned", "dist": 10})
         _, state = world.session()
         self.assertTrue(fishing_stance_safe(state, state.st))
-        self.assertFalse(fishing_stance_safe(state, {**state.st, "health": 7.9}))
-        self.assertFalse(fishing_stance_safe(state, {**state.st, "nearest_hostile": {"dist": 5.9}}))
+        self.assertTrue(fishing_stance_safe(state, {**state.st, "health": 7.9}))
+        self.assertTrue(fishing_stance_safe(state, {**state.st, "nearest_hostile": {"dist": 5.9}}))
+        self.assertFalse(fishing_stance_safe(state, {**state.st, "health": 5.9}))
+        self.assertFalse(fishing_stance_safe(state, {**state.st, "nearest_hostile": {"dist": 2.0}}))
         self.assertFalse(fishing_stance_safe(state, {**state.st, "is_day": False}))
 
     def test_fishing_water_route_keeps_the_relaxed_dry_stance(self):

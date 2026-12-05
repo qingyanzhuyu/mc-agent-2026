@@ -89,6 +89,10 @@ class MineObsidian(Skill):
     def can_start(self, state):
         if self.args["fill_bucket"]:
             return state.ready and _dimension(state.st) == "overworld" and bool(state.count("bucket"))
+        if state.count(OBSIDIAN) < self.args["count"] and not _durable_pick(state):
+            # C-1561: a ruined-portal chest does not justify a long trip that still cannot mine obsidian.
+            card_hit("C-1561", "缺钻石/下界合金镐，mine_obsidian 不进候选")
+            return False
         return super().can_start(state)
 
     @classmethod

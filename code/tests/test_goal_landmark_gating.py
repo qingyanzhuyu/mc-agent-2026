@@ -440,7 +440,8 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
     def test_nearby_hostile_without_damage_suspends_before_next_leg(self):
         world, ex, _, route = self._route(96)
         next(route)
-        world.st["nearest_hostile"] = {"name": "creeper", "dist": 6}
+        # C-1561：白天血量≥12、饱食≥10 时只有 ≤3 格贴身敌怪才挂起；贴脸苦力怕仍拦。
+        world.st["nearest_hostile"] = {"name": "creeper", "dist": 2}
         with self.assertRaises(EnvBlocked) as blocked:
             drive(route, ex)
         self.assertEqual(blocked.exception.missing_predicate, "safe_landmark_travel")

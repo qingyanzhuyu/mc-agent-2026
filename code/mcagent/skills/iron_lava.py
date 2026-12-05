@@ -266,7 +266,40 @@ def _grounded_cell(ex, status):
                 raise EnvBlocked("当前站在冰盖水面，离开冰面后再取浆",
                                  missing_predicate="lava_dry_shore", searched_volume="当前脚下两层",
                                  wake_on="chunk_moved")
+    if status.get("on_ground") is True and _relaxed_lava_floor(ex, cell, snapshot=snapshot) \
+            and _lava_gap_clear(ex, status, cell):
+        # C-1561: the server already confirms standing on a solid block; only a point-blank
+        # lava cell or a solid head still blocks the scoop.
+        card_hit("C-1561", "脚下由服务端确认落地且与岩浆隔一格，承重/净空读不全也去装桶")
+        return cell
     raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
+
+
+def _relaxed_lava_floor(ex, cell, *, snapshot=None) -> bool:
+    """C-1561：脚下不是流体也不是会化水的冰层。"""
+    name = bare(mining_block(ex, _stance_cells(cell)[0], snapshot=snapshot).get("name"))
+    return name not in MINE_FLUIDS and name not in ("ice", "frosted_ice", "packed_ice", "blue_ice")
+
+
+def _lava_gap_clear(ex, status, cell=None) -> bool:
+    """C-1561：脚格/头格没有岩浆，贴身四向也与岩浆隔一格；头格实心会窒息。"""
+    if cell is None:
+        try:
+            x, y, z = block_cell(status["pos"])
+        except (KeyError, Replan):
+            return False
+        probe = status
+    else:
+        x, y, z = cell
+        probe = {**status, "pos": [x + 0.5, float(y), z + 0.5]}
+    feet = mining_block(ex, (x, y, z), force=True)
+    head = mining_block(ex, (x, y + 1, z), force=True)
+    if bare(feet.get("name")) in LAVA_BLOCKS or bare(head.get("name")) in LAVA_BLOCKS:
+        return False
+    info = BLOCK_TABLE.get(bare(head.get("name")))
+    if info is not None and info.collision == "block":
+        return False
+    return not lava_at_stance_edge(ex, probe)
 
 
 def _leave_water_for_lava(ex, state, status):
@@ -1657,7 +1690,13 @@ class FillLavaBucket(Skill):
             landings = ((x, y, z), (x, y - 1, z))
             terrain = _stance_snapshot(ex, landings, force=True)
             if not any(_dry_stance(ex, cell, force=True, snapshot=terrain) for cell in landings):
-                raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
+                # C-1561: a solid dry floor with at least one cell of lava gap is enough to land and scoop.
+                landing = next((cell for cell in landings
+                                if _dry_support(mining_block(ex, _stance_cells(cell)[0], snapshot=terrain))
+                                and _lava_gap_clear(ex, status, cell)), None)
+                if landing is None:
+                    raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
+                card_hit("C-1561", "下方是实心干底且与岩浆隔一格，落地后直接装桶")
             status = settle_dry_landing(ex, state)
             if ((state.world_scope(), state.connection_epoch, ex._preempt_epoch) != scope
                     or state.safety_intent or state.hp < hp or state.last_hurt_at > hurt_at

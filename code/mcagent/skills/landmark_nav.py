@@ -23,7 +23,10 @@ from .buried_landmark import (
     access_route, blocked_access, buried_access_retry_remaining, buried_work_ready, is_buried,
     is_buried_route_failure, nearby_shaft_route, shallow_cave_anchor, underground_start,
 )
-from .diamond_camp import trial_tunnel_budget_s, trial_tunnel_cells, trial_tunnel_ready
+from .diamond_camp import (
+    TRIAL_TUNNEL_MAX_DIST, TRIAL_TUNNEL_MAX_DROP,
+    trial_tunnel_budget_s, trial_tunnel_cells, trial_tunnel_ready,
+)
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .landmark_surface import SurfaceRepairMiss, repair_surface_leg
 from .mine_return import is_in_known_mine, is_underground_in_mine
@@ -409,6 +412,30 @@ _BLOCKER_LABELS = {
 }
 
 
+_POINT_BLANK_TRAVEL_HOSTILE = 3.0
+
+
+def _point_blank_hostile(st: Mapping[str, Any]) -> bool:
+    """C-1561：只有贴身敌怪算硬风险；距离未知不当作敌情证据。"""
+    hostile = st.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else hostile
+    if type(dist) not in (int, float) or not math.isfinite(dist):
+        return False
+    return dist < _POINT_BLANK_TRAVEL_HOSTILE
+
+
+def _day_travel_open(state: State, st: Mapping[str, Any]) -> bool:
+    """C-1561：白天血量≥12、饱食≥10、无贴身敌怪就出发，不再要求其它安全出行条件。"""
+    hp, food = st.get("health"), st.get("food")
+    return (st.get("is_day") is True and st.get("ready") is not False and st.get("alive") is not False
+            and type(hp) in (int, float) and math.isfinite(hp) and hp >= 12.0
+            and type(food) in (int, float) and math.isfinite(food) and food >= 10.0
+            and not any(st.get(flag) for flag in
+                        ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+            and not state.in_safe_mode and not state.safety_intent and not state.get_active_escape()
+            and not _point_blank_hostile(st))
+
+
 def landmark_travel_blocker(
     state: State, st: Mapping[str, Any], *, night: bool, ignore_recent_hurt: bool = False,
     dest: Any = None,
@@ -419,6 +446,13 @@ def landmark_travel_blocker(
     reason = ""
     if st.get("on_ground") is False:
         reason = "airborne"
+    elif not night and _point_blank_hostile(st):
+        hostile = st.get("nearest_hostile") or {}
+        dist = hostile.get("dist") if isinstance(hostile, Mapping) else 0.0
+        reason = f"hostile:{bare(hostile.get('name')) or 'hostile'}@{float(dist):.1f}m"
+    elif not night and _day_travel_open(state, st):
+        card_hit("C-1561", "白天血量≥12、饱食≥10、无贴身敌怪，地标出行直接放行")
+        return ""
     else:
         hp = st.get("health", 20.0)
         if type(hp) not in (int, float) or not math.isfinite(hp) or hp <= _MIN_DAY_HP:
@@ -1020,6 +1054,20 @@ def _cave_connection(
     return nav._stand_waypoint(ex, state, dim, stands, support=travel.solid), False
 
 
+def trial_mine_tunnel_ready(
+    state: State, st: Mapping[str, Any], current: Cell, target: Cell, *, in_mine: bool,
+) -> bool:
+    """C-1561：已知试炼密室坐标时，从当前矿道直接朝它挖阶梯，不再要求同层接入。"""
+    if (not in_mine or st.get("alive") is False or st.get("on_ground") is not True
+            or state.safety_intent or state.world_scope()[0] != "overworld"):
+        return False
+    if target[1] - current[1] > _TRIAL_ANCHOR_RISE or current[1] - target[1] > TRIAL_TUNNEL_MAX_DROP:
+        return False
+    if _horizontal_distance(current, target) > TRIAL_TUNNEL_MAX_DIST:
+        return False
+    return any(state.count(pick) for pick in STONE_OR_BETTER_PICKS)
+
+
 def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
     force_descent: bool = False, strict_cave_entry: bool = False,
@@ -1054,6 +1102,12 @@ def approach_buried_structure(
                         and target[1] <= current[1] + _TRIAL_ANCHOR_RISE
                         and (_horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS or trial_start))
     local_start = local_start or trial_mine_start
+    # C-1561: when no local/camp route exists, a known trials coordinate in this mine is enough
+    # to cut a stair toward it; no same-level access is required first.
+    trial_known = (not local_start and can_start_locally
+                   and trial_mine_tunnel_ready(state, st, current, target, in_mine=in_mine))
+    if trial_known:
+        local_start = True
     buried = is_buried(kind, st, target) and (excavate or not shallow)
     if not (in_mine or local_geode_descent or local_start or access or buried
             or (excavate and force_descent and target[1] < current[1])):
@@ -1088,6 +1142,8 @@ def approach_buried_structure(
         connection, joins_path = _cave_connection(travel, current, target, path)
         if connection is None:
             if local_start and not complete:
+                if trial_known:
+                    card_hit("C-1561", f"已知试炼密室 {target}，从当前矿道直接开阶梯，不要求同层接入")
                 # Preserve the existing covered descent without retreating to a shaft mouth.
                 path = ()
             elif cave_underground:

@@ -352,7 +352,7 @@ def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISH
     if not live and not fishing_water_anchor_seen(state, st, memo):
         return "附近没有观察到可捞的鱼"
     if not fishing_stance_safe(state, st):
-        return "捞鱼需要主世界白天的安全干岸或浅水站位（六格清场，生命至少 8）"
+        return "捞鱼需要主世界脚下实心的岸边站位（夜间要有顶或在矿道里）"
     if not iron_pick_count(state):
         return "捞鱼须先备齐铁级镐"
     if not fishing_bucket_ready(state, st, memo):

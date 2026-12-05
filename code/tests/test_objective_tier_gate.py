@@ -71,6 +71,8 @@ class ObjectiveTierGateTests(unittest.TestCase):
         }
         self.state.set_status({**self.state.st, "nearest_hostile": None})
         memo = memo_for(self.state)
+        # C-1561：深暗支线还要求具体的幽匿目标坐标，不只群系锚点。
+        memo.record_landmark("sculk_sensor", [6, 37, 0])
         for kind, pos in (("deep_dark", [6, 37, 0]), ("jagged_peaks", [6, 64, 0]),
                           ("stronghold", [7, 36, 0]), ("warm_ocean_ruins", [8, 60, 0]),
                           ("pillager_outpost", [12, 64, 0])):

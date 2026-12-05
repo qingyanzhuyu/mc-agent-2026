@@ -61,10 +61,24 @@ class DeepDarkEntryGateTests(_MemoCase):
         memo = memo_for(state)
         memo.record_landmark("deep_dark", (8, -40, 0))
         memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, -40, 0))
+        # C-1561：群系锚点不等于目标坐标，记忆里要有幽匿方块坐标才会真的走到目标。
+        memo.record_landmark("sculk_sensor", (8, -40, 0))
         self.assertEqual(side_goal_entry_blocked(GOAL_MAP["avoid_vibration"], state, state.st, memo,
                                                  registry=REGISTRY), "")
         menu, _ = collect_objective_candidates(state, ledger=(GOAL_MAP["avoid_vibration"],))
         self.assertIn("avoid_vibration", {row.goal_id for row in menu})
+
+    def test_deep_dark_biome_without_a_sculk_target_is_not_a_candidate(self):
+        """C-1561：只有深暗群系、没有幽匿方块坐标时不再送进菜单白跑。"""
+        state = _state()
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0}]})
+        memo = memo_for(state)
+        memo.record_landmark("deep_dark", (8, -40, 0))
+        memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, -40, 0))
+        reason = side_goal_entry_blocked(GOAL_MAP["avoid_vibration"], state, state.st, memo, registry=REGISTRY)
+        self.assertIn("目标坐标", reason)
+        menu, _ = collect_objective_candidates(state, ledger=(GOAL_MAP["avoid_vibration"],))
+        self.assertEqual(menu, [])
 
 
 class SurfaceRouteGateTests(_MemoCase):
@@ -141,14 +155,19 @@ class LandmarkTravelFrontTests(_MemoCase):
         state = _state()
         self.assertTrue(nav.landmark_travel_ready(state, self._status([0.5, 64.0, 6.5]), night=False))
 
-    def test_active_hostile_six_blocks_ahead_blocks_day_travel(self):
+    def test_six_block_hostile_ahead_no_longer_blocks_day_travel(self):
+        """C-1561：白天血量≥12、饱食≥10 时只拦贴身敌怪，6 格外的不再挂起。"""
         state = _state()
-        self.assertFalse(nav.landmark_travel_ready(state, self._status([0.5, 64.0, -5.5]), night=False))
+        self.assertTrue(nav.landmark_travel_ready(state, self._status([0.5, 64.0, -5.5]), night=False))
+
+    def test_point_blank_hostile_still_blocks_day_travel(self):
+        state = _state()
+        self.assertFalse(nav.landmark_travel_ready(state, self._status([0.5, 64.0, -1.5]), night=False))
 
     def test_route_destination_decides_ahead_instead_of_the_stale_yaw(self):
         state = _state()
-        # The zombie is behind (yaw=0 faces -Z); a route heading +Z puts it in front.
-        st = self._status([0.5, 64.0, 6.5])
+        # C-1561 只在血量不足 12 时才回落到按路线方向判断；贴身敌怪则不分方向。
+        st = self._status([0.5, 64.0, 6.5], hp=11)
         self.assertTrue(nav.landmark_travel_ready(state, st, night=False, dest=(0, 64, -20)))
         self.assertFalse(nav.landmark_travel_ready(state, st, night=False, dest=(0, 64, 20)))
 

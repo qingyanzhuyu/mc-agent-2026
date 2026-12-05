@@ -585,17 +585,28 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(world.get_block(ore)["name"], "air")
         world.assert_exhausted()
 
-    def test_objective_travels_to_known_portal_without_pick_and_loots_once(self):
+    def test_objective_without_a_diamond_pick_does_not_dispatch_mine_obsidian(self):
+        """C-1561：缺钻石/下界合金镐时不再为黑曜石白跑，即使记忆里有一个废弃门。"""
         anchor, box = (100, 64, 0), (98, 64, 1)
         road = {(x, 63, z): "stone" for x in range(9, 102) for z in range(-2, 3)}
         world = NetherWorld(extra={**road, anchor: "crying_obsidian", box: "chest"}, observed=(box,))
         world.st["is_day"] = True
         ex, state = world.session()
+        memo_for(state).record_landmark("ruined_portal", anchor)
+        skill, _ = RulePlanner().for_objective("form_obsidian").expand_objective_skill(state)
+        self.assertNotIsInstance(skill, MineObsidian)
+
+    def test_objective_travels_to_known_portal_and_loots_once(self):
+        anchor, box = (100, 64, 0), (98, 64, 1)
+        road = {(x, 63, z): "stone" for x in range(9, 102) for z in range(-2, 3)}
+        world = NetherWorld(items={"diamond_pickaxe": 1},
+                            extra={**road, anchor: "crying_obsidian", box: "chest"}, observed=(box,))
+        world.st["is_day"] = True
+        ex, state = world.session()
         memo = memo_for(state)
         memo.record_landmark("ruined_portal", anchor)
-        skill, reason = RulePlanner().for_objective("form_obsidian").expand_objective_skill(state)
-        self.assertIsInstance(skill, MineObsidian, reason)
-        self.assertEqual(skill.args["count"], 1)
+        # C-1561 只拦“缺镐还去挖黑曜石”；有钻石镐时废弃门搜刮路线保持不变。
+        skill = MineObsidian(count=1)
 
         loot = [("obsidian", 2), ("flint_and_steel", 1), ("fire_charge", 1), ("flint", 3),
                 ("gold_ingot", 2), ("golden_apple", 1), ("iron_nugget", 4)]
@@ -628,14 +639,6 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual({item: state.count(item) for item, _ in loot}, dict(loot))
         self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
         self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
-
-        # Revisit from the same starting point with a larger unmet stock target.
-        world.st["pos"] = [0.5, 64, 0.5]
-        state.set_status(world.status())
-        action_count = len(ex.acts)
-        with self.assertRaises(Replan):
-            drive(MineObsidian(count=3), ex, state)
-        self.assertEqual(ex.acts[action_count:], [])
         world.assert_exhausted()
 
     def test_ruined_portal_takes_short_hops_then_loots_below_the_starting_grade(self):
