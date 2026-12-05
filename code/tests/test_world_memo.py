@@ -787,6 +787,116 @@ class DeathLedgerTests(unittest.TestCase):
         self.assertTrue(death["lost_pickaxe"])
 
 
+def _mine_route(entry, low_y):
+    x, y, z = entry
+    cells = [(x, level, z) for level in range(y, low_y - 1, -1)]
+    return cells
+
+
+class MineNetworkTests(unittest.TestCase):
+    def test_deeper_shaft_stays_primary_while_the_shallower_one_is_kept(self):
+        memo = WorldResourceMemo()
+        deep_entry, shallow_entry = (0, 64, 0), (80, 64, 80)
+        deep_route = _mine_route(deep_entry, -40)
+        shallow_route = _mine_route(shallow_entry, 20)
+        memo.set_mine_shaft(deep_entry, lowest_y=-40, lowest_pos=deep_route[-1], route=deep_route)
+        memo.set_mine_shaft(shallow_entry, lowest_y=20, lowest_pos=shallow_route[-1], route=shallow_route)
+
+        primary = memo.get_mine_shaft()
+        self.assertEqual(primary["entry"], list(deep_entry))
+        self.assertEqual(primary["lowest_y"], -40)
+        network = memo.mine_network()
+        self.assertEqual({tuple(seg["entry"]) for seg in network}, {deep_entry, shallow_entry})
+        self.assertEqual({seg["lowest_y"] for seg in network}, {-40, 20})
+        self.assertTrue(next(seg for seg in network if seg["lowest_y"] == -40)["diamond"])
+
+    def test_selects_nearest_and_deepest_unblocked_shaft_then_cools_only_that_segment(self):
+        memo = WorldResourceMemo()
+        near_shallow, near_deep, far_deep = (10, 64, 10), (20, 64, 20), (200, 64, 200)
+        for entry, low in ((near_shallow, 20), (near_deep, -40), (far_deep, -55)):
+            route = _mine_route(entry, low)
+            memo.set_mine_shaft(entry, lowest_y=low, lowest_pos=route[-1], route=route)
+
+        picked = memo.select_mine_shaft((0.5, 64, 0.5), max_distance=128.0, now=1000.0)
+        self.assertEqual(picked["entry"], list(near_deep))
+        self.assertLessEqual(picked["lowest_y"], 0)
+
+        self.assertTrue(memo.mark_mine_segment_blocked(
+            near_deep, stage="surface", ttl_s=300.0, now=1000.0,
+        ))
+        # Only the blocked segment is cooled; the other nearby shaft is reusable immediately.
+        self.assertEqual(
+            memo.select_mine_shaft((0.5, 64, 0.5), max_distance=128.0, now=1100.0)["entry"],
+            list(near_shallow),
+        )
+        self.assertEqual(
+            memo.select_mine_shaft((0.5, 64, 0.5), max_distance=128.0, now=1301.0)["entry"],
+            list(near_deep),
+        )
+
+    def test_new_well_touching_an_old_tread_merges_into_one_network_segment(self):
+        memo = WorldResourceMemo()
+        old_entry = (0, 64, 0)
+        old_route = _mine_route(old_entry, -20)
+        memo.set_mine_shaft(old_entry, lowest_y=-20, lowest_pos=old_route[-1], route=old_route)
+
+        new_entry = (6, 64, 0)
+        new_route = _mine_route(new_entry, -18) + [(0, -19, 0), (0, -20, 0)]
+        memo.set_mine_shaft(new_entry, lowest_y=-20, lowest_pos=new_route[-1], route=new_route)
+
+        network = memo.mine_network()
+        self.assertEqual(len(network), 1)
+        self.assertIn((0, -20, 0), [tuple(cell) for cell in network[0]["route"]])
+        self.assertEqual(network[0]["lowest_y"], -20)
+        self.assertIn(tuple(new_entry), [tuple(cell) for cell in network[0]["route"]])
+
+    def test_checkpoint_keeps_the_network_and_trims_shallow_segments(self):
+        memo = WorldResourceMemo()
+        diamond_entry = (0, 64, 0)
+        diamond_route = _mine_route(diamond_entry, -45)
+        memo.set_mine_shaft(diamond_entry, lowest_y=-45, lowest_pos=diamond_route[-1], route=diamond_route)
+        for index in range(1, 10):
+            entry = (index * 40, 64, 0)
+            route = _mine_route(entry, 16 + index)
+            memo.set_mine_shaft(entry, lowest_y=16 + index, lowest_pos=route[-1], route=route)
+
+        self.assertEqual(len(memo.mine_network()), 8)
+        self.assertEqual(memo.get_mine_shaft()["entry"], list(diamond_entry))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            loaded = WorldResourceMemo()
+            self.assertTrue(loaded.load_checkpoint(path))
+
+        network = loaded.mine_network()
+        self.assertEqual(len(network), 8)
+        self.assertEqual(network[0]["entry"], list(diamond_entry))
+        self.assertEqual(network[0]["lowest_y"], -45)
+        self.assertEqual(loaded.get_mine_shaft()["entry"], list(diamond_entry))
+
+    def test_legacy_checkpoint_seeds_the_network_from_the_primary_shaft(self):
+        memo = WorldResourceMemo()
+        route = _mine_route((3, 64, 3), -30)
+        payload = {
+            "schema_version": 1, "landmark_version": 0,
+            "stations": {}, "landmarks": {}, "portals": {}, "resources": [],
+            "primary_mine_shafts": {"overworld": {
+                "entry": [3, 64, 3], "lowest_y": -30, "lowest_pos": list(route[-1]),
+                "heading": [1, 0], "branch_index": {}, "route": route,
+            }},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertTrue(memo.load_checkpoint(path))
+
+        network = memo.mine_network()
+        self.assertEqual(len(network), 1)
+        self.assertEqual(network[0]["entry"], [3, 64, 3])
+        self.assertEqual(network[0]["lowest_y"], -30)
+
+
 class ChestLedgerTests(unittest.TestCase):
     def test_checkpoint_preserves_chest_stock_location_and_invalid_history(self):
         memo = WorldResourceMemo()
