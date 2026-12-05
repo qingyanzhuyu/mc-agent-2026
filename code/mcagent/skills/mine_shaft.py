@@ -1843,10 +1843,12 @@ class BranchProgress:
     known_air: set[Cell] = field(default_factory=set)
     groups_started: int = 0
     cut_cells: int = 0
+    dug_blocks: int = 0
     cut_failed: bool = False
     turn: tuple[int, int] | None = None
     advanced: bool = False
     turn_cut_cells: int = 0
+    turn_reach: int = 0
 
 
 def branch_mine_level(
@@ -1873,6 +1875,7 @@ def branch_mine_level(
     side_sweep: SideOreSweep | None = None,
     interior_air: Collection[Cell] = (),
     before_move: Callable[[dict, Cell], None] | None = None,
+    on_rib_complete: Callable[[], None] | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
@@ -1907,6 +1910,7 @@ def branch_mine_level(
     if progress is not None:
         progress.turn = None
         progress.turn_cut_cells = 0
+        progress.turn_reach = 0
         progress.cut_failed = False
         progress.advanced = False
     for key in ("entry", "lowest_pos"):
@@ -2033,10 +2037,13 @@ def branch_mine_level(
                 return hits
             st = state.st
 
-    def _dig_straight_corridor(direction: tuple[int, int], steps_budget: int) -> Generator[dict, None, list[list[int]]]:
+    def _dig_straight_corridor(
+        direction: tuple[int, int], steps_budget: int, *, rib: bool = False,
+    ) -> Generator[dict, None, list[list[int]]]:
         """沿单一水平方向笔直掘进至多 `steps_budget` 格；遇矿即返，遇矿洞/流体安全止步不串道。"""
         nonlocal last_empty_scan
         steps_done, last_scanned = 0, -1
+        new_blocks = 0
         corridor_visited: set[tuple[int, int]] = set()
         scan_after_walk = False
         while steps_done < steps_budget:
@@ -2176,6 +2183,9 @@ def branch_mine_level(
                         _note_face_edit(step)
                     if step["op"] == "dig" and (dug := bare((step.get("result") or {}).get("dug"))) and dug not in AIR:
                         last_empty_scan = None
+                        new_blocks += 1
+                        if progress is not None:
+                            progress.dug_blocks += 1
                         cut |= dug in solid
                     elif step["op"] == "place":
                         last_empty_scan = None
@@ -2207,6 +2217,8 @@ def branch_mine_level(
                 on_landing(cur_cell, next_cell)
             if observe_stance is not None:
                 observe_stance()
+        if rib and steps_done == steps_budget and new_blocks and on_rib_complete is not None:
+            on_rib_complete()
         if (steps_done > 0 and last_scanned != steps_done) or fresh_cuts:
             if (hits := (yield from _scan())):
                 return hits
@@ -2253,13 +2265,13 @@ def branch_mine_level(
         if memo is not None:
             memo.next_mine_branch(level_y, dimension=dimension)
         before_left = progress.cut_cells if progress is not None else 0
-        if (hits := (yield from _dig_straight_corridor(left_dir, rib_len))):
+        if (hits := (yield from _dig_straight_corridor(left_dir, rib_len, rib=True))):
             return hits
         _, after_left = _cur_cell(ex, state)
         if not (yield from _return_to_spine(spine_node)):
             return []
         before_right = progress.cut_cells if progress is not None else 0
-        if (hits := (yield from _dig_straight_corridor(right_dir, rib_len))):
+        if (hits := (yield from _dig_straight_corridor(right_dir, rib_len, rib=True))):
             return hits
         _, after_right = _cur_cell(ex, state)
         if not (yield from _return_to_spine(spine_node)):
@@ -2273,8 +2285,10 @@ def branch_mine_level(
                 progress.turn, progress.turn_cut_cells = (-hx, -hz), 0
             elif left_reach >= right_reach:
                 progress.turn, progress.turn_cut_cells = left_dir, before_right - before_left
+                progress.turn_reach = left_reach
             else:
                 progress.turn, progress.turn_cut_cells = right_dir, progress.cut_cells - before_right
+                progress.turn_reach = right_reach
         # 孤立矿桥两翼均无岩体时不盲目前推。
         if not rib_dug:
             perp_cells = [
