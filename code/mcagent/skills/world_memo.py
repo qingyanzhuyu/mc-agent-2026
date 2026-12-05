@@ -163,8 +163,6 @@ SCULK_LANDMARKS = {
     "sculk_shrieker": "sculk_shrieker",
 }
 _EXACT_SCULK_LANDMARKS = frozenset(SCULK_LANDMARKS.values())
-# 下界回程路标与门核验记录按精确格登记：8 格合并会把整条返程路标压成一个点。
-_EXACT_MEMORY_LANDMARKS = frozenset({"nether_trail", "portal_verified"})
 _PASSIVE_BLOCK_LANDMARKS = {
     "bee_nest": "bee_nest",
     "beehive": "bee_nest",
@@ -1941,7 +1939,7 @@ class WorldResourceMemo:
             raise ValueError(f"非法地标类型: {kind!r}")
         items = self._landmarks.setdefault((dim, k), [])
         # Each block has its own vibration exclusion radius, unlike coarse biome anchors.
-        merge_radius = 0 if k in _EXACT_SCULK_LANDMARKS or k in _EXACT_MEMORY_LANDMARKS else 8
+        merge_radius = 0 if k in _EXACT_SCULK_LANDMARKS else 8
         for existing_cell, existing_meta in items:
             if math.dist(cell, existing_cell) <= merge_radius:
                 if isinstance(meta, Mapping):
@@ -2414,12 +2412,6 @@ class WorldResourceMemo:
         key = (_norm_dim(dimension), bare(kind).strip().lower())
         with self._lock:
             return [(cell, bare(meta.get("block"))) for cell, meta in self._landmarks.get(key, ())]
-
-    def landmark_entries(self, kind: str, *, dimension: str = "overworld") -> list[tuple[Cell, dict[str, Any]]]:
-        """防御性副本：指定类型地标的坐标与元数据（返程路标顺序、门核验时间都在这）。"""
-        key = (_norm_dim(dimension), bare(kind).strip().lower())
-        with self._lock:
-            return [(cell, dict(meta)) for cell, meta in self._landmarks.get(key, ())]
 
     def landmark_accesses(
         self, kind: str, *, dimension: str = "overworld",

@@ -19,7 +19,6 @@ from .landmark_nav import (
 from .mine_shaft import horizontal_step, safe_horizontal_cell
 from .mining import MINE_FLUIDS, MineStepUnsafe, MiningToolUnavailable, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
-from . import nether_open
 from .observations import observe_block
 from .registry import register
 from .scout_breakout import forward_waypoint
@@ -269,8 +268,6 @@ def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str)
         return False
     if not _is_nether_dim(dim):
         return True
-    if wy >= nether_open.CEIL_Y:
-        return False  # 基岩顶以上不去（下界岛只有 y<120 的可走层）
     if dim != "the_nether":
         card_hit("C-671", "下界维度别名应用落脚点岩浆与悬崖检查")
     overhead = read((wx, wy + 2, wz), False)
@@ -313,21 +310,14 @@ def _pick_ray_waypoint(
     ox, oy, oz = origin
     base_y, cache, memo = math.floor(oy), voxel_cache_for(state), memo_for(state)
     columns = []
-    gate = nether_open.door_cell(memo, (ox, oy, oz)) if _is_nether_dim(dim) else None
-    if gate is not None and math.dist((ox, oy, oz), gate) > nether_open.DOOR_RANGE:
-        gate = None  # 已经超出离门上界时不拦回程路点，只保留虚空边安全距
     for deg in angle_offsets_deg:
         rad = math.radians(deg)
         c, s = math.cos(rad), math.sin(rad)
         rx, rz = ux * c - uz * s, ux * s + uz * c
         for dist in dists:
             wx, wz = math.floor(ox + dist * rx), math.floor(oz + dist * rz)
-            if _is_nether_dim(dim):
-                if not nether_open.destination_allowed((wx + 0.5, oy, wz + 0.5), memo, door=gate):
-                    continue
-            elif memo.is_near_void_edge((wx, wz), dimension=dim):
-                continue
-            columns.append((wx, wz))
+            if not memo.is_near_void_edge((wx, wz), dimension=dim):
+                columns.append((wx, wz))
     offsets = _WAYPOINT_HEIGHTS
     reason = "体检射线落点与邻格地形"
     names = section_names(
@@ -367,13 +357,6 @@ def _extract_eye_bearing(origin: tuple[float, float, float], receipt: Any) -> Op
     return None
 
 def _spiral_anchor(memo: Any, st: Mapping[str, Any], dim: str) -> tuple[float, float, float]:
-    if _is_nether_dim(dim):
-        # 下界螺旋以下界门为原点（C-1520）：门是唯一已知可回主世界的落脚点。
-        doors = memo.active_portals(dimension="the_nether")
-        if doors:
-            here = feet_pos(st)
-            gate = min(doors, key=lambda cell: math.dist(here, cell))
-            return (float(gate[0]), float(gate[1]), float(gate[2]))
     spawn = memo.get_spawn(dimension=dim)
     if spawn is None:
         spawn = memo.set_spawn(feet_pos(st), dimension=dim)
@@ -569,12 +552,11 @@ def _pick_sector_waypoint(
         )
     origin_floors = [(math.floor(ox), base_y - k, math.floor(oz)) for k in (1, 2)]
     reason = "体检扇区非主世界落点与虚空边界"
-    deep_offsets = nether_open.void_below_offsets() if _is_nether_dim(dim) else (4,)
     names = section_names(
         ex.client, (
             *origin_floors,
             *(cell for x, z in columns for dy in dy_list for cell in _stand_cells(x, base_y + dy, z, waypoint_dim)),
-            *((x, base_y + dy, z) for x, z in columns for dy in range(-max(deep_offsets), 3)),
+            *((x, base_y + dy, z) for x, z in columns for dy in range(-4, 3)),
         ),
         dimension=dim, reason=reason,
     )
@@ -584,18 +566,12 @@ def _pick_sector_waypoint(
         batch_cells = [(x, base_y + dy + k, z) for x, z in columns for dy in dy_list for k in (-1, 0, 1)]
         batch_cells.extend(origin_floors)
         if check_void:
-            batch_cells.extend((x, base_y - dy, z) for x, z in columns for dy in deep_offsets)
+            batch_cells.extend((x, base_y - 4, z) for x, z in columns)
     read = _waypoint_reader(ex, cache, dim, names, reason=reason, batch_cells=batch_cells, allow_fallback=not batched)
 
     has_origin_floor = any((b := read(cell, True)) and b not in AIR for cell in origin_floors)
-    gate = nether_open.door_cell(memo, (ox, oy, oz)) if _is_nether_dim(dim) else None
-    if gate is not None and math.dist((ox, oy, oz), gate) > nether_open.DOOR_RANGE:
-        gate = None  # 已经超出离门上界时不拦回程路点，只保留虚空边安全距
     for wx, wz in columns:
-        if _is_nether_dim(dim):
-            if not nether_open.destination_allowed((wx + 0.5, oy, wz + 0.5), memo, door=gate):
-                continue
-        elif memo.is_near_void_edge((wx, wz), dimension=dim):
+        if memo.is_near_void_edge((wx, wz), dimension=dim):
             continue
         for dy in dy_list:
             if scout_trapped(state, (wx, base_y + dy, wz)):
@@ -605,9 +581,8 @@ def _pick_sector_waypoint(
                 return [wx + 0.5, float(base_y + dy), wz + 0.5]
         if has_origin_floor:
             if dim == "the_nether":
-                down_col = [read((wx, base_y - k, wz), False) for k in deep_offsets]
-                if all(down_col) and all(b in AIR for b in down_col):
-                    # 脚下连续空气到深处（含 y<0 的虚空层）才是下界岛边界；岩浆海由落脚点邻格检查排除。
+                down_col = [read((wx, base_y - k, wz), False) for k in range(1, 5)]
+                if all(down_col) and (all(b in AIR for b in down_col) or any(b in ("lava", "flowing_lava") for b in down_col)):
                     memo.record_void_edge((wx, wz), dimension=dim)
             else:
                 col = [read((wx, base_y + dy, wz), True) for dy in range(-4, 3)]

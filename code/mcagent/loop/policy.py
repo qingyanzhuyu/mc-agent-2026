@@ -71,14 +71,13 @@ from ..skills.mine_shelter import (
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import MineObsidian
-from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     focused_nether_entry_ready, nether_blast_block_shortfall, nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
-from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
+from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
 from ..skills.night_mine_entry import (
@@ -1391,7 +1390,6 @@ class RulePlanner:
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
         self._nether_backup_attempt: tuple[State, tuple[str, int, int]] | None = None
-        self._nether_bail = NetherBail()
         # Outcome callbacks run after the skill; read the latest status, not its dispatch position.
         self._observed_state: State | None = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
@@ -3563,16 +3561,7 @@ class RulePlanner:
                 if dim == "nether":
                     card_hit("C-609", "nether 维度别名正确派发下界落点碉堡")
                 return PlanDecision(nb_sk, "rule", "刚入下界尚未建防恶魂碉堡，优先在传送门周圈建 3×3 圆石碉堡与应急箱")
-        if not self.target_goal and nether_open.scan_due(state, st=st):
-            scan_sk = self._try_make(nether_open.NetherOpening.name, {}, state)
-            if scan_sk is not None:
-                card_hit("C-1520", "碉堡已建：先做门边大范围要塞/堡垒/资源指纹扫描再远行")
-                return PlanDecision(scan_sk, "rule", "进下界固定第二步：门边碉堡里 96~128 格扫描要塞/堡垒/资源指纹写台账")
         return None
-
-    def _nether_bail_reason(self, state: State, st: Optional[dict] = None) -> str:
-        """下界避险回门触发线（跨拍累计），空串表示不需要回门。"""
-        return self._nether_bail.reason(state, st if st is not None else state.snapshot())
 
     def _choose_unsettled_shelter(
         self, state: State, st: dict, *, read_block: BlockReader | None, allow_entry: bool = True,
@@ -4305,21 +4294,10 @@ class RulePlanner:
                 if self.target_goal:
                     card_hit("C-432", "重生缺装且近处有可取补给，保留目标并优先取箱")
                 return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
-        bail = ""
-        if overworld_resupply_needed(state, st) or (bail := self._nether_bail_reason(state, st)):
+        if overworld_resupply_needed(state, st):
             if (return_skill := self._try_make(ReturnToOverworld.name, {}, state)) is not None:
                 card_hit("C-609", "下界缺补给且主世界营地有存货，先派发返门")
-                if bail:
-                    card_hit("C-1520", f"下界避险回门触发：{bail}")
-                return PlanDecision(return_skill, "rule",
-                                    f"下界避险回门：{bail}" if bail else "先经下界门返回主世界营地补给")
-        if not self.target_goal and not state.in_safe_mode:
-            corpse_trip = nether_open.review_nether_corpses(state, st=st)
-            if corpse_trip is not None and corpse_trip.get("action") == "recover":
-                if (trip := self._try_make("build_and_enter_portal", {}, state)) is not None:
-                    card_hit("C-1520", f"下界尸体 #{corpse_trip['id']} 值得回捡：过门后由下界本维度捡尸链路接手")
-                    return PlanDecision(trip, "rule",
-                                        f"下界尸体 #{corpse_trip['id']} 掉了钻石镐/烈焰棒且主世界门 48 格内，先回过门")
+                return PlanDecision(return_skill, "rule", "先经下界门返回主世界营地补给")
         if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked) and not wood_block.local_exit:
             scout = self._try_make("scout_island", {"radius": 12}, state)
             if isinstance(scout, ScoutIsland):
@@ -6329,7 +6307,6 @@ class RulePlanner:
         self._last_selected_goal_id = None
         self._wood_stock_pending = None
         self.refresh_environment_blocks(state)
-        nether_open.note_nether_stance(state)
         if shelter_fallback is None:
             self._day_shelter.attempt = None
             urgent = (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
