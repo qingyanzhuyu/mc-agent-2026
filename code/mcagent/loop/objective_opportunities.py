@@ -9,10 +9,12 @@ from ..runtime import Replan, is_night_shelter_window
 from ..skills.animal_husbandry import ANIMAL_RADIUS as _ANIMAL_RADIUS, FEEDS as _FEEDS, breedable_parent
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
-from ..skills.combat import DeflectSkeletonArrow, HuntMob, ShootMob, _allowed_vanilla_hostiles, _day_shot_candidate
+from ..skills.combat import (
+    DeflectSkeletonArrow, HuntMob, ShootMob, _allowed_vanilla_hostiles, _day_shot_candidate, solo_hunt_seen,
+)
 from ..skills.combat_materials import ARROWS, SWORDS, carried_sword, craftable_arrow_ready, crossbow_shot_ready, ranged_plan
 from ..skills.combat_scene import (
-    MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
+    KILL_MOB, MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
 )
 from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
@@ -705,7 +707,7 @@ def local_opportunity_reason(
         return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 
     target = bare(goal.args_dict.get("target", "any"))
-    if first_hunt_hint(state, status, target):
+    if solo_hunt_seen(state, status, requested=target) or first_hunt_hint(state, status, target):
         return ""
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")
@@ -743,8 +745,17 @@ def opening_iron_nearby(state):
 def opening_score_ready(goal, step, state, status, memo, completed_advs):
     """Prefer a bounded, actionable scoring step over a first diamond trip, never wait for one."""
     gid = goal.id
-    if (gid not in OPENING_SCORE_GOALS or step.id != gid or state.inventory_dirty
-            or diamond_milestone_reached(state, completed_advs)):
+    if gid not in OPENING_SCORE_GOALS or step.id != gid or state.inventory_dirty:
+        return False
+    if gid == "kill_a_mob" and (KILL_MOB in completed_advs or KILL_MOB in state.completed_advancements):
+        return False
+    diamond = diamond_milestone_reached(state, completed_advs)
+    if (gid == "kill_a_mob" and goal.skill == HuntMob.name
+            and solo_hunt_seen(state, status, requested=bare(goal.args_dict.get("target", "any")))):
+        if diamond:
+            card_hit("C-1617", "钻石里程碑后保留近场落单首杀的计分优先级")
+        return True
+    if diamond:
         return False
     if gid == "obtain_armor":
         armor = opening_iron_armor(state, completed_advs)

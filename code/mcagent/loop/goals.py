@@ -889,12 +889,12 @@ GOALS: tuple[GoalSpec, ...] = (
                         "code/tests/test_survival.py"),
     ),
 
-    # ---- 批次 3：战斗、盾牌与线系（合计 55 分） ----
+    # ---- 批次 3：战斗、盾牌与线系（合计 60 分） ----
     GoalSpec(
         id="kill_a_mob",
         title="怪物猎人（击杀任一敌对生物）",
         tier="T1",
-        score=5,
+        score=10,
         skill="hunt_mob",
         prereq_goals=("prep_stone_sword",),
         done_advancements=("minecraft:adventure/kill_a_mob",),

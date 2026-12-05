@@ -30,6 +30,7 @@ from ..skills.camp_access import restart_deposit_site, withdraw_requests, withdr
 from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_full_recent, inventory_pressure
 from ..skills.combat import HuntMob, HuntStanceBlocked
+from ..skills.combat_scene import SOLO_HUNT_DISTANCE
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
 from ..skills.corpse_recovery import defer_corpse_for_safety
@@ -3862,9 +3863,10 @@ class RulePlanner:
                              or self._sleep_wait.awaiting_wake_confirmation(st))
             if not sleep_pending and (hunger := choose_hunger_guard(self, state, st=st, shelter=None)) is not None:
                 return hunger
-            if (respawn_recovery is None and not night_respawn_eligible(state) and not urgent and not hostile_isolated
+            if (not underground and respawn_recovery is None and not night_respawn_eligible(state)
+                    and not urgent and not hostile_isolated and not sleep_pending
                     and (not self.target_goal or self._autonomous_target)
-                    and (hunt := choose_open_hunt_priority(self, state, st, night_only=True)) is not None):
+                    and (hunt := choose_open_hunt_priority(self, state, st, night_only=True, max_distance=10)) is not None):
                 return hunt
             if (respawn_recovery is None and not hostile_isolated and not night_respawn_eligible(state)
                     and not covered_water_recovery_pending(state) and (underground or st.get("is_day") is True)
@@ -3875,6 +3877,12 @@ class RulePlanner:
             )
             if urgent_escape is not None:
                 return urgent_escape
+            if (underground and not urgent and not sleep_pending and not hostile_isolated
+                    and respawn_recovery is None and not covered_water_recovery_pending(state)
+                    and (not self.target_goal or self._autonomous_target)
+                    and has_usable_pick(state)
+                    and (hunt := choose_open_hunt_priority(self, state, st, max_distance=10)) is not None):
+                return hunt
             if urgent and (underground or mine_exit_recovery_active(state)):
                 return PlanDecision(None, "idle", "紧急险情未解除，暂停井下作业")
 
@@ -4008,12 +4016,15 @@ class RulePlanner:
         if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
             return food_handoff
 
-        if not underground and not urgent and not self.target_goal:
+        if not underground and not urgent and (not self.target_goal or self._autonomous_target):
             iron_rush = self.first_iron_rush(state)
-            if not safe_for_night_work(state, st, clear_dist=12.0):
+            if not self.target_goal and not safe_for_night_work(state, st, clear_dist=12.0):
                 if (sleep := choose_sleep_priority(self, state, st, first_iron=iron_rush)) is not None:
                     return sleep
-            if not iron_rush and (hunt := choose_open_hunt_priority(self, state, st)) is not None:
+            if (shelter is None and not hostile_isolated
+                    and (hunt := choose_open_hunt_priority(
+                        self, state, st, max_distance=10 if iron_rush else SOLO_HUNT_DISTANCE,
+                    )) is not None):
                 return hunt
 
         # 夜间/黄昏怪多且敌怪在 6.5m+（苦力怕 8m+）缓冲外时，优先就地挖洞封口而非反复盲跑拉怪
@@ -4448,11 +4459,16 @@ class RulePlanner:
             self._night_wood_attempted = False
         night_safe = night and safe_for_night_work(state, st, clear_dist=12.0)
         iron_rush = self.first_iron_rush(state)
-        if not self.target_goal and not state.in_safe_mode and not is_underground(state):
-            if night and not night_safe:
+        if not self.target_goal and not state.in_safe_mode:
+            underground = is_underground(state)
+            if not underground and night and not night_safe:
                 if (sleep := choose_sleep_priority(self, state, st, first_iron=iron_rush)) is not None:
                     return sleep
-            if not iron_rush and (hunt := choose_open_hunt_priority(self, state, st)) is not None:
+            if ((not underground or has_usable_pick(state) or can_make_local_pick(state))
+                    and not _is_urgent_escape_hazard(state)
+                    and (hunt := choose_open_hunt_priority(
+                        self, state, st, max_distance=10 if underground or iron_rush else SOLO_HUNT_DISTANCE,
+                    )) is not None):
                 return hunt
         if night and not self.target_goal:
             if (craft := self._choose_night_mine_pick(state, st)) is not None:

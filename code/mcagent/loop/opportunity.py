@@ -7,11 +7,14 @@ import time
 
 from ..cardhit import card_hit
 from ..skills.combat import hunt_encounter_seen, solo_hunt_seen
+from ..skills.combat_scene import KILL_MOB, SOLO_HUNT_DISTANCE
 from ..skills.first_hunt import first_hunt_hint, tunnel_hunt_seen
 from ..skills.items import bare
+from ..skills.mine_return import mine_exit_recovery_active, mine_exit_pick_recovery_cooling
 from ..skills.observations import CachedTerrain
 from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
 from ..skills.survival_fish import cast_water_seen
+from ..skills.surface_return import return_pending
 from ..skills.t2_overworld import (
     FISHING_TARGET_MISSING, bucket_fish_seen, fish_observation_types, fishing_stance_safe, fishing_water_anchor_seen,
 )
@@ -22,11 +25,12 @@ from .goals import is_goal_achieved, is_goal_stopped_out, normalize_goal_ids
 OBSERVATION_WAKES = ("entity_seen", "site_seen")
 
 
-def choose_open_hunt_priority(rules, state, status, *, night_only=False):
+def choose_open_hunt_priority(rules, state, status, *, night_only=False, max_distance=SOLO_HUNT_DISTANCE):
     from .policy import PlanDecision
 
     if (state.inventory_dirty or status.get("food", 20) <= 14 or state.get_recent_hurt(max_age_s=3.0)
-            or not solo_hunt_seen(state, status, night_only=night_only)):
+            or return_pending(state) or mine_exit_recovery_active(state) or mine_exit_pick_recovery_cooling(state)
+            or not solo_hunt_seen(state, status, night_only=night_only, max_distance=max_distance)):
         return None
     target = bare((status.get("nearest_hostile") or {}).get("name"))
     goals = ("deflect_arrow", "kill_a_mob") if night_only and target == "skeleton" and state.count("shield") else (
@@ -41,13 +45,13 @@ def choose_open_hunt_priority(rules, state, status, *, night_only=False):
             continue
         args = goal.args_dict
         if gid == "kill_a_mob":
-            args["solo_only"] = True
-            if night_only:
-                if bare(args.get("target", "any")) not in ("any", target):
-                    continue
-                args["target"] = target
+            if KILL_MOB in state.completed_advancements or bare(args.get("target", "any")) not in ("any", target):
+                continue
+            args.update(solo_only=True, solo_range=max_distance, target=target)
         if skill := rules._try_make(goal.skill, args, state):
             rules._last_selected_goal_id = gid
+            if gid == "kill_a_mob":
+                card_hit("C-1617", f"派发 {target} 落单首杀，进场复核 {status['nearest_hostile']['dist']:g} 格目标")
             if night_only:
                 card_hit("C-1234", f"安全层未判紧急，先复核夜间近场 {gid}")
             else:
@@ -94,12 +98,14 @@ class OpportunityWait:
     after: float
     first_kill: bool = False
     landmark_baseline: frozenset[tuple[str, tuple[int, int, int]]] | None = None
+    solo_range: int | None = None
 
     @classmethod
     def for_failure(cls, error, skill, state):
         kind, _, target = error.missing_predicate.partition(":")
         return cls(error.missing_predicate, skill.args.get("radius", 32), time.monotonic(),
                    first_kill=skill.name == "hunt_mob" and skill.args.get("drop") == "none",
+                   solo_range=skill.args["solo_range"] if skill.name == "hunt_mob" and skill.args.get("solo_only") else None,
                    landmark_baseline=_landmarks(state, target) if kind == "landmark" else None)
 
     def entity_types(self):
@@ -150,7 +156,8 @@ class OpportunityWait:
                 continue
             # Never merge sightings from different requests into a pair or a pack.
             if kind == "safe_hostile":
-                return hunt_encounter_seen(terrain, state, status, scan, target, first_kill=self.first_kill)
+                return hunt_encounter_seen(terrain, state, status, scan, target, first_kill=self.first_kill,
+                                           solo_range=self.solo_range)
             if kind == "reachable_pair":
                 return animal_pair_seen(terrain, state, status, scan.rows, target)
             return bucket_fish_seen(terrain, status, scan.rows, self.radius)

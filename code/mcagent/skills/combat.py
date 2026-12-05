@@ -17,14 +17,14 @@ from .combat_materials import (
 )
 from .combat_scene import (
     DEFLECT, KILL_MOB, MIN_COMBAT_HEALTH, OL_BETSY, SHOOT_ARROW, SKELETONS, SOLO_HUNT_CLEARANCE, SOLO_HUNT_DISTANCE,
-    SOLO_HUNT_MOBS, SOLO_HUNT_SCAN_RADIUS,
+    SOLO_HUNT_MIN_DISTANCE, SOLO_HUNT_MOBS, SOLO_HUNT_SCAN_RADIUS,
     CrowdAmbush, check_after_action, check_solo_hunt, completed, confirm_progress, find_encounter, gate_reason,
     has_open_field_kit, interrupted, night_hunt_opener, prepared_scene, refresh_encounter, select_encounter, stop_activity,
-    UnsupportedCombatStart, solo_hunt_area_clear,
+    UnsupportedCombatStart, solo_hunt_area_clear, solo_hunt_health,
 )
-from .day_hunt import STRONG_SWORDS, SpiderApproachMiss, day_hunt_clear, living, overworld_day
+from .day_hunt import STRONG_SWORDS, SpiderApproachMiss, living, overworld_day
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
-from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, scan_blocks
+from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, move_local, scan_blocks
 from .first_hunt import first_hunt, first_hunt_hint, first_hunt_weapon
 from .items import bare, total_placeable
 from .observations import refresh_inventory as _fresh_inventory
@@ -115,35 +115,37 @@ def _hunt_scene_options(state, requested, allowed, *, first_kill=False):
     )
 
 
-def solo_hunt_seen(state, status, *, night_only=False):
-    """Nominate an encounter; the skill still has to prove isolation and safe footing."""
+def solo_hunt_seen(state, status, *, night_only=False, max_distance=SOLO_HUNT_DISTANCE, requested="any"):
+    """Nominate from status and veto known crowds; the skill proves isolation and footing live."""
+    if (not night_only and KILL_MOB in state.completed_advancements) or state.is_in_sealed_shelter():
+        return False
     hostile = status.get("nearest_hostile") or {}
     name = bare(hostile.get("name"))
-    opener = night_hunt_opener(state, status, name)
-    if night_only and not opener:
-        return False
-    if not opener and (name not in SOLO_HUNT_MOBS or gate_reason(state, status, min_health=16)
-                       or carried_sword(state) not in SWORDS[:-2]):
+    opener = night_only and night_hunt_opener(state, status, name)
+    if (requested not in ("any", name) or (night_only and not opener)
+            or (name not in SOLO_HUNT_MOBS and not opener)
+            or gate_reason(state, status, min_health=solo_hunt_health(state))
+            or carried_sword(state) not in SWORDS[:-2]):
         return False
     distance = hostile.get("dist")
-    if (type(distance) not in (int, float) or not 6 <= distance <= SOLO_HUNT_DISTANCE
-            or (distance == 6 and not opener) or not status.get("pos") or type(hostile.get("id")) is not int):
+    if (type(distance) not in (int, float) or not SOLO_HUNT_MIN_DISTANCE <= distance <= max_distance
+            or not status.get("pos") or type(hostile.get("id")) is not int):
         return False
     scan = next((scan for scan in state.recent_entity_observations(after=monotonic() - 3)
                  if not scan.types or "hostile" in scan.types), None)
     if scan is None:
-        return opener  # Coarse §3.1 hint only; select_encounter requires a complete live scan.
-    if math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius:
-        return False
+        return True  # §3.1 hint only; no action until the complete §3.5 scan and terrain check.
     target = next((row for row in scan.rows
                    if row["id"] == hostile["id"] and _hostile(row) and bare(row.get("name")) == name), None)
-    return bool(target and (
-        day_hunt_clear(None, status, scan.rows, target["id"]) if overworld_day(status)
-        else solo_hunt_area_clear(scan.rows, status["pos"], target)
-    ))
+    if target is None:
+        if any(_hostile(row) and math.dist(row["pos"], status["pos"]) <= SOLO_HUNT_CLEARANCE
+               for row in scan.rows):
+            return False
+        return math.dist(scan.origin, status["pos"]) + distance >= scan.radius
+    return solo_hunt_area_clear(scan.rows, status["pos"], target)
 
 
-def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=False):
+def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=False, solo_range=None):
     """A species-only or truncated sighting cannot prove that a target is isolated."""
     if gate_reason(state, status, min_health=_hunt_start_health(state, status)):
         return False
@@ -154,6 +156,12 @@ def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=F
         math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius
     ):
         options["allow_solo_hunt"] = False
+    if solo_range is not None:
+        if not options["allow_solo_hunt"] or KILL_MOB in state.completed_advancements:
+            return False
+        options.update(solo_only=True, max_distance=solo_range)
+        scene, _ = find_encounter(terrain, state, status, scan.rows, **options)
+        return scene is not None
     eligible = options["predicate"]
     # Only consider targets whose 8-block pack neighborhood was wholly observed.
     options["predicate"] = lambda entity: (
@@ -164,8 +172,8 @@ def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=F
 
 
 def _hunt_start_health(state, status):
-    if overworld_day(status) and carried_sword(state) in STRONG_SWORDS:
-        return 12
+    if carried_sword(state) in STRONG_SWORDS:
+        return 12 if overworld_day(status) else solo_hunt_health(state)
     return MIN_COMBAT_HEALTH
 
 
@@ -219,6 +227,8 @@ def _melee_with_stop(ex, state, scene, *, tactic: str):
     """执行近战追击并在结束时停止攻击姿态、复核状态。"""
     guard = None
     if scene.solo_hunt:
+        if scene.strict_solo:
+            card_hit("C-1617", "近场首杀完成隔离与退路复核，原地挥击不自动追怪")
         if scene.night_opener:
             card_hit("C-1234", "首镐后夜间确认落单目标、同高接战与退路，执行有界迎击")
         else:
@@ -228,11 +238,14 @@ def _melee_with_stop(ex, state, scene, *, tactic: str):
         def guard(target, *, status=None, entities=None):
             if state.world_scope() != scope:
                 raise Replan("开阔地交战期间世界已变化")
-            return check_solo_hunt(ex, state, target, status=status, entities=entities, day_hunt=scene.day_hunt)
+            return check_solo_hunt(ex, state, target, status=status, entities=entities,
+                                   day_hunt=scene.day_hunt, strict_solo=scene.strict_solo)
 
     try:
         evidence = yield from combat_melee(
-            ex, state, scene.target, retreat_pos=scene.retreat, timeout_ms=3000, radius=10, tactic=tactic,
+            ex, state, scene.target, retreat_pos=scene.retreat, timeout_ms=3000,
+            radius=scene.max_distance if scene.strict_solo else 10,
+            tactic="direct" if scene.strict_solo else tactic, land_control=not scene.strict_solo,
             guard=guard, guard_radius=SOLO_HUNT_SCAN_RADIUS if guard else 0)
     finally:
         stop_activity(ex, state, busy="attack")
@@ -264,6 +277,8 @@ class HuntMob(Skill):
         "target": _HuntTargetParam(str, default="any"),
         "drop": Param(str, "需要的掉落物类型，none 为只击杀", default="none", choices=("none", *_DROPS)),
         "solo_only": Param(bool, "仅核对首次进度的安全开阔地机会", default=False, internal=True),
+        "solo_range": Param(int, "落单首杀的最远接战距离", default=SOLO_HUNT_DISTANCE,
+                            min=4, max=SOLO_HUNT_DISTANCE, internal=True),
         "guarded_only": Param(bool, "只尝试原地短距首杀", default=False, internal=True),
         "count": Param(int, "掉落物最终持有量下限", default=1, min=1, max=16),
     }
@@ -317,9 +332,14 @@ class HuntMob(Skill):
         sword = carried_sword(state)
         if sword is None:
             raise Replan("击杀前需要背包有一把近战剑")
+        solo_only = self.args["solo_only"]
+        st = state.snapshot()
+        if drop == "none" and not solo_only and solo_hunt_seen(state, st, requested=requested):
+            requested = bare(st["nearest_hostile"]["name"])
+            solo_only = True
         options = _hunt_scene_options(state, requested, allowed, first_kill=drop == "none")
-        if self.args["solo_only"]:
-            options["solo_only"] = True
+        if solo_only:
+            options.update(solo_only=True, max_distance=self.args["solo_range"])
             if not options["allow_solo_hunt"]:
                 raise Replan("首次猎怪需要石剑或更高等级的剑")
         eligible = options["predicate"]
@@ -362,6 +382,13 @@ class HuntMob(Skill):
                     crowd_defended = True
                     evidence = yield from _defend_crowd_and_engage(ex, state, scene, ambush.crowd)
                 if not crowd_defended:
+                    if scene.strict_solo:
+                        pos = scene.target["pos"]
+                        if math.dist(scene.origin["pos"], pos) > 3:
+                            card_hit("C-1617", "实扫确认落单与同高退路，短程接近首杀目标")
+                            yield from move_local(ex, state, pos, rng=2, max_distance=scene.max_distance,
+                                                  stop_on=("hurt", "death"))
+                            scene = refresh_encounter(ex, state, scene, approached=True)
                     if (scene.open_field and not scene.solo_hunt and bare(scene.target.get("name")) == "zombie"
                             and state.count("shield") < 1 and total_placeable(state) >= 3
                             and (yield from pillar_up(ex, state, height=3))):

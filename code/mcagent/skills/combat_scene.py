@@ -38,8 +38,9 @@ _IRON_PLUS_ARMOR = frozenset(
 )
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SCAN_RADIUS = 20
-SOLO_HUNT_DISTANCE = 8
-SOLO_HUNT_CLEARANCE = 14
+SOLO_HUNT_MIN_DISTANCE = 3.5
+SOLO_HUNT_DISTANCE = 12
+SOLO_HUNT_CLEARANCE = 10
 SOLO_HUNT_SCAN_RADIUS = 24
 SOLO_HUNT_MOBS = frozenset(("zombie", "husk", "spider", "slime"))
 NIGHT_OPENING_MOBS = frozenset(("zombie", "skeleton", "spider"))
@@ -77,6 +78,7 @@ class Encounter:
     solo_hunt: bool = False
     night_opener: bool = False
     day_hunt: bool = False
+    strict_solo: bool = False
 
 
 def gate_reason(state, status, *, min_health: float = MIN_COMBAT_HEALTH):
@@ -93,6 +95,10 @@ def gate_reason(state, status, *, min_health: float = MIN_COMBAT_HEALTH):
     return ""
 
 
+def solo_hunt_health(state):
+    return 12 if state.count("shield") else MIN_COMBAT_HEALTH
+
+
 def night_hunt_opener(state, status, name) -> bool:
     """First post-pick night hunt; never leave a closed refuge or lower the urgent safety gate."""
     return (name in NIGHT_OPENING_MOBS and bare(status.get("dimension")) == "overworld"
@@ -102,11 +108,13 @@ def night_hunt_opener(state, status, name) -> bool:
 
 
 def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False, check_start_support=False,
-                 day_hunt=False):
+                 day_hunt=False, strict_solo=False):
     status = state.refresh_status(ex.client, max_age_s=0)
     min_health = 10 if allow_minor_hurt else MIN_COMBAT_HEALTH
     if day_hunt and overworld_day(status) and carried_sword(state) in STRONG_SWORDS:
         min_health = min(min_health, 12)
+    if strict_solo:
+        min_health = min(min_health, solo_hunt_health(state))
     reason = gate_reason(state, status, min_health=min_health)
     if reason:
         raise Replan(reason)
@@ -233,7 +241,7 @@ def _read_solo_hostiles(ex, *, daylight=False):
     return rows
 
 
-def check_solo_hunt(ex, state, target, *, status=None, entities=None, day_hunt=False):
+def check_solo_hunt(ex, state, target, *, status=None, entities=None, day_hunt=False, strict_solo=False):
     """Recheck before moves/swings and after one-hit bursts, including across cooldowns."""
     if entities is None:
         daylight = day_hunt and overworld_day(state.snapshot())
@@ -242,9 +250,11 @@ def check_solo_hunt(ex, state, target, *, status=None, entities=None, day_hunt=F
     if type(status.get("health")) in (int, float) and status["health"] < 12:
         card_hit("C-510", "开阔地猎怪生命低于 12，中止追击")
         raise Replan("开阔地交战生命低于 12，停止追击")
-    if reason := gate_reason(state, status, min_health=12):
+    if reason := gate_reason(state, status, min_health=solo_hunt_health(state) if strict_solo else 12):
         raise Replan(reason)
-    if day_hunt and overworld_day(status):
+    if strict_solo and not _grounded(ex, status):
+        raise Replan("单敌交战期间失去安全承重")
+    if not strict_solo and day_hunt and overworld_day(status):
         if not day_hunt_clear(ex, status, entities, target["id"],
                               rescan=lambda: _read_solo_hostiles(ex, daylight=True)):
             raise Replan("白天交战发现 8 格内额外威胁，停止追击")
@@ -257,11 +267,11 @@ def check_solo_hunt(ex, state, target, *, status=None, entities=None, day_hunt=F
     distance = nearest.get("dist")
     if (type(distance) in (int, float) and distance <= SOLO_HUNT_CLEARANCE
             and type(nearest.get("id")) is int and nearest["id"] != target["id"]):
-        card_hit("C-510", "状态发现 14 格内第二只敌怪，中止开阔地追击")
-        raise Replan("状态发现 14 格内第二只敌怪，停止追击")
+        card_hit("C-510", "状态发现第二只近敌，中止开阔地追击")
+        raise Replan(f"状态发现 {SOLO_HUNT_CLEARANCE} 格内第二只敌怪，停止追击")
     if not solo_hunt_area_clear(entities, status["pos"], current or target):
         card_hit("C-510", "开阔地猎怪失去落单条件，中止追击")
-        raise Replan("无法确认落单：扫描饱和或 14 格内有第二只敌怪，停止追击")
+        raise Replan(f"无法确认落单：扫描饱和或 {SOLO_HUNT_CLEARANCE} 格内有第二只敌怪，停止追击")
     if current is not None and math.dist(status["pos"], current["pos"]) > SOLO_HUNT_DISTANCE:
         raise Replan("开阔地猎怪超出短程追击范围")
     return status
@@ -332,8 +342,10 @@ def _clear_shot(ex, state, scene, entities):
         entities, target_id, scene.origin, scene.aim, scene.splash_radius)
 
 
-def _observe(ex, state, previous=None, *, check_start_support=False, hostiles_only=False, day_hunt=False):
-    origin = _safe_status(ex, state, previous, stay=True, check_start_support=check_start_support, day_hunt=day_hunt)
+def _observe(ex, state, previous=None, *, check_start_support=False, hostiles_only=False, day_hunt=False,
+             strict_solo=False, stay=True):
+    origin = _safe_status(ex, state, previous, stay=stay, check_start_support=check_start_support,
+                          day_hunt=day_hunt, strict_solo=strict_solo)
     daylight = day_hunt and overworld_day(origin)
     if hostiles_only or daylight:
         rows = _read_solo_hostiles(ex, daylight=daylight)
@@ -376,6 +388,20 @@ def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aime
     scenes.extend((None, pos) for pos in backstops)
     for target, aim in scenes:
         name = bare(target.get("name")) if target else ""
+        if solo_only:
+            if not allow_solo_hunt or target is None:
+                continue
+            night_opener = night_hunt_opener(state, origin, name)
+            if (name not in SOLO_HUNT_MOBS and not night_opener
+                    or gate_reason(state, origin, min_health=solo_hunt_health(state))
+                    or not SOLO_HUNT_MIN_DISTANCE <= math.dist(origin["pos"], target["pos"]) <= max_distance
+                    or not solo_hunt_area_clear(entities, origin["pos"], target)
+                    or not _retreat_clear(ex, origin["pos"], target["pos"], max_distance=max_distance)):
+                continue
+            if retreat := _open_retreat(ex, origin, aim):
+                return Encounter(origin, retreat, target, aim, 0, max_distance, 0,
+                                 open_field=True, solo_hunt=True, night_opener=night_opener, strict_solo=True), True
+            continue
         spider = strong_sword and name == "spider"
         if spider and (not spider_candidate(target, origin["pos"]) or spider_cooling(state, target["id"])):
             continue
@@ -409,10 +435,10 @@ def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aime
             retreat = _open_retreat(ex, origin, aim)
             night_opener = retreat is not None
         open_field = solo_hunt = night_opener
-        if retreat is None and not solo_only:
+        if retreat is None:
             retreat = _retreat(ex, origin, aim)
         # The qualified daytime spider path above shares the dedicated hunter instead.
-        if retreat is None and not solo_only and name in allow_open_field_mobs:
+        if retreat is None and name in allow_open_field_mobs:
             retreat = _open_retreat(ex, origin, aim)
             open_field = retreat is not None
         if (retreat is None and allow_solo_hunt and target is not None
@@ -435,7 +461,8 @@ def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aime
 def select_encounter(ex, state, predicate, *, description, missing, night_source=False,
                      check_start_support=False, wake_on=None, day_hunt=False, **options):
     origin, entities = _observe(ex, state, check_start_support=check_start_support, day_hunt=day_hunt,
-                                hostiles_only=options.get("allow_solo_hunt", False))
+                                hostiles_only=options.get("allow_solo_hunt", False),
+                                strict_solo=options.get("solo_only", False))
     scene, has_candidates = find_encounter(ex, state, origin, entities, predicate,
                                            day_hunt=day_hunt, rescan_day=True, **options)
     if scene is not None:
@@ -450,8 +477,9 @@ def _backstop_present(ex, origin, aim):
     return _cell(aim)[1] == _cell(origin["pos"])[1] + 1 and _safe_support(ex, _cell(aim))
 
 
-def refresh_encounter(ex, state, scene, *, aimed=False):
-    origin, entities = _observe(ex, state, scene.origin, hostiles_only=scene.solo_hunt, day_hunt=scene.day_hunt)
+def refresh_encounter(ex, state, scene, *, aimed=False, approached=False):
+    origin, entities = _observe(ex, state, scene.origin, hostiles_only=scene.solo_hunt, day_hunt=scene.day_hunt,
+                                strict_solo=scene.strict_solo, stay=not approached)
     target = scene.target
     if target is not None:
         target = next((entity for entity in entities if entity["id"] == scene.target["id"]
@@ -464,11 +492,13 @@ def refresh_encounter(ex, state, scene, *, aimed=False):
     target_id = target["id"] if target else None
     daylight = scene.day_hunt and overworld_day(origin)
     if scene.solo_hunt:
-        check_solo_hunt(ex, state, target, status=origin, entities=entities, day_hunt=daylight)
-        min_hp = MIN_COMBAT_HEALTH if scene.night_opener else 16
-        if origin["health"] < min_hp or not _retreat_clear(
-            ex, origin["pos"], target["pos"], max_distance=SOLO_HUNT_DISTANCE
-        ):
+        check_solo_hunt(ex, state, target, status=origin, entities=entities, day_hunt=daylight,
+                        strict_solo=scene.strict_solo)
+        min_hp = solo_hunt_health(state) if scene.strict_solo else (MIN_COMBAT_HEALTH if scene.night_opener else 16)
+        same_cell = scene.strict_solo and _cell(origin["pos"]) == _cell(target["pos"])
+        if origin["health"] < min_hp or (not same_cell and not _retreat_clear(
+            ex, origin["pos"], target["pos"], max_distance=scene.max_distance if scene.strict_solo else SOLO_HUNT_DISTANCE
+        )):
             raise Replan(f"交战前未确认 {min_hp} 点生命和同高接战路线")
     if daylight and not scene.solo_hunt and not day_hunt_clear(
         ex, origin, entities, target_id, rescan=lambda: _read_solo_hostiles(ex, daylight=True),
@@ -479,15 +509,18 @@ def refresh_encounter(ex, state, scene, *, aimed=False):
         if len(crowd) >= 2:
             raise CrowdAmbush("交战期间被 2 只以上近战怪贴脸", crowd=crowd, origin=origin)
         raise Replan("交战距离、旁侧敌对或掩体退路已变化")
-    if not scene.min_distance <= math.dist(origin["pos"], aim) <= scene.max_distance or (
-        not _retreat_clear(ex, origin["pos"], scene.retreat)
-        or (not scene.open_field and not _cover(ex, {"pos": scene.retreat, "sneaking": origin.get("sneaking")}, aim))
+    retreat = _open_retreat(ex, origin, aim) if approached else scene.retreat
+    distance = math.dist(origin["pos"], target["pos"] if scene.strict_solo else aim)
+    if not scene.min_distance <= distance <= scene.max_distance or (
+        not _retreat_clear(ex, origin["pos"], retreat)
+        or (not scene.open_field and not _cover(ex, {"pos": retreat, "sneaking": origin.get("sneaking")}, aim))
         or (target is None and not _backstop_present(ex, origin, aim))
     ):
         raise Replan("交战距离、旁侧敌对或掩体退路已变化")
-    current = Encounter(origin, scene.retreat, target, aim, scene.min_distance,
+    current = Encounter(origin, retreat, target, aim, scene.min_distance,
                         scene.max_distance, scene.splash_radius, open_field=scene.open_field,
-                        solo_hunt=scene.solo_hunt, day_hunt=daylight, night_opener=scene.night_opener)
+                        solo_hunt=scene.solo_hunt, day_hunt=daylight, night_opener=scene.night_opener,
+                        strict_solo=scene.strict_solo)
     if aimed and not _clear_shot(ex, state, current, entities):
         raise Replan("射界不再安全")
     return current
