@@ -32,7 +32,7 @@ from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
-from ..skills.corpse_recovery import defer_corpse_for_safety
+from ..skills.corpse_recovery import VALUABLE_RECOVER_DIST, defer_corpse_for_safety
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
@@ -3654,8 +3654,14 @@ class RulePlanner:
             if (respawn is not None and respawn[:2] == (state.death_epoch, state.world_scope()[0])
                     and not urgent and not state.in_safe_mode
                     and not return_pending(state) and not mine_exit_recovery_active(state)
-                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
-                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state,
+                                                  ignore_cooldown=True))
+                    and corpse.corpse_plan.death_id == respawn[2]
+                    and (not corpse.corpse_plan.delayed
+                         or (corpse.corpse_plan.must_recover
+                             and corpse.corpse_plan.dist <= VALUABLE_RECOVER_DIST))):
+                if corpse.corpse_plan.must_recover:
+                    card_hit("C-1516", "重生第一拍优先回收钻石镐/黑曜石/钻石掉落，夜里也去")
                 respawn_recovery = corpse
             sleep_pending = (self._sleep_wait.waiting(st, self.station_client)
                              or self._sleep_wait.awaiting_wake_confirmation(st))

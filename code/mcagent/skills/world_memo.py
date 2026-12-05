@@ -3566,6 +3566,12 @@ class WorldResourceMemo:
             death = self._death(dimension, death_id)
             return death["status"] if death else None
 
+    def corpse_remaining(self, dimension, death_id) -> float | None:
+        """Seconds of loaded despawn budget left, without copying the whole ledger."""
+        with self._lock:
+            death = self._death(dimension, death_id)
+            return None if death is None else max(0.0, CORPSE_DESPAWN_S - death["loaded_s"])
+
     def _death(self, dim, death_id):
         return next((d for d in self._death_ledger.get(_norm_dim(dim), ()) if d["id"] == death_id), None)
 

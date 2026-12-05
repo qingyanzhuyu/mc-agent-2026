@@ -16,7 +16,8 @@ from .camp_access import (
     CHEST_ACCESS_BACKOFF_S, CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests,
     chest_approach_cells, chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
     deposit_local_chests, deposit_short_approach_worthwhile, home_storage_room, local_restart_table, observe_chest_geometry,
-    observed_deposit_access, recheck_deposit_stand, restart_deposit_site,
+    observed_deposit_access, recheck_deposit_stand, restart_deposit_site, stash_trip_chests, STASH_TRIP_RADIUS,
+    _DEPOSIT_RADIUS,
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_field import (
@@ -481,6 +482,53 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
     raise _camp_access_blocked(message)
 
 
+def _walk_deposit_chest(ex: "Executor", state: "State", chest_pos: Cell):
+    """Walk a deliberate ≤32-block stash trip to a verified opening stand."""
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+
+    def check_context():
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("营地存仓被安全状态或世界变更中断")
+
+    status = state.refresh_status(ex.client, max_age_s=0)
+    row = memo_for(state).chest_record(chest_pos, dimension=scope[0])
+    preferred = tuple(row["stand"]) if row and row["stand"] else None
+    for stand in islice(chest_approach_cells(ex, status, chest_pos, preferred=preferred), 4):
+        check_context()
+        dest = list(stand)
+        try:
+            moved = yield from move_or_fallback(
+                ex, state, dest, purpose=ManageCampChest.name, rng=0.4, timeout=20.0,
+                allow_edits=False,
+                allow_direct_after_segments=allow_near_dry_segment_retry(ex, state, status, dest),
+                near_direct_only=True,
+                on_near_retry=lambda: card_hit("C-1516", "专程存仓接近分段受阻，尝试近距干地直达"),
+            )
+            err = moved.get("error")
+            if (moved.get("ok") is False and err is not None
+                    and _chest_failure(err)[0] not in (*NAV_FAIL_CODES, "stalled_early", "unreachable_recent")):
+                raise err
+        except Replan as exc:
+            if _chest_failure(exc)[0] in (*NAV_FAIL_CODES, "stalled_early", "unreachable_recent", "timeout"):
+                continue
+            raise
+        if moved.get("interrupted_by") or moved.get("dimension_changed"):
+            raise Replan("接近营地箱的移动已中断或切维")
+        check_context()
+        status = settle_local_status(ex, state)
+        if status.get("ready") is False or status.get("alive") is False:
+            raise Replan("接近营地箱后角色未就绪")
+        if not _grounded(ex, status):
+            continue
+        if chest_in_opening_reach(ex, status, chest_pos):
+            geometry = observe_chest_geometry(ex, chest_pos)
+            check_context()
+            if geometry is not None and geometry.openable:
+                card_hit("C-1516", "专程走到营地箱开窗存黑曜石/钻石/备用镐")
+                return geometry
+    raise _DepositDeferred("营地存仓没有可达开箱站位，等待自然进入箱子近场")
+
+
 def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos: Cell,
                          camp: Mapping, stand: Point3 | None):
     scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -507,7 +555,15 @@ def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos
         card_hit("C-217", "地表近箱已确认可开，原地存仓")
         return geometry
     if stand is None:
-        raise _DepositDeferred("等待自然进入营地箱可交互范围")
+        # A deliberate ≤32-block stash trip has no pre-sampled one-step stand. Close chests keep
+        # the short-approach/observed-access semantics; only beyond that radius is a walk worth it.
+        if not (deposit_short_approach_worthwhile(compute_deposit_plan(state))
+                and deposit_local_chests(state, status, {"target": chest_pos})
+                and _DEPOSIT_RADIUS < eye_to_block_dist(status, chest_pos) <= STASH_TRIP_RADIUS):
+            raise _DepositDeferred("等待自然进入营地箱可交互范围")
+        geometry = yield from _walk_deposit_chest(ex, state, chest_pos)
+        check_context()
+        return geometry
 
     if recheck_deposit_stand(ex, status, chest_pos, stand):
         check_context()
@@ -1124,7 +1180,11 @@ class ManageCampChest(Skill):
                 return any(not deposit_chest_fused(state, cell) and cell not in full for cell in local.values())
             access = observed_deposit_access(state, st)
             allow_short = mode == "deposit" and deposit_short_approach_worthwhile(plan)
-            return any(cell in access and (access[cell] is None or allow_short) for cell in local.values())
+            if any(cell in access and (access[cell] is None or allow_short) for cell in local.values()):
+                return True
+            # Before nightfall or a mine descent a ≤32-block detour to the camp chest is worthwhile
+            # even without a pre-sampled one-step opening stand.
+            return bool(mode == "deposit" and allow_short and stash_trip_chests(state, st, chests))
         return mode == "recover_corpse" and plan_corpse_recovery(state, _state_snap(state)) is not None
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
