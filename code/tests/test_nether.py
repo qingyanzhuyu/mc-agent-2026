@@ -2647,7 +2647,7 @@ class PortalTests(unittest.TestCase):
             self.run_skill(world)
         self.assertEqual(caught.exception.missing_predicate, "safe_portal_site")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertIn("16 格", caught.exception.searched_volume)
+        self.assertIn("32 格", caught.exception.searched_volume)
 
     def test_false_ignition_stops_before_entry(self):
         frame = {pos: "obsidian" for pos in _FRAME.ring}

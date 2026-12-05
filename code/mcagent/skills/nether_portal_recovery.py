@@ -13,6 +13,7 @@ from .nether_cast import cast_supplied
 from .nether_cast_access import UnstableLavaBank, approach_lava_pool, lava_anchors
 from .nether_mining import _obsidian_underground, _work_standing
 from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal
+from .nether_portal_gallery import gallery_exhausted
 from .nether_portal_site import local_portal_anchors, portal_failure
 from .nether_site import OBSIDIAN, _above, _cell, _center, _pos, _standable, _standing
 from .recipes import RECIPES, craft_recipe
@@ -35,13 +36,20 @@ def _distance_squared(a, b):
 
 
 def needs_surface_portal_cast(state) -> bool:
-    """Whether a frame without obsidian must be cast from an overworld pool reached on the surface.
+    """Whether the current underground portal job must finish on the surface.
 
-    Inside a closed mine there is no sill to pour on and the shore approach cannot leave the
-    pit; climbing out first is the only route that reaches a pool or hauls lava to level ground.
+    Under ten obsidian there is no sill to pour on inside a closed mine, so the cast is
+    made at a pool reached from the surface (C-1502).  With a full stack of obsidian the
+    gallery is tried in place first; only after two walls are rejected does the surface
+    worksite search take over (C-1527).
     """
-    if state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld"):
+    if memo_for(state).has_active_portal(dimension="overworld"):
         return False
+    if state.count(OBSIDIAN) >= 10:
+        if not is_underground(state) or not gallery_exhausted(state):
+            return False
+        card_hit("C-1527", "黑曜石已够但地下门厅两面墙都不合格，先返地表建门")
+        return True
     if not is_underground(state) or not cast_supplied(state):
         return False
     pos = state.st.get("pos")
