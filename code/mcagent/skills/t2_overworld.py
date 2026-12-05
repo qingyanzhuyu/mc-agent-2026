@@ -48,7 +48,8 @@ from .recipes import RECIPES, SIGN_PLANKS, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
+    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, foot_center,
+    ray_clear_to_point,
 )
 from .surface_return import is_underground
 from .t_common import cell_point, find_level_retreat, find_retreat, section_standable_cell
@@ -105,6 +106,11 @@ _BUCKET_FILL_COOLDOWN_S = 15.0
 _BUCKET_FILL_PREDICATE = "bucket_fill:water"
 _FISH_SWIM_COOLDOWN_S = 30.0
 _FISH_SWIM_PREDICATE = "fishing_stance:swim"
+# C-1531：岸上没有干地时，在水面垫一格当站位；目标游走 4 格以上时再跟进一步。
+_FISH_CHASE_RADIUS = 10.0
+_FISH_BANK_SCAN_RADIUS = 8
+_FISH_BANK_ITEMS = ("cobblestone", "stone", "cobbled_deepslate", "dirt", "andesite", "diorite",
+                    "granite", "tuff")
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
     n for w in _OVERWORLD_WOODS for n in (f"{w}_log", f"stripped_{w}_log", f"{w}_wood", f"stripped_{w}_wood")
@@ -663,8 +669,14 @@ def fishing_water_anchor_seen(state, st, memo):
     return any(available(cell) for _, cell, _ in _fishing_anchors(state, memo, dim))
 
 
+def _shallow_wading(st) -> bool:
+    """C-1531：脚在一格浅水里、头仍在水面之上，可以原地举桶。"""
+    return (st.get("in_water") is True and not st.get("submerged")
+            and not st.get("in_lava") and not st.get("on_fire"))
+
+
 def fishing_stance_safe(state, st):
-    wading = st.get("in_water") is True and not st.get("submerged")
+    wading = _shallow_wading(st)
     if (bare(st.get("dimension") or "overworld") != "overworld"
             or st.get("ready") is not True or st.get("alive") is False
             or st.get("is_day") is not True
@@ -691,8 +703,54 @@ def fishing_stance_safe(state, st):
 def _require_fishing_stance(state, st):
     if not fishing_stance_safe(state, st):
         raise Replan("捞鱼需要白天安全的干岸或未浸没水边站位")
-    if st.get("in_water") is True:
+    if _shallow_wading(st):
         card_hit("C-1240", "白天在未浸没的水边继续捞鱼")
+        card_hit("C-1531", "白天站在一格浅水里（头在水面之上）举桶捞鱼")
+
+
+def _require_fishing_travel(state, st):
+    """C-1531：出发只拦硬风险（白天、站立、血量与近敌）；「已经站在捞鱼岸位」留到到场后复核。
+
+    之前的实现把捞鱼岸位当成出行前置，机器人站在自家矿道/避难所里就 0 秒 Replan，
+    连去水域的路都走不了（ep-000907 等 84 次）。
+    """
+    if fishing_stance_safe(state, st):
+        return  # 已站在白天安全岸位，出发本身就不需要额外放行。
+    if st.get("submerged") or st.get("in_lava"):
+        raise Replan("捞鱼前往水域时已沉入水中或踩入岩浆")
+    if st.get("is_day") is not True:
+        raise EnvBlocked(
+            "捞鱼前往水域只在白天；夜间先等天亮", missing_predicate="daylight_fishing_travel",
+            searched_volume="捞鱼出行门槛", wake_on="day",
+        )
+    night = is_night_shelter_window(st)
+    if not landmark_travel_ready(state, st, night=night):
+        raise EnvBlocked(
+            "捞鱼前往水域的出行条件不足（需站稳、血量与近敌安全）",
+            missing_predicate="safe_landmark_travel", searched_volume="捞鱼出行门槛",
+            wake_on="day" if night else "health_or_clear_area",
+        )
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return
+    if shelter_at_stance(state, st) is not None or is_in_known_mine(state, origin):
+        card_hit("C-1531", "从矿道或避难所出发去水域，捞鱼站位留到到场复核")
+
+
+def _cave_aquatic_stance(state, st) -> bool:
+    """C-1531：繁茂洞穴里的美西螈允许从已知矿道/封闭隧道边的干地或浅水直接捞，不要求露天。"""
+    wading = _shallow_wading(st)
+    hp = st.get("health")
+    return (bare(st.get("dimension") or "overworld") == "overworld"
+            and st.get("ready") is not False and st.get("alive") is not False
+            and (st.get("on_ground") is True or wading)
+            and not any(st.get(k) for k in ("submerged", "in_lava", "on_fire", "in_vehicle",
+                                            "dimension_changing", "is_sleeping"))
+            and type(hp) in (int, float) and math.isfinite(hp) and hp >= 8
+            and hostile_clear(st, 6) and not state.get_in_wall()
+            and safe_for_night_work(state, {**st, "in_water": False} if wading else st,
+                                    clear_dist=6, min_hp=8))
 
 
 def _fishing_swim_allowed(state, st) -> bool:
@@ -723,6 +781,125 @@ def _reachable_live_fish(ex, st, rows):
         if shore_reachable(ex, st, row):
             return row
     return None
+
+
+def _fish_bank_item(state):
+    return next((item for item in _FISH_BANK_ITEMS if state.count(item) >= 1), None)
+
+
+def _fish_bank_site(ex, state, st, ent):
+    """C-1531：选一格可放垫块的水面，站上去后眼睛能到目标。返回 (水面格, 站立格)。"""
+    if _fish_bank_item(state) is None:
+        return None
+    target = (ent or {}).get("pos")
+    if not target:
+        return None
+    scan = scan_blocks(ex, state, "water", radius=_FISH_BANK_SCAN_RADIUS, limit=16)
+    if scan.get("ready") is False:
+        return None
+    waters = [tuple(row["pos"]) for row in scan.get("blocks") or ()]
+    if not waters:
+        return None
+    cells = []
+    for x, y, z in waters:
+        cells.extend(((x, y + 1, z), (x, y + 2, z),
+                      *((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)))
+    terrain = SkillTerrain(ex, cells)
+    origin = feet_pos(st)
+    solid = AIR | {"water", "flowing_water", "lava", "flowing_lava", ""}
+    sites = []
+    for wx, wy, wz in waters:
+        pad, top = (wx, wy, wz), (wx, wy + 1, wz)
+        if (terrain.name(pad) != "water" or is_protected_cell(pad)
+                or not terrain.is_air(top) or not terrain.is_air((wx, wy + 2, wz))
+                or not any(terrain.name((wx + dx, wy + dy, wz + dz)) not in solid
+                           for dx, dz in CARDINALS for dy in (0, 1))):
+            continue
+        pad_status = {**st, "pos": [wx + 0.5, wy + 1.0, wz + 0.5]}
+        if eye_to_point_dist(pad_status, target) > _FISH_BUCKET_EYE_REACH:
+            continue
+        for dx, dz in CARDINALS:
+            stand = next((cell for sy in (wy + 1, wy, wy + 2)
+                          if terrain.is_standable(cell := (wx + dx, sy, wz + dz))
+                          and math.dist(foot_center(cell), block_center(pad)) <= PLACE_REACH), None)
+            if stand is not None:
+                sites.append((math.dist(origin, foot_center(stand)),
+                              eye_to_point_dist(pad_status, target), pad, stand))
+                break
+    if not sites:
+        return None
+    _, _, pad, stand = min(sites)
+    return pad, stand
+
+
+def _build_fish_bank(ex, state, ent):
+    """C-1531：岸边没有干地时在水面放一格垫块，站上去再捞；成不了就回 None 走原兜底。"""
+    st = state.refresh_status(ex.client, max_age_s=0)
+    site = _fish_bank_site(ex, state, st, ent)
+    if site is None:
+        return None
+    item = _fish_bank_item(state)
+    pad, stand = site
+    if math.dist(feet_pos(st), foot_center(stand)) > 0.9:
+        try:
+            yield from move_local(ex, state, foot_center(stand), rng=0.5,
+                                  max_distance=_FISH_BANK_SCAN_RADIUS * 2)
+        except (EnvBlocked, LocalMoveMiss):
+            return None
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _grounded(ex, st, force=True) or math.dist(feet_pos(st), foot_center(stand)) > 1.2:
+            return None
+    if not can_reach_block(ex, st, pad, reach=PLACE_REACH, passable=_WATER_PASSABLE):
+        return None
+    receipt = ex.place(item, pos=list(pad), stop_on=("hurt", "death"), retries=0)
+    yield rec("place", receipt, item=item, pos=list(pad), purpose="fishing_bank_step")
+    voxel_cache_for(state).invalidate(pad, dimension=_dim(state))
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        raise Replan("岸边垫块放置被打断或切换维度")
+    refresh_inventory(ex, state)
+    if bare(observe_block(ex, pad, force=True).get("name")) != item:
+        return None
+    try:
+        yield from move_local(ex, state, foot_center((pad[0], pad[1] + 1, pad[2])), rng=0.5, max_distance=4)
+    except (EnvBlocked, LocalMoveMiss):
+        return None
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not (st.get("on_ground") is True and not st.get("in_water") and not st.get("submerged")):
+        return None
+    card_hit("C-1531", f"岸边无干地：在水面 {pad} 垫一格 {item} 并站上去")
+    if not fishing_stance_safe(state, st):
+        return None
+    rows = scan_entities(ex, state, bare(ent["name"]), radius=math.ceil(_FISH_CHASE_RADIUS) + 2)["entities"]
+    same = next((row for row in rows if row.get("id") == ent["id"] and live_fish(row)), None)
+    if same is not None and _entity_in_reach(ex, st, same["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE):
+        return same
+    return next((row for row in rows if live_fish(row)
+                 and _entity_in_reach(ex, st, row["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE)), None)
+
+
+def _chase_live_fish(ex, state, ent, radius, *, live=live_fish, reach=_FISH_BUCKET_EYE_REACH):
+    """C-1531：目标游出交互距离时只跟进一步再复核，不整趟放弃。"""
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not ent or not live(ent):
+        return None
+    distance = eye_to_point_dist(st, ent["pos"])
+    if distance > _FISH_CHASE_RADIUS:
+        return None
+    card_hit("C-1531", f"目标游到 {distance:.1f} 格外，跟进一步再捞")
+    try:
+        yield from _approach(ex, state, ent["pos"], reach=reach, max_distance=radius,
+                             rng=0, entity_passable=_WATER_PASSABLE)
+    except (EnvBlocked, LocalMoveMiss):
+        return None
+    st = state.refresh_status(ex.client, max_age_s=0)
+    scan = scan_entities(ex, state, bare(ent["name"]), radius=math.ceil(_FISH_CHASE_RADIUS) + 2)
+    if scan.get("ready") is False:
+        return None
+    same = next((row for row in scan["entities"] if row.get("id") == ent["id"] and live(row)), None)
+    if same is not None and _entity_in_reach(ex, st, same["pos"], reach, _WATER_PASSABLE):
+        return same
+    return next((row for row in scan["entities"] if live(row)
+                 and _entity_in_reach(ex, st, row["pos"], reach, _WATER_PASSABLE)), None)
 
 
 def _fish_cooldown_blocked(state, pos, message) -> EnvBlocked:
@@ -1949,6 +2126,11 @@ class CatchAquaticMob(_OverworldSkill):
     def _select_aquatic(ex, state, rows, radius, live, *, buried_kind=None):
         st = state.st
         targets = sorted((row for row in rows if live(row)), key=lambda row: eye_to_point_dist(st, row["pos"]))
+        if _cave_aquatic_stance(state, st):
+            if ent := _select_entity(ex, st, targets, radius, reach=ENTITY_EYE_REACH, filt=None,
+                                     entity_passable=_WATER_PASSABLE):
+                card_hit("C-1531", "繁茂洞穴干地或浅水站位可直接捞美西螈，不强制走地表路线")
+                return ent
         if not (st.get("in_water") or st.get("submerged")) and st.get("on_ground") is True:
             if ent := next((row for row in targets if shore_reachable(ex, st, row)), None):
                 return ent
@@ -1980,12 +2162,18 @@ class CatchAquaticMob(_OverworldSkill):
             if ent := next((row for row in targets if swim_site(ex, state, st, row) is not None), None):
                 via_swim = True
                 return [ent]
+            # C-1531：10 格内的活鱼先交给接近/垫块/追一步，别把整片水域判空。
+            near = next((row for row in targets
+                         if eye_to_point_dist(st, row["pos"]) <= _FISH_CHASE_RADIUS), None)
+            if near is not None:
+                card_hit("C-1531", "近场活鱼先接近或垫块再捞，不把水域直接判空")
+                return [near]
             return []
 
         hits = yield from search_entities(
             ex, state, _FISH_SPECIES, radius, msg, FISHING_TARGET_MISSING,
             anchors=_fishing_anchors(state, memo_for(state), state.world_scope()[0]), select=select,
-            wake_on="entity_seen", before_travel=lambda st: _require_fishing_stance(state, st),
+            wake_on="entity_seen", before_travel=lambda st: _require_fishing_travel(state, st),
             stance_ready=lambda st: fishing_stance_safe(state, st),
             max_distance=_FISH_LANDMARK_RADIUS, empty_anchor_region=_fishing_anchor_region,
         )
@@ -2008,15 +2196,24 @@ class CatchAquaticMob(_OverworldSkill):
                 and not (st.get("in_water") or st.get("submerged")) and shore_reachable(ex, st, ent)):
             return ent  # Existing C-1252 direct dry-bank catch.
         if not fishing_stance_safe(state, st):
-            # C-1412: a wet/unsafe entry no longer burns a 0s Replan.
+            # C-1531: 先试水边垫块，再走 C-1412 的已核验水路；不烧 0 秒 Replan。
+            banked = yield from _build_fish_bank(ex, state, ent)
+            if banked is not None:
+                return banked
             yield from self._swim_or_cool_fish(ex, state, ent)
             return None
         _require_fishing_stance(state, st)
         moved = not _entity_in_reach(ex, st, ent["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE)
         if moved:
             scope, epoch = state.world_scope(), ex._preempt_epoch
-            yield from _approach(ex, state, ent["pos"], reach=_FISH_BUCKET_EYE_REACH, max_distance=radius,
-                                 rng=0, entity_passable=_WATER_PASSABLE)
+            attempted = True
+            try:
+                yield from _approach(ex, state, ent["pos"], reach=_FISH_BUCKET_EYE_REACH, max_distance=radius,
+                                     rng=0, entity_passable=_WATER_PASSABLE)
+            except EnvBlocked:
+                attempted = False  # C-1531: 没有可站的岸边，直接转垫块/水路。
+            except LocalMoveMiss:
+                pass
             # Recheck the same fish after movement; its previous point is no longer evidence.
             nearby = scan_entities(ex, state, bare(ent["name"]), radius=8)
             st = state.st
@@ -2030,6 +2227,9 @@ class CatchAquaticMob(_OverworldSkill):
                 target = target or _nearest_live_fish(st, targets)
                 if target is None:
                     raise _fish_cooldown_blocked(state, ent["pos"], "靠近鱼后站位不安全且近场已无活鱼")
+                banked = yield from _build_fish_bank(ex, state, target)
+                if banked is not None:
+                    return banked
                 yield from self._swim_or_cool_fish(ex, state, target)
                 return None
             _require_fishing_stance(state, st)
@@ -2046,6 +2246,15 @@ class CatchAquaticMob(_OverworldSkill):
                     card_hit("C-1412", "原目标鱼游出交互距离，改捞近场另一条可触达活鱼")
                 return target
             nearest = _nearest_live_fish(st, targets)
+            if nearest is not None and attempted:
+                # C-1531: 目标游走先跟进一步，仍够不到再垫块/水路。
+                chased = yield from _chase_live_fish(ex, state, nearest, radius)
+                if chased is not None:
+                    return chased
+            # C-1531: 岸边没有可站的位置时在水面垫一格再捞。
+            banked = yield from _build_fish_bank(ex, state, nearest or ent)
+            if banked is not None:
+                return banked
             if nearest is not None:
                 # C-1412: every remaining fish drifted; take the nearest through a verified swim.
                 yield from self._swim_or_cool_fish(
@@ -2135,10 +2344,15 @@ class CatchAquaticMob(_OverworldSkill):
         st = state.refresh_status(ex.client, max_age_s=0)
         shore_catch = (st.get("on_ground") is True and not (st.get("in_water") or st.get("submerged"))
                        and shore_reachable(ex, st, ent))
+        if (not shore_catch and _cave_aquatic_stance(state, st)
+                and _entity_in_reach(ex, st, ent["pos"], ENTITY_EYE_REACH, _WATER_PASSABLE)):
+            # C-1531：繁茂洞穴的干地或浅水站位直接捞，不走游泳或地表路线。
+            card_hit("C-1531", "繁茂洞穴干地或浅水站位直接捞美西螈，不走地表路线")
+            return ent
         if not shore_catch and (site := swim_site(ex, state, st, ent)) is not None:
             yield from catch_from_water(ex, state, site, ent, species, live_axolotl, buckets)
             return None
-        if st.get("in_water") or st.get("submerged"):
+        if (st.get("in_water") or st.get("submerged")) and not _cave_aquatic_stance(state, st):
             raise Replan("没有已核验的安全捞鱼水路，请先回干岸")
         if state.count("water_bucket") < 1:
             try:
@@ -2151,11 +2365,21 @@ class CatchAquaticMob(_OverworldSkill):
                 yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
                 yield from _fill_water_bucket(ex, state, radius)
             ent = yield from find_target()
-        yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+        try:
+            yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+        except (EnvBlocked, LocalMoveMiss):
+            pass
         st = state.refresh_status(ex.client, max_age_s=0)
-        if (st.get("on_ground") is not True or st.get("in_water") or st.get("submerged")
-                or eye_to_point_dist(st, ent["pos"]) > ENTITY_EYE_REACH):
-            raise Replan("干岸上未能安全触及水生生物")
+        if not _entity_in_reach(ex, st, ent["pos"], ENTITY_EYE_REACH, _WATER_PASSABLE):
+            # C-1531：美西螈游开时跟进一步再复核，不整趟放弃。
+            chased = yield from _chase_live_fish(ex, state, ent, radius, live=live_axolotl,
+                                                 reach=ENTITY_EYE_REACH)
+            if chased is not None:
+                ent = chased
+                st = state.refresh_status(ex.client, max_age_s=0)
+        if (not _cave_aquatic_stance(state, st)
+                or not _entity_in_reach(ex, st, ent["pos"], ENTITY_EYE_REACH, _WATER_PASSABLE)):
+            raise Replan("水边未能安全触及水生生物")
         return ent
 
 
