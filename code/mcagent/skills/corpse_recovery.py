@@ -346,6 +346,10 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
         route = _mine_path(death, saved)
         landing, excavate, probe_column, pad = cell, False, False, False
         needs_starter_kit = False
+        if route and rush and not wet and not descent_budget_ready(state):
+            needs_starter_kit = starter_kit_possible(state, origin, client)
+            if needs_starter_kit:
+                card_hit("C-1401", "已知矿道空手重生，计划下井前就地补起步装备")
         if not route:
             column = _death_column(state, dim, cell, origin, client)
             if column == "underground":
@@ -353,9 +357,11 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
                 route = () if late else _entry_prefix(state, shaft, saved, entries, origin, cell)
                 budget_ready = descent_budget_ready(state)
                 direct = not route and (rush or not late and critical_window) and _direct_height_ok(origin, cell)
-                needs_starter_kit = (direct and rush and not budget_ready
+                needs_starter_kit = ((route or direct) and rush and not budget_ready
                                      and starter_kit_possible(state, origin, client))
-                if not (route and budget_ready or direct and (budget_ready or needs_starter_kit)):
+                if needs_starter_kit and route:
+                    card_hit("C-1401", "旧矿梯井口空手重生，放行先补起步装备再下井")
+                if not ((route or direct) and (budget_ready or needs_starter_kit)):
                     defer("地下无安全开凿条件，缺少可达井口或新矿梯的封口和返程余量")
                     continue
                 excavate = True
@@ -554,6 +560,38 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             if not (yield from approach_near(origin, near)):
                 raise
 
+    def resupply_before_descent():
+        kit_deadline = min(monotonic() + STARTER_KIT_SECONDS, approach_deadline)
+        hp, hurt_at = state.hp, state.last_hurt_at
+
+        def check_kit():
+            st = state.refresh_status(ex.client, max_age_s=0)
+            check_cut(st)
+            if monotonic() >= kit_deadline:
+                raise Replan("捡尸起步补给已用完时间预算")
+            if state.hp < hp or state.last_hurt_at > hurt_at:
+                raise _CorpseApproachHostile("捡尸起步补给期间受伤")
+            return st
+
+        with closing(prepare_starter_kit(ex, state, kit_origin, deadline=kit_deadline, check=check_kit)) as kit:
+            while True:
+                try:
+                    # Limit each request, without holding the budget across a scheduler yield.
+                    with request_deadline(kit_deadline, monotonic, optional=False):
+                        step = next(kit)
+                except StopIteration:
+                    break
+                except RequestDeadlineExceeded as exc:
+                    reason = ("回收装备途中触及30秒止损线" if monotonic() >= approach_deadline
+                              else "捡尸起步补给已用完时间预算")
+                    raise Replan(reason) from exc
+                yield step
+        # Starter materials are not loot; keep any valuable items picked up on the way.
+        for item, count in (_inv_fingerprint(state.inventory) or {}).items():
+            if not _is_valuable_lost_item(item) and count > initial.get(item, 0):
+                initial[item] = count
+        return (yield from guard())
+
     def cut_direct():
         target = block_cell(plan.target)
         start = yield from guard()
@@ -563,37 +601,8 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
         if not descent_budget_ready(state):
             if not plan.rush or math.dist(start, kit_origin) > STARTER_KIT_RADIUS:
                 raise Replan("死亡点有顶板且缺少可逆的新矿梯开凿条件")
-            kit_deadline = min(monotonic() + STARTER_KIT_SECONDS, approach_deadline)
-            hp, hurt_at = state.hp, state.last_hurt_at
-
-            def check_kit():
-                st = state.refresh_status(ex.client, max_age_s=0)
-                check_cut(st)
-                if monotonic() >= kit_deadline:
-                    raise Replan("捡尸起步补给已用完时间预算")
-                if state.hp < hp or state.last_hurt_at > hurt_at:
-                    raise _CorpseApproachHostile("捡尸起步补给期间受伤")
-                return st
-
             card_hit("C-1368", "地下抢救缺镐或封口圆石，先就地补起步装备")
-            with closing(prepare_starter_kit(ex, state, kit_origin, deadline=kit_deadline, check=check_kit)) as kit:
-                while True:
-                    try:
-                        # Limit each request, without holding the budget across a scheduler yield.
-                        with request_deadline(kit_deadline, monotonic, optional=False):
-                            step = next(kit)
-                    except StopIteration:
-                        break
-                    except RequestDeadlineExceeded as exc:
-                        reason = ("回收装备途中触及30秒止损线" if monotonic() >= approach_deadline
-                                  else "捡尸起步补给已用完时间预算")
-                        raise Replan(reason) from exc
-                    yield step
-            # Starter materials are not loot; keep any valuable items picked up on the way.
-            for item, count in (_inv_fingerprint(state.inventory) or {}).items():
-                if not _is_valuable_lost_item(item) and count > initial.get(item, 0):
-                    initial[item] = count
-            start = yield from guard()
+            start = yield from resupply_before_descent()
             if not descent_budget_ready(state) or not _direct_height_ok(start, target):
                 raise Replan("补给后未确认新矿梯的封口、返程余量或开凿高度")
         dx, dz = start[0] - plan.target[0], start[2] - plan.target[2]
@@ -652,6 +661,11 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
     try:
         if plan.stairs:
             route = plan.stairs
+            if plan.needs_starter_kit and not descent_budget_ready(state):
+                card_hit("C-1401", "已知矿梯缺封口或返程物资，下井前先补起步装备")
+                yield from resupply_before_descent()
+                if not descent_budget_ready(state):
+                    raise Replan("补给后未确认旧矿梯的封口和返程余量")
             here = block_cell(safe_pos)
             start = route.index(here) if here in route else 0
             if here != route[start]:
