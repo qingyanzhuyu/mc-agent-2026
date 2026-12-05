@@ -143,6 +143,18 @@ class LavaTunnel:
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.deadline = monotonic() + _MAX_SECONDS
         self.digs = self.moves = 0
+        self.dig_limit, self.move_limit = _MAX_DIGS, _MAX_MOVES
+        self.vertical_reach = _VERTICAL_REACH
+
+    @classmethod
+    def for_descent(cls, ex, state, status, *, depth_limit):
+        """Allow a longer staircase without relaxing dry-footing checks or the deadline."""
+        tunnel = cls(ex, state, status)
+        extra = max(0, depth_limit - _VERTICAL_REACH)
+        tunnel.dig_limit += 4 * extra
+        tunnel.move_limit += extra
+        tunnel.vertical_reach += extra
+        return tunnel
 
     def _remaining(self):
         left = self.deadline - monotonic()
@@ -182,7 +194,7 @@ class LavaTunnel:
             self._remaining()
             status = self._standing(here)
             cuts = _column(ex, here, step, force=True)
-            if cuts is None or len(cuts) > (0 if retreat else _MAX_DIGS - self.digs):
+            if cuts is None or len(cuts) > (0 if retreat else self.dig_limit - self.digs):
                 return False
             if not cuts:
                 break
@@ -216,7 +228,7 @@ class LavaTunnel:
             if receipt.get("warning") or bare(mining_block(ex, pos, force=True).get("name")) not in _AIR:
                 return False
 
-        if self.moves >= _MAX_MOVES:
+        if self.moves >= self.move_limit:
             raise LavaTunnelMiss("地下岩浆巷道达到移动预算")
         x, y, z = step
         self.moves += 1
@@ -252,7 +264,8 @@ class LavaTunnel:
     def approach(self, source, at_site, *, require_retreat=True):
         """Try verified adjacent cells in goal order; backtrack on dry known steps only."""
         start = block_cell(self.state.st["pos"])
-        if not lava_tunnel_range(start, source):
+        if (_horizontal_sq(start, source) > _HORIZONTAL_REACH ** 2
+                or abs(start[1] - source[1]) > self.vertical_reach):
             return None
         level = source[1]
         # A bank already one block above the source is a valid work level; don't cut its floor.
@@ -273,7 +286,10 @@ class LavaTunnel:
             x, y, z = here
             dy = (target_y > y) - (target_y < y)
             heights = (y + dy, y) if dy else (y, y - 1, y + 1)
-            active_columns = {(px, pz) for px, _, pz in trail}
+            # A deep spiral may reuse an XZ column below an earlier tread,
+            # but the next step's head cut must not touch its supporting block.
+            active_columns = {(px, pz) for px, py, pz in trail
+                              if self.vertical_reach == _VERTICAL_REACH or abs(py - y) <= 4}
             steps = [(x + dx, ny, z + dz) for dx, dz in CARDINALS for ny in heights
                      if (x + dx, z + dz) not in active_columns]
             steps.sort(key=lambda p: (_horizontal_sq(p, source), abs(p[1] - target_y)))
@@ -284,7 +300,7 @@ class LavaTunnel:
                     continue
                 tried.add((here, step))
                 cuts = _column(self.ex, here, step, force=False)
-                if cuts is None or len(cuts) > _MAX_DIGS - self.digs:
+                if cuts is None or len(cuts) > self.dig_limit - self.digs:
                     continue
                 if (yield from self._step(here, step, source, low_source=low_source)):
                     visited.add(step)

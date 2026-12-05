@@ -5,6 +5,7 @@ from ..cardhit import card_hit
 from ..skills.diamond import _already_has_gear
 from ..skills.enchant import known_enchanting_table
 from ..skills.iron import SmeltIron, has_ready_iron_lease
+from ..skills.nether_mining import obsidian_work_hint
 from ..skills.night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import bucket_kit_priority
 from ..skills.ruined_portal import ruined_portal_site
@@ -84,7 +85,10 @@ def _preparation(rules, state, *, lava_survey_ready):
             elif SmeltIron.has_iron_input(state) or has_ready_iron_lease(state):
                 yield "smelt_iron", {"count": _BUCKET_INGOTS - state.count("iron_ingot")}, owner, "a: 就地炼铁补桶"
         if empty and not water:
-            yield "mine_obsidian", {"fill_bucket": True}, owner, "b: 从近场或已知水源装水"
+            if obsidian_work_hint(state):
+                card_hit("C-1626", "钻石后备料有可采黑曜石线索，跳过装水派工")
+            else:
+                yield "mine_obsidian", {"fill_bucket": True}, owner, "b: 从近场或已知水源装水"
         if empty and lava and known and (water or empty > 1 or not (count or needs_portal_stock)):
             yield "fill_lava_bucket", {}, lava, "b: 从已观测岩浆点装桶"
         if (empty or water or state.count("lava_bucket")) and not known and lava_survey_ready:

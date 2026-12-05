@@ -65,7 +65,8 @@ _LAVA_LIMIT = 48
 _OBSIDIAN_RADIUS = 24
 _MINE_OBSIDIAN_RADIUS = 64
 _MEMO_OBSIDIAN_RADIUS = 192
-_MEMO_OBSIDIAN_HEIGHT = 16
+_MEMO_OBSIDIAN_HEIGHT = 64
+_SURFACE_OBSIDIAN_GRADE = 16
 _LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
 _MINE_WATER_RADIUS = 24
@@ -113,8 +114,13 @@ def _cool_cast_leads(state, *, reason):
 
 
 def _surface_memo_obsidian_in_range(status, pos):
-    return (abs(_pos(status)[1] - pos[1]) <= _MEMO_OBSIDIAN_HEIGHT
-            and _near(status, pos, radius=_MEMO_OBSIDIAN_RADIUS))
+    gap = abs(_pos(status)[1] - pos[1])
+    if (gap > _MEMO_OBSIDIAN_HEIGHT or (gap > _SURFACE_OBSIDIAN_GRADE and pos[1] < 0)
+            or not _near(status, pos, radius=_MEMO_OBSIDIAN_RADIUS)):
+        return False
+    if gap > _SURFACE_OBSIDIAN_GRADE:
+        card_hit("C-1626", "地表采纳高差 16–64 格的台账黑曜石线索")
+    return True
 
 
 def underground_obsidian_lead(state):
@@ -1654,6 +1660,43 @@ def _visit_underground_obsidian(ex, state, cells, goal_qty):
             return
 
 
+def _approach_buried_memo_obsidian(ex, state, pos, check):
+    check(state.st)
+    if _near(state.st, pos, radius=_OBSIDIAN_RADIUS):
+        return True
+    card_hit("C-1626", "前往高差超过 16 格的台账黑曜石，先复走已记录矿道")
+    yield from walk_recorded_lava_route(ex, state, pos, check_status=check)
+    status = state.refresh_status(ex.client, max_age_s=0)
+    check(status)
+    if _near(status, pos, radius=_OBSIDIAN_RADIUS):
+        return True
+
+    here = _cell(_pos(status))
+    if dist(here[::2], pos[::2]) > _OBSIDIAN_RADIUS:
+        # Only this staging leg follows the surface; its endpoint is not the ore.
+        yield from walk_to_landmark_anchor(
+            ex, state, status, pos, label=OBSIDIAN, approach=(pos[0], here[1], pos[2]),
+            surface=True, check_status=check, cool_on_failure=False,
+        )
+        status = state.refresh_status(ex.client, max_age_s=0)
+        check(status)
+        if _near(status, pos, radius=_OBSIDIAN_RADIUS):
+            return True
+
+    drop = _cell(_pos(status))[1] - pos[1]
+    if not 0 < drop <= _MEMO_OBSIDIAN_HEIGHT or not _durable_pick(state):
+        return False
+    card_hit("C-1626", "旧矿道未到黑曜石作业范围，从干地开凿下行阶梯")
+    tunnel = LavaTunnel.for_descent(ex, state, status, depth_limit=drop)
+    try:
+        arrival = yield from tunnel.approach(
+            pos, lambda st, target: True if _line_clear(ex, st, target) else None,
+        )
+    except LavaTunnelMiss:
+        return False
+    return arrival is not None and _near(state.st, pos, radius=_OBSIDIAN_RADIUS)
+
+
 def _visit_memo_obsidian(ex, state, cells, goal_qty):
     memo = memo_for(state)
     scope, epoch, hp, hurt = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
@@ -1671,20 +1714,31 @@ def _visit_memo_obsidian(ex, state, cells, goal_qty):
             return
         if not _surface_memo_obsidian_in_range(status, pos):
             continue
+        gap = _pos(status)[1] - pos[1]
+        off_grade = abs(gap) > _SURFACE_OBSIDIAN_GRADE
         if not _near(status, pos, radius=_LOCAL_OBSIDIAN_ROUTE):
             if not trips_left:
                 continue
             trips_left -= 1
 
             def final_stands(cur):
-                if abs(cur[1] - pos[1]) > 6:
+                if not off_grade and abs(cur[1] - pos[1]) > 6:
                     return []  # Follow the surface grade instead of a final hop across a cliff.
                 return _work_target_stands(ex, {**status, "pos": cur}, pos, wet=True, reach=3.75)
 
             try:
+                if gap > _SURFACE_OBSIDIAN_GRADE:
+                    if not (yield from _approach_buried_memo_obsidian(ex, state, pos, check)):
+                        raise LandmarkRouteBlocked(OBSIDIAN)
+                    check(state.st)
+                    yield from mine_local_dry_obsidian(ex, state, goal_qty, underground=True)
+                    if state.count(OBSIDIAN) >= goal_qty:
+                        return
+                    continue
                 yield from walk_to_landmark_anchor(
-                    ex, state, status, pos, label=OBSIDIAN, surface=True, follow_surface_grade=True,
-                    final_stands=final_stands, check_status=check, cool_on_failure=False,
+                    ex, state, status, pos, label=OBSIDIAN, surface=not off_grade,
+                    follow_surface_grade=not off_grade, final_stands=final_stands,
+                    check_status=check, cool_on_failure=False,
                 )
             except (LandmarkRouteBlocked, NavRouteBlocked):
                 memo.mark_unreachable(pos, category=OBSIDIAN, block=OBSIDIAN, reason="route_blocked")
@@ -1816,7 +1870,12 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
     for entry in memo.query(OBSIDIAN, dimension=dimension, origin=_pos(state.st)):
         if entry.block != OBSIDIAN:
             continue
-        if _near(state.st, entry.pos, radius=_OBSIDIAN_RADIUS):
+        status = state.st
+        if (not underground and dimension == "overworld"
+                and abs(_pos(status)[1] - entry.pos[1]) > _SURFACE_OBSIDIAN_GRADE
+                and _surface_memo_obsidian_in_range(status, entry.pos)):
+            distant.append(entry.pos)
+        elif _near(status, entry.pos, radius=_OBSIDIAN_RADIUS):
             local.append(entry.pos)
         elif underground and _near(state.st, entry.pos, radius=_MINE_OBSIDIAN_RADIUS):
             distant.append(entry.pos)
