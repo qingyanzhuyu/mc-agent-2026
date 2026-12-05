@@ -63,8 +63,19 @@ class FocusedNetherEntryTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertFalse(focused_nether_entry_ready(_state(**kwargs)))
 
-    def test_other_missing_gear_is_not_waived(self):
-        self.assertFalse(focused_nether_entry_ready(_state(shield=False)))
+    def test_missing_shield_is_advisory_not_a_hard_gate(self):
+        # C-1557: no iron ingots means no shield; the first crossing must still be allowed.
+        state = _state(shield=False)
+        self.assertEqual(nether_preflight_missing(state), [_FOOD_ITEM])
+        self.assertTrue(focused_nether_entry_ready(state))
+
+    def test_missing_igniter_still_blocks_the_focused_waiver(self):
+        state = _state()
+        state.inventory["items"] = [
+            item for item in state.inventory["items"] if item["name"] != "flint_and_steel"
+        ]
+        self.assertIn("flint_and_steel", nether_preflight_missing(state))
+        self.assertFalse(focused_nether_entry_ready(state))
 
     def test_planner_dispatches_the_real_portal_for_a_directed_goal(self):
         planner = RulePlanner(target_goal="enter_the_nether")

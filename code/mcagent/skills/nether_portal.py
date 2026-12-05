@@ -47,8 +47,9 @@ NETHER_FOOD_MIN = 4
 # worth starving the advancement when the bar is still fed and HP can survive a hit.
 _FOCUSED_ENTRY_MIN_FOOD = 6
 _FOCUSED_ENTRY_MIN_HP = 8.0
-# Carry the actual 3x3 landing bunker's 32-block budget; frame scaffolds are checked separately.
-NETHER_BLAST_BLOCK_MIN = 32
+# C-1557: the crossing only needs enough blocks for the sill and a quick seal; the 3x3
+# landing bunker still requires 20 carried blocks and builds only when that many remain.
+NETHER_BLAST_BLOCK_MIN = 16
 NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
 NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
 
@@ -613,14 +614,27 @@ def nether_blast_block_shortfall(state) -> int:
     return max(0, NETHER_BLAST_BLOCK_MIN - sum(state.count(item) for item in BLAST_BLOCKS))
 
 
+def nether_optional_gear_missing(state) -> list[str]:
+    """Return advisory crossing gear (shield, iron armor); these never block a first trip."""
+    equipped = _equipped_item_names(state)
+    missing: list[str] = []
+    if not (equipped & _PROTECTION_ARMOR or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)):
+        missing.append("iron_armor")
+    if state.count("shield") < 1 and "shield" not in equipped:
+        missing.append("shield")
+    return missing
+
+
 def nether_preflight_missing(state) -> list[str]:
-    """Return missing mandatory Nether expedition pre-flight checklist item codes."""
+    """Return missing mandatory Nether expedition pre-flight checklist item codes.
+
+    C-1557: a shield or iron armor needs iron ingots hs0-class bots do not have, so they
+    are advisory only. Ignition, four edible portions, and sealing blocks still gate.
+    """
     equipped = _equipped_item_names(state)
     food = cooked_food_count(state)
     blast_blocks = sum(state.count(item) for item in BLAST_BLOCKS)
     checks = (
-        ("iron_armor", bool(equipped & _PROTECTION_ARMOR) or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)),
-        ("shield", state.count("shield") >= 1 or "shield" in equipped),
         (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN or food + raw_meat_count(state) >= NETHER_FOOD_MIN),
         (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
         ("flint_and_steel", portal_igniter(state) is not None),

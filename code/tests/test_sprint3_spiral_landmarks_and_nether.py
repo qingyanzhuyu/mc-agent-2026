@@ -225,9 +225,7 @@ class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):
         w = _SpiralWorld(blocks=floor, items={"obsidian": 10})
         ex, state = w.session()
         missing = nether_preflight_missing(state)
-        self.assertEqual(set(missing), {
-            "iron_armor", "shield", "nether_food>=4", "cobblestone>=32", "flint_and_steel",
-        })
+        self.assertEqual(set(missing), {"nether_food>=4", "cobblestone>=16", "flint_and_steel"})
         self.assertFalse(nether_preflight_ready(state))
 
         with self.assertRaisesRegex(Replan, "下界远征行前检查未通过"):
