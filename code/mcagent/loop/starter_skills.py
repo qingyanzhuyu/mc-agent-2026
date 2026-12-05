@@ -39,8 +39,8 @@ from ..skills.items import (
 )
 from ..skills.mine_return import (
     backtrack_mine_treads,
-    craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_in_known_mine, is_underground_in_mine,
-    mine_pick_prep_item, mine_pick_prep_unsafe, record_mine_trail, record_scout_mine_return,
+    craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
+    mine_pick_prep_item, mine_pick_prep_safety_blocked, record_mine_trail, record_scout_mine_return,
     recorded_workings, redirect_directions,
     recover_mine_prep_pick, return_to_surface_from_mine,
 )
@@ -4748,9 +4748,9 @@ class CraftGear(Skill):
             if has_pick:
                 return
             local_pick = mine_pick_prep_item(state, stone_plus=self._stone_plus_prep)
-            if local_pick is None and not self._stone_plus_prep and is_in_known_mine(
-                    state, st["pos"]) and mine_pick_prep_unsafe(state):
+            if local_pick is None and mine_pick_prep_safety_blocked(state, stone_plus=self._stone_plus_prep):
                 card_hit("C-1539", "井下危险站位不能补镐，交还返表/避险流程")
+                card_hit("C-1543", "石/木镐就地补造在技能启动后跌出安全门禁，统一交还环境阻塞")
                 raise EnvBlocked(
                     "井下近敌、安全模式或夜低血不允许就地补镐，先返表或脱险",
                     missing_predicate="mine_local_pick_safe_stance",

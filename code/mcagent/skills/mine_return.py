@@ -1365,18 +1365,31 @@ def mine_pick_prep_unsafe(state: State) -> bool:
     )
 
 
-def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
-    """Recipe inputs for restoring the requested mining capability in a known mine."""
+def _mine_pick_prep_setup_ready(state: State, *, stone_plus: bool) -> bool:
+    """Non-threat preconditions shared by the planning gate and the skill-side handback."""
     st = state.st
     pick = best_pickaxe(state)
     has_pick = pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
-    if (state.world_scope()[0] != "overworld" or state.inventory_dirty or not st.get("pos")
-            or has_pick or not _safe_pick_stance(st)
-            or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
-            or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0):
+    return not (
+        state.world_scope()[0] != "overworld" or state.inventory_dirty or not st.get("pos")
+        or has_pick or not _safe_pick_stance(st)
+        or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
+        or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0
+    )
+
+
+def mine_pick_prep_safety_blocked(state: State, *, stone_plus: bool = False) -> bool:
+    """True when the stance would allow a local craft but the shared 8/10 m safety gate refuses it."""
+    return _mine_pick_prep_setup_ready(state, stone_plus=stone_plus) and mine_pick_prep_unsafe(state)
+
+
+def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
+    """Recipe inputs for restoring the requested mining capability in a known mine."""
+    if not _mine_pick_prep_setup_ready(state, stone_plus=stone_plus):
         return None
     if mine_pick_prep_unsafe(state):
         card_hit("C-1539", "就地补镐门禁因安全模式/近敌/夜低血否决，交还返表或避险")
+        card_hit("C-1543", "井下 8~10m 敌情或夜低血时就地补镐返回 None，规划不再派发必败 craft_gear")
         return None
     return _exit_recipe(state, ore="iron_ore" if stone_plus else "")[0]
 
