@@ -3070,6 +3070,31 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(world.st["pos"], dest)
                 world.assert_exhausted()
 
+    def test_descent_pauses_for_visible_diamond_at_four_and_a_half_blocks(self):
+        origin, landing, ore = (0, -6, 0), (1, -7, 0), (0, -7, 4)
+        start = [0.5, -6.0, 0.5]
+        for fluid in (False, True):
+            with self.subTest(fluid=fluid):
+                world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20}, exposed=(ore,), blocks={
+                    (0, -7, 0): "stone", (1, -8, 0): "stone",
+                    (1, -5, 0): "stone", (1, -6, 0): "stone", landing: "stone",
+                    ore: "diamond_ore",
+                })
+                if fluid:
+                    world.blocks[(0, -7, 5)] = "lava"
+                world.st["pos"] = start[:]
+                ex, state = world.session()
+
+                steps = drive(MineDiamond()._cut_descent(
+                    ex, state, origin, [origin], {(0, 0)}, landing, lambda *args, **kwargs: None,
+                ), ex)
+
+                if fluid:
+                    self.assertEqual([row["op"] for row in steps], ["dig", "dig", "dig", "move_to"])
+                else:
+                    self.assertEqual([row["op"] for row in steps], ["dig"])
+                    self.assertEqual(world.st["pos"], start)
+
     def test_descent_sweeps_dry_side_ores_from_confirmed_landing_and_returns(self):
         iron, coal, diamond = (1, -53, 1), (1, -53, -1), (2, -53, 0)
         protected = ((0, -54, 0), (1, -55, 0), (0, -51, 0))

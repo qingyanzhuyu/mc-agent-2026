@@ -1165,16 +1165,19 @@ def mine_enclosed_branch(
     cut_picks = allowed
     boundary_blocked = False
     return_blocked = False
+    mined = 0
 
     def candidate(cell, *, descending=False):
         st = state.st
-        if ((not descending and not ore_y <= cell[1] <= ore_y + 1)
-                or is_protected_cell(cell) or _up(cell) in info['mine_cells']
+        if (is_protected_cell(cell) or _up(cell) in info['mine_cells']
+                or cell in info['exit_cells'] or _up(cell) in info['exit_cells']
                 or cell in info['exit_plan']['seal_cells'] or cell in info['breach_plugs'] or cell in protected
                 or not can_reach_block(ex, st, cell)):
             return False
-        _, foreign = _boundary_open(ex, cell, info['work_air'])
-        return not foreign and any(p in info['work_air'] for p in _faces(cell))
+        block, foreign = _boundary_open(ex, cell, info['work_air'])
+        return (not foreign
+                and (descending or ore_y <= cell[1] <= ore_y + 1 or bare(block.get('name')) in DIAMOND_ORES)
+                and any(p in info['work_air'] for p in _faces(cell)))
 
     def prepare_branch_picks(cuts):
         nonlocal cut_picks
@@ -1275,11 +1278,14 @@ def mine_enclosed_branch(
                         info['mine_cells'][dest] = here
                         state.set_sealed_shelter(info)
                         card_hit('C-646', '在前后封口内确认鱼骨支线落脚')
+                if (step['op'] == 'dig' and bare((step.get('result') or {}).get('dug')) in DIAMOND_ORES
+                        and not ore_y <= step['pos'][1] <= ore_y + 1):
+                    card_hit('C-1603', '封口矿道顺采非工作层贴道钻石')
                 yield step
                 if step['op'] == 'dig' and (yield from repair_mine_cut(ex, state, info)):
                     return None
 
-    def mine_hits(*, blocks=None, candidates=()):
+    def mine_hits(*, blocks=None, candidates=(), eligible_ores=ores):
         nonlocal cut_picks
         cut_picks = _picks(state, reserve, picks)
         max_mine = 4 if diamond_count is None else min(4, diamond_count - state.count('diamond'))
@@ -1292,7 +1298,7 @@ def mine_enclosed_branch(
             return (yield from before_cut(cell))
 
         return (yield from guarded(mine_reachable_ores_and_record(
-            ex, state, eligible_ores=ores, allowed_picks=cut_picks, before_dig=prepare_ore, max_mine=max_mine,
+            ex, state, eligible_ores=eligible_ores, allowed_picks=cut_picks, before_dig=prepare_ore, max_mine=max_mine,
             blocks=blocks, candidates=candidates, skip_ore=(lambda cell: not candidate(cell)) if blocks else None,
             in_place_hostile_safe=lambda status: not _night_mine_hostile_blocker(state, status, ex.client, 12.0),
         ))) or 0
@@ -1457,6 +1463,7 @@ def mine_enclosed_branch(
         return all(any(matches_fluid(blocks[cell]) for cell in cells) for cells in columns)
 
     def descend_one(origin, target, stair_ores):
+        nonlocal mined
         x, y, z = origin
         parent = info['mine_cells'][origin]
         if target is not None:
@@ -1479,11 +1486,33 @@ def mine_enclosed_branch(
                 continue
             if any(c in info['mine_cells'] for c in cuts):
                 continue
-            if any(foreign or bare(block.get('name')) in stair_ores
-                   for block, foreign in (_boundary_open(ex, c, info['work_air']) for c in cuts)):
+            cut_ores = []
+            for cell in cuts:
+                block, foreign = _boundary_open(ex, cell, info['work_air'])
+                name = bare(block.get('name'))
+                if foreign or (name in stair_ores and name not in DIAMOND_ORES):
+                    cut_ores = None
+                    break
+                if name in DIAMOND_ORES and can_reach_block(ex, state.st, cell):
+                    cut_ores.append({'pos': cell, 'name': name})
+            if cut_ores is None:
                 continue
             if diamond_descent and not dry_lower_floor(landing):
                 continue
+            harvested = 0
+            if cut_ores:
+                try:
+                    harvested = yield from mine_hits(blocks=cut_ores, eligible_ores=DIAMOND_ORES)
+                except MineStepUnsafe as exc:
+                    if exc.stage != 'cut' or info.get('pending_cut'):
+                        raise
+                    continue
+                mined += harvested
+                if quota_met() or len(info['breach_plugs']) != repairs_before:
+                    return None
+                if block_cell(state.pos) != origin:
+                    raise Replan('采完阶梯钻矿后未留在原起步格')
+            # Re-read all cuts. An unharvested diamond still vetoes this direction.
             cut_picks = yield from prepare_branch_picks(cuts)
             if not cut_picks:
                 continue
@@ -1522,6 +1551,8 @@ def mine_enclosed_branch(
                     raise
                 continue
             if dest is not None:
+                if harvested:
+                    card_hit('C-1603', '下阶切面钻石先采后下')
                 return landing
             if plugged:
                 strict_plugged = True
@@ -1616,6 +1647,8 @@ def mine_enclosed_branch(
             if landing is not None:
                 card_hit('C-1510', f'矿阶末端受阻，回退至 Y={parent[1]} 侧向新开封闭下阶')
                 return landing, parent
+            if quota_met():
+                return None
             parent = info['mine_cells'].get(parent)
         return None
 
@@ -1638,6 +1671,8 @@ def mine_enclosed_branch(
             if len(info['breach_plugs']) > repairs_before:
                 break
             landing = yield from descend_one(origin, SHELTER_DESCENT_Y, stair_ores)
+            if quota_met():
+                break
             parent = origin
             if landing is None and retreat_left and len(info['breach_plugs']) == repairs_before:
                 # A just-sealed breach already stops the batch; only a pre-blocked end retries.
@@ -1658,7 +1693,7 @@ def mine_enclosed_branch(
             state.refresh_inventory(ex.client)
             card_hit('C-1338', '下探挖后发现破口，补封后停止本批')
             return True
-        return origin != start
+        return bool(mined or origin != start)
     # Probe existing ore at each new tread, not five more horizontal cuts at every Y.
     at_diamond_depth = diamond_count is not None and start[1] <= _SEALED_DIAMOND_Y
     stair_in_progress = deepening or (not level_only and info.get('descent_target_y') is not None
@@ -1694,11 +1729,15 @@ def mine_enclosed_branch(
 
         for step in range(1, max_descent_steps + 1):
             landing = yield from descend_one(origin, target, stair_ores)
+            if quota_met():
+                break
             wet_stall = (landing is None and diamond_descent and len(info['breach_plugs']) == repairs_before
                          and all_descent_directions_wet(origin))
             if (landing is None and retreat_left and len(info['breach_plugs']) == repairs_before
                     and (not diamond_descent or wet_stall)):
                 found = yield from branch_from_blocked_end(origin, target, stair_ores)
+                if quota_met():
+                    break
                 if found is not None:
                     landing = found[0]
                     retreat_left = False

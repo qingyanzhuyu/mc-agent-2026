@@ -89,6 +89,59 @@ class MineShelterWorkTests(unittest.TestCase):
         cooldowns.start()
         self.addCleanup(cooldowns.stop)
 
+    def test_nearby_ore_outside_work_layer_requires_a_diamond_and_enclosed_faces(self):
+        ores = DIAMOND_ORES | {"deepslate_iron_ore"}
+        for name, foreign, collected in (
+                ("deepslate_diamond_ore", False, True),
+                ("deepslate_diamond_ore", True, False),
+                ("deepslate_iron_ore", False, False)):
+            with self.subTest(name=name, foreign=foreign):
+                world, ex, state, info, _, _, tread = sealed_stair(y=-52)
+                ore = (1, -52, 2)  # The work layer at this tread is -54..-53.
+                work_air = ((0, -52, 2), (1, -53, 2))
+                for cell in work_air:
+                    del world.blocks[cell]
+                world.blocks[ore] = name
+                world.blocks[(2, -52, 2)] = "cave_air" if foreign else "tuff"
+                info["work_air"] += work_air
+                info["remembered_diamond_route"] = (tread,)
+                state.set_sealed_shelter(info)
+
+                drive(mine_enclosed_branch(ex, state, info, ores=ores, picks=IRON, level_only=True), ex)
+
+                self.assertEqual(state.count("diamond"), int(collected))
+                self.assertEqual(world.blocks.get(ore), None if collected else name)
+                self.assertEqual(info["breach_plugs"], ())
+
+    def test_descent_harvests_diamond_in_cut_before_descending_same_column(self):
+        iron_ores = frozenset({"iron_ore", "deepslate_iron_ore"})
+        ore, landing = (0, 18, 3), (0.5, 16.0, 3.5)
+        for foreign, quota in ((False, None), (True, None), (False, 1)):
+            with self.subTest(foreign=foreign, quota=quota):
+                world, ex, state, info, _, _, tread = sealed_stair(y=19, open_forward=True)
+                world.blocks[ore] = "diamond_ore"
+                if foreign:
+                    world.blocks[(1, 18, 3)] = "cave_air"
+
+                drive(mine_enclosed_branch(
+                    ex, state, info, ores=iron_ores, picks=IRON, descent_only=True, diamond_count=quota,
+                ), ex)
+
+                sequence = actions(world)
+                if foreign:
+                    self.assertNotIn(("dig", ore), sequence)
+                    self.assertNotIn(("move_to", landing), sequence)
+                    self.assertEqual(world.blocks[ore], "diamond_ore")
+                elif quota:
+                    self.assertEqual(sequence, [("dig", ore)])
+                    self.assertEqual(state.count("diamond"), 1)
+                else:
+                    self.assertEqual(sequence, [
+                        ("dig", ore), ("dig", (0, 17, 3)), ("dig", (0, 16, 3)), ("move_to", landing),
+                    ])
+                    self.assertEqual(state.count("diamond"), 1)
+                    self.assertEqual(info["mine_cells"][(0, 16, 3)], tread)
+
     def test_blocked_stair_end_backs_off_and_opens_a_side_stair(self):
         world, ex, state, info, root, t1, t2 = sealed_stair()
         y = world.y

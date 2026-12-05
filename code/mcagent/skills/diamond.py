@@ -4549,10 +4549,14 @@ class MineDiamond(Skill):
             # The callback can pause the movement before the next cell is dug.
             ores = _nearby(ex, state, DIAMOND_ORES, radius=_CUT_SCAN_RADIUS, limit=6)
             yield from ()
-            return any(_in_reach(ex, status, ore, reach=4)
-                       and (ore_preserved is None or not ore_preserved(ore, origin))
-                       and _safe_excavation(ex, origin, (ore,), path)
-                       for ore in ores) or None
+            for ore in ores:
+                if (_in_reach(ex, status, ore, reach=_CUT_SCAN_RADIUS)
+                        and (ore_preserved is None or not ore_preserved(ore, origin))
+                        and _safe_excavation(ex, origin, (ore,), path)):
+                    if eye_to_block_dist(status, ore) > 4:
+                        card_hit("C-1603", "下探顺采钻石 reach 5")
+                    return True
+            return None
 
         def guard_descent_cut(cell):
             yield from before_dig(cell)
