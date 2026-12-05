@@ -42,6 +42,10 @@ _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
 )
 NETHER_FOOD_MIN = 4
+# The focused story/enter_the_nether run only needs one crossing; expedition food is not
+# worth starving the advancement when the bar is still fed and HP can survive a hit.
+_FOCUSED_ENTRY_MIN_FOOD = 6
+_FOCUSED_ENTRY_MIN_HP = 8.0
 # Carry the actual 3x3 landing bunker's 32-block budget; frame scaffolds are checked separately.
 NETHER_BLAST_BLOCK_MIN = 32
 NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
@@ -633,3 +637,18 @@ def nether_preflight_missing(state) -> list[str]:
 def nether_preflight_ready(state) -> bool:
     """Return whether the mandatory Nether expedition supplies are ready."""
     return not nether_preflight_missing(state)
+
+
+def focused_nether_entry_ready(state) -> bool:
+    """A focused enter_the_nether run may cross with expedition food still missing.
+
+    The advancement fires on the dimension change, so only the food code item may be
+    waived: the bar must still be fed and HP high enough to survive the landing.
+    """
+    st = state.snapshot()
+    food, health = st.get("food"), st.get("health")
+    return (
+        nether_preflight_missing(state) == [NETHER_FOOD_REQUIREMENT]
+        and type(food) in (int, float) and not isinstance(food, bool) and food >= _FOCUSED_ENTRY_MIN_FOOD
+        and type(health) in (int, float) and not isinstance(health, bool) and health >= _FOCUSED_ENTRY_MIN_HP
+    )

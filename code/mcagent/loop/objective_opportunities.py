@@ -9,8 +9,8 @@ from ..runtime import Replan, is_night_shelter_window
 from ..skills.animal_husbandry import ANIMAL_RADIUS as _ANIMAL_RADIUS, FEEDS as _FEEDS, breedable_parent
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
-from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
-from ..skills.combat_materials import SWORDS, carried_sword, crossbow_shot_ready
+from ..skills.combat import DeflectSkeletonArrow, HuntMob, ShootMob, _allowed_vanilla_hostiles, _day_shot_candidate
+from ..skills.combat_materials import ARROWS, SWORDS, carried_sword, craftable_arrow_ready, crossbow_shot_ready, ranged_plan
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
@@ -64,7 +64,8 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "frog", "glow_squid", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "frog", "tadpole", "glow_squid",
+                          *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
@@ -430,6 +431,42 @@ def _lava_opportunity_ready(
     return bool(state.count("lava_bucket")) or _surface_lava_distance(memo, status, origin) <= 64
 
 
+def _shoot_arrow_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    scope = state.world_scope()
+    if (state.inventory_dirty or scope[0] != "overworld" or status.get("is_day") is not True
+            or state.active_escape_intent or state.safety_intent
+            or not (state.count("bow") or state.count("crossbow"))
+            or not (any(state.count(arrow) for arrow in ARROWS) or craftable_arrow_ready(state))
+            or gate_reason(state, status)
+            or not (_ready_score_site(state, status) or safe_for_night_work(state, status, clear_dist=6, min_hp=12))):
+        return False
+    try:
+        origin = feet_pos(status)
+        allowed_hostiles = _allowed_vanilla_hostiles()
+    except Replan:
+        return False
+    if _surface_blocked(state, scope[0], origin):
+        return False
+
+    rows = memo.recent_objective_entities(scope, max_age_s=12)
+    for row in rows:
+        distance = math.dist(origin, _aim(row))
+        if row.get("alive") is False or not 2 <= distance <= 14:
+            continue
+        if not (_day_shot_candidate(row) and distance >= 4
+                or _live_hostile(row) and bare(row.get("name")) in allowed_hostiles):
+            continue
+        if _hostiles_near(rows, row["id"], origin) or _hostiles_near_target(rows, row):
+            continue
+        # Do not count a bow-preparation-only plan as a shot.
+        plan = ranged_plan(state, crossbow_only=False, allow_bow_prep=True)
+        if plan is None or plan.ammo is None or not state.count(plan.weapon) or ShootMob.blocked(state):
+            return False
+        card_hit("C-1407", "白天地表弓弩和真箭已备且实见近场目标，开放射箭机会")
+        return True
+    return False
+
+
 def immediate_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
     completed_advs: Collection[str] = (),
@@ -452,6 +489,8 @@ def immediate_opportunity_ready(
         return not tactical_fishing_opportunity_reason(state, status, memo)
     if goal_id == "breed_an_animal":
         return _breeding_opportunity_ready(state, status, memo, animal)
+    if goal_id == "shoot_arrow":
+        return _shoot_arrow_opportunity_ready(state, status, memo)
     if goal_id in NATURAL_OPPORTUNITY_GOALS:
         return _natural_opportunity_ready(goal_id, state, status, memo)
     if goal_id in READY_SCORE_OPPORTUNITY_GOALS:

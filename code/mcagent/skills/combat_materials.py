@@ -95,7 +95,7 @@ def _loadout(state, weapon, ammo):
             crafts.append("arrow")
     for item in crafts:
         _reserve_recipe(state, item, crafts, required)
-    prep = _wood_prep(state, required) if weapon == "crossbow" and crafts else []
+    prep = _wood_prep(state, required) if crafts and (weapon == "crossbow" or borrowed) else []
     materials = tuple((item, amount, "consume") for item, amount in required.items())
     return Loadout(weapon, ammo, (*prep, *((item, 1) for item in crafts)), (*borrowed, *materials))
 
@@ -239,6 +239,8 @@ def prepare_loadout(ex, state, plan):
         elif item == "bow" and not state.count("fishing_rod") and state.count("string") < 5:
             card_hit("C-612", "弓按三根线的实际配方合成，不预留钓竿用线")
         crafted = yield from craft_recipe(ex, state, item, goal_qty=goal_qty)
+        if plan.weapon == "bow" and item == "stick" and crafted["gained"]:
+            card_hit("C-1407", "持弓缺箭时用随身木料合成箭用木棍")
         if item == "bow" and crafted["gained"]:
             card_hit('C-791', '拿到线后合弓射箭或合竿钓鱼')
     if not state.count(plan.weapon) or (plan.ammo is not None and not state.count(plan.ammo)):

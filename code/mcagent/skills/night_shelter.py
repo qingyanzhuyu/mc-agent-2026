@@ -2880,6 +2880,21 @@ def _entry_rejection(state: "State", st: dict, scope: _EntryScope, reason: str, 
     return Replan(message)
 
 
+class _LocalCoverSiteBlocked(EnvBlocked, BuryFailure):
+    """就地封口失败：挂起当前站位，同时仍计入速埋失败的破局计数。"""
+
+    def __init__(self, message: str, searched_volume: str) -> None:
+        EnvBlocked.__init__(
+            self, message, missing_predicate="safe_local_cover_site", searched_volume=searched_volume,
+            wake_on="cell_or_inventory_changed", retry_after_s=60.0,
+        )
+
+
+def _local_cover_site_blocked(reason: str, searched_volume: str) -> EnvBlocked:
+    card_hit("C-1392", f"就地封口不可用，挂起当前站位：{reason}")
+    return _LocalCoverSiteBlocked(reason, searched_volume)
+
+
 @register
 class NightShelter(Skill):
     name = "night_shelter"
@@ -2917,11 +2932,15 @@ class NightShelter(Skill):
             from .items import total_placeable
 
             return total_placeable(state) >= 2 and not hostile_clear(st, 10)
-        if not building and _dawn_reached(st):
+        if not self.relog_cover and not building and _dawn_reached(st):
             card_hit("C-1409", "白天不新挖会立刻拆开的临时速埋坑")
             return False
-        return (not _shelter_precondition_reason(state)
-                and hostile_clear(st, _ROCK_HOSTILE_CLEARANCE))
+        if not self.relog_cover and not building and not is_night_shelter_window(st):
+            card_hit("C-1392", "非黄昏或夜间，不派普通就地封口")
+            return False
+        if _shelter_precondition_reason(state) or not hostile_clear(st, _ROCK_HOSTILE_CLEARANCE):
+            return False
+        return True
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -5477,7 +5496,10 @@ class NightShelter(Skill):
         snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋前复核承重及四壁")
         plan = _plan_emergency_barehand_bury(snap, *cap, stock=_bury_stock(state))
         if plan is None:
-            raise BuryFailure("速埋开挖前承重、壁面或材料预检已失效")
+            reason = "速埋开挖前承重、壁面或材料预检已失效"
+            if self.local_cover:
+                raise _local_cover_site_blocked(reason, "脚下两层及四壁、封顶点和背包")
+            raise BuryFailure(reason)
         d1, d2 = plan["dig_cells"]
         support, anchor = plan["support"], plan["anchor_cell"]
         card_hit("C-664", "竖向预检通过，不查水平阶梯，开始两格速埋")
@@ -5859,7 +5881,7 @@ class NightShelter(Skill):
                 raise Replan("无可确认的狭窄矿道，交回逃生或重连复核")
             cap = self._ground_cell(ex, st)
             if cap is None or not _landing_outside_protection(cap, memo_for(state).get_spawn(dimension=dim)):
-                raise Replan("未确认保护区外的干地封口站位")
+                raise _local_cover_site_blocked("未确认保护区外的干地封口站位", "当前脚格与已知出生保护区")
             if _bury_misses(state, cap)[1] >= 2:
                 if not (yield from self._retreat_after_bury_misses(ex, state, st, cap)):
                     raise EnvBlocked(

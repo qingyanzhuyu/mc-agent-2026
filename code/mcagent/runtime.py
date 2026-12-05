@@ -93,9 +93,11 @@ class EnvBlocked(Replan):
                            "entity_seen", "site_seen", "food_lease_ready", "food_source_moved", "cooldown", "dry_ground",
                            "health_or_clear_area", "night_shelter_landing", "bed_dusk"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
-        if (wake_on == "cooldown" and not (math.isfinite(retry_after_s) and retry_after_s > 0)
-                or wake_on != "cooldown" and retry_after_s != 0):
-            raise ValueError("retry_after_s 只能用于 cooldown 唤醒，且必须是有限正数")
+        if wake_on == "cooldown" or (wake_on == "cell_or_inventory_changed" and retry_after_s != 0):
+            if not (math.isfinite(retry_after_s) and retry_after_s > 0):
+                raise ValueError("重试间隔必须是有限正数")
+        elif retry_after_s != 0:
+            raise ValueError("retry_after_s 只支持冷却或站位／背包变化唤醒")
         self.missing_predicate = missing_predicate
         self.searched_volume = searched_volume
         self.wake_on = wake_on
@@ -108,7 +110,7 @@ class EnvBlocked(Replan):
             "searched_volume": self.searched_volume,
             "wake_on": self.wake_on,
         }
-        if self.wake_on == "cooldown":
+        if self.retry_after_s:
             evidence["retry_after_s"] = str(self.retry_after_s)
         return evidence
 
@@ -3317,10 +3319,12 @@ class SafetyMonitor:
                     return
                 props = block.get("properties") or {}
                 info = BLOCK_TABLE.get(bname)
-                if props.get("waterlogged") in (True, "true") or (info is not None and info.danger):
+                if bname == "powder_snow":
+                    height = 1.0  # Defer acceptance until the whole footprint has been checked.
+                elif props.get("waterlogged") in (True, "true") or (info is not None and info.danger):
                     evidence["risk"] = f"下落路径有危险方块({bname})"
                     return
-                if bname in _FALL_WATER:
+                elif bname in _FALL_WATER:
                     height = 1.0  # 保留水面缓冲；含水实体不是水面。
                 elif info is None:
                     if pos[1] <= 8:
@@ -3353,14 +3357,28 @@ class SafetyMonitor:
                         return
             start_y = max(pos[1], self._fall_start_y) if self._fall_start_y is not None else pos[1]
             drop = max(start_y - (cell[1] + height), 0.0)
-            damage = max(drop - 3, 0.0)
+            cushioned = False
+            if bname == "powder_snow":
+                armor = (self.state.inventory or {}).get("armor")
+                feet = armor.get("feet") if isinstance(armor, Mapping) else None
+                cushioned = (drop > 2.5 or not isinstance(feet, Mapping)
+                             or str(feet.get("name") or "").removeprefix("minecraft:") != "leather_boots")
+                if not cushioned:
+                    card_hit("C-1392", "穿皮靴浅落细雪，按完整方块落点结算")
+            damage = 0.0 if cushioned else max(drop - 3, 0.0)
             if not _move_coordinate(hp) or hp <= 0:
-                evidence["risk"] = "血量未知，无法确认下落安全"
-                return
-            health_after = hp - damage
+                if not cushioned:
+                    evidence["risk"] = "血量未知，无法确认下落安全"
+                    return
+                health_after = None
+            else:
+                health_after = hp - damage
             evidence["fall_landing"] = {"pos": list(cell), "name": bname, "layers": dy + 1,
                                         "drop": drop, "damage": damage, "health_after": health_after}
-            if damage > 0 and health_after <= 2:
+            if cushioned:
+                card_hit("C-1392", "确认细雪缓冲落差，不触发坠落抢占")
+                card_hit("C-1375", "细雪落点无摔伤，不触发坠落抢占")
+            elif damage > 0 and health_after <= 2:
                 evidence["risk"] = f"预计落差 {drop:g} 格、落地后血量 {health_after:g}，不能安全落地"
             elif damage == 0 and health_after < self.config.void_fall_min_hp:
                 card_hit("C-1375", "残血下落无摔伤，允许落到已确认的落点")
@@ -3490,8 +3508,9 @@ class SafetyMonitor:
         # 在 get_block 返回后打时间戳，防官方慢 RTT 下刚返回即超过 support_ttl_s
         evidence["at"] = time.monotonic()
         if (s._publish_support(revision, evidence) and not self._fall_landing_logged
-                and not evidence.get("risk") and (landing := evidence.get("fall_landing"))):
-            low_hp = landing["health_after"] < self.config.void_fall_min_hp
+                and not evidence.get("risk") and (landing := evidence.get("fall_landing"))
+                and (health_after := landing["health_after"]) is not None):
+            low_hp = health_after < self.config.void_fall_min_hp
             if low_hp and landing["damage"] > 0:
                 label = "受伤后低血量落点"
                 card_hit("C-1375", "落点已确认且摔伤后血量大于 2，记录警告而不抢占")

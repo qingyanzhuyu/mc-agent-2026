@@ -977,10 +977,10 @@ def _observe_frogspawn(ex, state, memo, scope, radius):
 
 
 def survey_pending_frogspawn(ex: Executor, state: State) -> None:
-    """Roadside observer: promote a local, due breeding clue only on a real egg block."""
+    """Recheck due local breeding and incubation watches without dispatching a skill."""
     watch = _TADPOLE_WATCHES.get(state)
     now = monotonic()
-    if watch is None or watch.egg or not watch.retry_at <= now < watch.expires_at:
+    if watch is None or not watch.retry_at <= now < watch.expires_at:
         return
     scope, st = state.world_scope(), state.snapshot()
     if (watch.scope != scope or scope[0] != "overworld" or not st.get("ready")
@@ -997,6 +997,13 @@ def survey_pending_frogspawn(ex: Executor, state: State) -> None:
         return
     _TADPOLE_WATCHES[state] = replace(watch, retry_at=min(watch.expires_at, now + _FROGSPAWN_CHECK_S))
     try:
+        if watch.egg:
+            card_hit("C-1407", "到期复查实见蛙卵的孵化站点")
+            if not any(bare(row["name"]) == "tadpole" for row in
+                       _observe_tadpole_entities(ex, state, memo, scope, _TADPOLE_RADIUS)):
+                # Refresh the egg cell's evidence; absence doesn't prove hatching.
+                observe_block(ex, watch.cell, force=True)
+            return
         egg = _observe_frogspawn(ex, state, memo, scope, _TADPOLE_RADIUS)
     except Replan:
         return
@@ -1006,7 +1013,9 @@ def survey_pending_frogspawn(ex: Executor, state: State) -> None:
         return
     if egg is not None:
         now = monotonic()
-        _TADPOLE_WATCHES[state] = _TadpoleWatch(scope, egg, True, now, now + _FROGSPAWN_WATCH_S)
+        _TADPOLE_WATCHES[state] = _TadpoleWatch(
+            scope, egg, True, now + _FROGSPAWN_CHECK_S, now + _FROGSPAWN_WATCH_S,
+        )
         card_hit("C-1374", f"沿途复核投喂点已产蛙卵 {egg}，继续等候实见活蝌蚪")
 
 

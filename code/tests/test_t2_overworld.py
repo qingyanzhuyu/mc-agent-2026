@@ -17,7 +17,7 @@ from mcagent.skills.t2_overworld import (
     CatchAquaticMob, GatherGlowInk, HarvestHoneyAndWax, _ensure_campfire_under_nest, _smelt_copper_ingots,
 )
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import SIGN_BLOCKS, memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld, FURNACE
 from test_stage2_overworld import OverworldTestWorld, _flat_floor
@@ -71,6 +71,20 @@ class GlowSquidTests(unittest.TestCase):
                 _, state = world.session()
                 memo_for(state).record_objective_entities(state.world_scope(), [sighting])
                 self.assertEqual(GatherGlowInk().can_start(state), allowed)
+
+    def test_cave_glow_squid_allows_distant_hostile_but_not_nearby_hostile(self):
+        world = OverworldTestWorld(blocks={(8, 10, 0): "stone"})
+        world.st.update(pos=[0.5, 10, 0.5], health=10, nearest_hostile={
+            "name": "zombie", "pos": [18.5, 10, 0.5], "dist": 18,
+        })
+        _, state = world.session()
+        self.assertTrue(t2_overworld._safe_glow_squid_stance(state, state.st))
+        for health, distance in ((9, 18), (10, 9)):
+            with self.subTest(health=health, distance=distance):
+                state.set_status({**world.st, "health": health, "nearest_hostile": {
+                    "name": "zombie", "pos": [distance + 0.5, 10, 0.5], "dist": distance,
+                }})
+                self.assertFalse(t2_overworld._safe_glow_squid_stance(state, state.st))
 
     def test_shore_attack_and_pickup_confirm_ink(self):
         squid = {"id": 42, "name": "glow_squid", "pos": [2.5, 64, 0.5], "health": 10}
@@ -756,3 +770,101 @@ class NestCampfirePlatformTests(unittest.TestCase):
 
         self.assertEqual(world.blocks[self.fire], "campfire")
         self.assertNotIn("C-1184", [call.args[0] for call in hit.call_args_list])
+
+
+class InkableSignWorld(OverworldTestWorld):
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        if item == "glow_ink_sac" and pos is not None and self.blocks.get(tuple(pos)) in SIGN_BLOCKS:
+            self.written_signs.add(tuple(pos))
+        return super().interact(pos, entity_id, item, stop_on=stop_on)
+
+
+class MakeSignGlowCraftTests(unittest.TestCase):
+    def test_crafts_a_matching_sign_from_logs_then_places_and_lights_it(self):
+        table = (1, 64, 0)
+        world = InkableSignWorld(
+            blocks=_flat_floor() | {table: "crafting_table"},
+            items={"oak_log": 2, "stick": 1, "glow_ink_sac": 1},
+        )
+        ex, state = world.session()
+        self.assertEqual(t2_overworld.MakeSignGlow.blocked(state), "")
+        skill = t2_overworld.MakeSignGlow()
+
+        drive(skill, ex, state)
+
+        places = [(op, args) for op, args in world.calls if op == "place"]
+        self.assertEqual([args["item"] for _, args in places], ["oak_sign"])
+        spot = tuple(places[0][1]["pos"])
+        self.assertEqual(world.blocks[spot], "oak_sign")
+        self.assertEqual(state.count("glow_ink_sac"), 0)
+        self.assertEqual(state.count("oak_log"), 0)
+        self.assertEqual([args["item"] for op, args in world.calls if op == "interact"], ["glow_ink_sac"])
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"], [list(spot)])
+        self.assertIn("minecraft:husbandry/make_a_sign_glow", world.adv_completed)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_sign_stock_matches_carried_sign_planks_and_logs(self):
+        for items, expected in (
+            ({"oak_planks": 8}, "oak_sign"),
+            ({"oak_planks": 6, "stick": 1}, "oak_sign"),
+            ({"birch_log": 2}, "birch_sign"),
+            ({"oak_log": 2}, "oak_sign"),
+            ({"oak_sign": 1}, "oak_sign"),
+            ({"oak_planks": 6}, None),
+            ({"oak_log": 1}, None),
+            ({"oak_planks": 6, "birch_log": 2}, "birch_sign"),
+            ({}, None),
+        ):
+            with self.subTest(items=items):
+                _, state = InkableSignWorld(items={**items, "glow_ink_sac": 1}).session()
+                self.assertEqual(t2_overworld._sign_stock(state), expected)
+
+    def test_planks_only_sign_is_crafted_after_making_a_stick(self):
+        table = (1, 64, 0)
+        world = InkableSignWorld(
+            blocks=_flat_floor() | {table: "crafting_table"},
+            items={"oak_planks": 8, "glow_ink_sac": 1},
+        )
+        ex, state = world.session()
+        self.assertEqual(t2_overworld.MakeSignGlow.blocked(state), "")
+
+        drive(t2_overworld.MakeSignGlow(), ex, state)
+
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
+                         ["stick", "oak_sign"])
+        self.assertEqual([args["item"] for op, args in world.calls if op == "place"], ["oak_sign"])
+        self.assertEqual(state.count("glow_ink_sac"), 0)
+        self.assertEqual((state.count("oak_planks"), state.count("stick")), (0, 3))
+
+    def test_insufficient_stock_keeps_the_skill_blocked(self):
+        table = (1, 64, 0)
+        blocks = _flat_floor() | {table: "crafting_table"}
+        for items in ({"oak_planks": 6, "glow_ink_sac": 1}, {"oak_log": 1, "glow_ink_sac": 1},
+                      {"glow_ink_sac": 1}):
+            with self.subTest(items=items):
+                world = InkableSignWorld(blocks=dict(blocks), items=items)
+                ex, state = world.session()
+                self.assertIn("附近未扫描到告示牌", t2_overworld.MakeSignGlow.blocked(state))
+                with self.assertRaises(Replan):
+                    drive(t2_overworld.MakeSignGlow(), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_carried_sign_is_placed_without_any_wood(self):
+        world = InkableSignWorld(blocks=_flat_floor(), items={"oak_sign": 1, "glow_ink_sac": 1})
+        ex, state = world.session()
+        self.assertEqual(t2_overworld.MakeSignGlow.blocked(state), "")
+
+        drive(t2_overworld.MakeSignGlow(), ex, state)
+
+        self.assertEqual([op for op, args in world.calls if op in ("craft", "place", "interact")],
+                         ["place", "interact"])
+        self.assertEqual(state.count("oak_sign"), 0)
+        self.assertEqual(state.count("glow_ink_sac"), 0)
+
+    def test_protected_cell_is_not_used_for_the_new_sign(self):
+        world = InkableSignWorld(blocks=_flat_floor(), items={"oak_sign": 1, "glow_ink_sac": 1})
+        ex, state = world.session()
+        with patch.object(t2_overworld, "is_protected_cell", return_value=True), \
+                self.assertRaises(EnvBlocked):
+            drive(t2_overworld.MakeSignGlow(), ex, state)
+        self.assertEqual(ex.acts, [])

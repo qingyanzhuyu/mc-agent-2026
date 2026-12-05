@@ -98,6 +98,62 @@ class NightShelterPitTests(unittest.TestCase):
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
 
 
+class NightShelterLocalCoverTests(unittest.TestCase):
+    def _world(self, *, tod=18000, ground="dirt"):
+        x, y, z = _ORIGIN
+        world = shelter_fixtures._ShelterGridWorld(
+            blocks=_flat_ground(ground), pos=(x + 0.5, y, z + 0.5),
+            items={"dirt": 4}, tod_seq=[tod],
+        )
+        return world, *world.session()
+
+    def test_daytime_blocks_only_non_relog_local_cover(self):
+        world, _, state = self._world(tod=6000)
+        self.assertFalse(NightShelter.for_local_cover(before_relog=False).can_start(state))
+        self.assertTrue(NightShelter.for_local_cover(before_relog=True).can_start(state))
+
+        world.set_dawn(12600)
+        state.refresh_status(world, max_age_s=0)
+        self.assertTrue(NightShelter.for_local_cover(before_relog=False).can_start(state))
+
+    def test_protected_local_cover_waits_for_new_cell_inventory_or_deadline(self):
+        for wake in ("cell", "inventory", "deadline"):
+            with self.subTest(wake=wake):
+                world, ex, state = self._world()
+                memo_for(state).set_spawn(_ORIGIN)
+                now = [100.0]
+                rules = RulePlanner(clock=lambda: now[0])
+                skill = rules._choose_local_cover(state)
+                self.assertIsNotNone(skill)
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill, ex, state)
+                error = blocked.exception
+                self.assertEqual((error.wake_on, error.retry_after_s), ("cell_or_inventory_changed", 60))
+                self.assertEqual(ex.acts, [])
+                rules.record_environment_block(skill, error, state)
+                now[0] += 59
+                rules.refresh_environment_blocks(state)
+                self.assertIsNone(rules._choose_local_cover(state))
+
+                if wake == "cell":
+                    world.st["pos"][0] += 1
+                    state.refresh_status(world, max_age_s=0)
+                elif wake == "inventory":
+                    state.set_inventory({"items": [{"name": "dirt", "count": 5}]})
+                else:
+                    now[0] += 1
+                rules.refresh_environment_blocks(state)
+                self.assertIsNone(rules.environment_block(skill.goal))
+
+    def test_unsealable_ground_blocks_local_cover_before_digging(self):
+        _, ex, state = self._world(ground="stone")
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(NightShelter.for_local_cover(), ex, state)
+        error = blocked.exception
+        self.assertEqual((error.wake_on, error.retry_after_s), ("cell_or_inventory_changed", 60))
+        self.assertEqual(ex.acts, [])
+
+
 class NightShelterBoxMaterialTests(unittest.TestCase):
     def test_pickless_box_saves_one_soft_block_for_dawn_exit(self):
         x, y, z = _ORIGIN

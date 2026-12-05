@@ -79,7 +79,7 @@ READY_SCORE_OPPORTUNITY_GOALS = frozenset({
 })
 LAVA_FOLLOWUP_GOALS = frozenset({"form_obsidian", "enter_the_nether"})
 QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | LAVA_FOLLOWUP_GOALS | {
-    "tactical_fishing", "breed_an_animal", "lava_bucket",
+    "tactical_fishing", "breed_an_animal", "lava_bucket", "shoot_arrow",
 }
 # Sleep has its own timed opportunity.
 IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "tame_an_animal"}
@@ -112,9 +112,9 @@ SIDE_TRIP_COOLDOWN_S = 1800.0
 
 
 def quick_opportunity_goal(goal_id, state):
-    # An empty bucket can bypass lava's prerequisites without preempting the first iron pick.
+    # Local shots and bucket runs do not displace first-pick work.
     return goal_id in QUICK_OPPORTUNITY_GOALS and (
-        goal_id != "lava_bucket" or (not state.inventory_dirty and iron_pick_count(state) > 0)
+        goal_id not in ("lava_bucket", "shoot_arrow") or (not state.inventory_dirty and iron_pick_count(state) > 0)
     )
 
 

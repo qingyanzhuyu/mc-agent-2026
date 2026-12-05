@@ -230,6 +230,8 @@ class GoalSpec:
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         if self.id == "ol_betsy" and state.count("crossbow") and crossbow_shot_ready(state):
             return ()  # A looted crossbow with usable ammo needs no smelting prerequisite.
+        if self.id == "shoot_arrow" and not state.inventory_dirty and (state.count("bow") or state.count("crossbow")):
+            return ()  # A carried weapon does not need the wood-gathering prerequisite.
         if self.id == "enchant_item" and not state.inventory_dirty and (
             state.count("enchanting_table") or known_enchanting_table(state)
             or (state.count("diamond") >= 2 and (state.count("obsidian") >= 4 or diamond_pick_available(state)))
