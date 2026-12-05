@@ -276,7 +276,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[loop] LLM 配置: {prof['profile']} (model={prof['model'] or '(未设置)'})")
 
     source_tag = "official" if official else "local-target"
-    min_ver = args.min_verified or ("live" if source_tag == "official" else "offline")
+    # 12-05 比赛热修：守护(match_run)起的 bot 和赛前挂机一致，不按 verified 等级拦技能；
+    # 之前默认 live 让 41 个技能（夜里下挖、挖煤红石、下地狱等）整局派不出去。显式传 --min-verified 仍照传的来。
+    min_ver = args.min_verified or ("live" if source_tag == "official" and not args.match_supervised else "offline")
     if (official or args.live) and (args.include_draft or (include_stages is not None and "draft" in include_stages)):
         print(
             f"[loop] ⚠ 风险提示：官方端点已开启 --include-draft / draft 目标阶段（stages={list(include_stages or ())}），"
