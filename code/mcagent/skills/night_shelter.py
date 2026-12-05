@@ -99,6 +99,10 @@ _WAIT_BREACH_HOSTILE_RANGE = 2.5
 _WAIT_DAMAGE_HOSTILE_RANGE = 16.0
 #: Environmental damage is handled by shelter_hazard / the exit path, not by a wall-breach handoff.
 _WAIT_ENV_HURTS = frozenset({"starve", "hunger", "in_wall", "suffocation", "fallingblock", "falling_anvil"})
+#: C-1542: a hit taken inside a sealed pit must not be swallowed by the wait.
+_WAIT_HURT_WINDOW_S = 20.0
+_WAIT_HP_DROP = 0.5
+_WAIT_MELEE_REACH = 2.5
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -727,6 +731,33 @@ def _unblocked_close_hostile(ex: "Executor", state: "State", st: Mapping[str, An
     for name, head, torso in rays:
         if not blocked(head) and not blocked(torso):
             return name
+    return ""
+
+
+def wait_damage_reason(
+    state: "State", st: Mapping[str, Any], hurt_at_entry: float, hp_ref: Optional[float],
+) -> str:
+    """Per-beat damage check for a sealed shelter wait.
+
+    A surface pit (dig2_anchor_fill1 / dig3_fill1 / bury) has neither a work loop nor a seal
+    recheck, so nothing noticed a mob at the pit mouth: ep-001019 waited through 25 spider hits
+    (18.3 -> 0.69 hp) and died. Starvation ticks are excluded because the hungry pit has its own
+    timed exit (C-969); an unexplained hp drop is only damage evidence together with an adjacent
+    attacker, since the mining-safety sample uses bare hp drops for its own purpose.
+    """
+    from .mine_exit_steps import is_starvation_hurt
+
+    hurt = state.get_recent_hurt(max_age_s=_WAIT_HURT_WINDOW_S)
+    if hurt and state.last_hurt_at > hurt_at_entry and not is_starvation_hurt(hurt):
+        return f"避难等待期间新受伤（{bare(hurt.get('source')) or '未知来源'}）"
+    hp = st.get("health")
+    if not (_is_finite_num(hp) and hp_ref is not None and hp < hp_ref - _WAIT_HP_DROP
+            and float(st.get("food", 20)) > 0):
+        return ""
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) and hostile else None
+    if dist is not None and dist <= _WAIT_MELEE_REACH:
+        return f"避难等待期间血量下降且 {dist:.1f}m 内有敌怪"
     return ""
 
 
@@ -4142,6 +4173,11 @@ class NightShelter(Skill):
         cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         self._mining_safe_sample = None
         hp_guard: Optional[float] = None
+        # C-1542: surface pits had no damage guard, so a spider inside the mouth chewed through the
+        # wait. Baseline the hurt time at entry so a hit taken on the way in cannot abort, and take
+        # the hp baseline from the first fresh beat so a stale snapshot cannot fake a drop.
+        hurt_at_entry = state.last_hurt_at
+        hp_ref: Optional[float] = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
@@ -4166,6 +4202,11 @@ class NightShelter(Skill):
                 state.set_sealed_shelter(None)
                 card_hit("C-1541", f"封口等待发现洞壁壁龛 {gap} 未回填，标记未封严并中止等待")
                 raise Replan("封口避难所洞壁壁龛未回填，退出等待交回重封")
+            if (damage := wait_damage_reason(state, st, hurt_at_entry, hp_ref)):
+                card_hit("C-1542", f"封口坑内被打：{damage}")
+                return "emergency"
+            if _is_finite_num(st.get("health")):
+                hp_ref = float(st["health"]) if hp_ref is None else max(hp_ref, float(st["health"]))
             breach = _shelter_wait_breach(ex, state, st, hp_guard=hp_guard)
             if breach:
                 state.set_sealed_shelter(None)
