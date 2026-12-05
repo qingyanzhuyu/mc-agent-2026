@@ -6417,10 +6417,14 @@ class RulePlanner:
         if preference:
             card_hit("C-435", preference)
 
-    def _iron_pick_explore_wait(self, state: State, goal_id: str | None, reason: str) -> Optional[PlanDecision]:
-        if goal_id == "iron_tools":
+    def _iron_pick_explore_wait(
+        self, state: State, goal_id: str | None, reason: str, *, iron_rush: bool = False,
+    ) -> Optional[PlanDecision]:
+        if goal_id == "iron_tools" or (iron_rush and goal_id in FIRST_IRON_GOALS):
             remaining = self._iron_pick_explore.admit(state, self._clock())
             if remaining is not None:
+                if goal_id != "iron_tools":
+                    card_hit("C-1592", f"首镐主轴 {goal_id} 连续短探无新发现，暂缓外迁")
                 return PlanDecision(None, "idle", f"{reason}：连续外迁无新地标，暂缓",
                                     blocked_goal_id=goal_id, cooldown_remaining_s=remaining,
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE)
@@ -6464,7 +6468,7 @@ class RulePlanner:
             if skill is None:
                 return None
             if iron_rush:
-                if (wait := self._iron_pick_explore_wait(state, ranked_goal_id, reason)) is not None:
+                if (wait := self._iron_pick_explore_wait(state, ranked_goal_id, reason, iron_rush=True)) is not None:
                     return wait
                 card_hit("C-372", "首镐主轴无可启动步骤，仅派附近脱困")
                 return PlanDecision(skill, "rule", reason, environment_recovery=True)

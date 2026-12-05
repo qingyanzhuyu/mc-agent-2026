@@ -34,7 +34,7 @@ class RoutineExploreBudget:
         if self._retry_at is None:
             self._retry_at = now + self._delay_s
             if self._iron_pick:
-                card_hit("C-789", "iron_tools 连续外迁未发现新地标，暂停 60 秒")
+                card_hit("C-789", "铁镐线连续外迁未发现新地标，暂停 60 秒")
             else:
                 card_hit("C-657", "常规探图未发现新地标且未推进目标，暂停交替派发")
         if now < self._retry_at:

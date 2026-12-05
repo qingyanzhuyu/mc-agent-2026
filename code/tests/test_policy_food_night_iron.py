@@ -7,6 +7,7 @@ from mcagent.loop.bed_dispatch import SleepWait, _MAX_SLEEP_WAIT_S
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_MAP, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.loop.routine_explore import ROUTINE_EXPLORE_WAKE
 from mcagent.planner.objective import Objective
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked
@@ -338,6 +339,42 @@ class FoodAndNightIronTests(unittest.TestCase):
                 waiting = rules.choose(state)
                 self.assertIsNone(waiting.skill, waiting.reason)
                 self.assertEqual(waiting.cooldown_remaining_s, 30)
+
+    def test_first_iron_low_health_caps_short_scouts_across_chunks(self):
+        world = self.ready_stone_world()
+        world.st.update(health=6, food=18, time_of_day=1000,
+                        nearest_hostile={"name": "zombie", "dist": 14})
+        _, state = world.session()
+        registry = {name: REGISTRY[name] for name in ("smelt_iron", "scout_island")}
+        rules = RulePlanner(registry=registry, gate_first_iron=True, clock=lambda: self.now)
+        self.assertTrue(rules.first_iron_rush(state))
+        self.assertIn("暂缓下矿寻铁", REGISTRY["smelt_iron"].blocked(state))
+
+        for _ in range(5):
+            scout = rules.choose(state)
+            self.assert_dispatch(scout, "scout_island", radius=12)
+            self.assertIn("目标 smelt_iron 未找到可启动技能", scout.reason)
+            world.st["pos"][0] += 6
+            state.set_status(world.status())
+            self.now += 3
+
+        for remaining in (60.0, 1.0):
+            waiting = rules.choose(state)
+            self.assertIsNone(waiting.skill, waiting.reason)
+            self.assertEqual(waiting.blocked_goal_id, "smelt_iron")
+            self.assertEqual(waiting.idle_wake_on, ROUTINE_EXPLORE_WAKE)
+            self.assertEqual(waiting.cooldown_remaining_s, remaining)
+            self.now += 59 if remaining == 60.0 else 1
+
+        self.assert_dispatch(rules.choose(state), "scout_island", radius=12)
+        waiting = rules.choose(state)
+        self.assertIsNone(waiting.skill, waiting.reason)
+        self.assertEqual(waiting.cooldown_remaining_s, 60.0)
+
+        # This is an exploration cooldown, not a lock on smelting once recovery makes it safe.
+        world.st["health"] = 16
+        state.set_status(world.status())
+        self.assert_dispatch(rules.choose(state), "smelt_iron")
 
     def test_iron_cooldown_dispatches_ready_side_work_or_reports_remaining_time(self):
         names = ("smelt_iron", "craft_iron_gear", "gather_wood", "mine_stone")
