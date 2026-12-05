@@ -83,6 +83,7 @@ from ..skills.night_mine_entry import (
     SURFACE_MINE_ENTRY_DIRECTION, NightMineEntry, NightShelterDescent, pending_night_diamond,
 )
 from ..skills.barren_migration import RelocateBarrenArea
+from ..skills.breakout import BreakoutTerrain
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
@@ -5258,8 +5259,23 @@ class RulePlanner:
         spawn_exposed = blocked_site is not None and str(blocked_site).startswith("出生点附近禁止垂直挖坑")
         exposed_ground = spawn_exposed or floor in ("sand", "red_sand", "gravel")
         exposed_site = not sealed and (canopy_site or exposed_ground)
+        # A plain EnvBlocked carries no floor, so a blocked seal route still proves dry solid
+        # ground; treat it like a known dry floor instead of requiring full health to move.
+        breakout_terrain_blocked = (
+            self.environment_block("recovery:breakout_terrain") is not None
+            or self.environment_block("recovery:breakout_night_shelter") is not None
+        )
+        route_or_terrain_blocked = (
+            blocked_site is not None and not sealed and not exposed_site and not water_underfoot
+            and st.get("ready") is not False and st.get("alive") is not False
+            and st.get("on_ground") is True and not st.get("in_water")
+            and (site_block is None or blocked_site.missing_predicate == "reachable_night_shelter_route"
+                 or breakout_terrain_blocked)
+        )
         # A known dry floor whose shelter preflight failed need not be on a material allowlist.
-        blocked_ground = not sealed and bool(floor) and floor not in WATER_BLOCKS and not exposed_site
+        blocked_ground = not sealed and (
+            (bool(floor) and floor not in WATER_BLOCKS and not exposed_site) or route_or_terrain_blocked
+        )
         shore_site = (
             floor in WATER_BLOCKS
             and st.get("on_ground") is True
@@ -5267,9 +5283,13 @@ class RulePlanner:
         )
         relocation_safe = (
             blocked_site is not None and not sealed and st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
+            and safe_for_night_work(
+                state, st, clear_dist=10.0 if route_or_terrain_blocked else 12.0,
+                min_hp=0.0 if exposed_site or blocked_ground else 16.0,
+            )
         )
         short_budget_exhausted = False
+        scout_unavailable = False
         if relocation_safe:
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
@@ -5294,6 +5314,8 @@ class RulePlanner:
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
                     elif blocked_ground:
                         self._env_recovery_counts[cell] = attempts + 1
+                        if route_or_terrain_blocked:
+                            card_hit("C-1413", "避难路线受阻的实心地，残血按区块预算派发 12 格外迁")
                         if st.get("health", 20.0) < 16.0:
                             card_hit("C-418", f"脚下 {floor} 未通过封洞预检，残血时按区块预算派发 12 格外迁")
                         elif attempts > 0:
@@ -5306,11 +5328,13 @@ class RulePlanner:
                     if canopy_route_blocked and (state.hp < 16.0 or (not floor and attempts > 0)):
                         card_hit("C-454", "树冠移位挂起后，派发 12 格短程外迁")
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
+                scout_unavailable = True
             elif cell not in self._night_medium_scout_cells:
                 if (scout := self._try_make("scout_island", {"radius": 24}, state)) is not None:
                     self._night_medium_scout_cells.add(cell)
                     card_hit("C-529", "夜间短程外迁额度已用尽，派发一次 24 格探路")
                     return PlanDecision(scout, "rule", "夜间短程外迁额度已用尽，尝试寻找可封洞的干地")
+                scout_unavailable = True
         if canopy_site and relocation_safe:
             if (descent := choose_night_canopy_descent(self, state, st, NightShelter.goal)) is not None:
                 return descent
@@ -5319,6 +5343,26 @@ class RulePlanner:
             if canopy_site and (canopy_route_blocked or state.hp < 14.0):
                 card_hit("C-454", "树冠短程外迁未能派发，交还常规规划与近场脱困")
             return None
+        if route_or_terrain_blocked and not state.in_safe_mode:
+            close_hostile = not hostile_clear(st, math.nextafter(8.0, math.inf))
+            # The seal route, the short budget and the medium scout are all blocked: seal a
+            # local pit once instead of idling in the open until dawn.
+            if (not close_hostile and not st.get("in_lava") and not st.get("on_fire")
+                    and not st.get("submerged")
+                    and (not relocation_safe or short_budget_exhausted or scout_unavailable
+                         or self.environment_block(ScoutIsland.goal) is not None)):
+                terrain = BreakoutTerrain(shelter_only=True)
+                if (skill_choice.meets_verification(BreakoutTerrain, self.min_verified)
+                        and not terrain.is_cooling(state)
+                        and self.environment_block(terrain.cooldown_key(state)) is None
+                        and not (self.breakout is not None and self.breakout.skill_held(
+                            terrain.name, chunk_of(state), self._clock()))
+                        and not self.brake_blocks(terrain.name, state)):
+                    card_hit("C-1413", "避难路线与短程外迁均受阻，就地试封两格竖坑")
+                    return PlanDecision(terrain, "rule", f"夜间避难路线与外迁受阻，尝试就地封口 ({reason})",
+                                        objective_deferred=True)
+                card_hit("C-1413", "避难、外迁与就地封口均受阻，驻留至天亮而非四秒复核")
+                return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day")
         if (
             blocked_site is not None and not sealed and not state.in_safe_mode and not relocation_safe
             and blocked_site.missing_predicate == "reachable_night_shelter_route"
