@@ -29,7 +29,8 @@ def known_lava(memo):
     # Landmarks and source rows both come from observed terrain. The skill rechecks source and access.
     dim = "overworld"
     return bool(memo.query("lava_source", dimension=dim) or memo.has_landmark("surface_lava", dimension=dim)
-                or memo.has_landmark("lava", dimension=dim))
+                or memo.has_landmark("lava", dimension=dim)
+                or any(pool.sources for pool in memo.lava_pools(dimension=dim)))  # C-1529 ledger cells.
 
 
 def obsidian_work_evidence(state):

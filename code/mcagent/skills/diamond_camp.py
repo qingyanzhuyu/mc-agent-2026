@@ -578,7 +578,13 @@ def camp_tunnel_round(
     route = camp_route(camp)
     targets = _tunnel_targets(memo, here)
     if not targets:
-        return 0  # No recorded diamond on this level: leave the existing descent/branch plan alone.
+        # C-1529: no recorded diamond here, so spend the camp round on a nearby recorded
+        # lava source instead of idling; this never replaces the descent/branch plan.
+        from .lava_opportunity import run_opportunistic_lava
+        if (yield from run_opportunistic_lava(ex, state)):
+            card_hit("C-1529", "营地本轮没有可挖矿目标，顺手完成 24 格内岩浆装桶")
+            return 1
+        return 0
     heading = tunnel_heading(st, camp, targets)
     night = night_work_ready(state, st)
     travelled: list[Cell] = []

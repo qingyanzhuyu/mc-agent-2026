@@ -161,7 +161,7 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
                              (entry, spring, "water_source", True))
             yield {"op": "move_to", "result": ex.move_to(pos=(.5, 50, -42.5), rng=0)}
 
-        def to_shaft(ex, state, status, cell, *, label, surface, follow_surface_grade):
+        def to_shaft(ex, state, status, cell, *, label, surface, follow_surface_grade, **_):
             self.assertEqual((block_cell(status["pos"]), cell, label, surface, follow_surface_grade),
                              (bank, entry, "primary_mine_shaft", True, True))
             yield {"op": "move_to", "result": ex.move_to(pos=(.5, 50, .5), rng=0)}

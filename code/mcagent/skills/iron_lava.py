@@ -1551,11 +1551,17 @@ class FillLavaBucket(Skill):
     def blocked(cls, state, *, underground=None):
         if state.count("lava_bucket"):
             return ""
-        if not state.count("bucket"):
-            return "先制作一个空桶"
         status = state.st
         if not status.get("pos"):
             return ""
+        if not state.count("bucket"):
+            # C-1529: only the diamond layer may pour a spare water bucket or craft on the
+            # spot; a surface dispatch keeps asking the planner to fund a bucket first.
+            from .lava_opportunity import OPPORTUNITY_MAX_Y
+            kit = (status["pos"][1] < OPPORTUNITY_MAX_Y
+                   and (state.count("water_bucket") or state.count("iron_ingot") >= 3))
+            if not kit:
+                return "先制作一个空桶"
         night = is_night_shelter_window(status)
         dimension = status.get("dimension") or "overworld"
         if underground is None:
@@ -1566,8 +1572,16 @@ class FillLavaBucket(Skill):
             entries = memo.query("lava_source", dimension=dimension, origin=status)
             if night and has_memo_lava_expedition(state, status):
                 return ""
+            # C-1529: a confirmed pool cell within one short tunnel is enough at night;
+            # the old check only counted resource entries and a recorded shaft.
+            from .lava_opportunity import OPPORTUNITY_MAX_Y, diamond_layer_lava_opportunity
+            ledger_ready = (status["pos"][1] < OPPORTUNITY_MAX_Y
+                            and diamond_layer_lava_opportunity(state, status) is not None)
+            if ledger_ready:
+                card_hit("C-1529", "夜间钻石层已有 24 格内台账源格，放行顺路装桶")
             if night and not (
-                any(_in_local_range(status, e.pos) for e in entries)
+                ledger_ready
+                or any(_in_local_range(status, e.pos) for e in entries)
                 or (any(e.pos[1] < SURFACE_LAVA_MIN_Y for e in entries)
                     and (memo.get_mine_shaft(dimension=dimension) or any(recorded_mine_waypoints(state))))
             ):
@@ -1601,6 +1615,11 @@ class FillLavaBucket(Skill):
         state.refresh_inventory(ex.client)
         if state.count("lava_bucket"):
             return
+        if not state.count("bucket"):
+            # C-1529: a spare water bucket can be poured out, or three ingots crafted here.
+            from .lava_opportunity import ensure_opportunity_bucket
+            if not (yield from ensure_opportunity_bucket(ex, state)):
+                raise Replan("没有空桶：附近无法安全倒水，也没有工作台合桶")
         scope = state.world_scope(), state.connection_epoch
         yield from self._fill(ex, state)
         if state.count("lava_bucket") and (state.world_scope(), state.connection_epoch) == scope:

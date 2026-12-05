@@ -531,17 +531,28 @@ def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, 
 
 def _use_prospect_lava(ex, state, status, sources):
     completed = {bare(adv) for adv in state.completed_advancements}
-    if "story/lava_bucket" not in completed:
-        collected = yield from try_fill_mine_lava(ex, state, status, sources=sources, reserve_for_water=True)
+    if "story/lava_bucket" not in completed and not state.count("lava_bucket"):
+        collected = (yield from try_fill_mine_lava(
+            ex, state, status, sources=sources, reserve_for_water=True,
+        )) if sources else None
         if collected is not None and collected[1] < SURFACE_LAVA_MIN_Y:
             card_hit("C-982", "挖钻途中就地装岩浆桶")
+        if not state.count("lava_bucket"):
+            # C-1529: the live five-block scan missed a recorded source in the same mine.
+            from .lava_opportunity import run_opportunistic_lava
+            yield from run_opportunistic_lava(ex, state)
     if "story/form_obsidian" not in completed and not state.count("obsidian"):
         wanted = 1
     elif "story/enchant_item" not in completed and not state.count("enchanting_table"):
         wanted = 4
     else:
         return
-    yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
+    if sources or not state.count("water_bucket"):
+        yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
+    else:
+        # C-1529: the live five-block scan missed a remembered source beside this branch.
+        from .lava_opportunity import cast_opportunity_obsidian
+        yield from cast_opportunity_obsidian(ex, state)
 
 
 def _nearby_loot(ex, state, goals: dict[str, int], status):
@@ -2276,7 +2287,7 @@ class MineDiamond(Skill):
                 status = _safe_status(ex, state, "overworld")
                 check_worksite(status)
             sources = prospect_lava(status)
-            if sources and check_budget(optional=True):
+            if check_budget(optional=True):
                 yield from _use_prospect_lava(ex, state, status, sources)
 
         def record_advance(pos, *, hollow_detour=False):
