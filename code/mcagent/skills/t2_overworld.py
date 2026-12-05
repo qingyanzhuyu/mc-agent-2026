@@ -44,7 +44,7 @@ from .night_shelter import hostile_clear, is_night_pickaxe_window, safe_for_nigh
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, craft_item_verified, craft_recipe
+from .recipes import RECIPES, SIGN_PLANKS, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -1689,11 +1689,18 @@ class SniperDuel(_OverworldSkill):
 
 
 def _safe_glow_squid_stance(state, status):
-    return (status.get("ready") is True and status.get("on_ground") is True
+    pos = status.get("pos")
+    deep = _dim(state) == "overworld" and pos and pos[1] < 30
+    clear_dist, min_hp = (10, 10) if deep else (GLOW_SQUID_RADIUS, 12)
+    if not (status.get("ready") is True and status.get("on_ground") is True
             and not status.get("is_sleeping") and not status.get("in_water") and not status.get("submerged")
             and not state.safety_intent and not state.active_escape_intent
-            and hostile_clear(status, GLOW_SQUID_RADIUS)
-            and safe_for_night_work(state, status, min_hp=12, clear_dist=GLOW_SQUID_RADIUS))
+            and hostile_clear(status, clear_dist)
+            and safe_for_night_work(state, status, min_hp=min_hp, clear_dist=clear_dist)):
+        return False
+    if deep and (status.get("health", 20) < 12 or not hostile_clear(status, GLOW_SQUID_RADIUS)):
+        card_hit("C-1407", "深洞干岸按 10 格敌距与 10 点生命放行采集荧光墨囊")
+    return True
 
 
 def _live_glow_squid(entity):
@@ -1761,9 +1768,33 @@ class GatherGlowInk(_OverworldSkill):
         self._done = state.count("glow_ink_sac") > 0
 
 
+_SIGN_SPOT_RADIUS = 3
+
+
+def _sign_stock(state):
+    """A carried sign, or the matching planks/logs and stick needed to craft one."""
+    for sign in SIGN_PLANKS:
+        if state.count(sign) >= 1:
+            return sign
+    for sign, planks in SIGN_PLANKS.items():
+        count = state.count(planks)
+        # 6 planks for the sign plus 2 more for a stick when none is carried.
+        if count >= 6 and (state.count("stick") >= 1 or count >= 8):
+            return sign
+        if sum(state.count(log) for log, made in _LOG_TO_PLANK.items() if made == planks) >= 2:
+            return sign
+    return None
+
+
+def _nearby_sign_spot(ex, state):
+    """Empty cell above dry solid ground within 3m, outside protected cells."""
+    spot = _clear_floor_site(ex, state, radius=_SIGN_SPOT_RADIUS)
+    return None if spot is None or is_protected_cell(spot) else spot
+
+
 @register
 class MakeSignGlow(_OverworldSkill):
-    name, description, goal = "make_sign_glow", "对附近已发现的告示牌使用荧光墨囊", "t2:glow_sign"
+    name, description, goal = "make_sign_glow", "对现有或就地放置的告示牌使用荧光墨囊", "t2:glow_sign"
     verified = "live"
     _done_msg = "未确认对告示牌使用荧光墨囊"
 
@@ -1780,26 +1811,62 @@ class MakeSignGlow(_OverworldSkill):
     def blocked(cls, state) -> str:
         if state.count("glow_ink_sac") < 1:
             return "背包缺少荧光墨囊"
-        return "" if cls._nearby_sign(state) is not None else "附近未扫描到现有告示牌"
+        if cls._nearby_sign(state) is not None or _sign_stock(state) is not None:
+            return ""
+        return "附近未扫描到告示牌，背包也没有可自造告示牌的木料"
 
     def _delta_done(self, state, before: dict) -> bool: return state.count("glow_ink_sac") < before.get("glow_ink_sac", 0)
+
+    def _smear(self, ex, state, sign_pos):
+        before_ink = state.count("glow_ink_sac")
+        yield from _use_check(ex, state, sign_pos, "glow_ink_sac", lambda ev: state.count("glow_ink_sac") < before_ink or ev["receipt"].get("changed") is True, "未确认荧光墨囊生效")
+        self._done = True
+
+    def _craft_sign(self, ex, state, sign):
+        planks = SIGN_PLANKS[sign]
+        need = 6 + (2 if state.count("stick") < 1 else 0)
+        if state.count(planks) < need:
+            logs = tuple(log for log, made in _LOG_TO_PLANK.items() if made == planks)
+            batches = (need - state.count(planks) + 3) // 4
+            if sum(state.count(log) for log in logs) < batches:
+                raise Replan(f"缺少 {planks} 或可拆分的对应原木")
+            yield from craft_recipe(ex, state, planks, goal_qty=need)
+            card_hit("C-1407", f"无现成告示牌：把对应原木拆成 {planks}")
+        if state.count("stick") < 1:
+            yield from craft_recipe(ex, state, "stick")
+        table = yield from _ready_crafting_table(ex, state, sign, reserve_planks=6, local_only=True)
+        yield from craft_recipe(ex, state, sign, table_pos=table)
+        if state.count(sign) < 1:
+            raise Replan(f"合成 {sign} 后背包未确认成品")
+        card_hit("C-1407", f"就地合成 {sign} 并准备放置点亮")
 
     def run(self, ex, state):
         self._begin(ex, state)
         dim = _dim(state)
-        if (sign_pos := self._nearby_sign(state)) is None:
-            raise Replan("附近未扫描到现有告示牌")
-        yield from _approach(ex, state, sign_pos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+        if (sign_pos := self._nearby_sign(state)) is not None:
+            yield from _approach(ex, state, sign_pos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+            if _dim(state) != dim:
+                raise Replan("靠近告示牌时维度已变化")
+            block = SkillTerrain(ex, (sign_pos,), fresh=True).name(sign_pos)
+            if block not in SIGN_BLOCKS:
+                if block:
+                    memo_for(state).forget_seen("sign", sign_pos, dimension=dim)
+                raise Replan("未能复核已扫描到的告示牌")
+            yield from self._smear(ex, state, sign_pos)
+            return
+
+        sign = _sign_stock(state)
+        if sign is None:
+            raise Replan("附近未扫描到现有告示牌，背包也没有可自造告示牌的木料")
+        if state.count(sign) < 1:
+            yield from self._craft_sign(ex, state, sign)
+        if (spot := _nearby_sign_spot(ex, state)) is None:
+            raise _blocked("脚边 3 格内没有可放置告示牌的干燥实心表面", "clear_site:sign", "半径 3 格平面")
+        yield from place_block(ex, state, sign, spot)
+        card_hit("C-1407", "自造告示牌已放置在脚边空地上，涂抹荧光墨囊")
         if _dim(state) != dim:
-            raise Replan("靠近告示牌时维度已变化")
-        block = SkillTerrain(ex, (sign_pos,), fresh=True).name(sign_pos)
-        if block not in SIGN_BLOCKS:
-            if block:
-                memo_for(state).forget_seen("sign", sign_pos, dimension=dim)
-            raise Replan("未能复核已扫描到的告示牌")
-        before_ink = state.count("glow_ink_sac")
-        yield from _use_check(ex, state, sign_pos, "glow_ink_sac", lambda ev: state.count("glow_ink_sac") < before_ink or ev["receipt"].get("changed") is True, "未确认荧光墨囊生效")
-        self._done = True
+            raise Replan("放置告示牌时维度已变化")
+        yield from self._smear(ex, state, spot)
 
 
 @register

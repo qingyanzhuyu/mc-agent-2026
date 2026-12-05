@@ -3,6 +3,7 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import t3_biomes
 from mcagent.skills.field import scan_blocks, scan_entities
@@ -41,6 +42,10 @@ class TadpoleSourceTests(unittest.TestCase):
         clock = patch.object(t3_biomes, "monotonic", side_effect=lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
+        # scan_entities stamps observations with time.monotonic; keep them on the same fake clock.
+        wall = patch("time.monotonic", side_effect=lambda: self.now)
+        wall.start()
+        self.addCleanup(wall.stop)
 
     def ready(self, state):
         return t3_biomes.tadpole_source_ready(state, state.st, memo_for(state))
@@ -150,8 +155,39 @@ class TadpoleSourceTests(unittest.TestCase):
         self.assertGreater(len(world.calls), calls)
         self.assertFalse(self.ready(state))
         self.assertEqual(ex.acts, ["interact", "interact"])
+
+        self.assertIn("tadpole", OBJECTIVE_ENTITY_TYPES)
         calls = len(world.calls)
-        self.now += 60
+        self.now += 45
+        t3_biomes.survey_pending_frogspawn(ex, state)
+        self.assertGreater(len(world.calls), calls)
+        self.assertFalse(self.ready(state))
+        calls = len(world.calls)
+        t3_biomes.survey_pending_frogspawn(ex, state)
+        self.assertEqual(len(world.calls), calls)
+
+        # Keep looking even if the eggs vanish before a live tadpole is visible.
+        del world.blocks[(3, 64, 0)]
+        self.now += 45
+        t3_biomes.survey_pending_frogspawn(ex, state)
+        self.assertFalse(self.ready(state))
+        world.entities.append(_mob(5, "tadpole"))
+        self.now += 45
+        t3_biomes.survey_pending_frogspawn(ex, state)
+        self.assertTrue(self.ready(state))
+        drive(t3_biomes.CatchTadpole(), ex, state)
+        self.assertEqual(state.count("tadpole_bucket"), 1)
+
+    def test_completed_egg_checks_do_not_extend_the_hatching_window(self):
+        world = FrogWorld(slime=0)
+        world.blocks[(3, 64, 0)] = "frogspawn"
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "蛙卵"):
+            drive(t3_biomes.CatchTadpole(), ex, state)
+        self.now += 690
+        t3_biomes.survey_pending_frogspawn(ex, state)
+        calls = len(world.calls)
+        self.now += 45
         t3_biomes.survey_pending_frogspawn(ex, state)
         self.assertEqual(len(world.calls), calls)
 

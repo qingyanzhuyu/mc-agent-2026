@@ -631,12 +631,15 @@ class SummonIronGolemTests(unittest.TestCase):
 
 
 class MakeSignGlowTests(unittest.TestCase):
-    def test_refuses_to_craft_or_place_a_blank_sign(self):
+    def test_refuses_a_blank_sign_without_matching_wood_or_a_carried_sign(self):
         blocks = _flat_floor()
         blocks[(1, 64, 0)] = "crafting_table"
-        for signs in ({}, {"oak_sign": 1}):
-            with self.subTest(signs=signs):
-                items = {"oak_planks": 6, "stick": 1, "glow_ink_sac": 1, **signs}
+        for items in (
+            {"glow_ink_sac": 1},
+            {"oak_planks": 2, "stick": 1, "glow_ink_sac": 1},
+            {"oak_log": 1, "glow_ink_sac": 1},
+        ):
+            with self.subTest(items=items):
                 world = OverworldTestWorld(blocks=blocks, items=items)
                 ex, state = world.session()
                 self.assertTrue(MakeSignGlow.blocked(state))

@@ -75,13 +75,11 @@ class T1CombatChainTests(CombatTestCase):
         supply, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(supply, reason)
         drive(supply, executor, state)
-        self.assertEqual(executor.acts, ["craft", "craft"])
-        self.assertEqual(state.count("arrow"), 4)
+        # The carried bow now funds its own stick and arrow batch inside the shot dispatch.
+        self.assertEqual(executor.acts, ["craft", "craft", "shoot"])
+        self.assertEqual(state.count("arrow"), 3)
 
-        shot, reason = planner.expand_objective_skill(state)
-        self.assertIsNotNone(shot, reason)
-        drive(shot, executor, state)
-        planner.record_skill_outcome(shot.name, ok=True, completed_advs={SHOOT_ARROW})
+        planner.record_skill_outcome(supply.name, ok=True, completed_advs={SHOOT_ARROW})
         planner.release_target_goal(state, stopped_out=False)
         target_shot, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(target_shot, reason)

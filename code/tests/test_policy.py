@@ -23,6 +23,70 @@ from tests.test_underground_night import MineWorld
 from tests.test_sprint1_camp_base import CampGridWorld
 
 
+class ShootArrowOpportunityTests(unittest.TestCase):
+    def test_nearby_sheep_requires_carried_weapon_usable_ammo_and_safe_daylight(self):
+        from mcagent.loop.objective_opportunities import immediate_opportunity_ready
+        from tests.test_diamond_push import state_with
+
+        for items, fields, distance, expected in (
+            ({"bow": 1, "arrow": 1}, {}, 10, True),
+            ({"crossbow": 1, "flint": 1, "feather": 1, "stick": 1}, {}, 10, True),
+            ({"bow": 1, "flint": 1, "feather": 1, "oak_planks": 2}, {}, 10, True),
+            ({"arrow": 1, "string": 3, "stick": 3}, {}, 10, False),
+            ({"bow": 1, "flint": 1, "stick": 1}, {}, 10, False),
+            ({"crossbow": 1, "firework_rocket": 1}, {}, 10, False),
+            ({"bow": 1, "arrow": 1}, {"is_day": False}, 10, False),
+            ({"bow": 1, "arrow": 1}, {"in_water": True}, 10, False),
+            ({"bow": 1, "arrow": 1}, {}, 15, False),
+        ):
+            with self.subTest(items=items, fields=fields, distance=distance):
+                state = state_with(**items)
+                state.set_status({**state.st, **fields})
+                memo = memo_for(state)
+                memo.record_objective_entities(state.world_scope(), [
+                    {"id": 5, "name": "sheep", "type": "animal", "pos": [0.5 + distance, 64, 0.5]},
+                ])
+                self.assertEqual(immediate_opportunity_ready("shoot_arrow", state, state.st, memo), expected)
+
+    def test_looted_crossbow_dispatches_entity_shot_after_the_iron_pick(self):
+        from mcagent.loop.diamond_push import quick_opportunity_goal
+        from tests.test_combat import SHOOT_ARROW, OL_BETSY, CombatWorld, mob
+
+        sheep = mob("sheep", category="animal", pos=(10.5, 64, 0.5))
+        ledger = tuple(GOAL_MAP[gid] for gid in ("prep_wood", "smelt_iron", "iron_tools", "shoot_arrow"))
+        with patch.dict(_COOLDOWN, clear=True):
+            # Before the first iron pick the carried crossbow must not become a quick opportunity.
+            early = CombatWorld({"crossbow": 1, "arrow": 1, "iron_ingot": 3, "stick": 2,
+                                 "crafting_table": 1, "cooked_beef": 6}, entities=[sheep])
+            early.st["is_day"] = True
+            _, early_state = early.session()
+            memo_for(early_state).record_objective_entities(early_state.world_scope(), [sheep])
+            planner = CampaignPlanner(ledger=ledger, strategy="rule")
+            self.assertFalse(quick_opportunity_goal("shoot_arrow", early_state))
+            early_choice = planner.select(early_state, [])
+            self.assertIsNotNone(early_choice.skill)
+            self.assertNotEqual(early_choice.skill.name, "shoot_mob")
+
+            # An iron pick lifts the gate; the ready campaign objective is the entity shot.
+            world = CombatWorld({"crossbow": 1, "arrow": 1, "iron_pickaxe": 1, "cooked_beef": 6},
+                                entities=[sheep])
+            world.st["is_day"] = True
+            ex, state = world.session()
+            memo_for(state).record_objective_entities(state.world_scope(), [sheep])
+            planner = CampaignPlanner(ledger=ledger, strategy="rule")
+            self.assertTrue(quick_opportunity_goal("shoot_arrow", state))
+            decision = planner.select(state, [])
+            self.assertEqual(decision.skill and decision.skill.name, "shoot_mob", decision.reason)
+            world.shot(progress=(SHOOT_ARROW, OL_BETSY))
+            with patch("mcagent.skills.combat_scene.time.sleep"):
+                drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, ["shoot"])
+        shot = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual((shot["weapon"], shot["entity_id"]), ("crossbow", sheep["id"]))
+        self.assertEqual(state.count("arrow"), 0)
+        self.assertEqual(world.seen, {SHOOT_ARROW, OL_BETSY})
+
+
 class FieldStashPolicyTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(_COOLDOWN, clear=True))
