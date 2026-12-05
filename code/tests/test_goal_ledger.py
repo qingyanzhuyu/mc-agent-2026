@@ -481,7 +481,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         for stock, first in (
             ({"iron_ingot": 10}, "iron_tools"),
             ({"iron_pickaxe": 1, "iron_ingot": 7}, "obtain_armor"),
-            ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, "lava_bucket"),
+            ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, "mine_diamond"),
         ):
             with self.subTest(stock=stock):
                 items = {"stone_pickaxe": 1, "stone_sword": 1, "oak_log": 4, "stick": 2,
@@ -496,8 +496,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 self.assertEqual(ranked[0].root_goal.id, first)
                 if stock.get("iron_pickaxe") and not stock.get("iron_boots"):
                     self.assertLess(ids.index("obtain_armor"), ids.index("mine_diamond"))
-                if first == "lava_bucket":
-                    self.assertEqual(ids[1], "mine_diamond")
+                if first == "mine_diamond":
+                    self.assertLess(ids.index("mine_diamond"), ids.index("lava_bucket"))
                 self.assertIn("lava_bucket", ids)
 
     def test_campaign_crafts_the_full_loadout_before_optional_work(self):

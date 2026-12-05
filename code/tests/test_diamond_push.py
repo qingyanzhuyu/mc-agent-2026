@@ -184,7 +184,7 @@ class DiamondPushTests(unittest.TestCase):
             ("iron_pickaxe", 80, False, False),
         ):
             with self.subTest(material=material, uses=uses, day=day, in_shaft=in_shaft):
-                state = state_with((material, uses), day=day, bucket=2, honeycomb=1, oak_log=10)
+                state = state_with((material, uses), day=day, bucket=2, honeycomb=1, oak_log=10, obsidian=10)
                 memo = memo_for(state)
                 memo.record_landmark("bee_nest", [8, 64, 4])
                 see_lava(state)

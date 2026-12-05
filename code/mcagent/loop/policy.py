@@ -5367,6 +5367,12 @@ class RulePlanner:
                 if name == CraftIronGear.name and args["item"] in ("flint_and_steel", "shears", "bucket", "fishing_rod", "compass"):
                     card_hit("C-1343", f"并入 C-1226：避难所齐料就地制作 {args['item']}")
                 return skill, upgrade[3] if (name, args) in protection else None
+        if (info.get("kind") in ("spawn_shelter", "surface_box")
+                and is_night_shelter_window(st) and hostile_clear(st, 12.0)
+                and not diamond_milestone_reached(state, self.completed_advancements)
+                and (entry := NightMineEntry.remembered_diamond_entry(state, 4, from_shelter=True)) is not None
+                and self._ready_restricted_work(entry, state) is not None):
+            return entry, None
         if shelter_descent_ready(state, st, info, client=self.station_client):
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info, diamond=diamond)
             if choice is not None and choice.skill is not None:
@@ -5452,6 +5458,9 @@ class RulePlanner:
         else:
             if (work := self._select_shelter_work(state, st, info)) is not None:
                 skill, goal_id = work
+                if isinstance(skill, NightMineEntry):
+                    card_hit("C-1607", "首钻未成时夜间避难所安全转入已知钻石井")
+                    return PlanDecision(skill, "rule", "旧井夜间先入井封口", objective_deferred=True)
                 if mine:
                     card_hit("C-646", f"封口矿道独立派发 {skill.name}，不继承外部探矿挂起")
                     if (deep_sealed_mine(state, st)

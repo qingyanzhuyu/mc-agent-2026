@@ -90,7 +90,8 @@ from .gear_rebuild import (
 )
 from .goal_environment import goal_env_scope
 from .objective_opportunities import (
-    bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
+    LAVA_OPPORTUNITY_GOALS, bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready,
+    first_diamond_precedes_lava, has_ominous_bottle_source,
     has_surface_lava_lead, immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready,
     nearby_hostile_observed,
     opening_score_ready, sniper_opportunity_ready,
@@ -4305,6 +4306,9 @@ def rank_actionable_goals(
 
     if core_active or diamond_ready or detour:
         has_iron_pick = bool(iron_pick_count(state))
+        first_diamond = first_diamond_precedes_lava(state, resolved_memo, completed_advs) and any(
+            prio[0] and step.step_goal.id in ("mine_diamond", "shiny_gear") for prio, step in raw_candidates
+        )
         golem_ready = core_active and any(
             prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"
             and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
@@ -4325,10 +4329,12 @@ def rank_actionable_goals(
                     and cast_scaffold(state)):
                 if golem_ready:
                     card_hit("C-644", "钻后铁傀儡可立即开工，铸门沿用常规铁后顺序")
-                else:
+                elif not first_diamond:
                     diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                     card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
-            if (
+                else:
+                    card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
+            quick_ready = (
                 root_id == step_id and quick_opportunity_goal(root_id, state)
                 and not (root_id == "enter_the_nether" and golem_ready)
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
@@ -4336,7 +4342,10 @@ def rank_actionable_goals(
                     root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
                     completed_advs=completed_advs,
                 )
-            ):
+            )
+            if quick_ready and first_diamond and root_id in LAVA_OPPORTUNITY_GOALS:
+                card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
+            elif quick_ready:
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                 if root_id == "breed_an_animal":
                     card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")

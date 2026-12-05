@@ -614,7 +614,7 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "lava_bucket"))
         for evidence in ("landmark", "pool"):
             with self.subTest(evidence=evidence):
-                state = state_with(("iron_pickaxe", 220), bucket=1, oak_log=10, cobblestone=32)
+                state = state_with(("iron_pickaxe", 220), bucket=1, oak_log=10, cobblestone=32, obsidian=10)
                 memo = memo_for(state)
                 pos = (40, 64, 0)
                 if evidence == "landmark":
@@ -651,21 +651,21 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         for goal, extra, lava_done, cooled, buried, expected in (
             ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, False, False, False, "enter_the_nether"),
             ("enter_the_nether", {"flint": 1, "iron_ingot": 1}, True, False, False, "enter_the_nether"),
-            ("enter_the_nether", {"flint_and_steel": 1}, True, True, False, "mine_diamond"),
-            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, True, False, True, "mine_diamond"),
+            ("enter_the_nether", {"flint_and_steel": 1}, True, True, False, "shiny_gear"),
+            ("enter_the_nether", {"lava_bucket": 1, "flint_and_steel": 1}, True, False, True, "shiny_gear"),
             ("form_obsidian", {"diamond_pickaxe": 1}, True, False, False, "form_obsidian"),
-            ("form_obsidian", {"diamond_pickaxe": 1}, False, False, False, "mine_diamond"),
+            ("form_obsidian", {"diamond_pickaxe": 1}, False, False, False, "shiny_gear"),
         ):
             with self.subTest(goal=goal, extra=extra, lava_done=lava_done, cooled=cooled, buried=buried):
                 ledger = tuple(GOAL_MAP[gid] for gid in (
-                    "smelt_iron", "iron_tools", "mine_diamond", "prep_diamond_pickaxe", "form_obsidian",
+                    "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe", "form_obsidian",
                 ) + (("enter_the_nether",) if goal == "enter_the_nether" else ()))
                 items = dict(extra)
                 diamond_pick = items.pop("diamond_pickaxe", 0)
                 picks = [("iron_pickaxe", 220)]
                 if diamond_pick:
                     picks.append(("diamond_pickaxe", 500))
-                state = state_with(*picks, water_bucket=1, shield=1, iron_helmet=1, oak_log=10,
+                state = state_with(*picks, diamond=1, water_bucket=1, shield=1, iron_helmet=1, oak_log=10,
                                    cobblestone=16 if buried else 64, **items)
                 if buried:
                     surface_return.remember_underground(state)

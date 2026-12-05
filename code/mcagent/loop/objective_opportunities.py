@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "frog", "tadpole", "glow_squid",
                           *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
+LAVA_OPPORTUNITY_GOALS = LAVA_FOLLOWUP_GOALS | {"lava_bucket"}
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -386,6 +387,14 @@ def _surface_lava_distance(memo: WorldResourceMemo, status: Mapping[str, Any], o
     ), default=math.inf)
 
 
+def first_diamond_precedes_lava(state: State, memo: WorldResourceMemo, completed_advs: Collection[str]) -> bool:
+    """A buildable frame or active Overworld portal does not compete for prospecting time."""
+    return (state.world_scope()[0] == "overworld"
+            and not diamond_milestone_reached(state, completed_advs)
+            and not memo.has_active_portal(dimension="overworld")
+            and state.count("obsidian") < memo.portal_obsidian_target())
+
+
 def _lava_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, completed_advs: Collection[str],
 ) -> bool:
@@ -539,7 +548,7 @@ def immediate_opportunity_ready(
         ))
     if goal_id == "tame_an_animal":
         return observed_taming_target(state, status, memo, radius=24) is not None
-    if goal_id == "lava_bucket" or goal_id in LAVA_FOLLOWUP_GOALS:
+    if goal_id in LAVA_OPPORTUNITY_GOALS:
         return _lava_opportunity_ready(goal_id, state, status, memo, completed_advs)
     return False
 

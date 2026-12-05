@@ -485,8 +485,10 @@ class NetherContractTests(unittest.TestCase):
                 build, reason = planner.expand_objective_skill(state)
                 self.assertIsInstance(build, BuildAndEnterPortal, reason)
 
-    def test_supplied_cast_ranks_before_new_diamond_chain(self):
-        _, state = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=1, iron_pickaxe=1)).session()
+    def test_supplied_cast_ranks_before_more_diamonds_after_first_diamond(self):
+        _, state = NetherWorld(items=_departure_supplies(
+            obsidian=0, water_bucket=1, iron_pickaxe=1, diamond=1,
+        )).session()
         memo_for(state).record_landmark("lava_source", (3, 63, 1))
         goals = tuple(GOAL_MAP[g] for g in ("mine_diamond", "enter_the_nether", "form_obsidian",
                                              "prep_diamond_pickaxe"))

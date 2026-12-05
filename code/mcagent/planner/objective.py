@@ -281,12 +281,17 @@ def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs)
 
 def _defer_until_core_stage(
     candidate, state, status, memo, priority, core_priority, diamond_active, *, core_roi: float,
+    first_diamond: bool,
 ) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
         LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
         READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal,
     )
-    from ..loop.objective_opportunities import immediate_opportunity_ready
+    from ..loop.objective_opportunities import LAVA_OPPORTUNITY_GOALS, immediate_opportunity_ready
+
+    if first_diamond and candidate.goal_id in LAVA_OPPORTUNITY_GOALS:
+        card_hit("C-1607", "首钻未成前钻石线优先于铸门进下界")
+        return "diamond_stage_blocked_or_done", "有可推进的首钻步骤，暂缓岩浆与铸门"
 
     if candidate.side_trip:
         if candidate.marginal_roi >= core_roi * 0.8:
@@ -497,7 +502,7 @@ def collect_objective_candidates(
     from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
-    from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
+    from ..loop.objective_opportunities import first_diamond_precedes_lava, immediate_opportunity_ready, opening_score_ready
     from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
@@ -712,7 +717,11 @@ def collect_objective_candidates(
     core_roi = current_core_roi(core_candidates) if post_diamond else 0.0
     diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
-    if diamond_active or core_active or restore_pick or post_diamond:
+    first_diamond = focus_ids is None and first_diamond_precedes_lava(state, memo, completed_advs) and any(
+        c.goal_id in ("mine_diamond", "shiny_gear") and c.step_id in ("mine_diamond", "shiny_gear")
+        and not c.env_retry for c in eligible
+    )
+    if diamond_active or core_active or restore_pick or post_diamond or first_diamond:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
@@ -721,7 +730,7 @@ def collect_objective_candidates(
         if core_active and golem_ready:
             # Its quick-score promotion must not reopen later core stages in the same menu.
             core_priority = max(core_priority, post_iron_core_priority("summon_iron_golem"))
-        if core_priority or core_roi:
+        if core_priority or core_roi or first_diamond:
             allowed = []
             for c in eligible:
                 if c.progression_priority == PICK_RESTORE_PRIORITY:
@@ -729,6 +738,7 @@ def collect_objective_candidates(
                     continue
                 if hold := _defer_until_core_stage(
                     c, state, status, memo, priority(c), core_priority, diamond_active, core_roi=core_roi,
+                    first_diamond=first_diamond,
                 ):
                     if diamond_active and (c.goal_id == "obtain_armor" or not post_iron_core_priority(c.goal_id)):
                         card_hit("C-475", f"钻石阶段可推进，战略菜单暂缓 {c.goal_id}")

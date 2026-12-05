@@ -6,7 +6,7 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, is_mine_night_window
+from ..runtime import EnvBlocked, Replan, is_mine_night_window, is_night_shelter_window
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .diamond_camp import camp_route, diamond_camp, route_ready
@@ -30,7 +30,7 @@ from .ore_tunnel import SHORT_IRON_ORES
 from .mining_terrain import mining_blocks
 from .nav import move_segmented
 from .night_shelter import (
-    BURY_MODE, DEEP_MINE_NO_FOOD_MINE_FLOOR, _NIGHT_MINE_FULL_BLOCKS, _is_solid_stable,
+    BURY_MODE, DEEP_MINE_NO_FOOD_MINE_FLOOR, NightShelter, _NIGHT_MINE_FULL_BLOCKS, _is_solid_stable,
     _night_mine_hostile_blocker, hostile_clear, safe_for_night_work, shelter_at_stance, shelter_hazard,
     shelter_static_allowed,
 )
@@ -734,21 +734,40 @@ class NightMineEntry(Skill):
     description = '黄昏沿自家干燥矿梯下井封口，无旧路则开挖短矿梯'
     prepare_home = False
     _diamond_count = None
+    _from_shelter = False
+
+    @staticmethod
+    def _shelter_source(state, st):
+        if (not _safe(state, st) or not is_night_shelter_window(st) or not hostile_clear(st, 12.0)
+                or (state.safety_intent or {}).get('kind') in ('heal', 'eat')
+                or not state.count('iron_pickaxe') or not state.count('cobblestone') or not _picks(state, 1)):
+            return None
+        info = shelter_at_stance(state, st)
+        if (info is not None and info.get('kind') in ('spawn_shelter', 'surface_box')
+                and info.get('exit_plan') and not info.get('pending_cut') and not info.get('hunt_window')
+                and shelter_static_allowed(state, st, info)):
+            return info
 
     @classmethod
-    def remembered_diamond_entry(cls, state, count):
+    def remembered_diamond_entry(cls, state, count, *, from_shelter=False):
         """Planner-only selection: do not substitute an unrelated or newly dug shaft."""
-        if cls.blocked(state) or not (route := saved_shaft_route(memo_for(state).get_mine_shaft())):
+        if from_shelter:
+            if cls._shelter_source(state, state.st) is None:
+                return None
+        elif cls.blocked(state):
+            return None
+        if not (route := saved_shaft_route(memo_for(state).get_mine_shaft())):
             return None
         if (route[-1][1] >= route[0][1] or dist(state.st['pos'], foot_center(route[0])) > _ENTRY_RADIUS
                 or shaft_entry_cooling(state, route[0], dimension='overworld')
                 or voxel_cache_for(state).is_unreachable(_DIAMOND_ENTRY_MISS, route[0], dimension='overworld')):
             return None
         entry = cls()
+        entry._from_shelter = from_shelter
         entry._diamond_count = count
         return entry
 
-    def _enter_remembered_diamond(self, ex, state, trip, st):
+    def _enter_remembered_diamond(self, ex, state, trip, st, *, shelter=None):
         route = saved_shaft_route(memo_for(state).get_mine_shaft())
 
         def unavailable():
@@ -769,6 +788,11 @@ class NightMineEntry(Skill):
         prefix = _enclosed_seal_prefix(ex, state, st, route)
         if not prefix:
             unavailable()
+        if shelter is not None:
+            trip.check(state.refresh_status(ex.client, max_age_s=0))
+            yield from NightShelter()._exit_shelter(ex, state, shelter, prepare=False)
+            state.set_sealed_shelter(None)
+            trip.check(state.refresh_status(ex.client, max_age_s=0))
         interior = tuple(route[len(prefix) - 1:])
 
         def sealed_interior(root, air, rear, front, sides):
@@ -813,11 +837,21 @@ class NightMineEntry(Skill):
             return _UNSAFE_SURFACE
         return ''
 
+    def can_start(self, state):
+        if self._from_shelter:
+            return self._shelter_source(state, state.st) is not None
+        return super().can_start(state)
+
     def run(self, ex, state):
         from .home_room_build import build_on_night_entry
 
         st = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
+        if self._from_shelter:
+            if (shelter := self._shelter_source(state, st)) is None:
+                raise Replan('不再满足从地面避难所安全转入旧钻井的条件')
+            yield from self._enter_remembered_diamond(ex, state, _Descent(ex, state, st), st, shelter=shelter)
+            return
         if reason := self._block_reason(state, st):
             if reason == _NO_SAFE_DIRECTION:
                 raise _direction_block()
