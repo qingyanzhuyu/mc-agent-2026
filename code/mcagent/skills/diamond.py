@@ -564,7 +564,7 @@ def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, 
     return True
 
 
-def _use_prospect_lava(ex, state, status, sources, *, protected=()):
+def _use_prospect_lava(ex, state, status, sources):
     completed = {bare(adv) for adv in state.completed_advancements}
     if "story/lava_bucket" not in completed and not state.count("lava_bucket"):
         collected = (yield from try_fill_mine_lava(
@@ -575,7 +575,7 @@ def _use_prospect_lava(ex, state, status, sources, *, protected=()):
         if not state.count("lava_bucket"):
             # C-1529: the live five-block scan missed a recorded source in the same mine.
             from .lava_opportunity import run_opportunistic_lava
-            yield from run_opportunistic_lava(ex, state, protected=protected)
+            yield from run_opportunistic_lava(ex, state)
     if "story/form_obsidian" not in completed and not state.count("obsidian"):
         wanted = 1
     elif "story/enchant_item" not in completed and not state.count("enchanting_table"):
@@ -583,11 +583,11 @@ def _use_prospect_lava(ex, state, status, sources, *, protected=()):
     else:
         return
     if sources or not state.count("water_bucket"):
-        yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources, protected=protected)
+        yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
     else:
         # C-1529: the live five-block scan missed a remembered source beside this branch.
         from .lava_opportunity import cast_opportunity_obsidian
-        yield from cast_opportunity_obsidian(ex, state, protected=protected)
+        yield from cast_opportunity_obsidian(ex, state)
 
 
 def _nearby_loot(ex, state, goals: dict[str, int], status):
@@ -1519,10 +1519,7 @@ class MineDiamond(Skill):
         if state.count("bucket") or state.count("water_bucket"):
             status = _safe_status(ex, state, "overworld")
             if sources := mine_lava_sources(ex, state, status):
-                # C-1577: 封口矿道的回程格不能被自家浇铸淹掉，否则天亮无法出坑。
-                yield from _use_prospect_lava(
-                    ex, state, status, sources, protected=shelter.get("mine_cells") or (),
-                )
+                yield from _use_prospect_lava(ex, state, status, sources)
 
         def local_pickup():
             here = diamond_trip_cell(state)
