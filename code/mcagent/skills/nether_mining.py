@@ -1346,6 +1346,8 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
     def miss(pos):
         if pos not in failures:
             failures.add(pos)
+            if local_only:
+                return  # A failed ore stance does not disqualify this source for a portal mold.
             memo.record_lava_failure(pos)
             # A far anchor has no local cast site by construction; the surface lead trip still owns it.
             if _near(state.st, pos, radius=8):
@@ -1404,7 +1406,8 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
             status = _cast_status(ex, state, stance, health)
             if (not _cast_water_cells(ex, pos, (water,), force=True, allow_deep=True)
                     or not _can_pour(ex, status, pos, water)):
-                memo.cool_cast_anchor(pos, dimension="overworld", reason="浇铸前收水或倒水复核失败")
+                if not local_only:
+                    memo.cool_cast_anchor(pos, dimension="overworld", reason="浇铸前收水或倒水复核失败")
                 continue
             remember_lava_stance(ex, state, status, pos, route=route)
             deep = mining_name(ex, _ground(pos), force=True) in _LAVA
@@ -1589,7 +1592,7 @@ def _obsidian_underground(ex, state):
     )
 
 
-def mine_pool_portal_stock(ex, state, goal_qty):
+def mine_pool_portal_stock(ex, state, goal_qty, *, reserve_lava_for_frame=False):
     """Use only observed dry ore and nearby still lava; no supply expedition."""
     if (not _durable_pick(state) or not portal_igniter(state)
             or not safe_for_night_work(state, state.st, clear_dist=8.0, min_hp=8.0)):
@@ -1598,6 +1601,9 @@ def mine_pool_portal_stock(ex, state, goal_qty):
     underground = _obsidian_underground(ex, state)
     yield from mine_local_dry_obsidian(ex, state, goal_qty, underground=underground)
     if state.count(OBSIDIAN) >= goal_qty:
+        return
+    if reserve_lava_for_frame and not state.count(OBSIDIAN):
+        card_hit("C-1616", "未找到可直接开采的门框材料，保留岩浆源给原地铸门")
         return
     found = scan_blocks(ex, state, "lava", radius=_OBSIDIAN_RADIUS, limit=_LAVA_LIMIT,
                         properties={"level": "0"}, verify=False)

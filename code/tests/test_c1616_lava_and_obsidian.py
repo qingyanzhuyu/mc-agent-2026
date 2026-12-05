@@ -168,6 +168,16 @@ class LavaAndObsidianTests(unittest.TestCase):
                              for op, args in world.calls))
         world.assert_exhausted()
 
+    def test_pool_frame_cast_keeps_its_sources_when_no_obsidian_is_in_stock(self):
+        for options in (
+            {"unmapped_water": True},
+            {"unreachable_pool": True},
+            {"staged": True},
+            {"staged": True, "staged_low_food": True},
+        ):
+            with self.subTest(options=options):
+                fixture.PortalTests()._cast_and_enter(pool=True, **options)
+
     def test_builds_with_stock_plus_dry_obsidian_and_one_source_on_site(self):
         ore, lava = (2, 63, 1), (3, 63, 0)
         world = fixture.NetherWorld(items={"obsidian": 8, "diamond_pickaxe": 1, "water_bucket": 1,

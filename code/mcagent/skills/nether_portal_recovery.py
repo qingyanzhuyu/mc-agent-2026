@@ -321,8 +321,16 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
 
     open_rear = hauling and (unstable_start or (camp_near and not pool_near))
     if not open_rear:
-        result = yield from _natural_cast(ex, state, start, pool_only=True)
+        use_existing_ground = pool_near and _durable_pick(state) and not _obsidian_underground(ex, state)
+        try:
+            result = yield from _natural_cast(ex, state, start, pool_only=not use_existing_ground)
+        except EnvBlocked as err:
+            if not use_existing_ground or err.missing_predicate != "safe_portal_site":
+                raise
+            result = None
         if result is not None:
+            if use_existing_ground:
+                card_hit("C-1616", "已到池边，直接在现有干地铸成门框，无需整地或赴另一池")
             return result
         start = _cell(_pos(state.st))
     result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=open_rear)
@@ -390,7 +398,7 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
         if can_cast_locally:
             card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
     if start != departure and can_cast_locally and state.count(OBSIDIAN) < 10:
-        yield from mine_pool_portal_stock(ex, state, 10)
+        yield from mine_pool_portal_stock(ex, state, 10, reserve_lava_for_frame=True)
         if state.count(OBSIDIAN) >= 10:
             card_hit("C-1616", "赴池后就地取齐十块，交回库存建门而不再运浆")
             return None
@@ -420,6 +428,12 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
                     result = yield from cast_from_dry_site(ex, state, sources)
                     if result is not None:
                         return result
+            if can_cast_locally and not state.count(OBSIDIAN):
+                # A mold can fail on this bank even though individual sources are mineable.
+                yield from mine_pool_portal_stock(ex, state, 10)
+                if state.count(OBSIDIAN) >= 10:
+                    card_hit("C-1616", "池岸无法直接铸门，改就地取得十块门框材料")
+                    return None
             # C-1576: every flat and prepared site failed.  Level a 4×1 footing from the
             # current stance and hand it back to the casting loop instead of giving up.
             start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))

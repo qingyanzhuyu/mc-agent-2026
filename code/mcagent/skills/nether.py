@@ -397,7 +397,7 @@ class BuildAndEnterPortal(Skill):
             card_hit("C-1249", "用库存优先补齐已有残框")
             cast = False
         elif state.count(OBSIDIAN) < 10:
-            yield from mine_pool_portal_stock(ex, state, 10)
+            yield from mine_pool_portal_stock(ex, state, 10, reserve_lava_for_frame=cast_supplied(state))
             start = _cell(_pos(state.st))
             if state.count(OBSIDIAN) >= 10:
                 cast = False
