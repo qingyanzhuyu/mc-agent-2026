@@ -1355,6 +1355,16 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
 
 
+def mine_pick_prep_unsafe(state: State) -> bool:
+    """Mirror `recover_mine_prep_pick.check`'s safety gate for a prospective local craft."""
+    st = state.st
+    night = is_night_pickaxe_window(st)
+    return bool(
+        state.in_safe_mode
+        or not safe_for_night_work(state, st, clear_dist=10.0 if night else 8.0, min_hp=14.0 if night else 0.0)
+    )
+
+
 def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
     """Recipe inputs for restoring the requested mining capability in a known mine."""
     st = state.st
@@ -1364,6 +1374,9 @@ def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None
             or has_pick or not _safe_pick_stance(st)
             or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
             or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0):
+        return None
+    if mine_pick_prep_unsafe(state):
+        card_hit("C-1539", "就地补镐门禁因安全模式/近敌/夜低血否决，交还返表或避险")
         return None
     return _exit_recipe(state, ore="iron_ore" if stone_plus else "")[0]
 
