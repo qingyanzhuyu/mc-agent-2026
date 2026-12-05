@@ -115,7 +115,7 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertEqual(state.get_sealed_shelter(), original)
 
-    def test_batches_reach_y16_and_reopen_original_exit_at_dawn(self):
+    def deep_alcove(self):
         world = MineWorld(y=26, cobble=2)
         world.blocks.update({
             (x, y, z): 'stone' for x in range(-3, 14) for z in range(-14, 14) for y in range(14, 30)
@@ -133,13 +133,16 @@ class NightShelterDescentTests(unittest.TestCase):
             'exit_cells': ((-2, 26, 0),), 'exit_plan': {'mode': 'alcove', 'seal_cells': plugs},
             'entered_at': float('inf'),
         })
+        return world, ex, state, plugs
+
+    def test_one_descent_reaches_y16_and_reopens_original_exit_at_dawn(self):
+        world, ex, state, plugs = self.deep_alcove()
         planner = RulePlanner()
-        for expected_y in (18, 16):
-            skill = planner.choose(state).skill
-            self.assertEqual(skill.name, 'night_shelter_descent')
-            drive(skill, ex, state)
-            self.assertEqual(state.pos[1], expected_y)
-            self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'night_shelter_descent')
+        drive(skill, ex, state)
+        self.assertEqual(state.pos[1], 16)
+        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
         self.assertEqual(planner.choose(state).skill.name, 'smelt_iron')
 
         world.st.update(is_day=True, time_of_day=0)
@@ -148,6 +151,28 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertEqual(block_cell(state.pos), (-2, 26, 0))
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual([row[0] for row in world.dug_with[-2:]], list(reversed(plugs)))
+
+    def test_descent_starts_no_new_stair_after_budget_expires(self):
+        world, ex, state, plugs = self.deep_alcove()
+        now = monotonic()
+        move_to = world.move_to
+
+        def advance_clock(*args, **kwargs):
+            nonlocal now
+            result = move_to(*args, **kwargs)
+            now += 10
+            return result
+
+        with (
+            patch.object(night_mine_entry, 'monotonic', lambda: now),
+            patch('mcagent.skills.mine_shelter.monotonic', lambda: now),
+            patch.object(world, 'move_to', side_effect=advance_clock),
+        ):
+            drive(NightShelterDescent(), ex, state)
+
+        self.assertEqual(state.pos[1], 17)
+        self.assertEqual(min(pos[1] for pos, *_ in world.dug_with), 17)
+        self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
 
     def test_safe_pit_without_shaft_or_furnace_lowers_covered_stair(self):
         world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
@@ -163,10 +188,10 @@ class NightShelterDescentTests(unittest.TestCase):
         drive(work, ex, state)
         here = block_cell(state.pos)
         seal = state.get_sealed_shelter()
-        self.assertLess(here[1], 64)
+        self.assertEqual(here[1], 16)
         self.assertIn(here, seal['mine_cells'])
         self.assertTrue(state.is_in_sealed_shelter())
-        self.assertEqual(planner.choose(state).skill.name, work.name)
+        self.assertEqual(planner.choose(state).skill.name, 'smelt_iron')
         self.assertTrue(all(world.get_block(p)['name'] == 'cobblestone' for p in info['exit_plan']['seal_cells']))
 
     def test_descent_food_floor_depends_on_edible_supplies(self):

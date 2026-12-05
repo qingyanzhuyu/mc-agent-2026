@@ -1624,15 +1624,14 @@ def mine_enclosed_branch(
         yield from credit_local_redstone()
     retreat_left = True
     if descent_only:
-        # Descend a bounded batch, then let the regular planner reconsider iron,
-        # food, tool wear and the next tread instead of committing a whole night.
         origin = start
         stair_ores = DIAMOND_ORES.union(ores)
-        for _ in range(_DIAMOND_DESCENT_BATCH_STEPS):
-            if origin[1] <= SHELTER_DESCENT_Y or not has_budget() or not ready(state.st):
-                break
+        steps = 0
+        while origin[1] > SHELTER_DESCENT_Y and has_budget() and ready(state.st):
             if not check_mine_seals(ex, state, info):
                 raise Replan('下探时原避难所封口已变化')
+            if steps == 8:
+                card_hit('C-1588', '封口下探超过旧八阶上限，同次派发继续搜索铁矿和下阶')
             ore_y = origin[1]
             if not full_without_pickup_stack(state, ('raw_iron',)) and (yield from mine_nearby()):
                 return True
@@ -1653,6 +1652,7 @@ def mine_enclosed_branch(
             record_mine_trail(state, list(map(foot_center, (parent, landing))), scope=info['scope'],
                               extend=True, shelter=True)
             origin = landing
+            steps += 1
             state.refresh_inventory(ex.client)
         if len(info['breach_plugs']) > repairs_before:
             state.refresh_inventory(ex.client)

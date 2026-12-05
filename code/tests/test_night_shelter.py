@@ -998,6 +998,10 @@ class NightShelterBuryRecoveryTests(unittest.TestCase):
         loop = MainLoop(world, state, ex, CampaignPlanner(), log=lambda *_: None)
 
         for i in range(loop.config.breakout.cycle_rounds):
+            # Repeated failures of one cap now rotate; use distinct first-failure sites
+            # within the same chunk to exercise the breaker contract.
+            world.st["pos"] = [i + 0.5, 64, 0.5]
+            world.blocks[(i, 63, 0)] = "dirt"
             skill = NightShelter.for_local_cover()
             with self.assertRaisesRegex(Replan, "速埋开挖前") as failed:
                 drive(skill, ex, state)

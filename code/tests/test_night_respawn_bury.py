@@ -130,6 +130,128 @@ class NightRespawnBuryTests(unittest.TestCase):
             with self.subTest(cell=cell, name=name):
                 self.assertIsNone(self.plan({**shaft(), cell: name}))
 
+    def test_local_cover_patches_open_wall_before_excavating(self):
+        wall = (1, 63, 0)
+        world = RespawnWorld(blocks={**shaft(), wall: "air"}, items={"dirt": 5})
+        ex, state = world.session()
+
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+
+        self.assertEqual(edits(world)[:2], [("place", wall), ("dig", D1)])
+        self.assertEqual(world.blocks[wall], "dirt")
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_patches_occluded_lower_wall_from_dry_step_with_return_route(self):
+        wall = (1, 62, 0)
+        world = RespawnWorld(
+            blocks={**shaft(), wall: "air", (0, 62, 2): "stone", (1, 61, 2): "stone"},
+            items={"dirt": 5},
+        )
+        ex, state = world.session()
+
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+
+        self.assertEqual(edits(world)[:2], [("place", wall), ("dig", D1)])
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+                         [(1.5, 62, 2.5), (0.5, 64, 0.5)])
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_builds_cap_attachment_before_excavating_if_mouth_is_all_grass(self):
+        world = RespawnWorld(
+            blocks={**shaft(), **{(x, 64, z): "short_grass" for x, z in SIDES}},
+            items={"dirt": 5},
+        )
+        ex, state = world.session()
+
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+
+        self.assertEqual(edits(world)[:3], [("dig", ANCHOR), ("place", ANCHOR), ("dig", D1)])
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_soft_soil_and_grass_block_walls_need_no_patching(self):
+        wall = (1, 63, 0)
+        for soil in ("grass_block", "dirt", "sand"):
+            with self.subTest(soil=soil):
+                world = RespawnWorld(blocks={**shaft((soil, "dirt")), wall: "grass_block"},
+                                     items={"dirt": 5})
+                ex, state = world.session()
+                drive(shelter.NightShelter.for_local_cover(), ex, state)
+                self.assertEqual(edits(world)[0], ("dig", D1))
+                self.assertNotIn(("place", wall), edits(world))
+                self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_fluid_wall_vetoes_even_another_repairable_gap(self):
+        for fluid in ("water", "lava"):
+            with self.subTest(fluid=fluid):
+                world = RespawnWorld(blocks={**shaft(), (1, 63, 0): "air", (-1, 62, 0): fluid},
+                                     items={"dirt": 57})
+                ex, state = world.session()
+                with self.assertRaisesRegex(EnvBlocked, "速埋开挖前"):
+                    drive(shelter.NightShelter.for_local_cover(), ex, state)
+                self.assertEqual(edits(world), [])
+
+    def test_second_failure_switches_to_best_shaft_three_blocks_away(self):
+        weak = {(x - 3, y, z): name for (x, y, z), name in shaft(support=True).items()}
+        weak[(-2, 63, 0)] = "air"
+        solid = {(x + 3, y, z): name for (x, y, z), name in shaft(support=True).items()}
+        world = RespawnWorld(blocks={**shaft(), **weak, **solid, (1, 63, 0): "water"},
+                             items={"dirt": 8})
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "速埋开挖前"):
+            drive(shelter.NightShelter.for_local_cover(), ex, state)
+        self.assertFalse(ex.acts)
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+
+        self.assertEqual(edits(world)[0], ("dig", (3, 63, 0)))
+        self.assertEqual(state.get_sealed_shelter()["cap"], (3, 64, 0))
+        self.assertEqual(world.blocks[D1], "grass_block")
+
+    def test_exclusion_survives_repaired_terrain_but_not_dawn(self):
+        remote = {(x + 3, y, z): name for (x, y, z), name in shaft(support=True).items()}
+        world = RespawnWorld(blocks={**shaft(support=True), **remote, (-1, 63, 0): "water"},
+                             items={"dirt": 8})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(shelter.NightShelter.for_local_cover(), ex, state)
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+        # Simulate the pit being dismantled and a later visit to the original site.
+        state.set_sealed_shelter(None)
+        world.blocks.update(shaft(support=True))
+        world.blocks.update(remote)
+        world.blocks.pop((3, 64, 0), None)
+        world.st["pos"] = [0.5, 64, 0.5]
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+        self.assertEqual(state.get_sealed_shelter()["cap"], (3, 64, 0))
+        state.set_sealed_shelter(None)
+        world.st["pos"] = [0.5, 64, 0.5]
+        world.set_dawn(6000)
+        state.set_status(world.status())
+        world.set_dawn(18000)
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+        self.assertEqual(state.get_sealed_shelter()["cap"], CAP)
+
+    def test_three_exhausted_sites_use_box_without_retrying_a_shaft(self):
+        blocks = {(x, 63, z): "stone" for x in range(-2, 15) for z in range(-2, 3)}
+        world = RespawnWorld(blocks=blocks, items={"dirt": 4})
+        ex, state = world.session()
+        for x in (0, 4, 8):
+            world.st["pos"] = [x + 0.5, 64, 0.5]
+            with self.assertRaisesRegex(EnvBlocked, "速埋开挖前"):
+                drive(shelter.NightShelter.for_local_cover(), ex, state)
+            # Four blocks cannot build a freestanding box.
+            with self.assertRaises(Replan) as blocked:
+                drive(shelter.NightShelter.for_local_cover(), ex, state)
+            self.assertNotIn("速埋开挖前", str(blocked.exception))
+
+        world.blocks.update({(x + 12, y, z): name for (x, y, z), name in shaft().items()})
+        world.st["pos"] = [12.5, 64, 0.5]
+        world.items["dirt"] = 24
+        drive(shelter.NightShelter.for_local_cover(), ex, state)
+
+        self.assertNotIn(("dig", (12, 63, 0)), edits(world))
+        self.assertEqual(state.get_sealed_shelter()["kind"], "surface_box")
+
     def test_covered_sand_floor_is_bearing_under_the_lenient_precheck(self):
         # C-1554: a gravity floor counts as bearing while a solid block still covers it.
         self.assertIsNotNone(self.plan({**shaft(), FLOOR: "sand"}))
