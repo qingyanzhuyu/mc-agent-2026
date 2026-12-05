@@ -712,9 +712,9 @@ class UndergroundNightTests(unittest.TestCase):
                         return
                     changed = True
                     if reason == 'food':
-                        world.st['food'] = 17
+                        world.st['food'] = 7
                     elif reason == 'health':
-                        world.st['health'] = 13
+                        world.st['health'] = 9
                     elif reason == 'dawn':
                         world.st.update(time_of_day=23500, is_day=True)
                     elif reason == 'seal':
@@ -807,16 +807,31 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertEqual(world.blocks[breach], 'cobblestone')
         self.assertTrue(state.is_in_sealed_shelter())
 
-    def test_high_sealed_mine_does_not_get_deep_health_or_food_exemption(self):
+    def test_high_sealed_mine_uses_the_sealed_low_food_floor(self):
+        # C-1510: a verified sealed tread keeps working down to food 8 / health 10 with
+        # no edible food; only below that floor (or a real emergency ration) does it wait.
         world = MineWorld(y=61, pick='iron_pickaxe')
         world.items.pop('bread')
         _, state, planner = self.seal(world)
-        for health, food in ((13, 20), (20, 17)):
+        for health, food in ((20, 17), (12, 8)):
+            with self.subTest(health=health, food=food):
+                world.st.update(health=health, food=food)
+                state.refresh_status(world, max_age_s=0)
+                self.assertEqual(planner.choose(state).skill.name, 'mine_diamond')
+                self.assertTrue(state.is_in_sealed_shelter())
+        for health, food in ((13, 20), (9, 20), (20, 7)):
             with self.subTest(health=health, food=food):
                 world.st.update(health=health, food=food)
                 state.refresh_status(world, max_age_s=0)
                 self.assertEqual(planner.choose(state).skill.name, 'night_shelter')
                 self.assertTrue(state.is_in_sealed_shelter())
+        world.items['bread'] = 2
+        state.invalidate_inventory()
+        state.refresh_inventory(world)
+        world.st.update(health=20, food=8)
+        state.refresh_status(world, max_age_s=0)
+        self.assertEqual(planner.choose(state).skill.name, 'eat_food')
+        self.assertTrue(state.is_in_sealed_shelter())
 
     def test_enclosed_diamond_branch_spends_stone_on_deepslate_not_iron(self):
         world = MineWorld(y=-54, pick='iron_pickaxe')

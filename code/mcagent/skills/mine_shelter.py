@@ -6,7 +6,7 @@ from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, is_mine_night_window
+from ..runtime import EnvBlocked, Replan, is_mine_night_window
 from .base import rec
 from .block_table import BLOCK_TABLE
 from .camp_plan import full_without_pickup_stack, is_protected_cell
@@ -45,6 +45,7 @@ _IRON_DESCENT_START_Y = 24
 _DIAMOND_DESCENT_START_Y = -16
 _SEALED_DIAMOND_Y = -54
 _DIAMOND_DESCENT_BATCH_STEPS = 8
+_RETREAT_BRANCH_TREADS = 3
 _SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
 
 
@@ -202,16 +203,38 @@ def check_mine_seals(ex, state, info):
     return True
 
 
+def _sealed_mine_stance(state, st, info):
+    """The stance is a verified tread of this very sealed mine, not merely 'sealed'."""
+    if info.get('kind') != KIND or not info.get('cap'):
+        return False
+    stance = shelter_at_stance(state, st)
+    return stance is not None and stance.get('pos') == info.get('pos')
+
+
+def _sealed_mine_low_food_ok(state, st):
+    """Low food is survivable inside a closed mine; only real emergency rations matter."""
+    food = st.get('food')
+    if not _is_finite_num(food) or food < DEEP_MINE_NO_FOOD_MINE_FLOOR:
+        return False
+    return food >= 10 or _pick_edible_food(state, emergency=True) is None
+
+
 def mine_work_safe(state, st, info, *, in_place=False, descent=False, client=None):
     if (any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat', 'hunt_window'))
             or (state.safety_intent or {}).get('severity') == 'urgent'
             or not state.is_in_sealed_shelter() or not is_mine_night_window(st)
             or st.get('on_ground') is not True):
         return False
+    relaxed_food = _sealed_mine_stance(state, st, info) and _sealed_mine_low_food_ok(state, st)
     if not (in_place or descent):
-        return (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st)) and safe_for_night_work(
-            state, st, clear_dist=12.0, client=client, verify_isolation=True,
-        )
+        food = st.get('food', 0)
+        food_ok = food >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st)
+        if not food_ok:
+            if not relaxed_food:
+                return False
+            card_hit('C-1510', f'封口矿道饱食 {food} 且无可食口粮，仍允许就地作业')
+        return safe_for_night_work(state, st, clear_dist=12.0, min_hp=14.0 if food_ok else 10.0,
+                                   client=client, verify_isolation=True)
 
     if not info.get('cap'):
         return False
@@ -223,6 +246,10 @@ def mine_work_safe(state, st, info, *, in_place=False, descent=False, client=Non
                                client=client, verify_isolation=True, sealed_work=True):
         return False
     deep = info.get('kind') == KIND and st['pos'][1] < DEEP_MINE_WORK_MAX_Y
+    if not deep and relaxed_food and _is_finite_num(food) and food < MINE_WORK_MIN_FOOD:
+        # Only the food floor moves; health still had to pass safe_for_night_work above.
+        card_hit('C-1510', f'封口矿道饱食 {food} 且无可食口粮，放宽非深层作业门槛')
+        return True
     if not deep and (st['health'] < 14.0 or not _is_finite_num(food) or food < MINE_WORK_MIN_FOOD):
         card_hit('C-1348', '保留原封口继续下探' if descent else '浅层封口矿道放行低血食原地作业')
     elif deep and in_place and (st['health'] < 8.0 or (_is_finite_num(food) and food < 6)):
@@ -325,6 +352,13 @@ def mine_work_candidates(
             for skill, args in _gear_candidates(state, has_table=table_ready, first_iron=first_iron):
                 if not bucket or args['item'] != 'bucket':
                     yield skill, args
+        if (not bucket_prep_only and stations.get('furnace') is not None
+                and state.count('raw_copper') >= 2):
+            from .copper_smelt import SmeltCopper
+
+            if SmeltCopper().can_start(state):
+                card_hit('C-1510', '封口矿道已有炉且粗铜富余，就地炼铜清包')
+                yield SmeltCopper.name, {}
     if info.get('surface_shelter'):
         yield 'night_shelter_descent', {}
     if static_safe and mine_work_ready(state, st, info, client=client):
@@ -981,6 +1015,39 @@ def mine_enclosed_branch(
             if plugged:
                 break
 
+    def branch_from_blocked_end(origin, target, stair_ores):
+        """Back off a few verified treads and open an unused lateral stair.
+
+        A puddle or a natural cave only blocks the current end; the tread above is still
+        verified, so a side step keeps tonight's descent and the sunk shaft value.
+        """
+        root = tuple(info['pos'])
+        parent = info['mine_cells'].get(origin)
+        for _ in range(_RETREAT_BRANCH_TREADS):
+            if parent is None or parent == root or not has_budget() or not ready(state.st):
+                return None
+            if not check_mine_seals(ex, state, info):
+                return None
+            try:
+                fresh = state.refresh_status(ex.client, max_age_s=0)
+                if (not fresh.get('pos') or block_cell(fresh['pos']) != parent
+                        or fresh.get('on_ground') is not True or state.world_scope() != info['scope']):
+                    if not mine_work_safe(state, fresh, info, client=ex.client, descent=descent_only):
+                        return None
+                    yield from _move_inside(ex, state, info, parent)
+                landing = yield from descend_one(parent, target, stair_ores)
+            except EnvBlocked:
+                raise
+            except Replan:
+                card_hit('C-1510', '回退上级封口矿阶时原路或封口不再安全，放弃侧向分叉')
+                return None
+            if landing is not None:
+                card_hit('C-1510', f'矿阶末端受阻，回退至 Y={parent[1]} 侧向新开封闭下阶')
+                return landing, parent
+            parent = info['mine_cells'].get(parent)
+        return None
+
+    retreat_left = True
     if descent_only:
         # Descend a bounded batch, then let the regular planner reconsider iron,
         # food, tool wear and the next tread instead of committing a whole night.
@@ -997,11 +1064,18 @@ def mine_enclosed_branch(
             if len(info['breach_plugs']) > repairs_before:
                 break
             landing = yield from descend_one(origin, SHELTER_DESCENT_Y, stair_ores)
+            branch_from = origin
+            if landing is None and retreat_left and len(info['breach_plugs']) == repairs_before:
+                # A just-sealed breach already stops the batch; only a pre-blocked end retries.
+                found = yield from branch_from_blocked_end(origin, SHELTER_DESCENT_Y, stair_ores)
+                if found is not None:
+                    landing, branch_from = found
+                    retreat_left = False
             if landing is None:
                 break
             if origin == start:
                 card_hit('C-1338', '保留原封口，确认本批第一阶洞底下探落脚')
-            record_mine_trail(state, list(map(foot_center, (origin, landing))), scope=info['scope'],
+            record_mine_trail(state, list(map(foot_center, (branch_from, landing))), scope=info['scope'],
                               extend=True, shelter=True)
             origin = landing
             state.refresh_inventory(ex.client)
@@ -1040,6 +1114,11 @@ def mine_enclosed_branch(
 
         for step in range(1, max_descent_steps + 1):
             landing = yield from descend_one(origin, target, stair_ores)
+            if landing is None and retreat_left and len(info['breach_plugs']) == repairs_before:
+                found = yield from branch_from_blocked_end(origin, target, stair_ores)
+                if found is not None:
+                    landing = found[0]
+                    retreat_left = False
             if landing is None:
                 descent_blocked = True
                 break
