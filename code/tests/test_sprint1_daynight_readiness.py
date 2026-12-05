@@ -326,7 +326,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         )
         self.assertEqual(diamond_slot_root, "shiny_gear")
         self.assertLess(idx_naked[diamond_slot_root], idx_naked["obtain_armor"])
-        self.assertLess(idx_naked[diamond_slot_root], idx_naked["lava_bucket"])
+        # C-1608：钻石护体和钻石镐完成前岩浆桶整条线挂起，不进可行动排序
+        self.assertNotIn("lava_bucket", idx_naked)
         self.assertLess(idx_naked[diamond_slot_root], idx_naked["deflect_arrow"])
 
         # 即使盾牌材料齐备，生命低于 12 也不给格挡目标加权。

@@ -673,7 +673,8 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(state.pos, [0.5, 59.0, 0.5])
         self.assertEqual(world.blocks, blocks)
 
-    def test_dispatch_return_does_not_hand_cut_three_rock_riser_even_to_recorded_exit(self):
+    def test_dispatch_return_without_pick_hand_cuts_a_three_rock_riser(self):
+        """C-1636/C-1637：身上没有镐、也没有可用工位时，允许徒手开一级最多 3 块硬岩的台阶脱困（原先一律不徒手挖硬岩）。"""
         landing = (1.5, 60, 0.5)
         blocks = _step_blocks("stone")
         del blocks[-1, 58, 0]
@@ -683,12 +684,10 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         mine_return.record_mine_trail(state, (landing, tuple(state.pos)), scope=state.world_scope())
         surface_return.remember_underground(state)
 
-        with self.assertRaises(EnvBlocked):
-            drive(surface_return.ReturnToSurface(), ex, state)
+        drive(surface_return.ReturnToSurface(), ex, state)
 
-        self.assertFalse(world.hand_rock)
-        self.assertNotIn("dig", ex.acts)
-        self.assertEqual(world.blocks, blocks)
+        self.assertEqual(world.hand_rock, [(0, 61, 0), (1, 60, 0), (1, 61, 0)])
+        self.assertEqual(ex.acts.count("dig"), 3)
 
     def test_failed_open_step_does_not_fall_back_to_hand_cutting_rock(self):
         blocks = {

@@ -46,7 +46,12 @@ class FocusedGoalRevivalTests(unittest.TestCase):
                           "dimension": dimension})
 
     def test_stopped_focus_goal_is_revivable_after_cooldown_and_displacement(self):
-        state = _state()
+        # C-1608：钻石护体和钻石镐都完成前岩浆桶被挂起；这里测的是复活机制，先把这两项备齐
+        state = _state(items=(
+            {"name": "bucket", "count": 1}, {"name": "iron_pickaxe", "count": 1},
+            {"name": "iron_ingot", "count": 3}, {"name": "diamond_pickaxe", "count": 1},
+        ))
+        state.completed_advancements.add("minecraft:story/shiny_gear")
         planner = self._planner()
         planner.release_target_goal(state, stopped_out=True)
 

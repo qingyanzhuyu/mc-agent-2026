@@ -1669,7 +1669,11 @@ class FillLavaBucket(Skill):
             if not _night_lava_bank_ready(memo, status, anchors, surface_anchors):
                 card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
                 return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
-        elif (anchors and all(memo.is_blocked(cell, dimension=dimension, category="landmark") for cell in anchors)
+        # 12-05 赛后：C-1616 起冷却中的源格不再出现在 lava_candidates 里；把已知岩浆地标一并算上，
+        # 否则「地标全冷却 → 挂起等新岩浆」这道闸门在候选为空时永远不触发，调度会反复派注定失败的取浆
+        elif ((leads := dict.fromkeys((*anchors, *memo.landmarks("surface_lava", dimension=dimension))))
+              and all(memo.is_blocked(cell, dimension=dimension, category="landmark")
+                      or memo.lava_cooling(cell, dimension=dimension) for cell in leads)
               and not any(entry.updated_at > miss[1] and math.dist(status["pos"], block_center(entry.pos)) <= _RADIUS
                           for entry in memo.query("lava_source", dimension=dimension))):
             card_hit("C-933", "近场复核未见可用岩浆且地标全冷却，派发前挂起")

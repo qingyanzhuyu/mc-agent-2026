@@ -671,7 +671,8 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.inventory(iron_pickaxe=1, bucket=2, shield=1)
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo.record_seen("lava_source", "lava", [65, 64, 0])
-        self.assertEqual(offered("lava_bucket"), {core.id})
+        # 0e0ba97 赛中把岩浆桶抬成核心目标（还没黑曜石、没门时与 form_obsidian 同级），白天只知道远处岩浆也进菜单
+        self.assertEqual(offered("lava_bucket"), {core.id, "lava_bucket"})
         memo.record_landmark("surface_lava", [40, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id, "lava_bucket"})
         self.state.set_status(self.status)

@@ -770,7 +770,8 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(records[-1]["op"], "surface_confirmed")
         self.assertEqual(world.blocks[table], "crafting_table")
 
-    def test_retry_does_not_open_a_second_wall_after_spending_the_hand_budget(self):
+    def test_no_pick_climbs_through_both_walls_to_the_surface(self):
+        """C-1637：徒手开阶不再占用一次性回连额度，单阶最多 3 块硬岩，可以连续爬到地面（原先开过一面墙就停）。"""
         landing, middle, next_landing, exit_pos = EAST, (2.5, 61, 0.5), (3.5, 62, 0.5), (4.5, 63, 0.5)
         first_wall, second_wall = ((1, 60, 0), (1, 61, 0)), ((3, 62, 0), (3, 63, 0))
         world = ExitWorld(
@@ -781,27 +782,20 @@ class SurfaceReturnTest(unittest.TestCase):
         )
         ex, state = self.session(world, (exit_pos, next_landing, middle, landing, START))
         rules = RulePlanner(ledger=(), min_verified="live")
-        with self.assertRaises(EnvBlocked):
-            drive(rules.choose(state).skill, ex, state)
-        self.assertEqual(tuple(state.pos), middle)
-        self.clock.return_value += 45
-        surface_return.observe_surface_return(ex, state)
-        with self.assertRaises(EnvBlocked):
-            drive(rules.choose(state).skill, ex, state)
-        self.assertEqual(world.cuts, list(first_wall))
-        self.assertEqual([world.blocks[p] for p in second_wall], ["stone", "stone"])
+        self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.cuts, [*first_wall, *second_wall])
 
     def test_no_pick_cuts_soft_step_after_hold_but_never_hard_block(self):
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone", (1, 60, 0): "stone"})
         ex, state = self.session(world)
         rules = RulePlanner(ledger=(), min_verified="live")
+        # C-1637：没镐时允许徒手开一级最多 3 块硬岩；落脚边还没确认时先开出来、仍报受阻，确认后直接上岸
         with self.assertRaises(EnvBlocked):
             drive(rules.choose(state).skill, ex, state)
-        self.assertEqual(world.cuts, [])
+        self.assertEqual(world.cuts, [(1, 60, 0)])
         self.assertIsNone(rules.make_relocate_skill(state))
-        world.blocks[1, 60, 0] = "dirt"
         world.edges.add((START, EAST))
-        self.clock.return_value += 20
+        self.clock.return_value += 45  # 这次已经动过手，返表退避按开过阶的 45 秒算
         surface_return.observe_surface_return(ex, state)
         self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.cuts, [(1, 60, 0)])
