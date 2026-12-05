@@ -1,18 +1,20 @@
 import math
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.corpse_kit import prepare_starter_kit, starter_kit_possible
-from mcagent.skills.corpse_recovery import must_recover_loot, plan_corpse_recovery
+from mcagent.skills.corpse_recovery import must_recover_loot, plan_corpse_recovery, valuable_walk_budget
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shelter import can_seal_mine
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 
 
 class CorpseWorld(GridWorld):
@@ -1085,3 +1087,132 @@ class CorpseRecoveryTests(unittest.TestCase):
                 with patch("mcagent.skills.corpse_recovery.card_hit") as hits:
                     self.assert_recovers(recovery_chosen(state))
                 self.assertTrue(any(call.args[0] == "C-1516" for call in hits.call_args_list))
+
+    @staticmethod
+    def _loaded_death(state, pos, lost, *, loaded_s=0, age=5):
+        memo = memo_for(state)
+        death = memo.record_death(pos, now=time.monotonic() - age, lost_items=lost)
+        if loaded_s:
+            now = time.monotonic()
+            memo.observe_death_position(None)
+            memo.observe_death_position(pos, now=now - loaded_s)
+            memo.observe_death_position(pos, now=now)
+        return death, memo
+
+    def test_valuable_walk_budget_uses_remaining_seconds_not_48_blocks(self):
+        self.assertTrue(valuable_walk_budget(135.0, 290.0))
+        self.assertFalse(valuable_walk_budget(135.0, 40.0))
+        self.assertFalse(valuable_walk_budget(135.0, 0.0))
+
+        world = CorpseWorld(night=True, floor=[(x, 64, 0) for x in range(140)],
+                            drops=[(1, "obsidian", (135.5, 64, 0.5))])
+        _, state = world.session()
+        state._record_death()
+        death, memo = self._loaded_death(state, (135, 64, 0), {"obsidian": 10}, loaded_s=10)
+        state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
+
+        plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+
+        self.assertIsNotNone(plan)
+        self.assertAlmostEqual(plan.dist, 135.0)
+        self.assertAlmostEqual(plan.remaining_s, 290.0)
+        self.assertTrue(plan.must_recover)
+        self.assertTrue(plan.valuable_rush)
+        self.assertFalse(plan.delayed)
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+        self.assertIn("respawn_at", memo.get_last_death())
+
+    def test_ordinary_loot_at_135_blocks_still_waits_for_daylight(self):
+        world = CorpseWorld(night=True, floor=[(x, 64, 0) for x in range(140)],
+                            drops=[(1, "iron_pickaxe", (135.5, 64, 0.5))])
+        _, state = world.session()
+        death, memo = self._loaded_death(state, (135, 64, 0), {"iron_pickaxe": 1}, loaded_s=10)
+
+        self.assertIsNone(plan_corpse_recovery(state, state.snapshot(), client=world))
+        self.assert_skips(recovery_chosen(state))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
+    def test_valuable_loot_beyond_the_walk_budget_waits(self):
+        world = CorpseWorld(night=True, floor=[(x, 64, 0) for x in range(140)],
+                            drops=[(1, "obsidian", (135.5, 64, 0.5))])
+        _, state = world.session()
+        death, memo = self._loaded_death(state, (135, 64, 0), {"obsidian": 1}, loaded_s=260)
+
+        self.assertIsNone(plan_corpse_recovery(state, state.snapshot(), client=world))
+        self.assert_skips(recovery_chosen(state))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
+    def test_valuable_close_pickup_runs_with_20_seconds_left(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(30)],
+                            drops=[(1, "obsidian", (25.5, 64, 0.5))])
+        ex, state = world.session()
+        state._record_death()
+        death, memo = self._loaded_death(state, (25, 64, 0), {"obsidian": 1}, loaded_s=280)
+        state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
+        self.assertAlmostEqual(memo.corpse_remaining("overworld", death["id"]), 20.0)
+
+        plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.valuable_rush)
+
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        steps = drive(decision.skill, ex, state)
+
+        self.assertEqual(steps[-1]["result"]["recovered"], ["obsidian"])
+        self.assertEqual(memo.get_last_death()["status"], "recovered")
+
+    def test_single_mob_near_valuable_corpse_does_not_wait_for_expiry(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(8)],
+                            drops=[(1, "obsidian", (5.5, 64, 0.5))])
+        _, state = world.session()
+        state._record_death()
+        death, memo = self._loaded_death(state, (5, 64, 0), {"obsidian": 1}, loaded_s=280)
+        state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
+        world.st["nearest_hostile"] = {"id": 30, "name": "zombie", "dist": 4.0, "pos": [6.5, 64, 0.5]}
+        state.set_status(world.status())
+
+        # One ordinary mob may be fought or bypassed even in the last minute; the safety layer
+        # (C-1514) still owns the actual engagement.
+        self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot(), client=world))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
+    def test_valuable_respawn_pickup_records_seconds_for_the_walk_coefficient(self):
+        drops = [(i, "obsidian", (135.5, 64, 0.5)) for i in range(1, 11)]
+        world = CorpseWorld(night=True, floor=[(x, 64, 0) for x in range(140)], drops=drops)
+        ex, state = world.session()
+        state._record_death()
+        death, memo = self._loaded_death(state, (135, 64, 0), {"obsidian": 10}, loaded_s=10)
+        state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
+
+        decision = recovery_chosen(state)
+        self.assert_recovers(decision)
+        steps = drive(decision.skill, ex, state)
+
+        self.assertEqual(steps[-1]["result"]["recovered"], ["obsidian"])
+        entry = memo.get_last_death()
+        self.assertEqual(entry["status"], "recovered")
+        self.assertIn("respawn_at", entry)
+        self.assertIn("pickup_s", entry)
+        self.assertGreaterEqual(entry["pickup_s"], 0.0)
+        self.assertAlmostEqual(entry["pickup_dist"], 135.0)
+
+    def test_pickup_timings_survive_checkpoint_roundtrip(self):
+        memo = WorldResourceMemo(clock=lambda: 170)
+        death = memo.record_death((5, 64, 0), now=100, lost_items={"obsidian": 1})
+        memo.note_corpse_respawn("overworld", death["id"], now=110)
+        self.assertTrue(memo.record_corpse_pickup(
+            "overworld", death["id"], {"obsidian": 1}, now=170, distance=25.5,
+        ))
+        entry = memo.get_last_death()
+        self.assertEqual(entry["pickup_s"], 60.0)
+        self.assertEqual(entry["pickup_dist"], 25.5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            restored = WorldResourceMemo(clock=lambda: 170)
+            self.assertTrue(restored.load_checkpoint(path))
+            self.assertEqual(restored.get_last_death(), entry)

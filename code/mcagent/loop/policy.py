@@ -32,7 +32,7 @@ from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import copper_work_candidates
-from ..skills.corpse_recovery import VALUABLE_RECOVER_DIST, defer_corpse_for_safety
+from ..skills.corpse_recovery import defer_corpse_for_safety
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
@@ -3688,9 +3688,9 @@ class RulePlanner:
                     and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state,
                                                   ignore_cooldown=True))
                     and corpse.corpse_plan.death_id == respawn[2]
-                    and (not corpse.corpse_plan.delayed
-                         or (corpse.corpse_plan.must_recover
-                             and corpse.corpse_plan.dist <= VALUABLE_RECOVER_DIST))):
+                    and (not corpse.corpse_plan.delayed or corpse.corpse_plan.valuable_rush)):
+                if corpse.corpse_plan.valuable_rush and corpse.corpse_plan.delayed:
+                    card_hit("C-1538", f"重生首拍按剩余时间预算回收延后的贵重掉落，{corpse.corpse_plan.dist:.0f}格")
                 if corpse.corpse_plan.must_recover:
                     card_hit("C-1516", "重生第一拍优先回收钻石镐/黑曜石/钻石掉落，夜里也去")
                 respawn_recovery = corpse
