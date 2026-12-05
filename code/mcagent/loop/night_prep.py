@@ -456,15 +456,14 @@ def choose_food_survey(rules, state, st):
     return survey
 
 
-def relocation_routes_blocked(rules, state) -> bool:
-    """Both ordinary food-relocation dispatchers were offered and are unavailable.
-
-    A survey that was blocked before it ever reserved a retry (env/terrain on the first
-    attempt) records no survey_retry; the recorded refusal still counts as blocked.
-    """
+def choose_stalled_food_relocation(rules, state, minimum_distance: float):
+    """Permit one independent trip until the ordinary food search can dispatch again."""
     budget = rules._food_search
     dim, now = state.world_scope()[0], rules._clock()
     scout, survey = budget.scout_retry, budget.survey_retry
+    # Both ordinary routes must be demonstrably unavailable this tick. A survey that was blocked
+    # before it ever reserved a retry (env/terrain on the first attempt) records no survey_retry,
+    # and the old gate then never permitted the breakout trip.
     scout_blocked = (
         (scout is not None and scout[0] == dim and now < scout[1])
         or "scout_island" in budget.relocation_none
@@ -475,15 +474,7 @@ def relocation_routes_blocked(rules, state) -> bool:
         or len(budget.survey_shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT
         or SurveyIsland.name in budget.relocation_none
     )
-    return scout_blocked and survey_blocked
-
-
-def choose_stalled_food_relocation(rules, state, minimum_distance: float):
-    """Permit one independent trip until the ordinary food search can dispatch again."""
-    budget = rules._food_search
-    dim, now = state.world_scope()[0], rules._clock()
-    scout, survey = budget.scout_retry, budget.survey_retry
-    if budget.long_relocation_used or not relocation_routes_blocked(rules, state):
+    if budget.long_relocation_used or not scout_blocked or not survey_blocked:
         return None
     st = state.snapshot()
     if _food_search_blocker(state, st, dim) or not hostile_clear(st, 12.0):
