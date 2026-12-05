@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12-05 正式赛排行榜</title>
+<style>
+:root{
+  --bg:#f6f7f9;--card:#fff;--ink:#1d2330;--mute:#6b7385;--line:#e3e6ec;
+  --ok:#1f8a4c;--warn:#b26a00;--bad:#c62828;--acc:#2f5fd0;--bar:#dfe6f7;--me:#eef4ff;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#12151b;--card:#1b1f27;--ink:#e6e9ef;--mute:#9aa3b5;--line:#2a303b;
+    --ok:#4cc27e;--warn:#e0a03a;--bad:#ef5b5b;--acc:#7aa2ff;--bar:#27324a;--me:#1e2940;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:22px;align-items:flex-end;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:2}
+.kv{display:flex;flex-direction:column;gap:2px}.lbl{font-size:12px;color:var(--mute)}
+.big{font-size:36px;font-weight:700;line-height:1}.kv b{font-size:18px}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:12px;padding:12px 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;min-width:0}
+section h2{font-size:13px;margin:0 0 8px;color:var(--mute);font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.wide{grid-column:1/-1}
+.small{font-size:12px}.mute{color:var(--mute)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{font-size:12px;color:var(--mute);font-weight:600;white-space:nowrap}
+tr.me{background:var(--me);font-weight:600}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;background:var(--bar);white-space:nowrap}
+.pill.ok{background:color-mix(in srgb,var(--ok) 15%,transparent)}
+.pill.mute{background:color-mix(in srgb,var(--mute) 15%,transparent)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+button.tab{font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button.tab.active{background:var(--acc);color:#fff;border-color:var(--acc)}
+.meter{height:8px;background:var(--bar);border-radius:4px;overflow:hidden;margin:3px 0 8px}
+.meter i{display:block;height:100%;background:var(--acc)}
+.cat-row{margin-bottom:8px}
+.cat-head{display:flex;justify-content:space-between;font-size:12.5px}
+svg{width:100%;height:180px;display:block}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:4px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.adv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;max-height:420px;overflow:auto}
+.adv-card{border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12.5px}
+.adv-card.done{border-color:color-mix(in srgb,var(--ok) 45%,var(--line));background:color-mix(in srgb,var(--ok) 7%,transparent)}
+.adv-card.gap{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));background:color-mix(in srgb,var(--warn) 7%,transparent)}
+.tiers{font-variant-numeric:tabular-nums;font-size:12px;color:var(--mute)}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-bottom:10px}
+.stat-box{border:1px solid var(--line);border-radius:6px;padding:7px 9px;background:var(--bg)}
+.stat-box .lbl{display:block;font-size:11.5px;color:var(--mute)}
+.stat-box b{font-size:16px;font-variant-numeric:tabular-nums}
+.inv-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chip{border:1px solid var(--line);border-radius:6px;padding:3px 8px;font-size:12px;background:var(--bg);font-variant-numeric:tabular-nums}
+.chip.key{border-color:color-mix(in srgb,var(--acc) 55%,var(--line));background:var(--me)}
+.live-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:8px}
+.log-list{max-height:220px;overflow:auto;font-size:12px;border-top:1px solid var(--line);padding-top:6px}
+.log-row{padding:4px 0;border-bottom:1px dashed var(--line);display:flex;gap:8px;align-items:baseline}
+.log-row .t{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+</style>
+</head>
+<body>
+<header>
+  <div class="kv"><span class="lbl">Harness 排名</span><span class="big" id="myRank">–</span></div>
+  <div class="kv"><span class="lbl">我们分数</span><span class="big" id="myScore">–</span></div>
+  <div class="kv"><span class="lbl">计分成就</span><b id="myDone">–</b></div>
+  <div class="kv"><span class="lbl">距第 1 名</span><b id="gapTop">–</b></div>
+  <div class="kv"><span class="lbl">距上一名</span><b id="gapPrev">–</b></div>
+  <div class="kv"><span class="lbl">距离结束（22:03:44）</span><b id="remain">–</b></div>
+  <div class="kv"><span class="lbl">上次更新（北京时间）</span><span class="small" id="upd">–</span></div>
+</header>
+
+<main>
+  <section class="wide">
+    <h2>
+      <span>实时 Bot 状态与背包物资（每 4 秒刷新本地日志 · 零额外 API 请求）</span>
+      <span class="small mute" id="liveMeta">–</span>
+    </h2>
+    <div class="stat-grid" id="liveStats"></div>
+    <div class="live-cols">
+      <div>
+        <div class="small mute"><b>关键物资与工具耐久</b></div>
+        <div class="inv-chips" id="keyRes"></div>
+        <div class="inv-chips" id="toolList" style="margin-top:8px"></div>
+        <div class="small mute" style="margin-top:10px"><b>全背包物品</b></div>
+        <div class="inv-chips" id="allInv"></div>
+      </div>
+      <div>
+        <div class="small mute" style="margin-bottom:4px"><b>最近目标切换 / 技能 / 刹车流水</b></div>
+        <div class="log-list" id="liveLogs"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>
+      <span>历史分数曲线（rank_watch.jsonl，每 2 分钟采样）</span>
+      <span class="small mute" id="chartInfo">–</span>
+    </h2>
+    <svg id="chart" viewBox="0 0 1000 180" preserveAspectRatio="none"></svg>
+    <div class="legend">
+      <span><i class="dot" style="background:#2f5fd0"></i>我们（moooni的午夜后宫）</span>
+      <span><i class="dot" style="background:#e0a03a"></i>Harness 第 1 名</span>
+      <span><i class="dot" style="background:#4cc27e"></i>Harness 第 3 名</span>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>
+      <span>实时排行榜</span>
+      <span class="tabs" id="trackTabs">
+        <button class="tab active" data-track="harness">Harness 组 (<span id="cntHarness">0</span>)</button>
+        <button class="tab" data-track="model">Model 组 (<span id="cntModel">0</span>)</button>
+      </span>
+    </h2>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>队伍 / Bot</th>
+            <th class="num">总分</th>
+            <th class="num">计分成就</th>
+            <th>T5·T4·T3·T2·T1</th>
+            <th>各线得分 (故事/下界/末地/冒险/农牧)</th>
+            <th>最近得分 (北京时间)</th>
+            <th>榜单状态</th>
+          </tr>
+        </thead>
+        <tbody id="boardBody"></tbody>
+      </table>
+    </div>
+    <div class="small mute" style="margin-top:6px">注：官方榜单 online 字段存在已知滞后/不准，判断我方 bot 是否在线以本地心跳和 http_tape 为准。</div>
+  </section>
+
+  <section>
+    <h2>我方各线进度</h2>
+    <div id="cats"></div>
+  </section>
+
+  <section>
+    <h2>我方各档位分布</h2>
+    <div id="tiersBox"></div>
+  </section>
+
+  <section class="wide">
+    <h2>
+      <span>成就明细与对手差距</span>
+      <span class="tabs" id="advTabs">
+        <button class="tab active" data-filter="gap">第一名已拿但我方未拿</button>
+        <button class="tab" data-filter="done">我方已拿</button>
+        <button class="tab" data-filter="todo">我方未拿（计分）</button>
+        <button class="tab" data-filter="all">全部 120 项</button>
+      </span>
+    </h2>
+    <div class="adv-grid" id="advGrid"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const END_TS = 1796479424; // 2026-12-05T22:03:44+08:00
+let state = null;
+let activeTrack = "harness";
+let activeAdvFilter = "gap";
+
+function fmtBJT(ts) {
+  if (!ts) return "–";
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", {
+    timeZone: "Asia/Shanghai", hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit"
+  });
+}
+
+function fmtDur(sec) {
+  if (sec == null) return "–";
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h}时${m}分` : m ? `${m}分${s}秒` : `${s}秒`;
+}
+
+function renderChart(history) {
+  const svg = $("chart");
+  if (!history || !history.length) {
+    svg.innerHTML = "";
+    $("chartInfo").textContent = "暂无历史数据";
+    return;
+  }
+  const pts = history.filter(x => x && typeof x.t === "number");
+  const t0 = pts[0].t, t1 = Math.max(t0 + 60, pts[pts.length - 1].t);
+  const maxS = Math.max(50, ...pts.map(x => Math.max(
+    x.me?.rawScore || 0,
+    x.top?.[0]?.[1] || 0,
+    x.top?.[2]?.[1] || 0
+  )));
+  const px = t => 10 + ((t - t0) / (t1 - t0)) * 980;
+  const py = v => 165 - (v / maxS) * 145;
+
+  const line = (getter, color, width = 2.2) => {
+    const coords = pts.map(x => {
+      const v = getter(x);
+      return v == null ? null : `${px(x.t).toFixed(1)},${py(v).toFixed(1)}`;
+    }).filter(Boolean);
+    if (!coords.length) return "";
+    return `<polyline fill="none" stroke="${color}" stroke-width="${width}" points="${coords.join(" ")}"/>`;
+  };
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const val = Math.round((maxS * i) / 4);
+    const y = py(val).toFixed(1);
+    grid += `<line x1="10" y1="${y}" x2="990" y2="${y}" stroke="currentColor" stroke-opacity="0.12"/>`;
+    grid += `<text x="12" y="${Number(y) - 3}" fill="currentColor" fill-opacity="0.5" font-size="10">${val}</text>`;
+  }
+
+  svg.innerHTML = grid
+    + line(x => x.top?.[0]?.[1], "#e0a03a", 1.8)
+    + line(x => x.top?.[2]?.[1], "#4cc27e", 1.5)
+    + line(x => x.me?.rawScore, "#2f5fd0", 2.8);
+
+  const last = pts[pts.length - 1];
+  $("chartInfo").textContent = `样本 ${pts.length} 条 · ${fmtBJT(t0)} ~ ${fmtBJT(last.t)} · 最新我们 ${last.me?.rawScore ?? "–"} 分 (第 ${last.rank ?? "–"} 名)`;
+}
+
+function renderBoard() {
+  if (!state || !state.ok) return;
+  const list = activeTrack === "harness" ? (state.harness || []) : (state.model || []);
+  const catOrder = ["story", "nether", "end", "adventure", "husbandry"];
+  $("boardBody").innerHTML = list.map(p => {
+    const isMe = p.key === state.meKey;
+    const tiers = (p.tiers || [0, 0, 0, 0, 0]).join(" / ");
+    const cats = catOrder.map(c => (p.categories?.[c]?.[1] ?? 0)).join(" / ");
+    const onlinePill = p.online
+      ? `<span class="pill ok">在线</span>`
+      : `<span class="pill mute">离线</span>`;
+    return `<tr class="${isMe ? "me" : ""}">
+      <td>${p.trackRank}</td>
+      <td>${esc(p.teamName)}${isMe ? ' <span class="pill">我方</span>' : ""}<div class="small mute">${esc(p.name)} · ${esc(p.serverLabel || p.server)}</div></td>
+      <td class="num"><b>${p.rawScore ?? 0}</b></td>
+      <td class="num">${p.scoredDone ?? 0} / ${state.rules?.scoredCount ?? 102}</td>
+      <td class="tiers">${tiers}</td>
+      <td class="tiers">${cats}</td>
+      <td>${fmtBJT(p.lastScoredAt)}</td>
+      <td>${onlinePill}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderAdv() {
+  if (!state || !state.ok) return;
+  const harness = state.harness || [];
+  const me = harness.find(p => p.key === state.meKey);
+  const top1 = harness[0];
+  const myDone = new Set(me?.doneIdx || []);
+  const top1Done = new Set(top1?.doneIdx || []);
+  const cat = state.catalog || [];
+
+  let items = cat.map((c, idx) => ({ ...c, idx, mine: myDone.has(idx), top1: top1Done.has(idx) }));
+  if (activeAdvFilter === "gap") {
+    items = items.filter(x => x.counts && x.top1 && !x.mine);
+  } else if (activeAdvFilter === "done") {
+    items = items.filter(x => x.mine);
+  } else if (activeAdvFilter === "todo") {
+    items = items.filter(x => x.counts && !x.mine);
+  }
+  items.sort((a, b) => (b.points - a.points) || (a.idx - b.idx));
+
+  const grid = $("advGrid");
+  if (!items.length) {
+    grid.innerHTML = `<div class="mute small">（无匹配项）</div>`;
+    return;
+  }
+  grid.innerHTML = items.map(x => {
+    const cls = x.mine ? "done" : (x.top1 ? "gap" : "");
+    const badges = [
+      `<span class="pill">${x.points}分 · T${x.tier}</span>`,
+      x.mine ? `<span class="pill ok">我方已拿</span>` : "",
+      (!x.mine && x.top1) ? `<span class="pill">第1名已拿</span>` : "",
+      !x.counts ? `<span class="pill mute">不计分</span>` : "",
+    ].filter(Boolean).join(" ");
+    return `<div class="adv-card ${cls}">
+      <div><b>${esc(x.title)}</b></div>
+      <div class="small mute">${esc(x.id)} · ${esc(x.category)}</div>
+      <div style="margin-top:4px">${badges}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderAll(d) {
+  state = d;
+  renderChart(d.history || []);
+  if (!d.ok) {
+    $("upd").textContent = `拉取失败：${d.error || "未知"}`;
+    return;
+  }
+  const harness = d.harness || [];
+  const me = harness.find(p => p.key === d.meKey);
+  const top1 = harness[0];
+  const prevTeam = me && me.trackRank > 1 ? harness[me.trackRank - 2] : null;
+
+  $("myRank").textContent = me ? `${me.trackRank} / ${harness.length}` : "–";
+  $("myScore").textContent = me ? `${me.rawScore}` : "–";
+  $("myDone").textContent = me ? `${me.scoredDone} / ${d.rules?.scoredCount ?? 102}` : "–";
+  $("gapTop").textContent = (me && top1) ? (me.trackRank === 1 ? "领先" : `-${top1.rawScore - me.rawScore} 分 (${top1.teamName})`) : "–";
+  $("gapPrev").textContent = (me && prevTeam) ? `-${prevTeam.rawScore - me.rawScore} 分 (${prevTeam.teamName})` : (me?.trackRank === 1 ? "第 1" : "–");
+  $("remain").textContent = fmtDur(END_TS - Date.now() / 1000);
+  $("upd").textContent = `${fmtBJT(d.lastOkAt)}（${d.nextFetchIn}s 后允许下次拉取${d.error ? " · 上次出错:" + d.error : ""}）`;
+
+  $("cntHarness").textContent = harness.length;
+  $("cntModel").textContent = (d.model || []).length;
+
+  const cats = d.rules?.categories || [];
+  $("cats").innerHTML = cats.map(c => {
+    const got = me?.categories?.[c.id] || [0, 0];
+    const pct = c.maxPoints ? Math.min(100, (got[1] / c.maxPoints) * 100) : 0;
+    return `<div class="cat-row">
+      <div class="cat-head"><span>${esc(c.label)}</span><span>${got[1]} / ${c.maxPoints} 分（${got[0]}/${c.scoredCount} 项）</span></div>
+      <div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div>
+    </div>`;
+  }).join("");
+
+  const tierNames = ["T5 (100分)", "T4 (60分)", "T3 (30分)", "T2 (15分)", "T1 (5分)"];
+  const tierPts = [100, 60, 30, 15, 5];
+  const myTiers = me?.tiers || [0, 0, 0, 0, 0];
+  $("tiersBox").innerHTML = tierNames.map((nm, i) => {
+    const cnt = myTiers[i] || 0;
+    return `<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px dashed var(--line)">
+      <span>${nm}</span><span><b>${cnt}</b> 项（${cnt * tierPts[i]} 分）</span>
+    </div>`;
+  }).join("");
+
+  renderBoard();
+  renderAdv();
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/rank", { cache: "no-store" });
+    renderAll(await r.json());
+  } catch (e) {
+    $("upd").textContent = `本地接口错误：${e}`;
+  }
+}
+
+$("trackTabs").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-track]");
+  if (!btn) return;
+  activeTrack = btn.dataset.track;
+  for (const b of $("trackTabs").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+  renderBoard();
+});
+
+$("advTabs").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-filter]");
+  if (!btn) return;
+  activeAdvFilter = btn.dataset.filter;
+  for (const b of $("advTabs").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+  renderAdv();
+});
+
+refresh();
+setInterval(refresh, 60000);
+setInterval(() => {
+  if ($("remain")) $("remain").textContent = fmtDur(END_TS - Date.now() / 1000);
+}, 1000);
+
+const KEY_ITEMS = [
+  ["diamond", "钻石"], ["obsidian", "黑曜石"], ["diamond_pickaxe", "钻石镐"],
+  ["diamond_chestplate", "钻胸甲"], ["diamond_leggings", "钻护腿"], ["diamond_helmet", "钻头盔"], ["diamond_boots", "钻靴子"],
+  ["iron_pickaxe", "铁镐"], ["iron_ingot", "铁锭"], ["raw_iron", "粗铁"], ["coal", "煤炭"],
+  ["birch_log", "白桦木"], ["oak_log", "橡木"], ["spruce_log", "云杉木"], ["birch_planks", "木板"], ["stick", "木棍"],
+  ["water_bucket", "水桶"], ["bucket", "空桶"], ["lava_bucket", "岩浆桶"], ["flint_and_steel", "打火石"],
+  ["cooked_porkchop", "熟猪排"], ["cooked_mutton", "熟羊肉"], ["cooked_beef", "熟牛排"], ["bread", "面包"],
+  ["white_wool", "羊毛"], ["white_bed", "床"], ["redstone", "红石"], ["cobblestone", "圆石"], ["cobbled_deepslate", "深板岩"]
+];
+
+function renderLive(d) {
+  if (!d || !d.ok) {
+    $("liveMeta").textContent = d?.error || "暂无实时日志";
+    return;
+  }
+  const hb = d.heartbeat || {};
+  const st = d.status || {};
+  const inv = d.inventory || {};
+  const obj = d.objective || {};
+  const sk = d.skillStart || {};
+  const age = hb.time ? Math.max(0, Math.round((d.now || Date.now()/1000) - hb.time)) : null;
+  const statusPill = age == null ? "–" : (age <= 15 ? `<span class="pill ok">在线 · 心跳 ${age}s 前</span>` : `<span class="pill warn">心跳 ${age}s 前</span>`);
+  $("liveMeta").innerHTML = `${esc(d.run)} · ${esc(d.latestVersion)} · ${statusPill} · 最新刷新 ${fmtBJT(d.now)}`;
+
+  const pos = st.pos ? `[${st.pos.map(v => Number(v).toFixed(1)).join(", ")}]` : "–";
+  const tod = st.tod != null ? `${st.tod} (${st.isDay ? "白天" : "夜间"})` : "–";
+  const logsSum = Object.entries(inv).filter(([k]) => k.endsWith("_log") || k.endsWith("_stem")).reduce((a, [,v]) => a + v, 0);
+  const planksSum = Object.entries(inv).filter(([k]) => k.endsWith("_planks")).reduce((a, [,v]) => a + v, 0);
+
+  const boxes = [
+    ["当前坐标", pos],
+    ["生命 / 饱食", `${st.hp ?? "–"} / ${st.food ?? "–"}`],
+    ["游戏时间", tod],
+    ["当前目标", obj.goal_id ? `${esc(obj.goal_id)} (${esc(obj.source || "")})` : "–"],
+    ["当前技能", hb.skill || sk.skill || "–"],
+    ["本地分 / 上线时长", `${hb.score ?? "–"} 分 · ${hb.online_at ? fmtDur((d.now||0) - hb.online_at) : "–"}`],
+    ["原木 / 木板", `${logsSum} 块 / ${planksSum} 块`],
+    ["钻石 / 黑曜石", `${inv.diamond || 0} 颗 / ${inv.obsidian || 0} 块`],
+  ];
+  $("liveStats").innerHTML = boxes.map(([k, v]) => `<div class="stat-box"><span class="lbl">${k}</span><b>${v}</b></div>`).join("");
+
+  const keyHtml = [];
+  for (const [k, label] of KEY_ITEMS) {
+    if (inv[k]) keyHtml.push(`<span class="chip key"><b>${esc(label)}</b> ×${inv[k]}</span>`);
+  }
+  const memo = d.memo || {};
+  if (memo.diamondNodes != null) keyHtml.push(`<span class="chip">memo 钻石矿:${memo.diamondNodes} · 铁:${memo.ironNodes} · 煤:${memo.coalNodes} · 岩浆:${memo.lavaNodes}</span>`);
+  $("keyRes").innerHTML = keyHtml.join("") || `<span class="mute small">暂无物品数据</span>`;
+
+  $("toolList").innerHTML = (d.tools || []).map(t =>
+    `<span class="chip ${t.left <= 30 ? "warn" : ""}">${esc(t.name)} 剩余耐久 <b>${t.left}</b>/${t.max}</span>`
+  ).join("");
+
+  $("allInv").innerHTML = Object.entries(inv)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k, v]) => `<span class="chip">${esc(k)} ×${v}</span>`).join("");
+
+  $("liveLogs").innerHTML = (d.milestones || []).map(ev => {
+    const t = ev.elapsed_s != null ? `${Number(ev.elapsed_s).toFixed(1)}s` : "–";
+    let msg = ev.event;
+    if (ev.event === "objective_decision") msg = `切目标 → <b>${esc(ev.goal_id)}</b> (${esc(ev.source)} · ${esc(ev.why || "")})`;
+    else if (ev.event === "skill_start") msg = `开始技能 <b>${esc(ev.skill)}</b> ${esc(ev.reason || "")}`;
+    else if (ev.event === "skill_end") msg = `结束技能 <b>${esc(ev.skill)}</b> [${esc(ev.outcome)}] ${esc(ev.error_msg || "")}`;
+    else if (ev.event === "brake_response") msg = `刹车 <b>${esc(ev.skill)}</b> → ${esc(ev.action)} (${esc(ev.reason || "")})`;
+    else if (ev.event === "advancement") msg = `达成成就 <b>${esc(ev.id || ev.title || "")}</b>`;
+    return `<div class="log-row"><span class="t">${t}</span><span>${msg}</span></div>`;
+  }).join("") || `<div class="mute small">暂无事件</div>`;
+}
+
+async function refreshLive() {
+  try {
+    const r = await fetch("/api/bot_live", { cache: "no-store" });
+    renderLive(await r.json());
+  } catch (e) {
+    $("liveMeta").textContent = `实时状态错误：${e}`;
+  }
+}
+
+refreshLive();
+setInterval(refreshLive, 4000);
+</script>
+</body>
+</html>

@@ -1,0 +1,470 @@
+{
+ "_stop_new_0000": "12-05 00:00 用户「写完在写的，不开新的」准备换比赛模式：build_direct_only true（判卡员新提的非加急卡不开写），auto_queue false（不从想法池取），seg_focus_card_after 999（挂机不再自动开定向段修复卡）；没开写的排队卡扣成 held。恢复：false/true/2",
+ "build_direct_only": true,
+ "_build_direct_only": "12-03 用户「剩下的都没啥分，掐了」：执行者只写卡上带 direct 的换网关加急卡（C-485~489），别的卡留在排队区、测试和判卡照常；false = 恢复。05:20 用户「怎么没在写了，继续写吧」→ 关掉，执行者照常写排队区",
+ "gw_dir": "../mc-agent-api-upstream",
+ "_gw_dir": "12-03 换成直接跑官方网关（GitHub Zyzzyva0381/mc-agent-api，钉在 1.3.27 / 703cf97，离线登录+direct 就绪，config.json 端口 8787、连自建服），不再手抄进 tools/local-api-bridge。官方更新时在该目录 git pull 后重启网关；空 = 退回队里的本地网关",
+ "_说明": "流程参数。改了不用重启挂机以外的东西：dispatch.py 每轮都重读；soak.py 的道数要重启挂机才生效。",
+ "_builders": "12-04 13:52 15→6→3→4→3→5（用户关了 claude-cage 虚拟机腾出约 5.7G 后加到 5；13:24 4 个时 zram 交换满被 oomd 杀）：每个执行者（omp+单测+子进程）峰值约 3G；6 个时 15 分钟涨到 8.8G 内存+8.9G 交换，12:24 又被系统杀",
+ "builders": 10,
+ "build_shared_files": [
+  "loop/starter_skills.py",
+  "loop/goals.py",
+  "skills/iron.py"
+ ],
+ "_build_shared_files": "12-04 00:50 用户「减少返工」：去掉 policy.py、diamond.py（6 小时里各被改 40 次左右，最常冲突；同一时间只让一张卡改）。12-03 09:00 用户「codex 为什么只有六个在写」：在途卡 iron.py 11 张、diamond.py 9 张，加进来；测试文件写卡时也不互挡。12-02 用户嫌写卡慢：这几个大文件（policy 47 张、starter_skills 14 张、goals 11 张卡都要改）执行者写的时候不互相挡，几张卡可以同时改；不同函数 git 能自动合，真撞上了合入时在最新版上重写（align_model）。设 [] 回到改同一个文件就排队",
+ "exp_lanes": 15,
+ "main_lanes": 2,
+ "_main_lanes": "12-04 用户「服务器人数上限改成 20，加 4 个实验道 2 个主线」：主线道条数（0..main_lanes-1 号道都跑测试分支最新热合入版本）。2 主线 + 15 实验 = 17 个 bot，留 3 个位给重连。改了要重启挂机",
+ "review": "off",
+ "fast_gate": true,
+ "_fast_gate": "12-05 用户要求简化门禁：仅跑 compileall 与本卡改动/同名模块对应单测（跳过 7900 条全量单测）；false = 恢复全量。",
+ "builder_minutes": 5,
+ "_builder_minutes": "12-05 用户要求严格限时：执行者硬上限 5 分钟（--max-time 300），逼它在 3 分钟内改完跑 1 个最小单测交卡。",
+ "_review": "11-29 晚用户要求先关（原来 normal）。off=只过程序门禁 | normal=审合理性和能否推进进度，默认放行 | strict=没说清推进哪个计分项就打回",
+ "max_attempts": 3,
+ "_max_attempts": "一张卡最多写几次（门禁不过、审核打回都算一次），到了就停下交给总控",
+ "exp_rounds": 1,
+ "_exp_rounds": "每个卡或组的卡版本跑几轮（每轮一小时）。默认 1：一轮卡对一轮同版本主线，跑完不做统计检验，程序整理日志对比报告交审核员（judge）逐张卡判；实验道有空时可以调成 2 多攒日志",
+ "judge_ab": true,
+ "_judge_ab": "true：跑完交审核员读日志判（KEEP 合入 / FIX、NOT_REACHED 带日志退回重写 / DROP 判输）；false：回到统计检验判输赢",
+ "base_rounds": 1,
+ "_base_rounds": "基线几轮。组开测前会换到最新版，基线就是同版本主线道那一轮，不够再由实验道补",
+ "exp_extra": 2,
+ "_exp_extra": "结果两可（同方向、p 在 0.1~0.3）时加跑几轮，卡版本和基线各加这么多，只加一次",
+ "group_size": 8,
+ "group_min": 2,
+ "group_wait_minutes": 15,
+ "_group_size": "积压时等没开跑的 testing 卡凑满 group_size 张再组；实验道有空、或最早一张等了 group_wait_minutes 分钟，才放宽到 group_min 张（不够就单独测）。group_min 设成 0 关掉。组赢了整组热合入，输了对半拆开再测。排到前面的组开测前会在测试分支最新版上重新合成",
+ "join_gap_seconds": 3,
+ "_join_gap_seconds": "两个 bot 进服至少隔几秒。12-04 06:55 用户：防机器人插件已关，不用管，40→3（只留一点间隔免得网关一下子并发登录）；以前自建服有防机器人插件，一齐进服会被踢",
+ "win_p": 0.1,
+ "probation": 0,
+ "innovate_every": 8,
+ "_innovate_every": "主线每多少轮让 innovator 做一次全局审视；想法池少于 pool_min 张也会叫它",
+ "innovate_min_minutes": 20,
+ "_innovate_min_minutes": "自动触发（定期、想法池少）的 innovator 至少隔这么久一次；复盘和总控要求的不受限",
+ "pool_min": 3,
+ "auto_queue": false,
+ "_auto_queue": "执行者有空、队列空了时，程序按 innovator 的排序自动从想法池取卡；总控随时可以改顺序、扣下或丢掉",
+ "wake_batch_seconds": 90,
+ "_wake_batch_seconds": "要总控判断的事件攒多久再一起叫醒它",
+ "stuck_fails": 8,
+ "stuck_seconds": 90,
+ "_exp_lanes": "12-04 用户：服务器上限 20，实验道 11→15、主线道 1→2（见 main_lanes）。12-03 10:05 用户：服务器上限已调到 15，开 11 条实验道（1 主线 + 11 实验 = 12 个 bot，留 3 个位给重连）。实验道数。12-02 用户要求提速：5→8（1 主线 + 8 实验 = 9 个 bot，自建服上限 10）。自建服 max-players 11-29 调到 10，现在 1 主线 + 5 实验 = 6 个 bot；再加不要超过上限。改了要重启挂机",
+ "_probation": "12-03 10:50 用户「跳过观察期，判了留下直接转正」：1→0（挂机实时读）。热合入后观察几个主线有效轮（每轮一小时）。观察期内不会合下一张。0＝不观察，合入即留下（12-01 凌晨为合 main 临时用过一轮，合完已改回 1）。改了要重启挂机",
+ "judges": 4,
+ "judge_auto": true,
+ "_judge_auto": "true：A/B 跑完自动派审核员判卡（11-30 下午用户要求打开，判卡改用 Codex 6.2-sol xhigh；积压的先由一次批量判卡清掉再打开）。false：单位停在 judging 攒着，之后批量判（dispatch.py <会话> judging 列出，apply-judge <文件> 导回结论）。12-04 02:47 Claude 5 小时额度 98%（05:20 重置）、agy 也没额度（95 小时后重置），判卡全失败、潜伏卡被扣下后会被撤出测试主线；先改 false 暂停；03:03 用户换好 agy 号、判卡改走 agy 跑通后改回 true；03:20 新号 hydrogen-high 跑了 15 次又没额度，再次暂停；03:30 用户「你手动判一下」：自动判卡关着，Claude 手动判（apply-judge）；03:32 用户换好 agy 新号、测试通过，改回 true",
+ "_judges": "同时最多几个审核员在判卡",
+ "bot_llm": true,
+ "_bot_llm": "true：挂机里的 bot 带 --llm，用官方 AIA 代理的 qwen（模型 default）选目标，仍连自建服；规则轮和大模型轮分开记，不混着当基线。改了要重启挂机",
+ "build_pause_backlog": 999,
+ "_build_pause_backlog": "11-29 晚用户要求先清积压，临时调到 999（原来 10）。A/B 排队的单位（加上正在合成的组）达到这个数，执行者只做优先级 0 的卡（你的卡），降下来再恢复",
+ "innovator": false,
+ "_innovator": "12-04 19:38 用户「先暂停」：Codex 额度用完，innovator 新想法被派工取去写、失败后堆成几十张扣下卡，先关，额度恢复再开。false：innovator 不派（自动全局审视、复盘、总控插单都不派，想做的攒着，打开后一次做）。11-29 晚用户要求先关，只开执行者和 A/B 清积压；原来是 true",
+ "innovate_pause_backlog": 10,
+ "_innovate_pause_backlog": "排队区 + 想法池里没开工的卡达到这个数，innovator 不再自动做全局审视；复盘攒着每 innovate_backlog_minutes 分钟做一次（新卡最多 3 张），总控叫的照常马上做",
+ "innovate_backlog_minutes": 60,
+ "group_target_min": 4,
+ "group_target_max": 6,
+ "_group_target_max": "12-03 09:25 用户「都改」：2~2 → 4~6，新卡自己成组、不拆已合好的组重装（12 小时建 313 组只有 21 个走到判卡）。12-01 凌晨用户嫌组太多，调成 2~2、每组最多 8 张（原 5~5、4 张）。11-30 12 点用户要求提速，调成 5~5、每组最多 4 张（凌晨曾为少判组调成 1~1，结果 5 条实验道大多空跑主线）。等测的单位（还没开跑的组和单卡）保持在 group_target_min~group_target_max 个：不够时新进 A/B 的卡单独成组，够了并进最小的组，单位多了重新装箱。设 0 回到按 group_size 凑满再组",
+ "group_max": 12,
+ "max_skips": 8,
+ "_max_skips": "一张卡合组时被挤出（和组里别的卡冲突）几次以后不再并。每挤出一次都记下和谁冲突，下次装组分开放",
+ "redo_skips": 3,
+ "_redo_skips": "预分组开着时：一张卡合组被挤出这么多次，就退回执行者在某个组的版本上重写（不算失败次数），写完能直接并进去",
+ "pregroup": true,
+ "_pregroup": "true：执行者开工前先给卡挑一个等测的组（冲突最少、排得靠后），在组的版本上写，写完并回这个组，不会再和组里的卡冲突",
+ "test_on_own_base": true,
+ "_test_on_own_base": "11-30 用户要求：true＝组和单卡就在写它时的版本上做 A/B（基线用同一版本的主线轮），热合入后不再追最新版，落后超过 max_base_lag 次热合入才换版本；单卡换不到最新版（冲突、门禁不过）也退回到自己的版本上测，不退回重写。判留下后热合入照旧摘到最新版，冲突了再对齐重写。false＝回到每次热合入后都换最新版（今天 113 次换版本失败 95 次）",
+ "max_base_lag": 40,
+ "_max_base_lag": "12-04 00:50 用户「减少返工」：10→40，并加 base_lag_lookback=60（原来只回看 12 次热合入，一小时 30 次提交时卡写完半小时就算太旧被逼重写）；凑不成组就在自己版本上测，赢了热合入时再搬。12-02 用户嫌写卡慢：2→5（一小时热合入 7 次左右，落后 2 次就逼写完的卡从头重写）。test_on_own_base 开着时，等测单位的版本最多落后几次热合入；超过就换到最新版重新合成。版本里带着后来被回退的那批，也马上换；12-03 00:30 用户要求 5→10：等测太久被退回对齐的太多（晚上每小时 13~16 张，占写卡四成），放宽后多数卡在自己版本上先测，赢了再搬",
+ "_group_max": "并组时一组最多几张卡。12-02 用户要求一次多带点卡：8→12（group_size 6→8）；组整体连 seg_idle_max 段没命中时拆开，打了自己标记的成员各自转潜伏",
+ "segment_seconds": 1800,
+ "_segment_seconds": "12-01 用户要求：分段 A/B。>0 时每条道一个号连续跑，每段这么多秒换一次代码版本接着跑；一段结束看命中标记决定交判。0 = 回到每轮新号、卡和基线各跑一轮的旧模式。改了要重启挂机",
+ "seg_idle_total": 2,
+ "_seg_idle_total": "12-03 09:25 用户「都改」：一个单位累计（换道也算）这么多段没命中就转潜伏；潜伏不了的单卡扣下（held）等总控看。0 = 关掉，只看 seg_idle_max 连续段",
+ "seg_idle_max": 1,
+ "builder_max_cost": 8,
+ "_builder_max_cost": "12-02 23:50 改走 OpenAI API（按量付费）后，单次写卡花到这么多美元就停（omp --max-cost）。今天 473 次写卡中位 0.71、九成在 1.56 以内、最高 5.14；0 = 不限。切回 openai-codex 账号额度时可以设 0",
+ "align_model": "openai-codex/gpt-6.2-sol:high",
+ "triage": true,
+ "_triage": "12-02 用户要求：卡要搬到测试分支最新版时先量冲突（git merge-tree 试合）。小冲突直接交 align_model 对齐；大冲突先交分诊员（agents/triage.md，走 agy hydrogen，不占 Codex）判 PORT 对齐 / REWRITE 大量重写（正常模型，已判留下的要重新 A/B）/ DROP 放弃（扣下，innovator 可改卡救回）。没测过的卡合组冲突时不重写，先在自己的版本上单独测。false = 关掉分诊，冲突照旧直接对齐",
+ "triage_small_hunks": 3,
+ "triage_small_lines": 60,
+ "_triage_small": "冲突不超过这么多处、这么多行算小冲突，不叫分诊员",
+ "triagers": 2,
+ "_triagers": "同时最多几个分诊员",
+ "_align_model": "12-02 用户要求：已判留下、只因合入冲突要对齐重写的卡用这个模型（任务只是把旧改动搬到新版本上）；空字符串 = 和普通卡一样用 config.yml 的 builder（xhigh）",
+ "gw_sample_seconds": 300,
+ "gw_restart_mb": 3000,
+ "_gw_restart_mb": "12-02 用户要求：网关 54 小时涨到 8GB 崩过（原因没抓到）。挂机每 gw_sample_seconds 秒把网关内存记进 <会话>/gateway_mem.jsonl；超过 gw_restart_mb 就让各道跑完这一段不开新段，都停下后重启网关；等超过 gw_drain_minutes 就不等了。0 = 只记录不重启",
+ "gw_drain_minutes": 45,
+ "lurk": true,
+ "_lurk": "12-02 用户要求：打了标记的单卡连 seg_idle_max 段没走到（少见场景），不再干占一条道，先合进测试主线（潜伏）；任一条道用到时单独交判，留下转正、退回或丢掉就撤下，用到后紧接着死亡/卡死/跑崩先撤。合 main 用 <测试分支>-verified（去掉没判过的潜伏卡）。false = 关掉，照旧放回队列",
+ "lurk_max": 30,
+ "_lurk_max": "12-04 00:50 用户「减少返工」：80→30（潜伏卡越多主线越乱、合入冲突越多）。12-03 23:30 用户「都改」（判卡两次没走到转潜伏）：50→80，当时已有 54 张潜伏、名额满，没命中的卡只能退回重写。12-03 21:05 用户「潜伏上限再放宽」：30→50。12-03 09:40 用户「潜伏条件放宽、数量放宽」：12→30，少见场景的卡直接转潜伏。12-03 09:25 用户「都改」：8→12（潜伏满了，没命中的卡只能退回队列反复白跑）。同时最多几张潜伏卡（多了风险叠加）",
+ "_seg_idle_max": "12-03 10:45 用户「测一次直接去判」：2→1，一段没走到就换下一个单位（累计 seg_idle_total 段没走到转潜伏/扣下）。打了标记的单位连几段没命中就放回 A/B 队列，换别的上（一小时内放回过的排后面）。12-02 用户要求从 4 改成 2：没命中的段白占道",
+ "seg_legacy_segments": 1,
+ "_seg_legacy_segments": "12-03 10:45 用户「测一次直接去判」：2→1，没打标记的老卡跑一段就交判。没打命中标记的老卡/组：连跑几段后不管命中直接交判（等于以前的一小时一轮）",
+ "seg_keep_score": 120,
+ "seg_keep_hours": 36,
+ "_seg_keep_score": "12-04 21:45 用户「多开新号」：从 40 提到 110，21:48 用户「120 分以下的号也都卡住了」再提到 120，120 分以下且打满 seg_gen_hours 或死满 seg_reset_deaths 的号下一段换新号从头开（模拟正式赛 8 小时开局）；12-03 用户「那些分比较高的号别丢了，很珍贵」：号到过这么多分（累计）以后，死满 seg_reset_deaths 也不换号；累计时长放宽到 seg_keep_hours 小时才换（bot 也按这个当整局时长）。设很大关掉",
+ "seg_reset_deaths": 3,
+ "_seg_reset_deaths": "一个号累计死几次就换新号从头开（坏卡的后果别一直带着）",
+ "seg_gen_hours": 8,
+ "watch_every_minutes": 35,
+ "watch_rounds": 3,
+ "_watch_every_minutes": "12-02 用户：卡上 watch_bugs=true 的不走 A/B，写完直接合进测试分支所有 bot 都用上；合入后每隔 watch_every_minutes 分钟派判卡员翻合入后的段日志查问题，共 watch_rounds 次，有问题直接写 bug 卡（判卡员写的 bug 卡直接排队最前）",
+ "seg_zero_until": [
+  "C-354"
+ ],
+ "_seg_zero_until": "12-02 用户要求：新地图有的号出生在海上、沙滩、恶地（没树），整段 0 分。这里列的修开局卡都合入前，段末总分为 0 的号退下来换新号，这一段不交判、不当基线、不算没命中（测的正是这几张卡时照常算）。都合入后自动恢复照常算；设 [] 关掉",
+ "seg_regen_before": "2026-12-02 10:00:34",
+ "_seg_regen_before": "这个时间之前开的号，下一段一律换新号从头开（12-02 服务器补全群系后，让各道统一换新号进新地图）。只认 YYYY-MM-DD HH:MM:SS；以后服务器再换地图就改成当时的时间",
+ "_seg_gen_hours": "一个号最多累计打几小时（和正式赛一样 8 小时），到了换新号从头开；也会作为整局时长告诉 bot 的战略层",
+ "seg_after_hit": 600,
+ "_seg_after_hit": "12-03 10:00 用户「A/B 还是有点慢」：一个单位里带命中标记的卡都走到后，再跑这么多秒看后果就提前收段交判（不等满 segment_seconds）。0 = 关掉",
+ "seg_guard_window": 180,
+ "_seg_guard_window": "快速护栏：死亡或卡死前这么多秒内有卡命中，就提前停段交判",
+ "seg_relog_gap": 35,
+ "_seg_ocean_renew": "12-04 09:25 用户「为什么有开局在海岛的不重置」：新号（累计在线 < max_played_s）开段 check_after_s 秒后，离岛找岸技能（depart_ocean_spawn / escape_water_to_shore）累计 ≥ min_ocean_s 秒且服务器分 ≤ max_score，就掐掉这一段、下一段换新号（正式赛出生在草甸，海岛开局不代表比赛）。soak.py ocean_watch/ocean_start，重启挂机后生效",
+ "seg_ocean_renew": {
+  "on": true,
+  "max_played_s": 900,
+  "check_after_s": 240,
+  "min_ocean_s": 120,
+  "max_score": 10
+ },
+ "_seg_relog_gap": "同一个号下线后至少隔几秒再上（bot 自己重连的最小间隔是 31 秒）",
+ "seg_park": true,
+ "_seg_park": "12-01 用户要求：命中时是稀有场景（见 seg_rare_share）、本段没死过的，号先下线停在原地，等这次判卡；判要改的卡插队首、改好单独测，测的时候用同一个号接着这个局面跑",
+ "seg_park_minutes": 30,
+ "_seg_park_minutes": "12-03 10:00 用户「A/B 还是有点慢」：90→30（停着等修卡的道白占着）。停着等修最多等几分钟，超时就恢复正常跑（局面也就过去了）",
+ "seg_rare_share": 0.15,
+ "_seg_rare_share": "稀有场景：命中时在跑的技能，在以前有效主线轮里出现不到这个比例、且累计完成不到 10 次（12-01 数据：钻石 7%、传送门 5%、岩浆桶 4%、睡床 6%、附魔 1%，下界/末地从没跑到）；或者开段时已有分进了所有分段的前 10%",
+ "chat_compact_k": 500,
+ "_chat_compact_k": "12-03 用户要求：总控/参谋窗口一轮做完后上下文（最后一次调模型的 input_tokens，单位千）过了这个数，先让它写交接摘要、再换新 agy 对话接上；窗口里 /compact 手动压。实时读。",
+ "chat_stall_s": 600,
+ "_chat_stall_s": "12-03：窗口在干活却这么多秒没任何动静（参谋卡死那次是调模型的数据流断了、重试请求不回），自动接着同一对话重连并重发；0 关掉。实时读。",
+ "_seg_focus": "12-04 02:15 用户「岩浆这种主线应该放到最前面，定向去试」：岩浆桶、黑曜石、进下界三条提到最前（验 C-1077/C-908/C-898）。12-04 01:50 用户「开始做」：按正式赛地图补第一档群系/结构规则（细雪皮靴、村庄交易、试炼铜灯/钥匙/风弹、深暗潜行、美西螈装桶、涂蜡、鹦鹉、山羊坐船、犰狳、可疑沙砾、铁傀儡），排在前面；seg_focus_max 2→5。12-03 15:30 用户「有的号有了对应场景，指定卡去那个号测不就行了」：定向段。主线道（不含 0 道）的号记忆里见过 need 里任一种地标/资源、又还没拿到 goal 时，这一段带 --goal 让 bot 专门去做，验 cards 里的卡（潜伏卡被用到就照常交判）和能不能达成；cards 全都不在线（没合入）就跳过这条。定向段和它的下一段不当基线。同时最多 seg_focus_max 条道；同一号同一条没拿到就歇 seg_focus_rest 段。挂机实时读；设 [] 关掉。挂机改代码后要重启才有这个功能",
+ "seg_focus": [
+  {
+   "id": "lava",
+   "have": [
+    "bucket|water_bucket|lava_bucket|iron_ingot>=3"
+   ],
+   "goal": "lava_bucket",
+   "need": [],
+   "cards": [
+    "C-1077",
+    "C-956"
+   ],
+   "after": [
+    "iron_tools"
+   ]
+  },
+  {
+   "id": "obsidian",
+   "have": [
+    "diamond_pickaxe"
+   ],
+   "goal": "form_obsidian",
+   "need": [],
+   "cards": [
+    "C-1077",
+    "C-898",
+    "C-1067"
+   ],
+   "after": [
+    "prep_diamond_pickaxe"
+   ]
+  },
+  {
+   "id": "nether",
+   "have": [
+    "diamond_pickaxe|obsidian>=10"
+   ],
+   "goal": "enter_the_nether",
+   "need": [],
+   "cards": [
+    "C-1077",
+    "C-908",
+    "C-898"
+   ],
+   "after": [
+    "prep_diamond_pickaxe"
+   ]
+  },
+  {
+   "id": "village_trade",
+   "goal": "trade",
+   "need": [
+    "village",
+    "villager",
+    "wandering_trader"
+   ],
+   "cards": []
+  },
+  {
+   "id": "diamond",
+   "goal": "mine_diamond",
+   "need": [
+    "diamond_ore"
+   ],
+   "cards": [
+    "C-775",
+    "C-589"
+   ]
+  }
+ ],
+ "seg_focus_max": 3,
+ "_seg_focus_have": "12-04 05:50 用户问「特殊群系的卡都进去了，为什么还没有 bot 尝试过」：查到 46 次定向段 0 成，冷门目标大多 5~30 秒退出。原因之一：高分号装备早丢光了（17 个号没一个有钻石镐，多数没铁镐没甲），而派段只看「历史上拿到过」；bot 自己对试炼要求护甲≥6+铁镐、黑曜石要钻石镐，进服就判止损。规则加 have：上一段结束时身上得有这些才派（a|b 任一，name>=n；armor_points 是护甲值）。读不到背包不拦。功能要重启挂机。",
+ "_seg_focus_max": "12-04 05:25：5→3（只留岩浆/黑曜石/下界/村庄交易/挖钻五条，见 _seg_focus_parked）。12-03 用户：同时最多几条主线道跑定向段（主线道还要出基线，别全占）",
+ "seg_focus_rest": 2,
+ "_seg_focus_rest": "定向段没拿到，同一个号同一条规则歇几段（期间可以轮到别的规则）",
+ "_seg_low_park": "12-04 01:15 用户「1h 吧」：min_played_s 1800→3600（新号开局 30 分钟大多才 25~35 分，按 30 分钟算几乎每个新号都会被停）。12-03 22:00 用户「把不是前 30min 但小于等于 60 分的都当问题，停住然后修复」：一段跑完，号累计玩过 min_played_s 秒、服务器分 ≤ max_score，就自动开一张修复卡（bug、加急、门禁过直接潜伏合入主线，detail 带号、分、最近几段目录和中断原因），这条道停住（号下线留着现场）；卡合进主线后解除停住，用原号跑 trial_segs 段主线看涨没涨。每个号只停一次；0 道不停；同时最多 max_lanes 条道停着；等超过 wait_minutes 或卡作废就照常跑。on=false 关掉。挂机实时读（功能本身要重启挂机才有）",
+ "_seg_low_park_off": "12-04 23:12 用户「关掉停道」：max_lanes 0 不再停新的道（也不再自动开低分号修复卡），wait_minutes 0 让已停着的道 9/12/14 马上照常跑。直接设 on:false 会让已停的道按默认 150 分钟继续等，所以没用 on:false。恢复：max_lanes 4、wait_minutes 150",
+ "seg_low_park": {
+  "on": true,
+  "min_played_s": 3600,
+  "max_score": 60,
+  "max_lanes": 0,
+  "trial_segs": 2,
+  "wait_minutes": 0
+ },
+ "_base_lag_lookback": "12-04 00:50 用户「减少返工」：判断「落后几次热合入」时往回数多少条（原来固定 12）。",
+ "base_lag_lookback": 60,
+ "_must_have_direct": "12-04 00:50 用户「减少返工」：false＝直接上线的加急卡合入后，不再逼所有待测卡搬到最新版（A/B 两边都在同一个旧基线上，比较照样公平；赢了热合入时自然带上）。true＝恢复 12-03 的做法",
+ "must_have_direct": false,
+ "_auto_pick_retry": "12-04 00:50 用户「减少返工」：摘卡（并组、热合入、潜伏合入）冲突时先自动再试：换 histogram 差分算法；auto_fuzzy_pick 再放宽上下文（git apply -C1/-C0，被改的原行必须对得上）。都不行才退回分诊/重写。套歪了门禁会拦。cards.pick",
+ "auto_pick_retry": true,
+ "auto_fuzzy_pick": true,
+ "_lurk_retire_hours": "12-04 00:50 用户「减少返工」：潜伏超过这么多小时还没被任何道用到的卡从测试主线撤下（转 held，想再试重新排队）；一小时最多撤 lurk_retire_per_hour 张。0 关掉。挂机实时读（功能本身要重启挂机）",
+ "lurk_retire_hours": 10,
+ "lurk_retire_per_hour": 4,
+ "_seg_focus_card_after": "12-04 01:55 用户「开始做」：定向段同一条规则累计这么多段（可以是不同号）没拿到，就自动开修复卡（加急、门禁过直接潜伏合入，detail 带段目录和中断原因，优先级 seg_focus_card_priority）；每条规则同时只有一张在路上。功能本身要重启挂机",
+ "seg_focus_card_after": 999,
+ "seg_focus_card_priority": 1,
+ "_seg_focus_preempt": "12-04 02:20 用户「岩浆这种主线应该放到最前面，定向去试」：这些规则（主线类）除 0 道外，1 道和实验道也能用：号够条件时实验道这一段让出来跑定向段（在测单位放回队列）；规则里 after 是要先拿到的目标。功能要重启挂机",
+ "seg_focus_preempt": [
+  "lava",
+  "obsidian",
+  "nether"
+ ],
+ "_auto_fuzzy_pick": "12-04 05:16 派工、挂机都已用新 cards.py 重启，重新打开（05:05 临时关过）：-C0 不套只有新增行、没有锚点的块；套完 .py 编译不过就撤回；空提交跳过。起因：旧代码硬套把 C-1110 的 on_carve=None 塞进 test_temp_station.py 的字典，组 G-2499/G-2500 编译不过。两边改的原行不重叠的情况由 merge_relax.py 合并驱动处理。",
+ "skip_ab": true,
+ "_skip_ab": "12-04 05:20 用户「为了加快进度能不能把一些直接不过ab测」：true＝门禁过了的卡都按直接上线（direct）等合入，不进 A/B、不等判卡（潜伏直合的照旧潜伏）；false＝恢复 A/B。派工重启后生效（dispatch.py skip_ab()），实时读。同时 05:10 已把在测/在判的 17 个单位转 merge、在写/排队的 20 张卡标 direct。",
+ "seg_focus_parked": [
+  {
+   "id": "snow_boots",
+   "goal": "walk_on_powder_snow_with_leather_boots",
+   "need": [
+    "powder_snow"
+   ],
+   "cards": []
+  },
+  {
+   "id": "trial",
+   "have": [
+    "iron_pickaxe|diamond_pickaxe",
+    "armor_points>=6"
+   ],
+   "goal": "minecraft_trials_edition",
+   "need": [
+    "trial_chambers",
+    "trial_vault_ominous"
+   ],
+   "cards": [
+    "C-637",
+    "C-695"
+   ]
+  },
+  {
+   "id": "trial_lamp",
+   "have": [
+    "iron_pickaxe|diamond_pickaxe",
+    "armor_points>=6"
+   ],
+   "goal": "lighten_up",
+   "need": [
+    "trial_chambers",
+    "trial_vault_ominous"
+   ],
+   "cards": []
+  },
+  {
+   "id": "trial_key",
+   "have": [
+    "iron_pickaxe|diamond_pickaxe",
+    "armor_points>=6"
+   ],
+   "goal": "under_lock_and_key",
+   "need": [
+    "trial_chambers",
+    "trial_vault_ominous"
+   ],
+   "cards": []
+  },
+  {
+   "id": "trial_wind",
+   "have": [
+    "iron_pickaxe|diamond_pickaxe",
+    "armor_points>=6"
+   ],
+   "goal": "who_needs_rockets",
+   "need": [
+    "trial_chambers",
+    "trial_vault_ominous"
+   ],
+   "cards": []
+  },
+  {
+   "id": "deep_sneak",
+   "goal": "avoid_vibration",
+   "need": [
+    "deep_dark",
+    "sculk_sensor",
+    "sculk_catalyst",
+    "sculk_shrieker"
+   ],
+   "cards": []
+  },
+  {
+   "id": "deep_dark",
+   "goal": "kill_mob_near_sculk_catalyst",
+   "need": [
+    "deep_dark",
+    "sculk_sensor",
+    "sculk_catalyst",
+    "sculk_shrieker"
+   ],
+   "cards": [
+    "C-696"
+   ]
+  },
+  {
+   "id": "lush_bucket",
+   "have": [
+    "bucket|water_bucket|iron_ingot>=3"
+   ],
+   "goal": "axolotl_in_a_bucket",
+   "need": [
+    "lush_caves",
+    "axolotl"
+   ],
+   "cards": []
+  },
+  {
+   "id": "lush",
+   "goal": "kill_axolotl_target",
+   "need": [
+    "lush_caves",
+    "axolotl"
+   ],
+   "cards": [
+    "C-696"
+   ]
+  },
+  {
+   "id": "wax",
+   "goal": "wax_on",
+   "need": [
+    "bee_nest"
+   ],
+   "cards": []
+  },
+  {
+   "id": "honey",
+   "goal": "safely_harvest_honey",
+   "need": [
+    "bee_nest"
+   ],
+   "cards": [
+    "C-697"
+   ]
+  },
+  {
+   "id": "parrot",
+   "have": [
+    "spyglass|copper_ingot>=1"
+   ],
+   "goal": "spyglass_at_parrot",
+   "need": [
+    "jungle",
+    "parrot"
+   ],
+   "cards": []
+  },
+  {
+   "id": "goat_boat",
+   "goal": "ride_a_boat_with_a_goat",
+   "need": [
+    "goat",
+    "snowy_slopes",
+    "jagged_peaks",
+    "frozen_peaks"
+   ],
+   "cards": []
+  },
+  {
+   "id": "armadillo",
+   "goal": "brush_armadillo",
+   "need": [
+    "armadillo",
+    "savanna",
+    "badlands"
+   ],
+   "cards": []
+  },
+  {
+   "id": "sherd",
+   "goal": "salvage_sherd",
+   "need": [
+    "archaeology",
+    "warm_ocean_ruins"
+   ],
+   "cards": []
+  },
+  {
+   "id": "golem",
+   "goal": "summon_iron_golem",
+   "need": [
+    "village",
+    "villager"
+   ],
+   "cards": []
+  },
+  {
+   "id": "bed",
+   "goal": "sleep_in_bed",
+   "need": [
+    "sheep_flock"
+   ],
+   "cards": [
+    "C-639"
+   ]
+  },
+  {
+   "id": "breed",
+   "goal": "breed_an_animal",
+   "need": [
+    "sheep_flock",
+    "sheep"
+   ],
+   "cards": [
+    "C-698"
+   ]
+  },
+  {
+   "id": "tame",
+   "goal": "tame_an_animal",
+   "need": [
+    "wolf"
+   ],
+   "cards": []
+  }
+ ],
+ "_seg_focus_parked": "12-04 05:25 先停用的定向规则（原样放这里，挪回 seg_focus 即恢复）。原因：A/B 停了（skip_ab）以后实验道都成了主线道，24 条定向规则全能用；冷门目标（试炼、涂蜡、鹦鹉望远镜…）bot 判做不成 10~30 秒就整段退出，反复重连占满进服排队（每次进服隔 40s），05:16 重启后 17 道只上线 7 个。"
+}

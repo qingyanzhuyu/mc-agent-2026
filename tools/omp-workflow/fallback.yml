@@ -1,0 +1,4 @@
+# 只有你显式用 AIAMC_FALLBACK=1 启动才会叠加：Vertex neon 调不通时的临时替代
+modelRoles:
+   default: openai-codex/gpt-6.2-sol:high
+   smol: google-vertex/gemini-3.8-flash

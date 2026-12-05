@@ -1,0 +1,19 @@
+{
+  "_": "哪些角色改走 agy（Antigravity CLI，不改动的官方程序，无头 -p 或交互窗口），值是 agy models 里的模型名。不在这里的角色（执行者 builder）照旧走 omp。12-01 用户要求：判卡 hydrogen-high；总控、审核员 hydrogen-high；参谋、innovator neon-high。把某个角色删掉就回到 omp + config.yml。 12-02 加冲突分诊 triage：hydrogen-high（不占 Codex 额度）。12-03 用户「把 innovator 改成氢 high」：innovator neon-high → hydrogen-high。",
+  "roles": {
+    "main": "gemini-4-hydrogen-high",
+    "advisor": "gemini-4-neon-high",
+    "innovator": "gemini-4-hydrogen-high",
+    "reviewer": "gemini-4-hydrogen-high",
+    "judge": "gemini-4-hydrogen-high",
+    "triage": "gemini-4-hydrogen-high"
+  },
+  "_claude": "12-03 用户：agy 额度不够，总控用 sonnet-5.5 medium、判卡用 opus-5.5 medium，走 Claude Code。写成 claude:<模型>:<effort> 的角色由 claude_shim.py 装成 agy 跑（权限 claude_guard.py = agy_guard 的规则，专用工具同一个 agy_mcp.py）。换回 agy 就把值改回 gemini-…。 12-03 14:45 冲突分诊也改走 Claude Code opus-5.5 low（用户要求）。 12-03 15:12 Claude 5 小时额度已用 85%（19:20 重置），用户「先降成 sonnet」：判卡 sonnet-5.5 medium、分诊 sonnet-5.5 low；19:20 后换回 opus（判卡 medium、分诊 low）。 12-03 22:40 用户「取消，留sonnet」：判卡、分诊都留在 sonnet-5.5，额度重置后也不再换回 opus（已取消 00:21 的自动切换）。 12-04 02:55 用户「claude做的换成agy来做」：总控、判卡、分诊都改回 agy gemini-4-hydrogen-high（Claude 5 小时额度 98%）。换回 Claude 就把这三个改回 claude:claude-sonnet-5-5:<effort>（总控 medium、判卡 medium、分诊 low）。 12-04 03:21 新 agy 号 hydrogen-high 跑 15 次后额度用完：分诊先试 neon-high 探额度。 12-04 03:30 用户「不是单独算的，都用氢」：分诊改回 hydrogen-high。",
+  "_claude_fallback": "12-03 15:20 用户「能在额度用完后自动换成 agy 吗」：claude_shim.py 每次调用都记下 Claude 额度（agyws/.claude-limit.json）。额度被拒、或任一窗口用到 claude_fallback_at（默认 0.98）且没到重置时间，就改走这里写的 agy 模型（按角色）；跑到一半被拒的无头任务整个交给 agy 重跑，总控对话换 agy 开新对话并重发没答完的话。重置后自动换回 Claude（总控开新对话）。claude_force_fallback=true 强制全走 agy。换过记在 agyws/claude-fallback.log",
+  "claude_fallback": {
+    "main": "gemini-4-hydrogen-high",
+    "judge": "gemini-4-hydrogen-high",
+    "triage": "gemini-4-hydrogen-high"
+  },
+  "claude_fallback_at": 0.98
+}

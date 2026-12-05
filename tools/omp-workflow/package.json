@@ -1,0 +1,1 @@
+{ "name": "aiamc-omp-workflow", "private": true, "omp": { "extensions": ["./guard.ts"] } }

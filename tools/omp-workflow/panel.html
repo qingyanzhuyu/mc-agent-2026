@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIAMC 控制台</title>
+<style>
+:root{--bg:#f2f3f1;--panel:#fff;--soft:#eceeeb;--line:#d9ddd8;--fg:#1d2321;--dim:#66706c;--ok:#2e7d3c;--warn:#a5620a;--bad:#b4342c;--accent:#2a65a0;--neon:#6b45b3;--sol:#0f7068;
+  --hp:#c8443b;--food:#b97a1e;--time:#2a65a0}
+@media (prefers-color-scheme:dark){:root{--bg:#121615;--panel:#1a1f1e;--soft:#232a28;--line:#313a38;--fg:#e1e8e5;--dim:#94a39e;--ok:#6cc479;--warn:#e3a84d;--bad:#f07c72;--accent:#7db6ea;--neon:#b89df1;--sol:#61cfc1;--hp:#f0756b;--food:#e3a84d;--time:#7db6ea}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 "Noto Sans CJK SC","Source Han Sans SC",system-ui,sans-serif}
+.mono{font-family:"JetBrains Mono","Noto Sans Mono CJK SC",ui-monospace,monospace;font-size:12px}
+header.top{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center}
+header.top h1{font-size:15px;margin:0 8px 0 0}
+.wrap{padding:14px 16px 28px;display:flex;flex-direction:column;gap:14px;max-width:1700px;margin:0 auto}
+h2{font-size:13px;margin:0 0 10px;color:var(--dim);font-weight:600;display:flex;gap:8px;align-items:baseline}
+h2 small{font-weight:400}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.grid2{display:grid;grid-template-columns:minmax(300px,4fr) minmax(0,8fr);gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+@media (max-width:1000px){.grid2,.grid3{grid-template-columns:minmax(0,1fr)}}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--dim)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--dim);flex:none}
+.dot.working{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}.dot.idle{background:var(--warn)}.dot.error{background:var(--bad)}.dot.done{background:var(--accent)}.dot.never{background:none;border:1px solid var(--dim)}
+.chip{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.tag{border:1px solid var(--line);border-radius:4px;padding:0 6px;font-size:11px;white-space:nowrap;display:inline-block}
+.tag.neon{color:var(--neon);border-color:color-mix(in srgb,var(--neon) 40%,var(--line))}.tag.sol{color:var(--sol);border-color:color-mix(in srgb,var(--sol) 40%,var(--line))}
+button{font:inherit;color:inherit}
+/* bot */
+.bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.bot{border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--panel);cursor:pointer;text-align:left}
+.bot[aria-pressed=true]{outline:2px solid var(--accent)}
+.bot .head{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.bot .lane{font-weight:600}
+.meter{display:grid;grid-template-columns:28px minmax(0,1fr) 54px;gap:8px;align-items:center;font-size:12px}
+.bar{height:7px;background:var(--soft);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;border-radius:4px}
+.obj{background:var(--soft);border-radius:6px;padding:6px 8px;font-size:12px}
+.obj b{font-weight:600}
+.goals{display:flex;flex-wrap:wrap;gap:4px}
+.mini{display:flex;gap:10px;align-items:stretch}
+.mini svg{flex:none;background:var(--soft);border-radius:6px}
+.stats{display:grid;grid-template-columns:auto 1fr;gap:1px 8px;font-size:12px;align-content:start}
+/* roles */
+.role{display:grid;grid-template-columns:10px 64px minmax(0,1fr);gap:2px 8px;width:100%;background:none;border:0;border-top:1px solid var(--line);padding:8px 2px;text-align:left;cursor:pointer;align-items:baseline}
+.role:first-child{border-top:0}.role:hover,.role[aria-expanded=true]{background:var(--soft)}
+.role .sub{grid-column:2/4;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.role .sub.bad{color:var(--bad)}
+.stream{max-height:50vh;overflow:auto;padding:6px 2px 10px;display:flex;flex-direction:column;gap:4px;border-top:1px dashed var(--line)}
+.ev{display:grid;grid-template-columns:58px 70px minmax(0,1fr);gap:8px;font-size:12px}.ev>span:last-child{overflow-wrap:anywhere}
+.ev.call>span:nth-child(2){color:var(--accent)}.ev.result,.ev.task{color:var(--dim)}.ev.error{color:var(--bad)}
+/* cards board */
+.board{display:grid;grid-template-columns:repeat(7,minmax(130px,1fr));gap:8px;overflow-x:auto}
+.col{background:var(--soft);border-radius:8px;padding:6px;display:flex;flex-direction:column;gap:6px;min-height:80px}
+.col h3{font-size:12px;margin:2px 4px;color:var(--dim);font-weight:600;display:flex;justify-content:space-between}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 7px;cursor:pointer;text-align:left;display:flex;flex-direction:column;gap:3px;font-size:12px}
+.card[aria-pressed=true]{outline:2px solid var(--accent)}
+.card .t{overflow-wrap:anywhere}
+.card .m{display:flex;gap:4px;flex-wrap:wrap;color:var(--dim);font-size:11px}
+.card.win{border-left:3px solid var(--ok)}.card.lose{border-left:3px solid var(--bad)}.card.held{border-left:3px solid var(--warn)}
+.detail{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 18px}
+.detail .f b{display:block;color:var(--dim);font-weight:500;font-size:11px}
+.detail .f div{white-space:pre-wrap;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:4px 8px 4px 0;border-top:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}th{color:var(--dim);font-weight:500;border-top:0}
+.scroll{max-height:320px;overflow:auto}
+.note{display:grid;grid-template-columns:44px 40px minmax(0,1fr);gap:8px;font-size:12px;border-top:1px solid var(--line);padding:4px 0}
+.note:first-child{border-top:0}
+.you{border-color:var(--warn)}
+svg text{fill:var(--dim);font-size:10px}
+</style>
+</head>
+<body>
+<header class="top"><h1>AIAMC 控制台</h1><span id="hd" class="chip" style="flex-wrap:wrap;gap:6px 14px"></span></header>
+<div class="wrap">
+ <div class="box"><h2>服务器里的 bot <small id="botsub"></small></h2><div id="bots" class="bots"></div><div id="run"></div></div>
+ <div class="grid2">
+  <div class="box"><h2>角色 <small>点开看过程</small></h2><div id="roles"></div></div>
+  <div class="box"><h2>卡片 <small id="cardsub"></small></h2><div id="board" class="board"></div><div id="cdetail"></div></div>
+ </div>
+ <div class="grid3">
+  <div class="box"><h2>主线得分 <small>每个点是一轮，灰色是无效轮</small></h2><div id="chart"></div><div id="hot" style="margin-top:8px"></div></div>
+  <div class="box"><h2>通知 <small>wake = 叫醒总控</small></h2><div id="notes" class="scroll"></div></div>
+  <div class="box you"><h2>合 main <small>唯一要你做的</small></h2><div id="merge"></div><h2 style="margin-top:14px">派工</h2><div id="disp" class="scroll"></div></div>
+ </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+function el(t,c,...k){const e=document.createElement(t);if(c)e.className=c;for(const x of k)if(x!=null&&x!==false)e.append(x);return e}
+const ago=s=>s==null?'':s<60?Math.round(s)+'秒':s<3600?Math.floor(s/60)+'分':s<86400?Math.floor(s/3600)+'时':Math.floor(s/86400)+'天';
+const RN={main:'总控',advisor:'参谋',innovator:'innovator',builder:'执行者',reviewer:'审核员',judge:'审核员·判卡'};
+const RD={main:'调度、汇报',advisor:'和你讨论点子',innovator:'出卡、复盘、联网查打法',builder:'写代码（最多 3 个并行）',reviewer:'审合理性与进度',judge:'读 A/B 日志逐张判卡'};
+const ST={working:'在干活',idle:'静默',done:'已交活',error:'出错',never:'没派过'};
+const COLS=[['想法池',['pool']],['排队',['queued']],['扣下',['held']],['在写',['building']],['审核',['review']],['A/B',['testing']],['判卡 / 合入 / 观察',['judging','merge','probation']],['结果',['kept','lost','reverted','dropped']]];
+const ZH={pool:'想法池',queued:'排队',held:'扣下',building:'在写',review:'审核',testing:'A/B',judging:'待判',merge:'等合入',probation:'观察期',lurk:'潜伏',kept:'留下',lost:'输了',reverted:'已回退',dropped:'丢弃'};
+let openRole=null,openRun=null,openCard=null,streams={},D=null;
+const mtag=m=>el('span','tag '+(/neon/.test(m)?'neon':/sol/.test(m)?'sol':''),(m||'').replace('gemini-4-',''));
+function table(h,rows,empty){if(!rows.length)return el('div','dim',empty);const t=el('table');t.append(el('tr','',...h.map(x=>el('th','',x))));for(const r of rows)t.append(el('tr','',...r.map(c=>el('td','',c instanceof Node?c:String(c??'')))));return t}
+function put(id,n){const b=$(id),y=b.scrollTop;b.replaceChildren(n);b.scrollTop=y}
+function meter(lbl,v,max,color,txt){const p=max?Math.max(0,Math.min(1,v/max)):0;const b=el('div','bar');const i=el('i');i.style.width=(p*100).toFixed(0)+'%';i.style.background=color;b.append(i);return el('div','meter',el('span','dim',lbl),b,el('span','mono',txt))}
+function track(pts,w=120,h=120){const ns='http://www.w3.org/2000/svg',s=document.createElementNS(ns,'svg');s.setAttribute('width',w);s.setAttribute('height',h);s.setAttribute('viewBox',`0 0 ${w} ${h}`);
+ if(!pts||pts.length<2){const t=document.createElementNS(ns,'text');t.setAttribute('x',8);t.setAttribute('y',h/2);t.textContent='还没有轨迹';s.append(t);return s}
+ const xs=pts.map(p=>p.x),zs=pts.map(p=>p.z),x0=Math.min(...xs),x1=Math.max(...xs),z0=Math.min(...zs),z1=Math.max(...zs),sp=Math.max(x1-x0,z1-z0,8),pad=8,k=(w-2*pad)/sp;
+ const P=p=>[pad+(p.x-x0)*k+((w-2*pad)-(x1-x0)*k)/2,pad+(p.z-z0)*k+((h-2*pad)-(z1-z0)*k)/2];
+ const pl=document.createElementNS(ns,'polyline');pl.setAttribute('points',pts.map(p=>P(p).join(',')).join(' '));pl.setAttribute('fill','none');pl.setAttribute('stroke','var(--accent)');pl.setAttribute('stroke-width','1.4');pl.setAttribute('stroke-opacity','.75');s.append(pl);
+ const [cx,cy]=P(pts[pts.length-1]),c=document.createElementNS(ns,'circle');c.setAttribute('cx',cx);c.setAttribute('cy',cy);c.setAttribute('r',3.5);c.setAttribute('fill','var(--hp)');s.append(c);
+ const t=document.createElementNS(ns,'text');t.setAttribute('x',4);t.setAttribute('y',h-4);t.textContent=Math.round(sp)+' 格';s.append(t);return s}
+function header(d){const g=d.gateway||{},s=d.soak||{},p=d.dispatch||{},on=(g.active_bots||[]).filter(b=>b.ready).length;
+ $('hd').replaceChildren(...[el('span','dim mono',d.session),el('span',g.ok?'ok':'bad',g.ok?`网关 → ${g.mc_target}，在线 ${on}`:'网关没开'),el('span',s.alive?'ok':'bad',s.alive?'挂机在跑 '+(s.tip||'').slice(0,7):s.started?'挂机已停':'挂机没开'),
+  el('span',p.alive?(p.paused?'warn':'ok'):'bad',p.alive?(p.paused?'派工已暂停':'派工在跑'):'派工没在跑'),s.env_down>=5?el('span','bad',`连续 ${s.env_down} 轮无效，服务器多半连不上`):null,
+  el('span','dim',`执行者 ${d.flow?.builders??'?'} · 实验道 ${d.flow?.exp_lanes??'?'} · 审核 ${d.flow?.review??'?'}`)].filter(Boolean))}
+function bots(d){const box=document.createDocumentFragment();
+ for(const l of d.lanes){const v=l.vitals||{},sc=l.scores||{},o=v.active_objective||{},card=l.kind==='exp'?(d.cards||[]).find(c=>c.id===l.exp):null;
+  const name=l.kind==='main'?'主线道':l.kind==='park'?'实验道 · 零分开局停着':`实验道 · ${l.exp} ${l.arm==='card'?'卡':'基线'}`;
+  const gw=l.gw,st=l.kind==='park'?el('span','dim','停着等修复（号留着）'):gw?(gw.ready?el('span','ok',gw.busy?'在线 · '+gw.busy:'在线'):el('span','warn','连接中')):el('span','bad','不在线');
+  const b=el('button','bot');b.setAttribute('aria-pressed',openRun===l.dir);b.onclick=()=>{openRun=openRun===l.dir?null:l.dir;render();loadRun()};
+  b.append(el('div','head',el('span','',el('span','lane',`道${l.lane} ${name}`),' ',el('span','dim mono',l.user||'')),st));
+  if(card)b.append(el('div','dim',card.title));
+  b.append(meter('血',v.hp??0,20,'var(--hp)',v.hp!=null?v.hp.toFixed(0)+'/20':'-'),meter('饱',v.food??0,20,'var(--food)',v.food!=null?v.food.toFixed(0)+'/20':'-'),
+   meter('时',v.elapsed_s??0,v.max_seconds||900,'var(--time)',v.elapsed_s!=null?Math.round(v.elapsed_s/60)+'/'+Math.round((v.max_seconds||900)/60)+'分':'-'));
+  b.append(el('div','obj',el('div','',el('span','dim','目标 '),el('b','',o.title||o.goal_id||'—'),o.score?el('span','dim',` ${o.score} 分`):null),
+   el('div','',el('span','dim','技能 '),v.active_skill||'—',v.last_op?el('span','dim',` · ${v.last_op}${v.last_op_ok===false?' 失败':''}`):null),
+   v.active_skill_reason?el('div','dim',v.active_skill_reason.slice(0,90)):null));
+  const goals=el('div','goals');for(const g of (sc.goals_reached||[]).filter(g=>g.score))goals.append(el('span','tag ok',`${g.title||g.id} +${g.score}`));
+  b.append(el('div','mini',track(l.points),el('div','stats',el('span','dim','得分'),el('b','',String(sc.server_score_v2??0)),el('span','dim','计分项'),String(sc.server_advancements??0),
+   el('span','dim','死亡'),String(v.deaths??0),el('span','dim','走了'),Math.round(v.distance_m||0)+' 格',el('span','dim','位置'),el('span','mono',(v.pos||[]).map(x=>Math.round(x)).join(', ')),el('span','dim','版本'),el('span','mono',(l.tip||'').slice(0,7)))));
+  if(goals.childNodes.length)b.append(goals);box.append(b)}
+ if(!d.lanes.length)box.append(el('div','dim','挂机没在跑'));$('bots').replaceChildren(box);
+ $('botsub').textContent=`${d.lanes.length} 条道 · 点开看技能和事件`}
+async function loadRun(){if(!openRun){$('run').replaceChildren();return}const r=await (await fetch('/api/run?dir='+encodeURIComponent(openRun))).json();
+ const b=el('div','');b.style.cssText='margin-top:12px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px';
+ const evs=el('div','scroll');for(const e of (r.events||[]).slice().reverse())evs.append(el('div','ev',el('span','mono',Math.round(e.t)+'s'),el('span',e.tone==='ok'?'ok':/bad|err/.test(e.tone)?'bad':'dim',e.badge||e.kind),el('span','',(e.title||'')+(e.detail?' · '+e.detail:''))));
+ b.append(el('div','',el('h2','','技能'),table(['技能','次','成','重规划','环境','败','秒'],(r.skills||[]).map(s=>[s.skill,s.started,s.ok,s.replan,s.env_blocked,s.fail,Math.round(s.total_s)]),'还没有技能记录'),
+  (r.incidents||[]).length?table(['异常','级别','说明'],r.incidents.map(i=>[i.code,i.severity,i.title]),''):null),el('div','',el('h2','','事件'),evs));
+ $('run').replaceChildren(b)}
+function roles(d){const box=document.createDocumentFragment();
+ for(const r of d.roles){const b=el('button','role',el('i','dot '+r.state),el('b','',RN[r.role]||r.role),el('span','',el('span','dim',(ST[r.state]||r.state)+(r.active>1?' ×'+r.active:'')+(r.idle!=null?' · '+ago(r.idle)+'前':'')+' '),r.model?mtag(r.model):null),
+  el('span','sub'+(r.err&&r.state==='error'?' bad':''),r.err&&r.state==='error'?r.err:((r.note?'〔'+r.note+'〕':'')+(r.now||RD[r.role]))));
+  b.setAttribute('aria-expanded',openRole===r.role);b.onclick=()=>{openRole=openRole===r.role?null:r.role;render();if(openRole)loadRole(openRole)};box.append(b);
+  if(openRole===r.role)box.append(streams[r.role]||el('div','stream dim','读取中…'))}
+ $('roles').replaceChildren(box)}
+async function loadRole(n){const L=await (await fetch('/api/role?name='+encodeURIComponent(n))).json();const s=el('div','stream');if(!L.length)s.append(el('div','dim','还没派过'));
+ for(const x of L.slice(0,3)){s.append(el('div','dim',(x.done?'已交活 · ':'进行中 · ')+ago(x.idle)+'前 · 工具 '+x.tools+'次'));if(x.task&&!x.events.some(e=>e[1]==='task'))s.append(el('div','ev task',el('span',''),el('span','','任务'),el('span','',x.task)));
+  for(const e of x.events.slice(-60))s.append(el('div','ev '+e[1],el('span','mono',e[0]),el('span','',({call:e[2],say:'说',result:'← '+e[2],task:'任务',error:'出错'})[e[1]]||e[1]),el('span','',e[3])))}
+ streams[n]=s;roles(D)}
+function board(d){const cs=d.cards||[],box=document.createDocumentFragment();
+ for(const [name,sts] of COLS){const col=el('div','col'),list=cs.filter(c=>sts.includes(c.status)).sort((a,b)=>sts.indexOf(a.status)-sts.indexOf(b.status)||(a.priority??50)-(b.priority??50)||b.id.localeCompare(a.id));
+  col.append(el('h3','',el('span','',name),el('span','',String(list.length))));
+  for(const c of list.slice(0,name==='结果'?30:40)){const r=c.result,cls=c.status==='kept'||c.status==='probation'||c.status==='merge'?'win':['lost','reverted','dropped'].includes(c.status)?'lose':c.status==='held'?'held':'';
+   const b=el('button','card '+cls);b.setAttribute('aria-pressed',openCard===c.id);b.onclick=()=>{openCard=openCard===c.id?null:c.id;board(D)};
+   const m=el('div','m',el('span','mono',c.id),el('span','',c.layer),c.source==='user'?el('span','warn','你的'):c.source==='bug'?el('span','bad','bug'):null,
+    sts.length>1?el('span','',ZH[c.status]):null,c.attempts?el('span','',`写${c.attempts}次`):null);
+   if(c.group)m.append(el('span','tag',`组 ${c.group}${c.gstatus==='gating'?' 合成中':''}`));
+   if(c.status==='testing'&&c.gstatus!=='gating')m.append(el('span','',`${c.group?'组':'卡'} ${c.ab[0]}/${c.ab[2]} 基线 ${Math.min(c.ab[1],c.ab[3]??c.ab[2])}/${c.ab[3]??c.ab[2]}`));
+   if(r)m.append(el('span',r.outcome==='win'?'ok':'bad',`${r.metric} ${r.base}→${r.card}`));
+   b.append(m,el('div','t',c.title));col.append(b)}
+  box.append(col)}
+ $('board').replaceChildren(box);const n=s=>cs.filter(c=>s.includes(c.status)).length;
+ $('cardsub').textContent=`共 ${cs.length} 张 · 在做 ${n(['building','review','testing','merge','probation'])} · 留下 ${n(['kept'])} · 输 ${n(['lost'])}`;
+ const c=cs.find(x=>x.id===openCard);if(!c){$('cdetail').replaceChildren();return}
+ const f=(k,v)=>v==null||v===''||(Array.isArray(v)&&!v.length)?null:el('div','f',el('b','',k),el('div','',Array.isArray(v)?v.join('\n'):typeof v==='object'?JSON.stringify(v,null,1):String(v)));
+ const r=c.result;$('cdetail').replaceChildren(el('div','detail',f('卡',`${c.id} · ${ZH[c.status]} · 优先级 ${c.priority} · ${c.layer} · 来自 ${c.source}`),f('所在组',c.group&&`${c.group}（${c.gstatus}）：${(c.gmembers||[]).join('、')}`),f('标题',c.title),f('现在怎么做',c.today),f('改成',c.change),f('为什么更好',c.why),f('预期',c.expect),f('怎么检验',c.test),
+  f('要改的文件',c.files),f('主指标',c.metric),f('最近原因',c.reason),f('审核',c.review&&`${c.review.verdict}：${c.review.reason||''}${c.review.expect?'\n预测：'+c.review.expect:''}`),
+  f('A/B',r&&`${r.outcome} · ${r.metric} 基线 ${r.base} → 卡 ${r.card} · p=${r.p} · 轮数 ${r.n}${r.new_adv?.length?'\n多拿到：'+r.new_adv.join('、'):''}${r.worse?.length?'\n护栏变差：'+r.worse.join('、'):''}`),
+  f('退回原因',c.feedback&&c.feedback.slice(0,1500)),f('复盘',c.lessons),f('补充',c.detail),f('经过',c.log)))}
+function chart(d){const eps=d.episodes||[],W=520,H=130,ns='http://www.w3.org/2000/svg',s=document.createElementNS(ns,'svg');s.setAttribute('viewBox',`0 0 ${W} ${H}`);s.style.width='100%';
+ const sc=eps.map(e=>e.server_score||0),mx=Math.max(20,...sc),X=i=>30+i*(W-40)/Math.max(1,eps.length-1),Y=v=>H-18-(v/mx)*(H-30);
+ for(const v of [0,mx/2,mx]){const t=document.createElementNS(ns,'text');t.setAttribute('x',2);t.setAttribute('y',Y(v)+3);t.textContent=Math.round(v);s.append(t);const l=document.createElementNS(ns,'line');l.setAttribute('x1',28);l.setAttribute('x2',W);l.setAttribute('y1',Y(v));l.setAttribute('y2',Y(v));l.setAttribute('stroke','var(--line)');s.append(l)}
+ let prev=null;eps.forEach((e,i)=>{if(prev&&prev!==e.commit){const l=document.createElementNS(ns,'line');l.setAttribute('x1',X(i));l.setAttribute('x2',X(i));l.setAttribute('y1',8);l.setAttribute('y2',H-18);l.setAttribute('stroke','var(--ok)');l.setAttribute('stroke-dasharray','3 3');s.append(l)}prev=e.commit;
+  const c=document.createElementNS(ns,'circle');c.setAttribute('cx',X(i));c.setAttribute('cy',Y(e.valid?e.server_score||0:0));c.setAttribute('r',e.valid?3:2);c.setAttribute('fill',e.valid?(e.deaths?'var(--bad)':'var(--accent)'):'var(--dim)');c.setAttribute('fill-opacity',e.valid?1:.4);
+  const t=document.createElementNS(ns,'title');t.textContent=`${e.ep_id} ${String(e.commit).slice(0,7)} 分 ${e.server_score} 死 ${e.deaths} ${e.at}`;c.append(t);s.append(c)});
+ const t=document.createElementNS(ns,'text');t.setAttribute('x',30);t.setAttribute('y',H-4);t.textContent=`最近 ${eps.length} 轮 · 绿虚线 = 换版本 · 红点 = 有死亡`;s.append(t);$('chart').replaceChildren(s);
+ const HS={lurk:['warn','潜伏'],probation:['warn','观察期'],kept:['ok','留下'],reverted:['bad','已回退'],stuck:['bad','回退失败']};
+ put('hot',table(['热合入','版本','状态'],(d.soak.hot||[]).map(h=>[h.id,el('span','mono',(h.tip||'').slice(0,7)),el('span',(HS[h.status]||['',''])[0],(HS[h.status]||['',h.status])[1])]),'还没有热合入'))}
+function notes(d){const box=document.createDocumentFragment(),C={wake:'warn',user:'ok',reply:'',info:'dim'};
+ for(const n of d.notices||[])box.append(el('div','note',el('span','mono dim',(n.at||'').slice(11,16)),el('span',C[n.level]||'',n.level),el('span',n.level==='info'?'dim':'',n.text)));
+ if(!(d.notices||[]).length)box.append(el('div','dim','还没有通知'));put('notes',box)}
+function side(d){const m=d.merge||{};put('merge',m.error?el('div','bad',m.error):el('div','',el('div','',`测试分支 `,el('span','mono',m.branch||'?'),` 比 main 多 ${(m.commits||[]).length} 个提交、${m.files||0} 个文件`),
+  (m.frozen||[]).length?el('div','bad','动了冻结文件：'+m.frozen.join('、')):el('div','ok','没动冻结文件'),table(['提交','说明','时间'],(m.commits||[]).slice(0,12).map(c=>[el('span','mono',c[0]),c[1],c[2]]),'')));
+ const p=d.dispatch||{},b=el('div');if((p.jobs||[]).length)b.append(table(['谁','卡','做什么','已跑'],p.jobs.map(j=>[RN[j.role]||j.role,j.item,j.what,ago(j.secs)]),''));for(const q of p.queue||[])b.append(el('div','dim',q));
+ if((p.done||[]).length)b.append(table(['时间','谁','卡','结果','用时'],p.done.map(x=>[x.at,RN[x.role]||x.role,x.item,x.ok?(x.verdict||'完成'):el('span','bad','没跑成：'+(x.why||'').slice(0,60)),ago(x.secs)]),''));put('disp',b)}
+function render(){if(!D)return;header(D);bots(D);roles(D);board(D);chart(D);notes(D);side(D)}
+async function tick(){try{D=await (await fetch('/api/state')).json()}catch(e){$('hd').replaceChildren(el('span','bad','前端后台没在跑'));return}render();if(openRole)loadRole(openRole);if(openRun)loadRun()}
+tick();setInterval(tick,2500);
+</script>
+</body>
+</html>

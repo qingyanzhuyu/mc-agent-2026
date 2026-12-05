@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>比赛监督</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--mute:#6b7385;--line:#e3e6ec;--ok:#1f8a4c;--warn:#b26a00;--bad:#c62828;--acc:#2f5fd0;--bar:#dfe6f7}
+@media (prefers-color-scheme: dark){:root{--bg:#12151b;--card:#1b1f27;--ink:#e6e9ef;--mute:#9aa3b5;--line:#2a303b;--ok:#4cc27e;--warn:#e0a03a;--bad:#ef5b5b;--acc:#7aa2ff;--bar:#27324a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:24px;align-items:flex-end;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:2}
+.big{font-size:40px;font-weight:700;line-height:1}.lbl{font-size:12px;color:var(--mute)}
+.kv{display:flex;flex-direction:column;gap:2px}.kv b{font-size:18px}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:12px;padding:12px 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;min-width:0}
+section h2{font-size:13px;margin:0 0 8px;color:var(--mute);font-weight:600}
+.wide{grid-column:1/-1}
+.alert{padding:6px 8px;border-radius:6px;margin:4px 0;border-left:4px solid}
+.alert.bad{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.alert.warn{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.okline{color:var(--ok)}
+.row{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px dashed var(--line)}
+.row:last-child{border-bottom:0}.row .r{color:var(--mute);white-space:nowrap}
+.meter{height:8px;background:var(--bar);border-radius:4px;overflow:hidden;margin:3px 0 8px}.meter i{display:block;height:100%;background:var(--acc)}
+.hp i{background:var(--bad)}.food i{background:var(--warn)}
+.pill{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;background:var(--bar)}
+.fail{color:var(--bad)}.ok{color:var(--ok)}.mute{color:var(--mute)}
+.cols{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.cols>div{min-width:0}
+.card{font-size:12.5px;padding:4px 6px;border:1px solid var(--line);border-radius:6px;margin:4px 0}
+form{display:grid;gap:6px}input,textarea,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+button{background:var(--acc);color:#fff;border:0;cursor:pointer}textarea{min-height:60px}
+svg{width:100%;height:160px;display:block}.small{font-size:12px}
+@media (max-width:700px){.cols{grid-template-columns:1fr}.big{font-size:32px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="kv"><span class="lbl">服务器分数</span><span class="big" id="score">–</span></div>
+  <div class="kv"><span class="lbl">多久没涨</span><b id="since">–</b></div>
+  <div class="kv"><span class="lbl">剩余时间</span><b id="remain">–</b></div>
+  <div class="kv"><span class="lbl">在跑版本</span><b id="live">–</b></div>
+  <div class="kv"><span class="lbl">待换版本</span><b id="staged">–</b></div>
+  <div class="kv"><span class="lbl">心跳</span><b id="hb">–</b></div>
+  <div class="kv"><span class="lbl">模型用量</span><b id="tok">–</b></div>
+  <div class="kv"><span class="lbl">刷新</span><span class="small mute" id="upd">–</span></div>
+</header>
+<main>
+  <section><h2>报警</h2><div id="alerts"></div></section>
+  <section><h2>bot 现在</h2><div id="bot"></div></section>
+  <section class="wide"><h2>分数曲线</h2><svg id="chart" viewBox="0 0 1000 160" preserveAspectRatio="none"></svg><div class="small mute" id="chartlbl"></div></section>
+  <section><h2>近 30 分钟时间去向</h2><div id="time"></div></section>
+  <section><h2>近 30 分钟失败前几名</h2><div id="fails"></div></section>
+  <section><h2>最近技能结果</h2><div id="ends"></div></section>
+  <section><h2>已拿成就（新的在前）</h2><div id="adv"></div></section>
+  <section><h2>死亡</h2><div id="deaths"></div></section>
+  <section><h2>守护：事故和换版本</h2><div id="guard"></div></section>
+  <section class="wide"><h2>热修流水线（Codex 写 → 门禁 → 合进比赛分支 → 待换）</h2><div class="cols" id="pipe"></div><div id="fixlog" class="small"></div></section>
+  <section class="wide"><h2>提交修复卡（只写通用规则的修法，不写去某坐标之类的人工指挥）</h2>
+    <form id="cardform">
+      <input name="title" placeholder="标题：一句话说出问题，例如『夜里在矿道里反复速埋失败』" required>
+      <textarea name="why" placeholder="现象和证据：bot 在游戏里干了什么、哪个运行目录、几点、失败几次" required></textarea>
+      <textarea name="change" placeholder="怎么改（可空，空着就让执行者查根因）"></textarea>
+      <input name="files" placeholder="可能要改的文件，逗号分隔（可空）">
+      <div style="display:flex;gap:8px;align-items:center"><label class="small">优先级</label>
+        <select name="priority"><option value="-40">最急 -40</option><option value="-30" selected>加急 -30</option><option value="-10">一般 -10</option></select>
+        <button type="submit">加卡</button><span id="cardmsg" class="small"></span></div>
+    </form>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hm=t=>t?new Date(t*1000).toLocaleTimeString("zh-CN",{hour12:false}):"–";
+const dur=s=>{if(s==null)return"–";s=Math.max(0,s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=Math.floor(s%60);return h?`${h}时${m}分`:m?`${m}分${x}秒`:`${x}秒`};
+function rows(list,f){return list&&list.length?list.map(f).join(""):'<div class="mute">（无）</div>'}
+function render(d){
+  $("score").textContent=d.score??"–";
+  $("since").textContent=d.score_since!=null?dur(d.score_since):"–";
+  $("remain").textContent=d.clock?dur(d.clock.remaining):"未设";
+  const v=d.versions||{};$("live").textContent=v.live||"–";$("staged").textContent=v.staged||"无";
+  const age=d.run?.heartbeat_age;$("hb").innerHTML=age==null?"–":`<span class="${age>120?'fail':'ok'}">${dur(age)}前</span>`;
+  $("tok").textContent=d.tokens??"–";$("upd").textContent=hm(d.now);
+  $("alerts").innerHTML=d.alerts&&d.alerts.length?d.alerts.map(a=>`<div class="alert ${a.lvl}">${esc(a.msg)}</div>`).join(""):'<div class="okline">一切正常</div>';
+  const b=d.bot||{};const sk=b.skill;const g=b.goal;
+  const r1=x=>x==null?"–":Math.round(x*10)/10;
+  $("bot").innerHTML=`<div class="row"><span>血量</span><span class="r">${r1(b.hp)} / 20</span></div><div class="meter hp"><i style="width:${(b.hp||0)/20*100}%"></i></div>
+   <div class="row"><span>饱食</span><span class="r">${b.food??"–"} / 20</span></div><div class="meter food"><i style="width:${(b.food||0)/20*100}%"></i></div>
+   <div class="row"><span>位置</span><span class="r">${b.pos?b.pos.map(x=>Math.round(x)).join(", "):"–"}</span></div>
+   <div class="row"><span>技能</span><span class="r">${sk?esc(sk.skill)+" · 已 "+dur(d.now-sk.since):"（技能之间）"}</span></div>
+   ${sk&&sk.reason?`<div class="small mute">${esc(sk.reason)}</div>`:""}
+   <div class="row"><span>目标</span><span class="r">${g?esc(g.goal)+` <span class="pill">${esc(g.source)}</span>`:"–"}</span></div>
+   ${g&&g.why?`<div class="small mute">${esc(g.why)}</div>`:""}
+   <div class="row"><span>距上个动作</span><span class="r">${dur(b.last_action_age)}</span></div>
+   <div class="row"><span>运行目录</span><span class="r">${esc(d.run?.dir)}（第 ${d.run?.runs??"–"} 个）</span></div>`;
+  // 分数曲线
+  const pts=d.score_series||[];const svg=$("chart");
+  if(pts.length>1){const t0=pts[0][0],t1=pts[pts.length-1][0],mx=Math.max(...pts.map(p=>p[1]),10);
+    const X=t=>(t-t0)/Math.max(1,t1-t0)*990+5,Y=s=>155-s/mx*145;
+    let path="";pts.forEach((p,i)=>{path+=(i?` L${X(p[0]).toFixed(1)},${Y(pts[i-1][1]).toFixed(1)} `:"M")+`${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`});
+    svg.innerHTML=`<path d="${path}" fill="none" stroke="var(--acc)" stroke-width="2.5" vector-effect="non-scaling-stroke"/>`;
+    $("chartlbl").textContent=`${hm(t0)} → ${hm(t1)}，最高 ${mx} 分`;}else{svg.innerHTML="";$("chartlbl").textContent="分数数据还不够画图";}
+  const t=d.time30||{};
+  $("time").innerHTML=`<div class="row"><span>没有技能在跑</span><span class="r ${t.idle>0.35?'fail':''}">${t.idle!=null?Math.round(t.idle*100)+"%":"–"}</span></div>`+
+    rows(t.skills,([k,v])=>`<div class="row"><span>${esc(k)}</span><span class="r">${dur(v)} · ${Math.round(v/(t.span||1)*100)}%</span></div><div class="meter"><i style="width:${v/(t.span||1)*100}%"></i></div>`);
+  $("fails").innerHTML=rows(d.fails30,([k,n])=>`<div class="row"><span class="small">${esc(k)}</span><span class="r fail">${n}×</span></div>`);
+  $("ends").innerHTML=rows(d.ends,e=>`<div class="row"><span><span class="${e.ok?'ok':'fail'}">${e.ok?'✓':'✗'}</span> ${esc(e.skill)} <span class="small mute">${esc(e.ok?"":e.msg)}</span></span><span class="r small">${hm(e.at)}</span></div>`);
+  $("adv").innerHTML=rows(d.advancements,a=>`<div class="row"><span>${esc(a.id)}</span><span class="r small">${hm(a.at)}</span></div>`);
+  $("deaths").innerHTML=rows(d.deaths,x=>`<div class="row"><span>${esc(x.cause||"原因未知")}</span><span class="r small">${hm(x.at)} · ${x.pos?x.pos.map(Math.round).join(","):""}</span></div>`);
+  $("guard").innerHTML='<div class="small mute">换版本</div>'+rows(d.handoffs,h=>`<div class="row"><span>${esc(h.version)} <span class="pill">${esc(h.reason)}</span></span><span class="r small">离线 ${h.offline_seconds??h.offline_until_launch_seconds??"?"} 秒 · ${hm(h.time)}</span></div>`)+
+    '<div class="small mute" style="margin-top:6px">事故（进程退出、心跳停）</div>'+rows(d.incidents,x=>`<div class="row"><span class="fail">${esc(x.reason)}</span><span class="r small">${esc(x.run)} · ${hm(x.time)}</span></div>`)+
+    `<div class="small mute" style="margin-top:6px">已归档版本：${esc((v.archived||[]).join("、")||"无")}</div>`;
+  const p=d.pipeline||{};const col=(name,list)=>`<div><div class="small mute">${name}（${(list||[]).length}）</div>${(list||[]).map(c=>`<div class="card"><b>${esc(c.id)}</b> <span class="pill">${c.pri}</span><br>${esc(c.title)}</div>`).join("")||'<div class="mute small">（无）</div>'}</div>`;
+  $("pipe").innerHTML=col("排队",p.queued)+col("Codex 在写",p.building)+col("门禁过，等合进比赛分支",p.merge);
+  const fx=d.fix||{};
+  $("fixlog").innerHTML=`<div class="mute" style="margin-top:8px">热修程序 ${fx.updated_age!=null?dur(fx.updated_age)+"前更新":"没在跑"} · 待换的卡：${esc((fx.pending||[]).join("、")||"无")}</div>`+
+    rows(fx.log,l=>`<div class="row"><span>${esc(l.msg)}</span><span class="r">${hm(l.t)}</span></div>`);
+}
+async function tick(){try{const r=await fetch("/api/state");const d=await r.json();if(d.error)throw new Error(d.error);render(d);}catch(e){$("alerts").innerHTML=`<div class="alert bad">页面取数出错：${esc(e.message)}</div>`}}
+tick();setInterval(tick,5000);
+$("cardform").addEventListener("submit",async ev=>{ev.preventDefault();const f=Object.fromEntries(new FormData(ev.target));
+  $("cardmsg").textContent="提交中…";try{const r=await fetch("/api/card",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(f)});const j=await r.json();
+  $("cardmsg").textContent=j.msg;if(j.ok)ev.target.reset();}catch(e){$("cardmsg").textContent="提交失败："+e.message}});
+</script>
+</body>
+</html>

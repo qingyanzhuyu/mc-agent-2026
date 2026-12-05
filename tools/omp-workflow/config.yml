@@ -1,0 +1,46 @@
+# 用 --config 叠加，只影响这一次启动，不改 ~/.omp
+# 2026-11-28 精简版：5 个角色。除执行者（写代码）外一律 omp 调 Vertex 的 neon:high（fish 环境里的 gcloud 登录 + GOOGLE_CLOUD_PROJECT / LOCATION=global）；
+# 执行者走 Codex 账号的 6.2-sol:xhigh。写的和审的不是同一个模型。
+# 改了模型先跑 check_models.py；Vertex neon 调不通时 start.sh 会停下，不会悄悄换模型。
+# 流程参数（并行几个执行者、几条实验道、审核严格度……）在 flow.json，不在这里。
+modelRoles:
+   default: google-vertex/gemini-4-hydrogen:high
+   advisor: google-vertex/gemini-4-neon:high
+   innovator: google-vertex/gemini-4-hydrogen:high
+   reviewer: google-vertex/gemini-4-hydrogen:high
+   judge: openai-codex/gpt-6.2-sol:high          # 12-03 21:55 用户「都换 high」。判卡（11-30 用户要求改 Codex xhigh；原来 hydrogen:medium）
+   builder: openai-codex/gpt-6.2-sol:medium        #  12-05 04:53 用户要求严格限时提速：由 high 降至 medium（配合 builder_minutes=5 严控 5 分钟内交卡）；原 high
+   helper: openai-codex/gpt-6.2-sol:medium         #  12-05 04:53 随执行者改为 medium 提速
+   smol: google-vertex/gemini-4-neon:high
+compaction:                      # 总控要一直开着：到 25 万 token 就压（12-01 用户要求，原来 10 万压得太勤、忘事）；闲 5 分钟且超过 25 万也压（原来 6 万，同日一起调高）
+   methodOrder: [remote, soft, shake]   # codex 用官方远程压缩；neon 用文字摘要。压完由 guard.ts 把备忘、待办、挂机状态补回去
+   modelThresholds: { google-vertex/gemini-4-neon: 250000, google-vertex/gemini-4-hydrogen: 250000 }
+   idleEnabled: true
+   idleThresholdTokens: 250000
+   idleTimeoutSeconds: 300
+task:
+   maxConcurrency: 3             # 单个会话里的子 agent 并发（现在只有执行者能开 coder-helper，Codex）；角色之间的并发由 flow.json 管
+   maxRecursionDepth: 1          # 角色都由 dispatch.py 起，不再嵌套开子 agent
+   softRequestBudget: 120
+   disabledAgents: [task, sonic, security-reviewer]   # 不许用全权限的通用 agent 绕过分工
+   # 隔离靠 variants/C-xxx 独立 worktree，不用 omp 的 isolated
+tools:
+   approvalMode: yolo            # 子 agent 没有界面，问了也没人答；靠下面的 deny 和 guard.ts 拦
+   approval: { eval: deny }
+bash:
+   patterns:                     # 第二条形式是为了挡 git -C <目录> push 这种写法
+      - { match: "git push*", approval: deny }
+      - { match: "git * push*", approval: deny }
+      - { match: "git reset --hard*", approval: deny }
+      - { match: "git * reset --hard*", approval: deny }
+      - { match: "git checkout -- *", approval: deny }
+      - { match: "git merge*", approval: deny }
+      - { match: "git * merge*", approval: deny }
+      - { match: "* --live*", approval: deny }               # 正式服一律由用户自己跑
+      - { match: "*--server official*", approval: deny }
+      - { match: "*apiin.nmo.net.cn*", approval: deny }
+      - { match: "*mc-api.windywindie.top*", approval: deny }
+
+# 12-05 00:28 用户「比赛时 codex 并行上限 10，模型 6.2sol high 快速模式」，随后指定 ultrafast；00:32 实测 gpt-6.2-sol 只提供 priority，写 ultrafast 会被 omp 忽略、实际走普通档（serviceTier=default），00:35 用户定改成 priority（实测 serviceTier=priority）。12-04 14:12 用户曾要求去掉，比赛时重新打开。
+tier:
+  openai: priority

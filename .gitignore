@@ -33,3 +33,7 @@ npm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# tools/omp-workflow 运行时产物
+tools/omp-workflow/agyws/
+tools/omp-workflow/**/.quota.json
