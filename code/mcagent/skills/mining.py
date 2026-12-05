@@ -328,7 +328,10 @@ def select_conservation_pick(
                 and best.get("diamond_pickaxe", 0) >= max(300, fast_pick_reserve + 200)):
             card_hit("C-1627", f"普通开凿跳过高耐久钻镐，改用 {pick}")
         return pick
-    if "iron_pickaxe" in allowed_picks and (not reserve or shelter_mining):
+    # 12-05 赛后：调用方只放行高阶镐时（diamond._terrain_picks 的 C-1044 快镐路径），背包里还有能用的
+    # 石/铜镐就别拿铁镐挖普通岩层——交回调用方走石镐预算，铁镐留给钻矿。没有便宜镐时才显式选铁镐（C-1627）。
+    cheap_left = max((best.get(pick, 0) for pick in CONSERVATION_PICKS), default=0)
+    if "iron_pickaxe" in allowed_picks and (not reserve or shelter_mining) and cheap_left < minimum:
         iron_left = held_left if held_name == "iron_pickaxe" else best.get("iron_pickaxe", 0)
         backup_left = max(best.get("diamond_pickaxe", 0), best.get("netherite_pickaxe", 0))
         if iron_left >= minimum and max(iron_left - minimum, backup_left) >= max(reserve, fast_pick_reserve or 0):

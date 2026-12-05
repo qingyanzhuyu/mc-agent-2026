@@ -376,7 +376,7 @@ class UndergroundLavaTests(unittest.TestCase):
         world = Cave(_stair_terrain(), (14, -36, 0), bucket=1, iron_pickaxe=1)
         clock = [0.0]
 
-        def slow_cut(world, *, pos, collect, stop_on):
+        def slow_cut(world, *, pos, collect, stop_on, tool=None):  # C-1627 names the pick
             clock[0] = 61.0
             return GridWorld.dig(world, pos, collect, stop_on=stop_on)
 

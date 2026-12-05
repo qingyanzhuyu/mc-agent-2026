@@ -85,7 +85,7 @@ class TrialWorld(GridWorld):
         self.items[item] -= 1
         return {"changed": True}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, stop_on=None, tool=None):  # C-1627 names the pick
         x, y, z = block_cell(self.st["pos"])
         tx, ty, tz = pos
         assert abs(tx - x) + abs(tz - z) == 1 and y - 1 <= ty <= y + 1
