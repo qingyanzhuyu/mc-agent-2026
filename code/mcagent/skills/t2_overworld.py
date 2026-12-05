@@ -103,6 +103,8 @@ _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _FISH_BUCKET_EYE_REACH = 4.5
 _BUCKET_FILL_COOLDOWN_S = 15.0
 _BUCKET_FILL_PREDICATE = "bucket_fill:water"
+_FISH_SWIM_COOLDOWN_S = 30.0
+_FISH_SWIM_PREDICATE = "fishing_stance:swim"
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
     n for w in _OVERWORLD_WOODS for n in (f"{w}_log", f"stripped_{w}_log", f"{w}_wood", f"stripped_{w}_wood")
@@ -691,6 +693,44 @@ def _require_fishing_stance(state, st):
         raise Replan("捞鱼需要白天安全的干岸或未浸没水边站位")
     if st.get("in_water") is True:
         card_hit("C-1240", "白天在未浸没的水边继续捞鱼")
+
+
+def _fishing_swim_allowed(state, st) -> bool:
+    """C-1412: only a daytime, healthy, hostile-clear stance may fall back to swimming."""
+    hp = st.get("health")
+    return (bare(st.get("dimension") or "overworld") == "overworld"
+            and st.get("is_day") is True and st.get("ready") is not False
+            and st.get("alive") is not False
+            and type(hp) in (int, float) and math.isfinite(hp) and hp >= 8
+            and hostile_clear(st, 6))
+
+
+def _cool_fishing_water(state, pos) -> None:
+    """C-1412: park one scanned water anchor so the next round does not retry it immediately."""
+    memo_for(state).record_blocked_region(*_fishing_anchor_region(_dim(state), _cell(pos)),
+                                          ttl_s=_FISH_SWIM_COOLDOWN_S)
+
+
+def _nearest_live_fish(st, rows):
+    return min(rows, key=lambda row: eye_to_point_dist(st, row["pos"]), default=None)
+
+
+def _reachable_live_fish(ex, st, rows):
+    """C-1412: prefer any other fish the current stance can already take."""
+    for row in sorted(rows, key=lambda row: eye_to_point_dist(st, row["pos"])):
+        if _entity_in_reach(ex, st, row["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE):
+            return row
+        if shore_reachable(ex, st, row):
+            return row
+    return None
+
+
+def _fish_cooldown_blocked(state, pos, message) -> EnvBlocked:
+    """C-1412: park the scanned water anchor and give the loop a 30s wake instead of a 0s Replan."""
+    _cool_fishing_water(state, pos)
+    card_hit("C-1412", f"{message}，冷却当前水域 30 秒")
+    return EnvBlocked(message, missing_predicate=_FISH_SWIM_PREDICATE, searched_volume="半径 8 格",
+                      wake_on="cooldown", retry_after_s=_FISH_SWIM_COOLDOWN_S)
 
 
 def _can_spend_bucket_iron(state):
@@ -1951,11 +1991,26 @@ class CatchAquaticMob(_OverworldSkill):
         )
         return hits[0], via_swim
 
+    def _swim_or_cool_fish(self, ex, state, ent, message="捞鱼站位不安全且附近没有已核验的安全水路，暂缓该水域"):
+        """C-1412: retry a bad water stance as a verified swim, else cool that water for 30s."""
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if _fishing_swim_allowed(state, st):
+            site = swim_site(ex, state, st, ent)
+            if site is not None:
+                card_hit("C-1412", "捞鱼站位不安全或目标游走，改走已核验的安全水路兜底捕捞")
+                yield from catch_from_water(ex, state, site, ent, _FISH_SPECIES, live_fish, _FISH_BUCKETS)
+                return True
+        raise _fish_cooldown_blocked(state, ent["pos"], message)
+
     def _approach_fish(self, ex, state, ent, radius):
         st = state.refresh_status(ex.client, max_age_s=0)
         if (st.get("on_ground") is True
                 and not (st.get("in_water") or st.get("submerged")) and shore_reachable(ex, st, ent)):
             return ent  # Existing C-1252 direct dry-bank catch.
+        if not fishing_stance_safe(state, st):
+            # C-1412: a wet/unsafe entry no longer burns a 0s Replan.
+            yield from self._swim_or_cool_fish(ex, state, ent)
+            return None
         _require_fishing_stance(state, st)
         moved = not _entity_in_reach(ex, st, ent["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE)
         if moved:
@@ -1967,12 +2022,36 @@ class CatchAquaticMob(_OverworldSkill):
             st = state.st
             if not nearby["ready"] or state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("靠近鱼时世界未就绪、已变化或被抢占")
+            targets = [row for row in nearby["entities"]
+                       if row.get("alive") is not False and live_fish(row)]
+            if not fishing_stance_safe(state, st):
+                # C-1412: the approach can itself leave the bot submerged or off the ground.
+                target = next((row for row in targets if row["id"] == ent["id"]), None)
+                target = target or _nearest_live_fish(st, targets)
+                if target is None:
+                    raise _fish_cooldown_blocked(state, ent["pos"], "靠近鱼后站位不安全且近场已无活鱼")
+                yield from self._swim_or_cool_fish(ex, state, target)
+                return None
             _require_fishing_stance(state, st)
-            ent = next((row for row in nearby["entities"] if row["id"] == ent["id"]
-                        and row.get("alive") is not False and live_fish(row)), None)
-            if ent is None or not _entity_in_reach(ex, st, ent["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE):
-                raise Replan("鱼已离开当前站位的交互距离或视线")
-            card_hit("C-1240", "移动到安全岸边站位后复核同一条鱼可触达")
+            target = next((row for row in targets if row["id"] == ent["id"]), None)
+            if target is not None and not _entity_in_reach(
+                    ex, st, target["pos"], _FISH_BUCKET_EYE_REACH, _WATER_PASSABLE):
+                target = None
+            if target is None:
+                target = _reachable_live_fish(ex, st, targets)
+            if target is not None:
+                if target["id"] == ent["id"]:
+                    card_hit("C-1240", "移动到安全岸边站位后复核同一条鱼可触达")
+                else:
+                    card_hit("C-1412", "原目标鱼游出交互距离，改捞近场另一条可触达活鱼")
+                return target
+            nearest = _nearest_live_fish(st, targets)
+            if nearest is not None:
+                # C-1412: every remaining fish drifted; take the nearest through a verified swim.
+                yield from self._swim_or_cool_fish(
+                    ex, state, nearest, "鱼已离开当前站位的交互距离或视线，暂缓该水域")
+                return None
+            raise _fish_cooldown_blocked(state, ent["pos"], "鱼已离开当前站位的交互距离或视线，暂缓该水域")
         elif (eye_to_point_dist(st, ent["pos"]) > ENTITY_EYE_REACH
               or (os.getenv("MCAGENT_CARD_HITS") and not ray_clear_to_point(ex, eye_pos(st), ent["pos"]))):
             card_hit("C-1240", "按透水视线和 4.5 格眼距直接用桶捕捞")
@@ -2007,7 +2086,10 @@ class CatchAquaticMob(_OverworldSkill):
                 if (err.missing_predicate != "visible_block:water"
                         or math.dist(feet_pos(state.st), ent["pos"]) <= min(fill_radius, 32)):
                     raise
+                buckets_before = sum(state.count(item) for item in _FISH_BUCKETS)
                 yield from self._approach_fish(ex, state, ent, radius)
+                if sum(state.count(item) for item in _FISH_BUCKETS) > buckets_before:
+                    return None  # C-1412: the swim fallback already caught the fish.
                 yield from fill_bucket()
             ent, via_swim = yield from self._find_fish(ex, state, radius, msg)
         if via_swim:
