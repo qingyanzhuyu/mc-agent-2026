@@ -286,6 +286,7 @@ def select_conservation_pick(
     high_pick = False
     reserve_covered = False
     spares = 0
+    iron_total = 0
     for row in inv.get("items") or ():
         if (not isinstance(row, Mapping) or not row.get("count")
                 or (offhand_slot is not None and row.get("slot") == offhand_slot)):
@@ -296,6 +297,8 @@ def select_conservation_pick(
         if reserve and left >= reserve:
             spares += 1  # Picks are unstackable; held is a mirror, not a separate tool.
         best[pick] = max(left, best.get(pick, 0))
+        if pick == "iron_pickaxe":
+            iron_total += left
         if pick not in CONSERVATION_PICKS:
             high_pick = True
             if reserve and left > reserve and shelter_mining:
@@ -328,17 +331,20 @@ def select_conservation_pick(
                 and best.get("diamond_pickaxe", 0) >= max(300, fast_pick_reserve + 200)):
             card_hit("C-1627", f"普通开凿跳过高耐久钻镐，改用 {pick}")
         return pick
-    # 12-05 赛后：调用方只放行高阶镐时（diamond._terrain_picks 的 C-1044 快镐路径），背包里还有能用的
-    # 石/铜镐就别拿铁镐挖普通岩层——交回调用方走石镐预算，铁镐留给钻矿。没有便宜镐时才显式选铁镐（C-1627）。
-    cheap_left = max((best.get(pick, 0) for pick in CONSERVATION_PICKS), default=0)
-    if "iron_pickaxe" in allowed_picks and (not reserve or shelter_mining) and cheap_left < minimum:
+    # 12-05 赛后：C-1627 用铁镐顶替原 C-1044 快镐里的钻镐，但门槛照旧——
+    # 快镐路径（fast_pick_reserve）只在铁镐合计耐久富余、或原先会动用的钻镐/下界合金镐耐久富余时才点名铁镐，
+    # 否则交回调用方走石镐预算或补石镐，免得把挖钻要用的铁镐磨在普通岩层上；
+    # 普通路径上包里还有能用的石/铜镐时同样不改用铁镐。
+    if fast_pick_reserve is not None:
+        use_iron = (iron_total >= max(350, fast_pick_reserve + 250)
+                    or max(best.get("diamond_pickaxe", 0), best.get("netherite_pickaxe", 0))
+                    >= max(300, fast_pick_reserve + 200))
+    else:
+        use_iron = max((best.get(pick, 0) for pick in CONSERVATION_PICKS), default=0) < minimum
+    if "iron_pickaxe" in allowed_picks and (not reserve or shelter_mining) and use_iron:
         iron_left = held_left if held_name == "iron_pickaxe" else best.get("iron_pickaxe", 0)
         backup_left = max(best.get("diamond_pickaxe", 0), best.get("netherite_pickaxe", 0))
-        # 快镐路径（fast_pick_reserve）上，没有钻石/下界合金镐兜底时仍按原 C-1044 门槛只花富余的铁镐耐久，
-        # 不够就交回调用方补石镐，免得把挖钻要用的铁镐磨在普通岩层上（12-05 赛后）。
-        spare_iron = backup_left > 0 or fast_pick_reserve is None or iron_left >= max(350, fast_pick_reserve + 250)
-        if (spare_iron and iron_left >= minimum
-                and max(iron_left - minimum, backup_left) >= max(reserve, fast_pick_reserve or 0)):
+        if iron_left >= minimum and max(iron_left - minimum, backup_left) >= max(reserve, fast_pick_reserve or 0):
             card_hit("C-1627", "普通开凿显式选铁镐，保留钻镐或下界合金镐")
             return "iron_pickaxe"
     return None

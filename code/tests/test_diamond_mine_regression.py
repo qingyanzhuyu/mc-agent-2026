@@ -180,9 +180,10 @@ class ConservationDigTests(unittest.TestCase):
         self.assertEqual(world.tools, [(IRON, 36), (STONE, 0)])
 
     def test_diamond_descent_spends_surplus_wear_without_restocking_stone(self):
-        # C-1627 起普通岩层不再先用富余的钻石镐（原 C-1044 快镐）：先用完能用的石镐，再交给剩下的镐；都不补石镐
+        # C-1627 起普通岩层不再先用富余的钻石镐（原 C-1044 快镐）：有铁镐时用铁镐顶替，没有铁镐时先用完
+        # 能用的石镐再交给钻镐；都不补石镐
         cases = (
-            ([(DIAMOND, 1000), (IRON, 120)], 100, None, [STONE] * 3),
+            ([(DIAMOND, 1000), (IRON, 120)], 100, None, [IRON] * 3),
             ([(DIAMOND, 1000)], 1, None, [STONE, DIAMOND, DIAMOND]),
             ([(DIAMOND, 300)], 1, 100, [STONE, DIAMOND, DIAMOND]),
             ([(DIAMOND, 30), (IRON, 200), (IRON, 150)], 1, 100, [IRON] * 3),
