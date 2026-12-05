@@ -107,7 +107,7 @@ from ..skills.pick_budget import (
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES, _ingredient_items
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
-from ..skills.shelter_descent import COVERED_MINING_STAIR
+from ..skills.shelter_descent import COVERED_MINING_STAIR, deep_covered_mine_entry
 from ..skills.shelter_site import ShelterTerrainBlocked
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
@@ -5849,11 +5849,14 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         if return_pending(state):
             return None
-        if (state.hp < 14.0 and _night_recovery_allowed(state, st) and st.get("pos")
-                and is_in_known_mine(state, st["pos"], require_record=True)
-                and (work := self._choose_night_mining_skill(state, covered=True)) is not None):
-            card_hit("C-285", "夜间中低血且有食，继续已知覆盖矿道作业")
-            return work
+        if state.hp < 14.0 and _night_recovery_allowed(state, st) and (pos := st.get("pos")):
+            recorded = is_in_known_mine(state, pos, require_record=True)
+            if recorded or deep_covered_mine_entry(state, pos):
+                if work := self._choose_night_mining_skill(state, covered=True, covered_diamond_only=not recorded):
+                    card_hit("C-285", "夜间中低血且有食，继续已知覆盖矿道作业")
+                    if not recorded:
+                        card_hit("C-1623", "夜间低血分派覆盖采钻，未因深层末端缺档转入等待")
+                    return work
         return None if underground else self._choose_night_pickaxe(state, st)
 
     def _ready_restricted_work(self, skill: Skill, state: State) -> Optional[Skill]:
@@ -5926,6 +5929,7 @@ class RulePlanner:
     def _choose_night_mining_skill(
         self, state: State, *, diamond: Optional[tuple[Skill, Optional[str]]] = None,
         covered: bool = False, shelter: Optional[dict] = None,
+        covered_diamond_only: bool = False,
     ) -> Optional[PlanDecision]:
         """通过夜间安全检查后，先兑现就地铁甲，再推进已知矿道的钻石阶段。"""
         quota = self._post_diamond_quota(state)
@@ -6018,7 +6022,7 @@ class RulePlanner:
                 if self._ready_restricted_work(mine, state) is not None:
                     return PlanDecision(mine, "rule", "保留封口，从覆盖矿道继续采钻")
 
-        if pick in STONE_OR_BETTER_PICKS and not (
+        if not covered_diamond_only and pick in STONE_OR_BETTER_PICKS and not (
             covered and (has_active_iron_lease(state) or self.environment_block("covered:smelt_iron"))
         ):
             needs_gear, shortfall = self._night_iron_need(state)

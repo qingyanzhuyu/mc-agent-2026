@@ -92,7 +92,7 @@ from .ore_ledger import (
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, craft_recipe
 from .registry import register
-from .shelter_descent import COVERED_MINING_STAIR, CoveredMining
+from .shelter_descent import COVERED_MINING_STAIR, CoveredMining, deep_covered_mine_entry
 from .shelter_work import (
     _mining_site, _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
     shelter_mining_safety_pause, shelter_seals_intact,
@@ -1183,6 +1183,31 @@ def _remember_sealed_diamond_descent(ex, state, memo, shelter, route, *, scope, 
     return saved is not None
 
 
+def _remember_covered_diamond_descent(ex, state, route, *, shelter, scope, epoch):
+    if (scope[0] != "overworld" or len(route) < 2 or route[-1][1] > DIAMOND_SHAFT_RESUME_Y
+            or not _same_descent_context(ex, state, scope, epoch)):
+        return
+    memo = _world_memo(state)
+    previous = memo.get_mine_shaft()
+    tip = route[-1]
+    recorded = memo.mine_tread_recorded(tip)
+    if shelter is not None:
+        _remember_sealed_diamond_descent(ex, state, memo, shelter, route, scope=scope, epoch=epoch)
+    else:
+        remember_shaft_descent(ex, state, route, scope=scope, epoch=epoch, surface_entry=False, checkpoint=True)
+    if not _same_descent_context(ex, state, scope, epoch):
+        return
+    if memo.get_mine_shaft() != previous:
+        card_hit("C-1623", "覆盖采钻退出时保存实走的深层主井延伸")
+    elif not recorded:
+        if not memo.mine_tread_recorded(tip):
+            if len(set(route)) != len(route) or not all(_stair_edge(a, b) for a, b in zip(route, route[1:])):
+                return
+            # No proven entrance: keep the walked segment without promoting a new primary shaft.
+            memo.remember_mine_segment(route[0], route=route)
+        card_hit("C-1623", "覆盖采钻退出时将已走干阶保存在矿道网")
+
+
 def _shelter_columns(info):
     reserved = [info["pos"], info["cap"], *_seal_cells(info),
                 *info.get("exit_cells", ()), *info.get("work_stations", {}).values()]
@@ -1255,11 +1280,15 @@ def _mining_safety_block(state, st, *, covered=False) -> str:
     if is_night_shelter_window(st):
         if not diamond_night_site(state, st):
             if (covered and shelter_at_stance(state, st) is None
-                    and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0, verify_isolation=True)
-                    and is_in_known_mine(state, st["pos"], require_record=True)):
+                    and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0, verify_isolation=True)):
+                recorded = is_in_known_mine(state, st["pos"], require_record=True)
+                if not recorded and not deep_covered_mine_entry(state, st["pos"]):
+                    return "夜间采钻须从已知安全矿道或封口避难坑开始"
                 attached = _shelter_trail(state, st)[0]
                 if attached is not None and shelter_mining_safety_pause(state, attached):
                     return "封口矿道正在等待安全状态稳定"
+                if not recorded:
+                    card_hit("C-1623", "覆盖采钻放行通过安全复核的深层未登记矿道")
                 return ""  # Only the planner's restricted execution path accepts this stance.
             return "夜间采钻须从已知安全矿道或封口避难坑开始"
     elif (shelter := shelter_at_stance(state, st)) is not None and not shelter.get("exit_plan"):
@@ -1814,12 +1843,13 @@ class MineDiamond(Skill):
         if covered_work:
             trail_scope = state.world_scope()
             night_work = True
-            cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter)
+            cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter, allow_deep_resume=True)
             prospect_epoch = cover.epoch
             lowest_y = cover.origin[1]
             shelter = cover.info
             if shelter is not None and shelter_mining_safety_pause(state, shelter):
                 raise Replan("洞内开凿仍在等待安全状态稳定")
+            prefix = _shelter_trail(state, state.st)[1] if shelter is not None else ()
 
             def remember_covered_trail(*, checkpoint=False):
                 if shelter is None or not state.st.get("pos"):
@@ -1856,7 +1886,11 @@ class MineDiamond(Skill):
                     before_pickup=clear_covered_pickup,
                 ))
             finally:
-                remember_covered_trail()
+                if len(cover.walked_stair) > 1:
+                    route = [*map(_cell, prefix[:-1]), *cover.walked_stair] if prefix else cover.walked_stair
+                    _remember_covered_diamond_descent(
+                        ex, state, route, shelter=shelter, scope=trail_scope, epoch=cover.epoch,
+                    )
             if state.count("diamond") < goal_qty:
                 yield self._partial(initial, state.count("diamond"), goal_qty)
                 raise EnvBlocked("覆盖矿道未采齐钻石", missing_predicate=COVERED_MINING_STAIR,

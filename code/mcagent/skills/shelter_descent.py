@@ -7,6 +7,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
 from .camp_plan import is_protected_cell
+from .diamond_trip import DIAMOND_SHAFT_RESUME_Y
 from .items import AIR, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, record_mine_trail, recorded_mine_waypoints
 from .mine_shaft import horizontal_step
@@ -35,10 +36,15 @@ def _unread(block) -> bool:
     return not name or name in ("occluded", "unknown")
 
 
+def deep_covered_mine_entry(state, pos) -> bool:
+    return bool(pos and state.world_scope()[0] == "overworld" and pos[1] <= DIAMOND_SHAFT_RESUME_Y
+                and is_in_known_mine(state, pos, recorded_only=False))
+
+
 class CoveredMining:
     """One restricted prospecting run and the return cells it must not cut."""
 
-    def __init__(self, ex, state, *, from_shelter):
+    def __init__(self, ex, state, *, from_shelter, allow_deep_resume=False):
         self.ex, self.state = ex, state
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.from_shelter = from_shelter
@@ -53,7 +59,9 @@ class CoveredMining:
         else:
             st = self.check_stance()
             if not is_in_known_mine(state, st["pos"], require_record=True):
-                raise Replan("中低血夜间作业仅限已确认的地下矿道")
+                if not (allow_deep_resume and deep_covered_mine_entry(state, st["pos"])):
+                    raise Replan("中低血夜间作业仅限已确认的地下矿道")
+                card_hit("C-1623", "深层未登记站位通过现场复核，开始覆盖采钻")
             # A later run starting on this stair must still preserve the shelter and its exit reserve.
             info = state.get_sealed_shelter()
             if info and info.get("cap") and info.get("dim") == self.scope[0]:
@@ -69,6 +77,7 @@ class CoveredMining:
                         self.check_stance()
                         break
         self.origin = block_cell(st["pos"])
+        self.walked_stair = [self.origin]
 
     def _set_shelter(self, info):
         self.info = info
@@ -236,6 +245,7 @@ class CoveredMining:
             raise Replan("未确认覆盖矿道的落脚点")
         record_mine_trail(self.state, [st["pos"], dest], scope=self.scope, extend=True,
                           shelter=self.info is not None)
+        self.walked_stair.append(landing)
         if level:
             card_hit("C-953", "无安全下阶时确认封闭水平切入，已记入回返矿道")
         x, y, z = origin
