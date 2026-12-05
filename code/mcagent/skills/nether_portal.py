@@ -625,8 +625,10 @@ def build_pattern(ex, state, frame, *, stand, limit=None):
                 raise
             yield rec("dig", dug, pos=list(pos), purpose="portal_scaffold")
             state.refresh_inventory(ex.client)
-            if _name(ex, pos) not in AIR or state.count(support) < before + 1:
-                raise Replan("未确认临时施工支撑已拆除并回收")
+            if _name(ex, pos) not in AIR:
+                raise Replan("未确认临时施工支撑已拆除")
+            if state.count(support) < before + 1:
+                card_hit("C-1633", "临时支撑已清空，未拾取掉落也继续补框")
             index += 1
             continue
         if not _attachment(ex, pos):

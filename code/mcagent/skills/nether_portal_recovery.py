@@ -77,9 +77,10 @@ def needs_surface_portal_cast(state) -> bool:
 
 
 def _partial_observation_block():
+    card_hit("C-1633", "半成品门观察未确认，20 秒后重试")  # card_hit 在入口：本函数只在生成该退避时调用
     return EnvBlocked("暂未确认半成品门框，保留原门位而不另选址",
                       missing_predicate="partial_portal_observation", searched_volume="半成品门框及原施工站位",
-                      wake_on="cooldown", retry_after_s=90)
+                      wake_on="cooldown", retry_after_s=20)
 
 
 def _reach_partial_portal(ex, state, row):
@@ -98,9 +99,14 @@ def _reach_partial_portal(ex, state, row):
                                                approach=row.stand, surface=surface, follow_surface_grade=surface,
                                                final_stands=safe_stand, cool_on_failure=False)
         except (LandmarkRouteBlocked, NavRouteBlocked) as err:
-            cool_site(state, "partial", frame, err)
-            raise _partial_observation_block() from err
-        start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
+            after = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
+            if sum(abs(a - b) for a, b in zip(after, row.stand)) > 8:
+                cool_site(state, "partial", frame, err)
+                raise _partial_observation_block() from err
+            start = after
+            card_hit("C-1633", "原施工站位不可达，但已进八格内，改走局部干路续建")
+        else:
+            start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
 
     ring, inside = frame.ring, frame.inside
     names = mining_names(ex, (*ring, *inside), state=state, force=True)

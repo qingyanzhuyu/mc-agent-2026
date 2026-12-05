@@ -73,6 +73,12 @@ def site_category(kind, frame):
 
 
 def site_cooling(state, kind, frame):
+    if kind == "partial":
+        if memo_for(state).is_blocked(frame.base, category=site_category(kind, frame),
+                                      unreachable_cooldown_s=20, repeated_unreachable_cooldown_s=20):
+            card_hit("C-1633", "半成品门位按 20 秒冷却")
+            return True
+        return False
     return memo_for(state).is_blocked(frame.base, category=site_category(kind, frame),
                                      unreachable_cooldown_s=90, repeated_unreachable_cooldown_s=180)
 
