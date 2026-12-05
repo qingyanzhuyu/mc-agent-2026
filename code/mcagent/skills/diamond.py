@@ -84,7 +84,7 @@ from .night_shelter import (
 )
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
-    OVERWORLD_ALL_ORES, _walk_edge, ore_category,
+    OVERWORLD_ALL_ORES, REDSTONE_STOCK_TARGET, _walk_edge, ore_category,
     query_harvestable_memo_ores, record_ore_observations, required_picks_for_ore, walk_dry_ore_route,
 )
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
@@ -161,8 +161,8 @@ _SHAFT_APPROACH_RADIUS = 64.0
 LAPIS_ORES = frozenset(("lapis_ore", "deepslate_lapis_ore"))
 REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
 _REDSTONE_MAX_Y = 15
-_REDSTONE_TARGET = 6
-_REDSTONE_QUOTA_BLOCKS = 2
+_REDSTONE_TARGET = REDSTONE_STOCK_TARGET
+_REDSTONE_QUOTA_BLOCKS = 4
 _DESCENT_NON_REDSTONE_ORES = DESCENT_SIDE_ORES - REDSTONE_ORES
 BONUS_ORES = LAPIS_ORES | REDSTONE_ORES
 _BONUS_ORE_INFO = {
@@ -757,6 +757,7 @@ def collect_bonus_ores(
     keep_last_pick: bool = False,
     optional_space: bool = False,
     dig_guard=None,
+    night_enclosed: bool = False,
 ) -> Generator[dict, None, int]:
     """Spend bounded ore quotas separately; lapis needs a confirmed pickup within two breaks."""
     status = _safe_status(ex, state, "overworld")
@@ -765,7 +766,7 @@ def collect_bonus_ores(
     prioritize_lapis = lapis_quota and needs_lapis and origin[1] <= 0
     redstone_allowed = (origin[1] <= _REDSTONE_MAX_Y and redstone_limit > 0
                         and state.count("redstone") < _REDSTONE_TARGET
-                        and not is_night_shelter_window(status))
+                        and (night_enclosed or not is_night_shelter_window(status)))
     prioritize_redstone = redstone_quota and redstone_allowed
     if origin[1] > 0:
         max_blocks = 0
@@ -855,7 +856,8 @@ def collect_bonus_ores(
             break
         stand = _safe_status(ex, state, "overworld")
         stand_cell = _cell(stand["pos"])
-        if is_redstone and (stand_cell[1] > _REDSTONE_MAX_Y or is_night_shelter_window(stand)
+        if is_redstone and (stand_cell[1] > _REDSTONE_MAX_Y
+                            or (not night_enclosed and is_night_shelter_window(stand))
                             or state.count("redstone") >= _REDSTONE_TARGET
                             or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
             continue
@@ -2545,7 +2547,12 @@ class MineDiamond(Skill):
 
         def sweep_redstone(cell, *, blocks=None, tried=None, dig_guard=None):
             nonlocal mined_redstone
-            if (night_work or cell[1] > _REDSTONE_MAX_Y or (dig_guard is None and cell in redstone_scan_cells)
+            # C-1532: an enclosed mine tread is dry, roofed ground at any hour; a redstone face
+            # beside the descent/branch is exactly the cheap Y<=15 stock the side goals need.
+            enclosed = (night_work and shelter is not None and shelter.get("kind") == MINE_SHELTER
+                        and state.is_in_sealed_shelter())
+            if ((night_work and not enclosed) or cell[1] > _REDSTONE_MAX_Y
+                    or (dig_guard is None and cell in redstone_scan_cells)
                     or mined_redstone >= _REDSTONE_QUOTA_BLOCKS or state.count("redstone") >= _REDSTONE_TARGET
                     or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
                 return 0
@@ -2557,8 +2564,10 @@ class MineDiamond(Skill):
             mined = (yield from within_budget(collect_bonus_ores(
                 ex, state, protected=path, tried=tried, observed=observed, max_blocks=0,
                 lapis_quota=False, redstone_quota=True, redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
-                keep_last_pick=True, dig_guard=dig_guard,
+                keep_last_pick=True, dig_guard=dig_guard, night_enclosed=enclosed,
             ), optional=True, preserve_prospect=True)) or 0
+            if mined and enclosed:
+                card_hit("C-1532", f"封口矿道下探/支道旁顺手采红石 {mined} 块，库存 {state.count('redstone')}")
             mined_redstone += mined
             return mined
 

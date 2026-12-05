@@ -13,14 +13,18 @@ from .enchant import (
 from .field import scan_entities
 from .mine_shelter import _boundary_open, _picks, check_mine_seals
 from .night_shelter import mine_side_trip_seals, safe_for_night_work, shelter_at_stance
-from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record, query_harvestable_memo_ores
+from .ore_ledger import (
+    IRON_OR_BETTER_PICK_ORDER, REDSTONE_STOCK_TARGET, mine_reachable_ores_and_record,
+    query_harvestable_memo_ores, walk_dry_ore_route,
+)
 from .registry import register
-from .sightline import block_cell, block_center
+from .side_tunnel import SEALED_TUNNEL_STEPS, sealed_tunnel_toward
+from .sightline import DIG_EYE_REACH, block_cell, block_center, eye_to_block_dist
 from .world_memo import CATEGORY_BLOCKS, memo_for
 
 _COW_ANCHOR_KINDS = ("cow", "cow_flock")
 _ORE_RADIUS = 6.0  # Same bounded, dry ore sweep as gather_enchant_lapis.
-_REDSTONE_RADIUS = 20.0
+_REDSTONE_RADIUS = 48.0  # C-1532: memo redstone up to 48 away may still be worth one sealed tunnel.
 _NO_COWS = "近场无可复核的成年牛或已知牛群"
 
 
@@ -115,6 +119,7 @@ class _GatherLocalOre(Skill):
     unavailable: str
     radius = _ORE_RADIUS
     allow_sealed_mine = False
+    approach_steps = 0
 
     @classmethod
     def _ores(cls, state, st):
@@ -138,11 +143,23 @@ class _GatherLocalOre(Skill):
     def can_start(self, state):
         return state.count(self.item) < self.args["count"] and not self.blocked(state)
 
+    def _open_approach(self, ex, state, *, st, shelter, origin, candidates):
+        """Bring a farther memo ore into sweep reach before giving up (subclasses opt in)."""
+        yield from ()
+        return False
+
+    def _stock_reached(self, state):
+        """Record that this stock covers the downstream side goals (subclasses opt in)."""
+        yield from ()
+
     def run(self, ex, state):
         st = state.refresh_status(ex.client, max_age_s=0)
         scope, epoch = state.world_scope(), ex._preempt_epoch
         state.refresh_inventory(ex.client)
+        self._approach_left = self.approach_steps
+        self._approach_progress = False
         needed, stock = self.args["count"], state.count(self.item)
+        initial_stock = stock
         if stock >= needed:
             return
         candidates = self._ores(state, st)
@@ -181,28 +198,72 @@ class _GatherLocalOre(Skill):
                 yield step
             current = state.count(self.item)
             if current <= stock:
+                if (yield from self._open_approach(
+                    ex, state, st=st, shelter=shelter, origin=origin, candidates=candidates,
+                )):
+                    self._approach_progress = True
+                    fresh = state.snapshot()
+                    if not fresh.get("pos"):
+                        break
+                    st, origin = fresh, block_cell(fresh["pos"])
+                    candidates = self._ores(state, st)
+                    if candidates:
+                        continue
                 break
             card_hit("C-1254", f"沿近场核验干路从记忆矿点顺采 {self.item} 入包")
             if current >= needed:
+                yield from self._stock_reached(state)
                 return
             stock, st = current, state.snapshot()
             if not st.get("pos") or block_cell(st["pos"]) != origin:
                 break  # Do not turn a verified drift into a new search origin.
             candidates = self._ores(state, st)
+        if getattr(self, "_approach_progress", False) and state.count(self.item) <= initial_stock:
+            # A bounded tunnel/move batch advanced; the next dispatch starts from the new tread
+            # instead of burning a 0 s failure on the same unreachable memo point.
+            return
         raise Replan(f"近场已知矿点未能安全补齐 {self.item} 库存")
 
 
 @register
 class GatherRedstone(_GatherLocalOre):
     name = "gather_redstone"
-    description = "沿近场核验干路顺采已观察的红石矿"
+    description = "先顺采已观察红石，再由封口矿道修短支道补记忆矿点"
     goal = "acq:redstone"
-    params = {"count": Param(int, "背包红石目标总数", default=12, min=1, max=12)}
+    params = {"count": Param(int, "背包红石目标总数", default=REDSTONE_STOCK_TARGET, min=1, max=12)}
     item = "redstone"
     category = "redstone_ore"
     radius = _REDSTONE_RADIUS
     allow_sealed_mine = True
+    approach_steps = SEALED_TUNNEL_STEPS
     unavailable = "近场无可安全顺采的已知红石矿"
+
+    def _stock_reached(self, state):
+        hit = (f"本号红石库存已达 {state.count('redstone')} 个（目标 {self.args['count']}），"
+               f"指南针/靶子/合成器等共用，不再为同一缺口重复补")
+        card_hit("C-1532", hit)
+        yield from ()
+
+    def _open_approach(self, ex, state, *, st, shelter, origin, candidates):
+        if self._approach_left <= 0:
+            return False
+        if shelter is not None:
+            moved = yield from sealed_tunnel_toward(
+                ex, state, shelter, st, candidates, steps=self._approach_left, max_reach=self.radius,
+            )
+            if moved:
+                self._approach_left = 0
+            return moved
+        target = min((cell for _name, cell in candidates), key=lambda cell: eye_to_block_dist(st, cell))
+        if eye_to_block_dist(st, target) <= 18.0:
+            return False  # Already inside the sweep's own 20-block dry step budget.
+        walked = yield from walk_dry_ore_route(
+            ex, state, target, reach=DIG_EYE_REACH, max_radius=self.radius, require_pickup=True,
+        )
+        if walked:
+            self._approach_left = 0
+            card_hit("C-1532", f"沿已核验干路走到 {self.radius:g} 格内记忆红石矿旁再顺采")
+        return walked
 
 
 @register

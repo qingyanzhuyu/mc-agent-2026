@@ -10,6 +10,7 @@ from mcagent.skills.mine_shelter import KIND, mine_enclosed_branch, mine_work_sa
 from mcagent.skills.night_shelter import (
     DEEP_MINE_NO_FOOD_MINE_FLOOR, _mine_refuge_hostiles_isolated, _night_mine_hostile_blocker,
 )
+from mcagent.skills.ore_ledger import record_ore_observations
 from mcagent.skills.testing import drive
 from test_underground_night import MineWorld, actions
 
@@ -134,6 +135,36 @@ class MineShelterWorkTests(unittest.TestCase):
         self.assertEqual(saved["breach_plugs"], ((0, y - 3, 3),))
         # A fresh breach already ends the batch; never retreat and cut a second hole the same night.
         self.assertNotIn(("dig", (-1, y - 2, 1)), actions(world))
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_nearby_recorded_redstone_is_dug_before_the_diamond_batch_moves_on(self):
+        # C-1532: a sealed-mine batch dispatched for diamonds still spends a redstone face
+        # that the radar already recorded beside its tread.
+        world, ex, state, info, root, t1, t2 = sealed_stair()
+        y = world.y
+        ore = (0, y - 1, 3)
+        world.blocks[ore] = "deepslate_redstone_ore"
+        record_ore_observations(state, [{"name": "deepslate_redstone_ore", "pos": list(ore)}])
+        dig = world.dig
+
+        def dig_with_redstone(pos, collect=True, *, tool=None, stop_on=None):
+            result = dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+            if tuple(pos) == ore and collect:
+                world.items["redstone"] = world.items.get("redstone", 0) + 4
+                result["gained"] = {"redstone": 4}
+            return result
+
+        world.dig = dig_with_redstone
+
+        def pickup_space():
+            yield from ()
+
+        drive(mine_enclosed_branch(
+            ex, state, info, ores=DIAMOND_ORES, picks=IRON, descent_only=True, before_pickup=pickup_space,
+        ), ex)
+
+        self.assertEqual(state.count("redstone"), 4)
+        self.assertIn(("dig", ore), actions(world))
         self.assertTrue(state.is_in_sealed_shelter())
 
     def test_sealed_mine_low_food_floor_applies_only_to_verified_treads(self):
