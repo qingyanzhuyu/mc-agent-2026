@@ -519,11 +519,11 @@ def choose_critical_food(rules, state, *, local_work=None):
 
     if local_work is not None and low_food_work_release(state, st):
         card_hit("C-1570", f"残血无粮且补粮/外迁受阻：放行本地 {local_work.skill.name} 先做工具，不再换成 food_recheck")
-        return local_work
+        return replace(local_work, low_food_local_work=True)
     if (work := choose_low_food_work(rules, state, st)) is not None:
         card_hit("C-1555", f"补粮与外迁都受阻：白天 16 格无敌，改派 {work.name} 而不是 food_recheck 空等")
-        return PlanDecision(work, "rule", "残血无粮但白天无敌：先砍树/做工具，不做空等",
-                            objective_deferred=True)
+        return PlanDecision(work, "rule", f"残血无粮但白天无敌：先做 {work.name}，不做空等",
+                            objective_deferred=True, low_food_local_work=True)
     return PlanDecision(None, "idle", "残血且本地补给和外迁受阻，短期复核",
                         objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
                         blocked_goal_id="gather_food", cooldown_remaining_s=FOOD_RECHECK_S)

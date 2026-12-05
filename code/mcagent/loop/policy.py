@@ -378,6 +378,7 @@ class PlanDecision:
     filler: bool = False
     work_budget_s: Optional[float] = None
     focused_env_relocation: bool = False
+    low_food_local_work: bool = False
 
     @property
     def mine_recovery(self) -> bool:
@@ -2297,9 +2298,10 @@ class RulePlanner:
                     gated = choose_critical_food(
                         self, state, local_work=choice if skill.name in _LOW_FOOD_LOCAL_WORK else None,
                     )
-                if gated is not choice:
+                if gated.skill is not skill:
                     return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
                                    objective_trigger=choice.objective_trigger)
+                choice = gated
         if self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state):
             if skill.name in _SURFACE_TRIP_SKILLS or skill.name == DecoratedPotSherds.name:
                 card_hit("C-1161", f"地下暂不派发地表任务 {skill.name}，交由返表门控")
@@ -7439,6 +7441,9 @@ class CampaignPlanner:
             name, args = "gather_wood", {"count": shortfall if axe_ready else min(4, shortfall)}
             reason = f"下矿前木料不足 ({logs}/{PRE_MINE_LOG_EQUIV} 等效原木)，先在地表补木"
             deficit = 4 * shortfall - total_planks(state) % 4
+        if choice.low_food_local_work and total_logs(state) >= opening_window.OPENING_LOGS:
+            card_hit("C-1591", f"本地 {choice.skill.name} 已有开局原木，跳过下矿行前补木")
+            return choice
         if name == "gather_wood" and fuel_short:
             args = {**args, "count": max(fuel_short, args["count"])}
             reason = "下矿或炼铁前先补四块原木或八个煤的燃料底仓"

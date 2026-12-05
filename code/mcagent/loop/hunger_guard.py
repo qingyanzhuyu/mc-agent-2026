@@ -20,7 +20,7 @@ from ..skills.night_shelter import (
 )
 from ..skills.recipes import EDIBLE_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.camp_plan import COOKED_FOOD_ORDER
-from ..skills.items import bare, best_pickaxe
+from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from ..skills.sightline import block_center
 from ..skills.surface_return import is_underground
 from ..skills.survival_farm import _has_farm_tools
@@ -236,13 +236,43 @@ def low_food_work_release(state: State, st: Mapping) -> bool:
             and _day_food_safe(state, st))
 
 
+def _choose_stocked_low_food_work(rules, state: State):
+    from ..skills.iron import SmeltIron
+    from .goals import check_item_expr
+    from .side_iron import furnace_worksite
+    from .starter_skills import starter_kit_stone_shortfall
+
+    stock_only = SmeltIron.has_iron_input(state)
+    # Without carried input, only reuse the iron skill's in-place surface mode.
+    # A general smelt_iron order can start a shaft even when a nearby ore was seen.
+    if stock_only or SmeltIron._start_check(state)[1]:
+        furnace_ready, can_craft_locally = furnace_worksite(state, rules.station_client, check_table=True)
+        if furnace_ready:
+            if (work := rules._try_make("smelt_iron", {"stock_only": stock_only}, state)) is not None:
+                card_hit("C-1591", "低血有木有石镐，冶炼随身铁料" if stock_only else "低血有木有石镐，只采原地露铁")
+                return work
+        elif can_craft_locally:
+            if (work := rules._try_make("craft_gear", {"item": "furnace"}, state)) is not None:
+                card_hit("C-1591", "低血有木有石镐，先就地合炉再炼铁")
+                return work
+    else:
+        furnace_ready = check_item_expr(state, "@furnace_ready>=1")
+
+    if (shortfall := starter_kit_stone_shortfall(state, furnace_ready=furnace_ready)) > 0:
+        if (work := rules._try_make("mine_stone", {"count": shortfall}, state)) is not None:
+            card_hit("C-1591", f"低血有木有石镐，改采开局套装缺少的 {shortfall} 块圆石")
+            return work
+    return None
+
+
 def choose_low_food_work(rules, state: State, st: Mapping):
-    """残血无粮、补粮与外迁都派不出去时，白天 16 格无敌就先做能落地的开局活。
+    """残血无粮、补粮与外迁都派不出去时，白天 16 格无敌就先推进本地作业。
 
     依据 C-1555：饱食 >0 不会饿死，原样空等 15 秒一次 food_recheck 只会让新号
     10 分钟拿不到木镐/石镐。真饿到 food==0 或附近有怪时仍交回补粮/避险。
     """
     from .policy import _SURVIVAL_SWORDS
+    from .starter_skills import total_logs
 
     if not low_food_work_release(state, st):
         return None
@@ -257,7 +287,13 @@ def choose_low_food_work(rules, state: State, st: Mapping):
     except Replan:
         work = None
     if work is None:
-        work = rules._try_make("gather_wood", {"count": OPENING_LOGS}, state)
+        if total_logs(state) < OPENING_LOGS:
+            work = rules._try_make("gather_wood", {"count": OPENING_LOGS}, state)
+        else:
+            if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
+                work = _choose_stocked_low_food_work(rules, state)
+            if work is None:
+                card_hit("C-1591", "原木已够且暂无可派本地作业，跳过兜底砍树")
     if work is not None:
         card_hit("C-1555", f"残血无粮但白天 16 格无敌：先做 {work.name}，不做 food_recheck 空等")
     return work
