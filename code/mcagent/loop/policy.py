@@ -3275,8 +3275,12 @@ class RulePlanner:
                     if not probe and need > PORTAL_OBSIDIAN_COUNT:
                         card_hit("C-1630", "建门前有附魔台缺口，先补齐 14 块黑曜石再造门")
                     return supply, reason, None
-                key = MineObsidian(count=need).cooldown_key(state)
-                if stock < PORTAL_OBSIDIAN_COUNT or (remaining is None and self.environment_block(key) is None):
+                if stock < PORTAL_OBSIDIAN_COUNT:
+                    return None, why, remaining
+                if (memo.query("obsidian", include_unreachable=True) or memo.lava_candidates()
+                        or any(pool.status == "bad" for pool in memo.lava_pools(include_unavailable=True))):
+                    if not probe and remaining is not None:
+                        card_hit("C-1631", "仍有黑曜石或岩浆线索，等待补满 14 块的采集冷却")
                     return None, why, remaining
             supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:

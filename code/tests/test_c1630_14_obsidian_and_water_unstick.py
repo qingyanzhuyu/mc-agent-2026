@@ -8,22 +8,41 @@ from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.nether import MineObsidian
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from test_cast_shallow_water import status
 from test_escape_water import EscapeWorld
 import test_portal_enchant_obsidian as portal_tests
 
 
 class PortalAndWaterTests(unittest.TestCase):
-    def test_stock_before_building_and_keep_ten_block_cooldown_fallback(self):
+    def test_waits_for_fourteen_obsidian_while_either_lead_remains(self):
+        goal = GOAL_MAP["enter_the_nether"]
+        for lead in ("obsidian", "lava_source"):
+            with self.subTest(lead=lead):
+                planner, state = portal_tests.PortalEnchantObsidianTests.setup_trip(
+                    self, "pending", obsidian=10, water_bucket=1,
+                )
+                memo = memo_for(state)
+                if lead == "lava_source":
+                    memo.mark_depleted((2, 63, 0), category="obsidian")
+                    memo.record_seen("lava_source", "lava", (3, 63, 0))
+                key = MineObsidian(count=14).cooldown_key(state)
+                with patch.dict(_COOLDOWN, {key: 1002}), patch.object(time, "time", return_value=1000) as clock:
+                    skill, reason, remaining = planner._diagnose_goal_skill(goal, goal.args_dict, state)
+                    self.assertIsNone(skill, reason)
+                    self.assertEqual(remaining, 2)
+                    clock.return_value = 1002
+                    skill, reason, _ = planner._diagnose_goal_skill(goal, goal.args_dict, state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual((skill.name, skill.args["count"]), ("mine_obsidian", 14))
+
+    def test_falls_back_to_ten_block_portal_when_both_leads_are_consumed(self):
         planner, state = portal_tests.PortalEnchantObsidianTests.setup_trip(self, "pending", obsidian=10)
         goal = GOAL_MAP["enter_the_nether"]
-        skill, reason, _ = planner._diagnose_goal_skill(goal, goal.args_dict, state)
-        self.assertIsNotNone(skill, reason)
-        self.assertEqual((skill.name, skill.args["count"]), ("mine_obsidian", 14))
-        with patch.dict(_COOLDOWN, {MineObsidian(count=14).cooldown_key(state): time.time() + 60}):
-            skill, reason, _ = planner._diagnose_goal_skill(goal, goal.args_dict, state)
-            self.assertIsNotNone(skill, reason)
-            self.assertEqual(skill.name, "build_and_enter_portal")
+        memo = memo_for(state)
+        memo.mark_depleted((2, 63, 0), category="obsidian")
+        memo.record_seen("lava_source", "lava", (3, 63, 0))
+        memo.observe_lava((3, 63, 0), "obsidian", fresh=True)
         planner.record_environment_block(MineObsidian(count=14), EnvBlocked(
             "该矿面不可达", missing_predicate="obsidian_source", searched_volume="当前矿面",
             wake_on="cooldown", retry_after_s=60,
