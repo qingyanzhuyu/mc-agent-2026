@@ -37,7 +37,7 @@ from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
 from ..skills.nether_cast_access import lava_anchors
 from ..skills.nether_gold import in_nether, wearing_gold_armor
-from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed
+from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed, obsidian_work_hint
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
@@ -397,24 +397,27 @@ class GoalSpec:
                 card_hit("C-1258", "已知岩浆源，先补铸门工具所缺的铁锭，不展开钻镐链")
                 return replace(self, prereq_items=(need,),
                                gather_fallbacks=((need, "smelt_iron", (("count", shortfall),)),))
+            dry_work_first = not state.count("water_bucket") and obsidian_work_hint(state)
             if (not state.inventory_dirty and state.st.get("pos") and not state.count("water_bucket")
                     and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                    and not dry_work_first
                     and state.count("lava_bucket") < PORTAL_OBSIDIAN_COUNT
                     and (iron is not None or cast_supplied(state))
                     and (not is_underground(state) or remembered_water(state))):
                 card_hit("C-1278", "铸门铁料齐备且有地表或台账取水机会，先装水再派铸门")
                 return replace(self, prereq_items=(_OBSIDIAN_WATER_SUPPLY[0],),
-                               gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY, _OBSIDIAN_WATER_SUPPLY))
+                               gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,
+                                                 _obsidian_water_supply(state, PORTAL_OBSIDIAN_COUNT)))
             if iron is not None:
                 card_hit("C-1258", "铸门桶铁料齐备，不等钻石镐")
                 return replace(self, prereq_items=(_OBSIDIAN_BUCKET_SUPPLY[0],),
                                gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,))
             if (state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
-                    and state.world_scope()[0] == "overworld" and not cast_supplied(state)
+                    and state.world_scope()[0] == "overworld" and (dry_work_first or not cast_supplied(state))
                     and (obsidian_pick_ready(state) or ruined_portal_site(state) is not None)):
                 # Only a diamond-tier pick, or a lootable chest, can honestly produce frame stock.
                 obsidian_fallback = (_PORTAL_OBSIDIAN_STOCK, "mine_obsidian", (("count", PORTAL_OBSIDIAN_COUNT),))
-                water_prep = _obsidian_water_inputs(state)
+                water_prep = _obsidian_water_inputs(state, count=PORTAL_OBSIDIAN_COUNT)
                 return replace(self, prereq_items=(_PORTAL_OBSIDIAN_STOCK,),
                                gather_fallbacks=(*water_prep, obsidian_fallback, *self.gather_fallbacks))
         if self.id == "enchant_item" and self.gather_fallbacks:
@@ -468,10 +471,20 @@ def _portal_cast_prep_iron(state: State) -> int | None:
     return iron if lava_anchors(state) else None
 
 
-def _obsidian_water_inputs(state: State):
+def _obsidian_water_supply(state: State, count: int):
+    if obsidian_pick_ready(state):
+        need, skill, args = _OBSIDIAN_WATER_SUPPLY
+        return need, skill, (*args, ("mine_first", True), ("count", count))
+    return _OBSIDIAN_WATER_SUPPLY
+
+
+def _obsidian_water_inputs(state: State, *, count=1):
     if obsidian_water_prep_needed(state):
+        if obsidian_pick_ready(state) and not state.count("bucket"):
+            card_hit("C-1616", "持钻石级镐缺桶时先派现场查矿，不把合桶设成硬前置")
+            return ()
         smelt = () if state.count("bucket") else (_BUCKET_SMELT,)
-        return (*smelt, _OBSIDIAN_BUCKET_SUPPLY, _OBSIDIAN_WATER_SUPPLY)
+        return (*smelt, _OBSIDIAN_BUCKET_SUPPLY, _obsidian_water_supply(state, count))
     if (state.count("water_bucket") and not state.count("obsidian") and bucket_kit_priority(state)
             and state.count("iron_ingot") >= _BUCKET_INGOTS):
         return (_BUCKET_KIT_CRAFT,)

@@ -694,6 +694,8 @@ def _scan_lava(ex, state):
     status = state.refresh_status(ex.client, max_age_s=0)
     if status.get("dimension") != scan["dimension"]:
         raise Replan("维度变化后应重新搜索岩浆源")
+    memo = memo_for(state)
+    sources = [source for source in sources if not memo.lava_cooling(source, dimension=status["dimension"])]
     return sources, scan["blocks"], status, block_cell(status["pos"])
 
 
@@ -1534,22 +1536,41 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
     lava_before, empty_before = state.count("lava_bucket"), state.count("bucket")
-    if lava_before or (opportunistic and not empty_before):
-        return
+    if lava_before or not empty_before:
+        return bool(lava_before)
+    memo, scope = memo_for(state), state.world_scope()
+    epoch = ex._preempt_epoch
+
+    def reject(reason):
+        if state.world_scope() != scope or ex._preempt_epoch != epoch or state.safety_intent:
+            raise Replan("岩浆装桶期间世界或安全状态变化")
+        memo.cool_lava_source(source, dimension=scope[0], cooldown_s=_ROUTE_COOLDOWN_S)
+        card_hit("C-1616", f"仅冷却装桶失败格，继续寻找静止源：{reason}")
+        return False
+
+    if not observe_lava_source(ex, state, source):
+        return reject("复读不是静止岩浆源")
     if expanded_approach:
         card_hit("C-152", "复核眼距、视线和退路后，从非直线两格或新高差站位装岩浆")
         card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
     try:
         evidence = yield from use_item_on(ex, state, source, "bucket", stop_on=("hurt", "death"))
     except Replan as exc:
-        if failure(exc)[0] == "cannot_interact":
-            raise Replan("装岩浆桶被服务端拒绝（cannot_interact），请确认对着源格/炼药锅本身且视线无遮挡") from exc
+        code, detail = failure(exc)
+        if code == "cannot_interact" and not (
+            detail.get("interrupted_by") or detail.get("dimension_changed") or detail.get("cause")
+        ):
+            yield rec("interact", item="bucket", pos=list(source), error_code=code)
+            return reject(code)
         raise
     check_interrupted(evidence["receipt"])
-    if (evidence["receipt"].get("changed") is False
-            or state.count("lava_bucket") <= lava_before or state.count("bucket") >= empty_before):
-        raise Replan("装桶后背包未确认空桶转为岩浆桶")
-    memo_for(state).record_lava_success(source, dimension=state.world_scope()[0])
+    if state.world_scope() != scope or ex._preempt_epoch != epoch or state.safety_intent:
+        raise Replan("岩浆装桶期间世界或安全状态变化")
+    if state.count("lava_bucket") <= lava_before or state.count("bucket") >= empty_before:
+        observe_lava_source(ex, state, source)  # Discard stale source evidence if the liquid changed.
+        return reject("逐格交互后未确认岩浆桶入包")
+    # Inventory confirms a scoop even if the gateway's block-change snapshot lagged.
+    memo.record_lava_success(source, dimension=scope[0])
     card_hit("C-1232", "装桶实收入包，登记岩浆处成功并扣除该源格")
     if opportunistic:
         card_hit("C-611", "采矿途中未离开当前承重站位，舀到静止岩浆源")
@@ -1557,13 +1578,16 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
             card_hit("C-982", "地下从实心脚底站位装桶")
     yield rec("lava_bucket_evidence", inventory_confirmed=True,
               advancement_confirmed="story/lava_bucket" in completed_advancements(ex))
+    return True
 
 
 def _fill_repaired_bank(ex, state, status, sources):
     for source in sources[:4]:
-        if (yield from build_lava_bank(ex, state, status, source, bucket=True)):
-            return (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,), reach=DIG_EYE_REACH,
-                                                bucket_attempt=True))
+        if ((yield from build_lava_bank(ex, state, status, source, bucket=True))
+                and (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,),
+                                                  reach=DIG_EYE_REACH, bucket_attempt=True))):
+            return True
+        status = state.st
     return False
 
 
@@ -1841,6 +1865,7 @@ class FillLavaBucket(Skill):
                 raise _blocked("safe_lava_access" if access_miss or sources else "lava_source")
         tried = set()
         scope, epoch = state.world_scope(), ex._preempt_epoch
+        rescanned = False
         for _ in range(4):
             source = choice[0]
             tried.add(source)
@@ -1858,6 +1883,13 @@ class FillLavaBucket(Skill):
                 card_hit("C-1304", "岸位复核失败只冷却本次岩浆源格")
             status = state.st
             start = _grounded_cell(ex, status)
+            if miss == "lava_source" and not rescanned:
+                rescanned = True
+                sources, _, status, start = _scan_lava(ex, state)
+                card_hit("C-1616", "原源格失效后在当前岸位复扫其他静止源")
+                if (yield from try_fill_mine_lava(ex, state, status, sources=sources,
+                                                reach=DIG_EYE_REACH, bucket_attempt=True)):
+                    return
             remaining = dict.fromkeys((*sources, *memo.lava_candidates(dimension=dimension, origin=status)))
             alternatives = (p for p in remaining if p not in tried and not memo.lava_cooling(p, dimension=dimension)
                             and (dimension != "overworld" or p[1] >= SURFACE_LAVA_MIN_Y)
@@ -1901,7 +1933,8 @@ class FillLavaBucket(Skill):
                              or (sx != x and sz != z))
         if eye_to_block_dist(state.st, source) > _BUCKET_EYE_REACH:
             card_hit("C-1304", "干燥岸位在 3.75 至 4.5 格间通过视线复核")
-        yield from _fill_source(ex, state, source, expanded_approach=expanded_approach)
+        if not (yield from _fill_source(ex, state, source, expanded_approach=expanded_approach)):
+            return "lava_source"
 
     def verify_done(self, state, before_counts):
         return "" if state.count("lava_bucket") else "背包未确认岩浆桶"

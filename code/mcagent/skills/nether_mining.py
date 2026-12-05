@@ -43,6 +43,7 @@ from .recipes import RECIPES, craft_recipe
 from .ruined_portal import ruined_portal_site, visit_ruined_portal
 from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_to_block_dist, ray_clear_to_point, voxel_line_cells
 from .structure_loot import RUINED_PORTAL_LOOTED
+from .surface_return import is_underground
 from .terrain_scan import OCCLUDED
 from .water_source import (
     WATER_SAME_LAYER_DROP, WATER_SEARCH_RADIUS, WATER_TYPES, cast_water_floor, cast_water_ledger, is_water_source,
@@ -65,6 +66,7 @@ _MEMO_OBSIDIAN_RADIUS = 192
 _MEMO_OBSIDIAN_HEIGHT = 16
 _LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
+_MINE_WATER_RADIUS = 24
 _WATER_PREP_COOLDOWN_S = 90.0
 _WATER_SCOOP = "water_scoop"
 
@@ -123,10 +125,22 @@ def obsidian_water_prep_needed(state):
     if not (state.count("bucket") or state.count("iron_ingot") >= RECIPES["bucket"].ingredients[0][1]
             or memo.query("lava_source", dimension="overworld")):
         return False
-    return not any(entry.block == OBSIDIAN and (
+    if obsidian_work_hint(state):
+        card_hit("C-1616", "存在黑曜石台账作业线索，先验矿面再考虑备水")
+        return False
+    return True
+
+
+def obsidian_work_hint(state):
+    """Memo evidence defers water prep; the skill rechecks the dig site."""
+    st = state.st
+    if _dimension(st) != "overworld" or not st.get("pos") or not _durable_pick(state):
+        return False
+    surface = not is_underground(state)
+    return any(entry.block == OBSIDIAN and (
         _near(st, entry.pos, radius=_OBSIDIAN_RADIUS)
-        or _surface_memo_obsidian_in_range(st, entry.pos)
-    ) for entry in memo.query(OBSIDIAN, dimension="overworld"))
+        or (surface and _surface_memo_obsidian_in_range(st, entry.pos))
+    ) for entry in memo_for(state).query(OBSIDIAN, dimension="overworld"))
 
 
 def _stance_cells(pos):
@@ -324,7 +338,7 @@ def _water_bank_route(ex, status, pos):
     ), max_steps=_WATER_PREP_RADIUS)
 
 
-def _water_candidates(state, blocks):
+def _water_candidates(state, blocks, radius):
     st = state.st
     memo, dimension = memo_for(state), _dimension(st)
     candidates = dict.fromkeys(chain(
@@ -333,11 +347,12 @@ def _water_candidates(state, blocks):
               or not memo.water_source_blocked(tuple(block["pos"]), dimension=dimension))),
         remembered_water(state),
     ))
-    return sorted((p for p in candidates if _near(st, p, radius=_WATER_PREP_RADIUS)),
+    return sorted((p for p in candidates if _near(st, p, radius=radius)),
                   key=lambda p: eye_to_block_dist(st, p))[:12]
 
 
-def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, source=None, source_only=False):
+def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, source=None, source_only=False,
+                 mine_local=False, restore_stance=False, excluded=()):
     if state.count("water_bucket"):
         return True
     if not state.count("bucket"):
@@ -346,10 +361,15 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
         positions = (source,)
     else:
         radius, limit = (_WATER_PREP_RADIUS, 12) if approach else (8, 6)
-        found = scan_blocks(ex, state, WATER_TYPES, radius=radius, limit=limit)
+        if mine_local:
+            radius, limit = _MINE_WATER_RADIUS, 24
+            found = scan_blocks(ex, state, "water", radius=radius, limit=limit,
+                                properties={"level": "0"}, verify=False)
+        else:
+            found = scan_blocks(ex, state, WATER_TYPES, radius=radius, limit=limit)
         if not found["ready"]:
             return False
-        positions = (_water_candidates(state, found["blocks"]) if approach else
+        positions = (_water_candidates(state, found["blocks"], radius) if approach else
                      (tuple(block["pos"]) for block in found["blocks"] if is_water_source(block)))
         if source is not None:
             positions = chain((source,), (p for p in positions if p != source))
@@ -358,22 +378,33 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
         return False
     reach = 3.25 if approach else 3.75
     memo = memo_for(state)
+    wet = mine_local
+    start = _cell(_pos(status))
+
+    def restore(route):
+        if restore_stance and route:
+            yield from _walk(ex, state, (*reversed(route[:-1]), start), dimension, allow_steps=mine_local)
+
     scope, epoch = state.world_scope(), ex._preempt_epoch
     unconfirmed = False
     for pos in positions:
-        if memo.is_blocked(pos, dimension=dimension, category=_WATER_SCOOP):
+        if pos in excluded or memo.is_blocked(pos, dimension=dimension, category=_WATER_SCOOP):
             continue
         if not (block := verified_water_source(ex, state, pos, dimension)):
             continue
-        if not _at_work_site(ex, state, dimension, pos, reach=reach):
+        route = ()
+        if not _at_work_site(ex, state, dimension, pos, reach=reach, wet=wet):
             status = state.st
-            if (not approach or _dimension(status) != dimension or not _work_standing(ex, status)
-                    or not (route := _water_bank_route(ex, status, pos))):
+            if not approach or _dimension(status) != dimension or not _work_standing(ex, status):
                 continue
-            yield from _walk(ex, state, route, dimension)
-            if not _at_work_site(ex, state, dimension, pos, reach=reach):
+            route = _work_target_route(ex, status, pos, wet=True, reach=reach,
+                                       max_steps=_MINE_WATER_RADIUS) if mine_local else _water_bank_route(ex, status, pos)
+            if not route:
                 continue
-            if not (block := verified_water_source(ex, state, pos, dimension)):
+            yield from _walk(ex, state, route, dimension, allow_steps=mine_local)
+            if (not _at_work_site(ex, state, dimension, pos, reach=reach, wet=wet)
+                    or not (block := verified_water_source(ex, state, pos, dimension))):
+                yield from restore(route)
                 continue
         old_full = state.count("water_bucket")
         try:
@@ -381,9 +412,10 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
         except Replan as exc:
             code, detail = failure(exc)
             if code in ("cannot_interact", "out_of_range", "out_of_reach", "inventory_full") and not (
-                detail.get("interrupted_by") or detail.get("dimension_changed")
+                detail.get("interrupted_by") or detail.get("dimension_changed") or detail.get("cause")
             ):
                 yield rec("interact", pos=list(pos), item="bucket", error_code=code)
+                yield from restore(route)
                 continue
             raise
         check_interrupted(evidence["receipt"])
@@ -400,12 +432,14 @@ def _fetch_water(ex, state, dimension, *, allow_no_gain=False, approach=False, s
                                   error_code="water_scoop_unconfirmed", cooldown_s=_WATER_PREP_COOLDOWN_S)
             card_hit("C-1349", "舀水复读后仍未入包，仅冷却该源格")
             unconfirmed = True
+            yield from restore(route)
             if not state.count("bucket"):
                 break
             continue
         if waited:
             card_hit("C-1349", "短等复读确认延迟入包的水桶")
         remember_scoop(ex, state, pos, block)
+        yield from restore(route)
         return True
     if unconfirmed and not allow_no_gain:
         raise Replan("舀水后未确认空桶变为水桶")
@@ -477,6 +511,11 @@ def _require_cast_water(ex, state):
             raise EnvBlocked("装水需要一格空位拆分空桶堆叠",
                              missing_predicate="water_bucket_space", searched_volume="背包空位",
                              wake_on="cell_or_inventory_changed")
+    underground = _obsidian_underground(ex, state)
+    if underground and (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
+                                               mine_local=True, restore_stance=True)):
+        card_hit("C-1616", "出井前从 24 格内已核验的干路静水源装桶")
+        return
     if (yield from _try_memo_cast_water(ex, state)):
         return
     if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
@@ -484,7 +523,6 @@ def _require_cast_water(ex, state):
         if _obsidian_underground(ex, state):
             card_hit("C-1067", "地下浇铸前就地舀水并确认水桶入包")
         return
-    underground = _obsidian_underground(ex, state)
     from_surface = not underground
     remembered = remembered_water(state)
     reason = "未确认可通行的出井路线，无法搜索地表水源"
@@ -515,7 +553,7 @@ def _require_cast_water(ex, state):
 
     card_hit("C-1219", f"备水失败，冷却 {_WATER_PREP_COOLDOWN_S:g} 秒：{reason}")
     raise EnvBlocked(f"浇铸需要水桶：{reason}", missing_predicate="water_bucket",
-                     searched_volume="近场 12 格、水源台账与可出井时的地表 96 格",
+                     searched_volume="近场 12 格（井下 24 格）、水源台账与可出井时的地表 96 格",
                      wake_on="cooldown", retry_after_s=_WATER_PREP_COOLDOWN_S)
 
 
@@ -697,6 +735,8 @@ def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reac
     if bare(current.get("name")) != OBSIDIAN or current.get("harvest_tool_ok") is False:
         raise Replan("矿面未确认现持钻石级镐可采")
     before, health = state.count(OBSIDIAN), state.hp
+    if dry and not state.count("water_bucket"):
+        card_hit("C-1616", "无水桶仍从已复核的干燥作业位先挖黑曜石")
     if not collect:
         card_hit("C-1289", "保留贴矿水流，原地破块并禁用自动走入岩浆池拾取")
     try:
@@ -722,6 +762,7 @@ def _dig_obsidian(ex, state, pos, dimension, *, dry=False, check_site=None, reac
             or mining_name(ex, pos, force=True) not in cleared):
         raise Replan("挖掘后未同时确认目标格变化和黑曜石入包，请检查掉落和液体"
                      if collect else "深池挖掘后未确认黑曜石格已安全清除")
+    memo_for(state).mark_depleted(pos, category=OBSIDIAN, dimension=dimension)
     if not _still_safe(ex, state, dimension, pos, health, reach=max(4, reach), standing=standing):
         raise Replan("采后站位有变化，重新确认承重再继续")
     return True
@@ -944,8 +985,29 @@ def _dig_protected_cast(ex, state, pos, water, stance, health):
 def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75, mine_deep=False):
     stance, health = _cell(_pos(status)), status.get("health", 20)
     empty, full = state.count("bucket"), state.count("water_bucket")
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    converted = False
+
+    def confirm_conversion():
+        nonlocal converted
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("发现浇铸结果前世界或安全状态已变化")
+        if mining_name(ex, pos, force=True) != OBSIDIAN:
+            return
+        converted = True
+        memo = memo_for(state)
+        memo.record_seen(OBSIDIAN, OBSIDIAN, pos, dimension="overworld")
+        card_hit("C-1616", "岩浆已凝固，收水前登记可复核的黑曜石")
+        memo.record_lava_success(pos, dimension="overworld")
+        card_hit("C-1232", "岩浆凝成黑曜石，登记该处成功并扣除已浇铸源格")
+
+    def observe_pour(receipt):
+        if not receipt.get("dimension_changed") and not receipt.get("interrupted_by"):
+            confirm_conversion()
+
     card_hit("C-591", "从干燥承重格向静止岩浆源旁倒水")
-    evidence = yield from use_item_on(ex, state, water, "water_bucket", stop_on=("hurt", "death"))
+    evidence = yield from use_item_on(ex, state, water, "water_bucket", stop_on=("hurt", "death"),
+                                     on_receipt=observe_pour)
     check_interrupted(evidence["receipt"])
     target = evidence["receipt"].get("target")
     if (state.count("bucket") != empty + 1 or state.count("water_bucket") != full - 1
@@ -955,14 +1017,12 @@ def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75, mine_deep=Fa
     # Water may take several game ticks to reach the lava, especially over the lip.
     for attempt in range(5):
         status = _cast_status(ex, state, stance, health)
-        converted = mining_name(ex, pos, force=True) == OBSIDIAN
+        if not converted:
+            confirm_conversion()
         if converted or attempt == 4:
             break
         yield rec("wait_obsidian_cast", pos=list(pos))
         time.sleep(0.15)
-    if converted:
-        memo_for(state).record_lava_success(pos, dimension="overworld")
-        card_hit("C-1232", "岩浆凝成黑曜石，登记该处成功并扣除已浇铸源格")
     mined = False
     if converted and mine_deep:
         if abs(stance[1] - pos[1]) <= 1:
@@ -970,14 +1030,31 @@ def _pour_and_recover(ex, state, pos, water, status, *, reach=3.75, mine_deep=Fa
         status = _cast_status(ex, state, stance, health)
 
     source = mining_block(ex, water, force=True)
-    if (bare(source.get("name")) != "water" or not is_water_source(source)
-            or not _near(status, water, radius=reach) or not _line_clear(ex, status, water, wet=True)):
-        raise Replan("未确认可从干地收回刚倒出的水源，停止采掘")
-    evidence = yield from use_item_on(ex, state, water, "bucket", stop_on=("hurt", "death"))
-    check_interrupted(evidence["receipt"])
-    if state.count("bucket") != empty or state.count("water_bucket") != full:
-        raise Replan("收水后未确认水桶回到背包")
+    if (bare(source.get("name")) == "water" and is_water_source(source)
+            and _near(status, water, radius=reach) and _line_clear(ex, status, water, wet=True)):
+        try:
+            evidence = yield from use_item_on(ex, state, water, "bucket", stop_on=("hurt", "death"))
+        except Replan as exc:
+            code, detail = failure(exc)
+            if (code not in ("cannot_interact", "out_of_range", "out_of_reach")
+                    or detail.get("interrupted_by") or detail.get("dimension_changed") or detail.get("cause")):
+                raise
+            yield rec("interact", pos=list(water), item="bucket", error_code=code)
+        else:
+            check_interrupted(evidence["receipt"])
+    if (state.world_scope() != scope or ex._preempt_epoch != epoch
+            or state.safety_intent or state.get_active_escape()):
+        raise Replan("收水后安全状态变化")
     _cast_status(ex, state, stance, health)
+    if state.count("bucket") != empty or state.count("water_bucket") != full:
+        if not _obsidian_underground(ex, state):
+            raise Replan("收水后未确认水桶回到背包")
+        card_hit("C-1616", "原泼水格收水失败，留在井下查找其他 24 格内静水源")
+        if not (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True,
+                                       mine_local=True, restore_stance=True, excluded=(water,))):
+            # The water may drain or have cooled multiple cells; don't discard the work.
+            return mined if mine_deep else converted
+        _cast_status(ex, state, stance, health)
     if converted:
         card_hit("C-591", "已确认岩浆凝固为黑曜石且水桶收回")
     return mined if mine_deep else converted
@@ -1053,7 +1130,7 @@ def try_cast_mine_obsidian(ex, state, status, goal_qty, *, sources=None):
         status = state.refresh_status(ex.client, max_age_s=0)
         if _near(status, pos, radius=DIG_EYE_REACH) and (water := _mine_pour_cell(ex, status, pos)) is not None:
             yield from _cast_mine_source(ex, state, status, pos, water, return_to_stance=True)
-        if state.count(OBSIDIAN) >= goal_qty or not _durable_pick(state):
+        if state.count(OBSIDIAN) >= goal_qty or not _durable_pick(state) or not state.count("water_bucket"):
             return
 
 
@@ -1078,7 +1155,8 @@ def _reach_obsidian_route(ex, state, source, sweep, *, join_cache=None):
         return (yield from bypass_memo_lava_edge(ex, state, source, err))
 
 
-def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried=None, ledger_only=False):
+def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried=None, ledger_only=False,
+                               local_only=False):
     if tried is None:
         tried = set()
     observed = () if ledger_only else (tuple(block["pos"]) for block in scan_blocks(
@@ -1092,10 +1170,12 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
     memo = memo_for(state)
     positions = [p for p in underground_lava_sources(ex, state, status, observed)
                  if p not in tried and not expedition_cooling(memo, p)
+                 and (not local_only or _near(status, p, radius=_OBSIDIAN_RADIUS))
                  and _stable_block(mining_block(ex, _ground(p), force=True))]
     if not positions:
         return
-    yield from _ensure_cast_kit(ex, state)
+    if not local_only:
+        yield from _ensure_cast_kit(ex, state)
     here = _cell(_pos(state.st))
     lead = source if source in positions else positions[0]
     if (here != _cell(_pos(status))
@@ -1106,6 +1186,8 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
         card_hit("C-1077", "装好水后沿旧矿道返回地下浇铸区")
     tunnel = LavaTunnel(ex, state, state.st)
     for pos in positions:
+        if not state.count("water_bucket"):
+            break  # Harvest dry cast cells before another attempt to supply water.
         status = state.refresh_status(ex.client, max_age_s=0)
         if not _durable_pick(state):
             raise _obsidian_pick_env()
@@ -1226,7 +1308,7 @@ def _pick_up_deep_cast(ex, state, pos, stance, health, before):
     yield from _walk_to_cast_site(ex, state, state.st, [*reversed(route), stance], lava_y=pos[1])
 
 
-def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None):
+def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None, local_only=False):
     if remembered is None:
         found = scan_blocks(ex, state, "lava", radius=_LAVA_RADIUS, limit=_LAVA_LIMIT,
                             properties={"level": "0"}, verify=False)
@@ -1279,6 +1361,7 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
         if bare(observed.get("name")) == OBSIDIAN:
             # An earlier pour can cool several of the observed source cells.
             if _ore_environment(ex, pos) == "dry":
+                _remember_dry_obsidian(state, pos, "overworld")
                 yield from _mine_cooled_source(ex, state, status, pos)
             else:
                 deferred.append(pos)
@@ -1293,7 +1376,11 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
             route, water = site
             stance = route[-1] if route else _cell(_pos(status))
             before_supply = _cell(_pos(state.st))
-            yield from _ensure_cast_kit(ex, state)
+            if local_only:
+                if not state.count("water_bucket"):
+                    break
+            else:
+                yield from _ensure_cast_kit(ex, state)
             status = state.refresh_status(ex.client, max_age_s=0)
             if _cell(_pos(status)) != before_supply:
                 if (site := _cast_site(ex, status, pos)) is None:
@@ -1337,6 +1424,7 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
     for pos in deferred:
         if _ore_environment(ex, pos) != "dry":
             continue
+        _remember_dry_obsidian(state, pos, "overworld")
         status = state.refresh_status(ex.client, max_age_s=0)
         if _dimension(status) != "overworld" or not _work_standing(ex, status):
             raise Replan("先确认主世界干燥承重格，再采已浇铸的黑曜石")
@@ -1350,9 +1438,16 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
             yield from _return_to_cast_level(ex, state, _cell(_pos(status))[1])
 
 
-def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, remembered=False):
+def _remember_dry_obsidian(state, pos, dimension):
+    if dimension == "overworld":
+        memo_for(state).record_seen(OBSIDIAN, OBSIDIAN, pos, dimension="overworld")
+        card_hit("C-1616", "现场复核干燥黑曜石，写入主世界台账")
+
+
+def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, remembered=False, dry_only=False):
     memo = memo_for(state)
     cooled = False
+    dry_only = underground or dry_only
     frames = tuple(row.cells for row in memo.partial_portals(dimension=dimension))
     for pos in cells:
         if any(pos in frame for frame in frames):
@@ -1364,67 +1459,82 @@ def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, 
         ):
             continue
         condition = _ore_environment(ex, pos)
+        if condition == "dry" and not remembered:
+            _remember_dry_obsidian(state, pos, dimension)
         if condition == "unsafe" or condition == "lava" and cooled:
             continue
-        if underground and condition != "dry":
+        if dry_only and condition != "dry":
             continue
         status = state.refresh_status(ex.client, max_age_s=0)
         if underground and (_dimension(status) != dimension or not _work_standing(ex, status, force=True)):
             return
         route = _work_route(ex, status, pos)
         steps = False
-        if remembered and (route is None or not route and not _line_clear(ex, status, pos, wet=not underground)):
-            route = _memo_obsidian_route(ex, status, pos, wet=not underground)
+        if route is None or not route and not _line_clear(ex, status, pos, wet=not dry_only):
+            route = _work_target_route(ex, status, pos, wet=not dry_only, max_steps=_OBSIDIAN_RADIUS)
             steps = True
         if route is None:
             continue
         yield from _walk(ex, state, route, dimension, allow_steps=steps)
-        if not _at_work_site(ex, state, dimension, pos, wet=not underground):
+        if not _at_work_site(ex, state, dimension, pos, wet=not dry_only):
             continue
         condition = _ore_environment(ex, pos)
-        if condition == "lava" and not cooled and not underground:
+        if condition == "lava" and not cooled and not dry_only and state.count("water_bucket"):
             cooled = True
             if not (yield from _cool_ore(ex, state, pos, dimension)):
                 continue
-        elif condition not in (("dry",) if underground else ("dry", "wet")):
+        elif condition not in (("dry",) if dry_only else ("dry", "wet")):
             continue
         if remembered:
             card_hit("C-1314", "台账黑曜石已实读并核验采面与干燥站位，直接开挖")
-        if (yield from _dig_obsidian(ex, state, pos, dimension, dry=underground)) and remembered:
-            memo.mark_depleted(pos, category=OBSIDIAN, dimension=dimension)
+        yield from _dig_obsidian(ex, state, pos, dimension, dry=dry_only)
         if state.count(OBSIDIAN) >= goal_qty:
             return
 
 
-def _obsidian_stands(ex, status, target, *, wet):
+def _work_target_stands(ex, status, target, *, wet, reach):
     stands = ((a, y + dy, b)
               for a, y, b in _neighbors(target) for dy in (0, 1, -1, 2, -2))
     return [p for p in sorted(stands, key=lambda p: eye_to_block_dist(status, p))
-            if _near(_center(p), target, radius=3.75)
+            if _near(_center(p), target, radius=reach)
             and _standable(ex, p, None)
             and _line_clear(ex, {**status, "pos": _center(p)}, target, wet=wet)]
 
 
-def _memo_obsidian_route(ex, status, target, *, wet):
+def _work_target_route(ex, status, target, *, wet, reach=3.75, max_steps=_LOCAL_OBSIDIAN_ROUTE):
     from .nether_cast import dry_bank_routes
 
     start = _cell(_pos(status))
-    stands = _obsidian_stands(ex, status, target, wet=wet)
+    stands = _work_target_stands(ex, status, target, wet=wet, reach=reach)
     if not stands:
         return None
+    flat = _work_route_to(ex, start, (p for p in stands if p[1] == start[1]), max_steps=max_steps)
+    if flat is not None:
+        return flat
     found = next(dry_bank_routes(ex, start, stands, min_y=min(start[1], target[1] - 2),
-                                 max_y=max(start[1], target[1] + 2), max_steps=_LOCAL_OBSIDIAN_ROUTE,
+                                 max_y=max(start[1], target[1] + 2), max_steps=max_steps,
                                  reserved={target, _above(target)}), None)
     return found[1] if found is not None else None
 
 
-def _mine_nearby_obsidian(ex, state, goal_qty, dimension, *, underground=False, excluded=()):
+def _mine_nearby_obsidian(ex, state, goal_qty, dimension, *, underground=False, excluded=(), dry_only=False):
     if not _durable_pick(state):
         raise _obsidian_pick_env()
     found = scan_blocks(ex, state, OBSIDIAN, radius=_OBSIDIAN_RADIUS, limit=16)
     yield from _mine_obsidian_cells(ex, state, goal_qty, dimension, (
         pos for block in found["blocks"] if (pos := tuple(block["pos"])) not in excluded
-    ), underground=underground)
+    ), underground=underground, dry_only=dry_only)
+
+
+def mine_local_dry_obsidian(ex, state, goal_qty, *, underground):
+    """Verify existing ore without fetching water or leaving the local work area."""
+    local = [entry.pos for entry in memo_for(state).query(OBSIDIAN, origin=state.st)
+             if entry.block == OBSIDIAN and _near(state.st, entry.pos, radius=_OBSIDIAN_RADIUS)][:16]
+    yield from _mine_obsidian_cells(ex, state, goal_qty, "overworld", local, underground=underground,
+                                    remembered=True, dry_only=True)
+    if state.count(OBSIDIAN) < goal_qty:
+        yield from _mine_nearby_obsidian(ex, state, goal_qty, "overworld", underground=underground,
+                                        excluded=local, dry_only=True)
 
 
 def _visit_memo_obsidian(ex, state, cells, goal_qty):
@@ -1473,6 +1583,35 @@ def _obsidian_underground(ex, state):
     return _dimension(status) == "overworld" and (
         lava_underground(state, ex) or underground_lava_site(ex, state, status)
     )
+
+
+def mine_pool_portal_stock(ex, state, goal_qty):
+    """Use only observed dry ore and nearby still lava; no supply expedition."""
+    if (not _durable_pick(state) or not portal_igniter(state)
+            or not safe_for_night_work(state, state.st, clear_dist=8.0, min_hp=8.0)):
+        return
+    memo = memo_for(state)
+    underground = _obsidian_underground(ex, state)
+    yield from mine_local_dry_obsidian(ex, state, goal_qty, underground=underground)
+    if state.count(OBSIDIAN) >= goal_qty:
+        return
+    found = scan_blocks(ex, state, "lava", radius=_OBSIDIAN_RADIUS, limit=_LAVA_LIMIT,
+                        properties={"level": "0"}, verify=False)
+    sources = tuple(pos for hit in found["blocks"] if _lava_source(hit)
+                    and not memo.lava_cooling(pos := tuple(hit["pos"]))
+                    and not memo.cast_anchor_cooling(pos))
+    if len(sources) < goal_qty - state.count(OBSIDIAN):
+        return
+    if not state.count("water_bucket") and not (yield from _fetch_water(
+        ex, state, "overworld", approach=True, allow_no_gain=True, mine_local=True, restore_stance=True,
+    )):
+        return
+    card_hit("C-1616", "当前池边静止岩浆与已采黑曜石够补门框，就地凝固取料")
+    sweep = GravelSweep(for_obsidian=True)
+    if underground:
+        yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, local_only=True)
+    else:
+        yield from _cast_obsidian(ex, state, goal_qty, sweep, remembered=sources, local_only=True)
 
 
 def _approach_surface_cast_lead(ex, state, pos):
@@ -1557,7 +1696,7 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
     for entry in memo.query(OBSIDIAN, dimension=dimension, origin=_pos(state.st)):
         if entry.block != OBSIDIAN:
             continue
-        if _near(state.st, entry.pos, radius=_LOCAL_OBSIDIAN_ROUTE):
+        if _near(state.st, entry.pos, radius=_OBSIDIAN_RADIUS):
             local.append(entry.pos)
         elif not underground and dimension == "overworld" and _surface_memo_obsidian_in_range(state.st, entry.pos):
             distant.append(entry.pos)
@@ -1569,6 +1708,11 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
     yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=underground, excluded=local)
     if state.count(OBSIDIAN) >= goal_qty:
         return
+    if distant and not state.count("water_bucket"):
+        yield from _visit_memo_obsidian(ex, state, distant[:16], goal_qty)
+        if state.count(OBSIDIAN) >= goal_qty:
+            return
+        distant.clear()
     if dimension == "overworld":
         sweep = GravelSweep(for_obsidian=True)
         tried = set()
@@ -1601,7 +1745,10 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
                 yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, source=source,
                                                      tried=tried, ledger_only=True)
             else:
-                yield from _cast_obsidian(ex, state, goal_qty, sweep, remembered=(source,), failures=surface_failures)
+                near_sources = (p for p in pool.sources if _near(state.st, p, radius=_LAVA_RADIUS))
+                yield from _cast_obsidian(ex, state, goal_qty, sweep,
+                                          remembered=tuple(islice(near_sources, _LAVA_LIMIT)),
+                                          failures=surface_failures)
             if state.count(OBSIDIAN) >= goal_qty:
                 return
     if distant:
@@ -1621,38 +1768,38 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             return
 
         anchors = memo.lava_candidates(dimension=dimension, origin=state.st)
-        covered = {p for pool in memo.lava_pools(dimension=dimension)
-                   if pool.sky is False or pool.route_kind in ("mine", "stairs", "cave")
+        pools = memo.lava_pools(dimension=dimension)
+        covered = {p for pool in pools if pool.sky is False or pool.route_kind in ("mine", "stairs", "cave")
                    for p in (pool.sources or (pool.pos,))}
-        deep = [p for p in anchors if p[1] < SURFACE_LAVA_MIN_Y or p in covered]
+        deep = {p for p in anchors if p[1] < SURFACE_LAVA_MIN_Y or p in covered}
+        pool_keys = {source: pool.pos for pool in pools for source in pool.sources}
+        swept_surface = set()
         join_cache = {}
-        for pos in deep:
-            if (pos in tried or expedition_cooling(memo, pos) or memo.lava_cooling(pos)
-                    or memo.cast_anchor_cooling(pos)
-                    or not can_depart_for_memo_lava(ex, state, state.st)):
+        for pos in anchors:  # Preserve source-first ordering across surface and buried leads.
+            if pos in tried or memo.lava_cooling(pos) or memo.cast_anchor_cooling(pos):
                 continue
-            if not state.count("water_bucket") and state.count("bucket") and not _obsidian_underground(ex, state):
-                yield from _require_cast_water(ex, state)
-                card_hit("C-1219", "沿已登记矿道下矿前已装好浇铸水桶")
-            if not (yield from _reach_obsidian_route(ex, state, pos, sweep, join_cache=join_cache)):
-                continue
-            card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")
-            yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=True)
-            if state.count(OBSIDIAN) < goal_qty:
-                yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, source=pos, tried=tried)
-            if state.count(OBSIDIAN) >= goal_qty:
-                return
-        if (yield from _cast_expedition(ex, state, goal_qty, sweep, tried)):
-            return
-
-        for pos in (p for p in anchors if p not in covered and p[1] >= SURFACE_LAVA_MIN_Y):
-            if (pos not in tried and not _obsidian_underground(ex, state) and not _near(state.st, pos, radius=8)
-                    and not memo.is_blocked(pos, category="landmark", dimension=dimension)
-                    and not memo.cast_anchor_cooling(pos, dimension=dimension)):
+            if pos in deep:
+                if expedition_cooling(memo, pos) or not can_depart_for_memo_lava(ex, state, state.st):
+                    continue
+                if not state.count("water_bucket") and state.count("bucket") and not _obsidian_underground(ex, state):
+                    yield from _require_cast_water(ex, state)
+                    card_hit("C-1219", "沿已登记矿道下矿前已装好浇铸水桶")
+                if not (yield from _reach_obsidian_route(ex, state, pos, sweep, join_cache=join_cache)):
+                    continue
+                card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")
+                yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=True)
+                if state.count(OBSIDIAN) < goal_qty:
+                    yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, source=pos, tried=tried)
+            elif (pool_keys.get(pos, pos) not in swept_surface
+                  and not _obsidian_underground(ex, state) and not _near(state.st, pos, radius=8)
+                  and not memo.is_blocked(pos, category="landmark", dimension=dimension)):
                 yield from _ensure_cast_kit(ex, state)
                 if not (yield from _approach_surface_cast_lead(ex, state, pos)):
                     memo.cool_cast_anchor(pos, dimension=dimension, reason="台账地表岩浆锚点路线未走到")
                     continue
+                swept_surface.add(pool_keys.get(pos, pos))
+                if pos in pool_keys and any(p not in pool_keys for p in deep):
+                    card_hit("C-1616", "优先到已知静止源地表池，不先绕去无源矿道线索")
                 if _obsidian_underground(ex, state):
                     yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, tried=tried)
                 else:
@@ -1661,6 +1808,8 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
                         yield from _cast_carried_obsidian(ex, state, goal_qty)
             if state.count(OBSIDIAN) >= goal_qty:
                 return
+        if (yield from _cast_expedition(ex, state, goal_qty, sweep, tried)):
+            return
         for sources, source in missed_surface_banks:
             if surface_failures.isdisjoint(sources):
                 memo.record_lava_failure(source, dimension=dimension)

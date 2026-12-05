@@ -8,7 +8,9 @@ from .iron_lava import stationary_lava_footing
 from .items import AIR, bare
 from .mining_terrain import mining_block
 from .nether_cast import _cast_cell, _lava_routes, _shaped_cell_peak, _solid_block, _work_steps
-from .nether_mining import _cast_status, _dig_obsidian, _durable_pick, _line_clear, _work_route_to
+from .nether_mining import (
+    _cast_status, _dig_obsidian, _durable_pick, _line_clear, _remember_dry_obsidian, _work_route_to,
+)
 from .nether_portal_supply import fetch_portal_lava
 from .nether_site import _above, _cell, _ground, _neighbors, _pos, _walk
 from .night_shelter import safe_for_night_work
@@ -95,7 +97,8 @@ def cast_obsidian_in_mold(ex, state, goal_qty):
         card_hit("C-1314", "从核验干地使用圆石模具浇铸独立黑曜石块")
         # The shaped caster verifies drainage before removing containment and stairs.
         yield from checked(_cast_cell(ex, state, pos, base, front, item, rows, health, None, (stairs, ()),
-                                      resupply=fetch_portal_lava, mold_peak=peak))
+                                      resupply=fetch_portal_lava, mold_peak=peak,
+                                      on_cast=lambda cell: _remember_dry_obsidian(state, cell, "overworld")))
         status = _cast_status(ex, state, base, health)
         confirm()
         if eye_to_block_dist(status, pos) > DIG_EYE_REACH or not _line_clear(ex, status, pos):

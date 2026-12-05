@@ -14,7 +14,9 @@ from .nav import NavRouteBlocked
 from .nether_cast import _HURT, cast_frame_cells, cast_supplied, dry_bank_routes
 from .nether_cast_access import MIN_LAVA_APPROACH_HP, UnstableLavaBank, approach_lava_pool, lava_anchors
 from .nether_cast_pool import _sill_source, plan_pool_bottom
-from .nether_mining import _durable_pick, _obsidian_underground, _require_cast_water, _work_standing
+from .nether_mining import (
+    _durable_pick, _obsidian_underground, _require_cast_water, _work_standing, mine_pool_portal_stock,
+)
 from .nether_portal import (
     _cast_portal_frame_from_lava, _material_scaffold, _placement_order, build_pattern, build_shaped_portal,
     cast_leveled_foundation, cast_scaffold,
@@ -66,6 +68,9 @@ def needs_surface_portal_cast(state) -> bool:
     if not isinstance(pos, (list, tuple)) or len(pos) != 3:
         return False
     if any(_distance_squared(anchor, pos) <= _CAST_SITE_RADIUS ** 2 for anchor in lava_anchors(state)):
+        return False
+    if _durable_pick(state) and not state.count("water_bucket"):
+        card_hit("C-1616", "井下持钻石级镐缺水，允许铸门技能先核验近场矿面与水源")
         return False
     card_hit("C-1502", "无黑曜石门框且近场无岩浆，建门前先返地表")
     return True
@@ -384,6 +389,12 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
                              wake_on="cooldown", retry_after_s=_ROUTE_COOLDOWN_S) from route_blocked
         if can_cast_locally:
             card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
+    if start != departure and can_cast_locally and state.count(OBSIDIAN) < 10:
+        yield from mine_pool_portal_stock(ex, state, 10)
+        if state.count(OBSIDIAN) >= 10:
+            card_hit("C-1616", "赴池后就地取齐十块，交回库存建门而不再运浆")
+            return None
+        start = _cell(_pos(state.st))
     try:
         return (yield from _cast_portal_frame_from_lava(ex, state, start))
     except EnvBlocked as err:

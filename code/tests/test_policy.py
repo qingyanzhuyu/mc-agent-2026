@@ -705,9 +705,9 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                     self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
                 self.assertNotIn("C-1260", [call.args[0] for call in hits.call_args_list])
 
-    def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
-        craft = self.select(iron_ingot=3)
-        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
+    def test_form_obsidian_checks_existing_ore_before_funding_cast_buckets(self):
+        dry_check = self.select(iron_ingot=3)
+        self.assertEqual((dry_check.name, dry_check.args["fill_bucket"]), ("mine_obsidian", False))
         fill = self.select(bucket=1)
         self.assertEqual((fill.name, fill.args.get("fill_bucket")), ("mine_obsidian", True))
         second = self.select(water_bucket=1, iron_ingot=3)

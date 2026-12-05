@@ -307,8 +307,13 @@ class LavaLedger:
             else:
                 pos = min((cell for cell, s in pool.cells.items() if s.kind == _LEAD), key=rank, default=pool.key)
             ranked.append((pool, status, pos, sources))
-        ranked.sort(key=lambda row: (_STATUS_RANK[row[1]], *_position_rank(origin, row[2]),
-                                     -row[0].seen_at, row[2]))
+        ranked.sort(key=lambda row: (_STATUS_RANK[row[1]], row[1] == "untested" and not row[3],
+                                     *_position_rank(origin, row[2]), -row[0].seen_at, row[2]))
+        if origin is not None:
+            source = next((pos for _, status, pos, sources in ranked if status == "untested" and sources), None)
+            lead = next((pos for _, status, pos, sources in ranked if status == "untested" and not sources), None)
+            if source is not None and lead is not None and _position_rank(origin, lead) < _position_rank(origin, source):
+                card_hit("C-1616", "静止源池排在更近的无源岩浆池之前")
         return ranked
 
     def snapshots(self, dim: str, now: float, origin: Point3 | None, include_unavailable: bool) -> list[LavaPool]:

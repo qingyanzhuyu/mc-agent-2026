@@ -12,8 +12,9 @@ from .nether_cast import cast_supplied
 from .nether_core import ensure_gold_armor
 from .nether_landing_scout import ensure_piglin_gold_armor, record_nether_landing
 from .nether_mining import (
-    _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
-    _require_cast_water, _take_available, _work_standing,
+    _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _obsidian_underground,
+    _recover_work_standing, _require_cast_water, _take_available, _work_standing,
+    mine_local_dry_obsidian, mine_pool_portal_stock,
 )
 from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold,
@@ -29,6 +30,7 @@ from .nether_site import (
     FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
     portal_igniter,
 )
+from .night_shelter import safe_for_night_work
 from .observations import completed_advancements
 from .observations import refresh_inventory as _inventory
 from .reach import settle_dry_landing
@@ -81,6 +83,7 @@ class MineObsidian(Skill):
     params = {
         "count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16),
         "fill_bucket": Param(bool, "只从近场、台账或露面水源装水，不追踪岩浆", default=False, internal=True),
+        "mine_first": Param(bool, "备水前先查近场安全黑曜石，实收后不再取水", default=False, internal=True),
     }
     goal = "acq:obsidian"
     verified = "live"
@@ -134,6 +137,15 @@ class MineObsidian(Skill):
         _inventory(ex, state)
         if self.args["fill_bucket"]:
             if not state.count("water_bucket"):
+                before = state.count(OBSIDIAN)
+                if self.args["mine_first"] and before < self.args["count"] and _durable_pick(state):
+                    status = state.refresh_status(ex.client, max_age_s=0)
+                    if (_dimension(status) == "overworld" and _work_standing(ex, status)
+                            and safe_for_night_work(state, status, clear_dist=8.0, min_hp=8.0)):
+                        yield from mine_local_dry_obsidian(ex, state, self.args["count"],
+                                                           underground=_obsidian_underground(ex, state))
+                        if state.count(OBSIDIAN) > before:
+                            return
                 card_hit("C-1068", "黑曜石目标先补水，不追岩浆")
                 yield from _require_cast_water(ex, state)
             return
@@ -346,7 +358,6 @@ class BuildAndEnterPortal(Skill):
         memo = memo_for(state)
         cast = state.count(OBSIDIAN) < memo.portal_obsidian_target() and cast_supplied(state)
         igniter = portal_igniter(state)
-        build_from_stock = state.count(OBSIDIAN) >= 10 and igniter == "flint_and_steel"
         if cast and igniter is None:
             yield rec("craft", ex.craft("flint_and_steel", stop_on=("hurt", "death")), item="flint_and_steel")
             _inventory(ex, state)
@@ -373,7 +384,6 @@ class BuildAndEnterPortal(Skill):
             if memo.has_active_portal(dimension="overworld"):
                 if (entry := _find_activated_portal(ex, state, start)) is not None:
                     return entry
-            cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
         plan = _choose_build_plan(ex, state, start, ruins_only=True) if prepared is None else None
         if prepared is not None:
             cast = False
@@ -386,16 +396,24 @@ class BuildAndEnterPortal(Skill):
                 raise
             card_hit("C-1249", "用库存优先补齐已有残框")
             cast = False
-        elif cast:
-            yield from prepare_portal_buckets(ex, state)
-            if not state.count("water_bucket"):
-                yield from _require_cast_water(ex, state)
-                card_hit("C-908", "前往岩浆池之前装好铸门水桶")
+        elif state.count(OBSIDIAN) < 10:
+            yield from mine_pool_portal_stock(ex, state, 10)
             start = _cell(_pos(state.st))
-            prepared = yield from cast_portal(ex, state, start, recover_standing=_recover_portal_start,
-                                              unstable_start=unstable_start)
-        else:
-            prepared = None
+            if state.count(OBSIDIAN) >= 10:
+                cast = False
+                card_hit("C-1616", "池边已实收十块门框材料，直接在当前地点建门")
+            elif cast_supplied(state):
+                cast = True
+                yield from prepare_portal_buckets(ex, state)
+                if not state.count("water_bucket"):
+                    yield from _require_cast_water(ex, state)
+                    card_hit("C-908", "前往岩浆池之前装好铸门水桶")
+                start = _cell(_pos(state.st))
+                prepared = yield from cast_portal(ex, state, start, recover_standing=_recover_portal_start,
+                                                  unstable_start=unstable_start)
+                start = _cell(_pos(state.st))
+                cast = state.count(OBSIDIAN) < 10
+        build_from_stock = prepared is None and state.count(OBSIDIAN) >= 10 and igniter == "flint_and_steel"
         if prepared is None and state.count(OBSIDIAN) >= 10:
             if is_underground(state):
                 # C-1527: a full stack is usually earned inside a mine shaft; cut the

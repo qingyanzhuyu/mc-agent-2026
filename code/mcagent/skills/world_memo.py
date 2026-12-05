@@ -1438,7 +1438,14 @@ class WorldResourceMemo:
             raise ValueError(f"非法状态 {status!r}，必须属于 {VALID_STATUSES}")
         name, cell, dim, distance = bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist)
         with self._lock:
+            prev = self._entries.get((dim, category, cell)) if category == name == "obsidian" else None
+            if prev is not None and prev.status == "depleted":
+                # A fresh dry survey or a new pour can recreate a previously mined block.
+                del self._entries[(dim, category, cell)]
+                prev = None
             saved = self._upsert_seen(category, name, cell, dim, distance, tag, status, True)
+            if category == name == "obsidian" and (prev is None or prev.block != name):
+                self.checkpoint_revision += 1
             if category in LAVA_CATEGORIES and name in LAVA_BLOCKS and saved.status != "protected":
                 if self._lava.observe(dim, cell, name, None, self._clock(), dist=distance,
                                       legacy_source=category == "lava_source", legacy_depleted=saved.status == "depleted"):
@@ -1653,6 +1660,8 @@ class WorldResourceMemo:
                     ore_confirmed_at=prev.ore_confirmed_at if prev else None,
                     cave_adjacent=prev.cave_adjacent if prev else None,
                 ))
+                if cat == "obsidian" and eff == "depleted" and prev is not None and prev.status != "depleted":
+                    self.checkpoint_revision += 1
             assert last_saved is not None
             return last_saved
 
@@ -1813,12 +1822,13 @@ class WorldResourceMemo:
 
     def lava_candidates(self, *, dimension: str = "overworld", origin: Any = None,
                         include_landmarks: bool = True) -> list[Cell]:
-        """One lead for each untested pool, all active sources, then compatible landmark hints."""
+        """All eligible static sources first, then no-source pools and legacy hints."""
         dim, reference = _norm_dim(dimension), _lava_origin(origin)
         with self._lock:
             now, cd = self._clock(), self._default_cooldown_s
             out = [cell for cell, _, _, _ in self._lava.candidates(dim, now, reference)
-                   if not self._lava_entry_blocked(dim, cell, now, cd)]
+                   if not self._lava_entry_blocked(dim, cell, now, cd)
+                   and not self._lava_source_cooling(dim, cell, now)]
             if not include_landmarks:
                 return out
             legacy = dict.fromkeys(
