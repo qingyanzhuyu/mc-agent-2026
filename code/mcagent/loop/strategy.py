@@ -19,6 +19,7 @@ from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
+from ..skills.diamond_camp import trial_tunnel_objective_budget_s
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
@@ -589,6 +590,10 @@ class StrategyOrchestrator:
                 card_hit("C-1082", f"规则按记忆地标收益选择 {best.goal_id}，限时 {best.default_budget_s:g} 秒")
         budget_s = (best.default_budget_s if best.side_trip
                     else max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4)))
+        tunnel_budget = trial_tunnel_objective_budget_s(state, memo, best.goal_id)
+        if tunnel_budget > budget_s:
+            card_hit("C-1533", f"{best.goal_id} 改从矿道/营地修隧道，预算 {budget_s:g}s 放宽到 {tunnel_budget:g}s")
+            budget_s = tunnel_budget
         return Objective(
             goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
             side_trip_core_floor=best.side_trip_core_floor if best.side_trip else None,

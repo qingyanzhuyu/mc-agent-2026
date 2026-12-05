@@ -23,6 +23,7 @@ from .buried_landmark import (
     access_route, blocked_access, buried_access_retry_remaining, buried_work_ready, is_buried,
     is_buried_route_failure, nearby_shaft_route, shallow_cave_anchor, underground_start,
 )
+from .diamond_camp import trial_tunnel_budget_s, trial_tunnel_cells, trial_tunnel_ready
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .landmark_surface import SurfaceRepairMiss, repair_surface_leg
 from .mine_return import is_in_known_mine, is_underground_in_mine
@@ -958,9 +959,14 @@ def approach_buried_structure(
         or (kind == "stronghold" and in_mine and not covered
             and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
     )
-    trial_mine_start = (can_start_locally and not local_start and kind == "trial_chambers" and in_mine and not covered
+    # C-1533: a camp or sealed mine cuts a sealed tunnel to a recorded trials anchor even past 128 blocks.
+    trial_tunnel = (excavate and kind == "trial_chambers" and in_mine
+                    and target[1] <= current[1] and trial_tunnel_ready(state, st, target))
+    trial_start = trial_tunnel and can_start_locally
+    trial_mine_start = (can_start_locally and not local_start and kind == "trial_chambers" and in_mine
+                        and (not covered or trial_start)
                         and target[1] <= current[1] + _TRIAL_ANCHOR_RISE
-                        and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
+                        and (_horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS or trial_start))
     local_start = local_start or trial_mine_start
     buried = is_buried(kind, st, target) and (excavate or not shallow)
     if not (in_mine or local_geode_descent or local_start or access or buried
@@ -971,10 +977,15 @@ def approach_buried_structure(
         card_hit("C-972", f"{kind} 地下通路门控：{reason}")
         raise blocked_access(kind, reason, route_failed=False, target=target)
     passive_geode = excavate and kind == "amethyst_geode"
+    if trial_tunnel:
+        card_hit("C-1533", f"试炼密室锚点 {target} 距矿道 {_horizontal_distance(current, target):.0f} 格，"
+                            f"改修封闭隧道（本趟 {trial_tunnel_budget_s(current, target):g}s）")
     travel = BuriedTravel(
         ex, state, kind, st, target=target, check_now=False,
         min_hp=CAVE_ENTRY_MIN_HP if strict_cave else (PASSIVE_GEODE_MIN_HP if passive_geode else DEFAULT_BURIED_MIN_HP),
-        budget_s=GEODE_APPROACH_BUDGET_S if passive_geode else None,
+        budget_s=(GEODE_APPROACH_BUDGET_S if passive_geode
+                  else (trial_tunnel_budget_s(current, target) if trial_tunnel else None)),
+        segment_cells=trial_tunnel_cells(current, target) if trial_tunnel else None,
     )
     if not access and not excavate and not in_mine:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")

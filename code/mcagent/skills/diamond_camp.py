@@ -12,7 +12,7 @@ Read-only checks accept only observed block names. Cutting reuses
 from __future__ import annotations
 
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
-from math import dist
+from math import ceil, dist, hypot
 from threading import Lock
 from time import monotonic
 from weakref import WeakKeyDictionary
@@ -22,7 +22,7 @@ from ..runtime import Replan
 from .base import rec
 from .diamond_radar import nearest_layer_ore
 from .items import STONE_OR_BETTER_PICKS, bare
-from .mine_return import _stair_edge
+from .mine_return import _stair_edge, is_in_known_mine
 from .mine_shaft import horizontal_step, saved_shaft_route
 from .mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable
 from .mining_terrain import mining_blocks
@@ -51,6 +51,18 @@ KIT_SPARE_IRON_USES = 60
 KIT_MISS_LIMIT = 2  # Two failed top-ups, then descend with what we carry.
 KIT_MISS_WINDOW_S = 90.0  # One counted top-up attempt per window at the surface.
 KIT_SURFACE_Y = 50
+# C-1533: a recorded trial_chambers anchor is reached by a sealed tunnel from the camp/mine.
+TRIAL_TUNNEL_MAX_DIST = 320.0
+TRIAL_TUNNEL_MAX_DROP = 64
+TRIAL_TUNNEL_BASE_BUDGET_S = 150.0
+TRIAL_TUNNEL_BUDGET_PER_BLOCK_S = 1.6
+TRIAL_TUNNEL_MAX_BUDGET_S = 600.0
+TRIAL_TUNNEL_MIN_CELLS = 32
+TRIAL_TUNNEL_MAX_CELLS = 640
+_TRIAL_GOALS = frozenset({
+    "minecraft_trials_edition", "under_lock_and_key", "who_needs_rockets", "lighten_up",
+    "craft_decorated_pot_using_only_sherds",
+})
 _IRON_OR_BETTER = frozenset({"netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe"})
 _STONE_PICK = frozenset({"stone_pickaxe"})
 _ROCK = frozenset({
@@ -117,6 +129,74 @@ def camp_tunnel_layer(here: Cell, camp: Mapping | None, *, dy: int = CAMP_LAYER_
     anchor = camp_cell(camp)
     return (anchor is not None and abs(here[1] - anchor[1]) <= dy
             and here[1] <= CAMP_TUNNEL_START_Y)
+
+
+def _trial_tunnel_span(here: Cell, target: Cell) -> tuple[float, int]:
+    """Horizontal reach and descent of a camp-to-trials tunnel; rise is never cut upwards."""
+    return (hypot(target[0] - here[0], target[2] - here[2]), max(0, here[1] - target[1]))
+
+
+def trial_tunnel_budget_s(here: Cell, target: Cell) -> float:
+    """One trip's digging budget for a sealed trial-chambers tunnel, widened with distance (C-1533)."""
+    horizontal, drop = _trial_tunnel_span(here, target)
+    return round(min(TRIAL_TUNNEL_MAX_BUDGET_S,
+                     TRIAL_TUNNEL_BASE_BUDGET_S + TRIAL_TUNNEL_BUDGET_PER_BLOCK_S * (horizontal + drop)), 1)
+
+
+def trial_tunnel_cells(here: Cell, target: Cell) -> int:
+    """Treads one trip may cut before it saves the route; scales with the tunnel length."""
+    horizontal, drop = _trial_tunnel_span(here, target)
+    return int(min(TRIAL_TUNNEL_MAX_CELLS, max(TRIAL_TUNNEL_MIN_CELLS, ceil(horizontal) + drop + 8)))
+
+
+def trial_tunnel_evidence(state, here: Cell) -> bool:
+    """A verified camp, a sealed mine, or a recorded mine tread may start a sealed tunnel."""
+    camp = diamond_camp(state)
+    if camp is not None and route_ready(camp):
+        return True
+    if state.is_in_sealed_shelter():
+        return True
+    return is_in_known_mine(state, (here[0] + 0.5, float(here[1]), here[2] + 0.5), require_record=True)
+
+
+def trial_tunnel_ready(state, st: Mapping | None, target: Cell) -> bool:
+    """The anchor is at/below a dry mine tread and this account can cut a tunnel to it (C-1533)."""
+    if state.world_scope()[0] != "overworld" or state.safety_intent:
+        return False
+    st = st or {}
+    here = _stance(st)
+    if here is None or st.get("alive") is False or st.get("on_ground") is not True:
+        return False
+    try:
+        tgt = tuple(int(v) for v in target)
+    except (TypeError, ValueError):
+        return False
+    if len(tgt) != 3 or tgt[1] > here[1] or here[1] - tgt[1] > TRIAL_TUNNEL_MAX_DROP:
+        return False
+    horizontal, _ = _trial_tunnel_span(here, tgt)
+    if not 1.0 <= horizontal <= TRIAL_TUNNEL_MAX_DIST:
+        return False
+    if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
+        return False
+    return trial_tunnel_evidence(state, here)
+
+
+def trial_tunnel_objective_budget_s(state, memo, goal_id: str) -> float:
+    """Widen a trial goal's objective budget for the camp-to-trials tunnel (C-1533)."""
+    if goal_id not in _TRIAL_GOALS or memo is None or state.world_scope()[0] != "overworld":
+        return 0.0
+    st = state.st or {}
+    here = _stance(st)
+    if here is None or here[1] > 24 or state.safety_intent:
+        return 0.0
+    dim = "overworld"
+    anchors = [tuple(cell) for cell in memo.landmarks("trial_chambers", dimension=dim)
+               if not memo.is_blocked(cell, dimension=dim, category="landmark")]
+    reachable = [cell for cell in anchors if trial_tunnel_ready(state, st, cell)]
+    if not reachable:
+        return 0.0
+    target = min(reachable, key=lambda cell: (dist(here, cell), cell))
+    return trial_tunnel_budget_s(here, target)
 
 
 def restore_camp_shaft(memo, camp: Mapping | None, *, existing: Mapping | None = None):
@@ -572,4 +652,6 @@ __all__ = [
     "diamond_camp", "ensure_diamond_camp", "night_work_ready",
     "camp_pick_repair_ready", "only_stone_picks", "restore_camp_shaft", "rock_column_ok", "route_ready",
     "spare_pick_ready", "tunnel_heading", "tunnel_roof_ok",
+    "TRIAL_TUNNEL_MAX_DIST", "trial_tunnel_budget_s", "trial_tunnel_cells",
+    "trial_tunnel_evidence", "trial_tunnel_objective_budget_s", "trial_tunnel_ready",
 ]
