@@ -25,13 +25,14 @@ from .mine_shaft import (
 )
 from .mine_shelter import _picks
 from .mining import (
-    CARDINALS, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, _mine_column_cells, dry_footing, matches_fluid,
-    mine_step, safe_mine_column, try_craft_spare_stone_pick,
+    CARDINALS, CONSERVATION_PICKS, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, _STONE_RECIPE_MATERIALS,
+    _mine_column_cells, dry_footing, matches_fluid, mine_step, safe_mine_column, try_craft_spare_stone_pick,
 )
 from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_for_night_work, shelter_at_stance
 from .reach_check import _protected
+from .recipes import _ingredient_items
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .voxel_cache import get_block_snapshot
 from .world_memo import PUMPKIN_BLOCKS, is_lava_bucket_source, memo_for
@@ -57,6 +58,11 @@ _ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"protected_region", "dig_unconfir
 _RECENT_MISSES = WeakKeyDictionary()
 # C-1529: the source this bot was already cutting toward when the trip budget ran out.
 _RESUME: WeakKeyDictionary = WeakKeyDictionary()
+_STONE_PICK_USES = 131  # Vanilla stone pickaxe max_damage, matching skills.items.
+_CUTS_PER_STEP = 3  # A covered stair or 1x2 tunnel clears up to three blocks per tread.
+_REPAIR_RESERVE = 24  # Upper bound of the per-trail repair allowance in _retreat_budget.
+_PLANK_ITEMS = _ingredient_items("#planks")
+_LOG_ITEMS = _ingredient_items("#logs")
 
 
 class _RouteMiss(Replan):
@@ -228,12 +234,56 @@ def _return_prefix(state, here, saved):
     return prefix
 
 
+def _pick_uses(state, names):
+    """Remaining uses of named picks, excluding the offhand mirror."""
+    inv = state.inventory
+    offhand = (inv.get("offhand") or {}).get("slot")
+    total = 0
+    for row in inv.get("items") or ():
+        if (not isinstance(row, dict) or bare(row.get("name")) not in names
+                or (offhand is not None and row.get("slot") == offhand)):
+            continue
+        total += max(0, stack_remaining_durability(row) or 0)
+    return total
+
+
+def _refit_capacity(state):
+    """Stone picks craftable in place from stone, sticks and planks/logs, table included once."""
+    by_stone = sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) // 3
+    if by_stone <= 0:
+        return 0
+    planks = (sum(state.count(item) for item in _PLANK_ITEMS)
+              + 4 * sum(state.count(item) for item in _LOG_ITEMS))
+    if not state.count("crafting_table"):
+        planks -= 4  # The first refit also makes the table, which the craft reclaims.
+    if planks < 0:
+        return 0
+    by_wood = (state.count("stick") + (planks // 2) * 4) // 2
+    capacity = min(by_stone, by_wood)
+    if (slots := empty_slot_count(state)) is not None:
+        capacity = min(capacity, slots)
+    return max(0, capacity)
+
+
+def _route_cut_estimate(start, source, saved=()):
+    """Plain-block cuts to reach the bank; a recorded descent is walked, not cut."""
+    if saved and abs(start[1] - source[1]) > 2:
+        near = min(saved, key=lambda p: (_gap(p, source) + abs(p[1] - source[1]), abs(p[1] - source[1])))
+        steps = _gap(near, source) + abs(near[1] - source[1])
+    else:
+        steps = _gap(start, source) + abs(start[1] - source[1])
+    return _CUTS_PER_STEP * steps
+
+
 class _Expedition:
     def __init__(self, ex, state, status, *, bucket=False):
         self.ex, self.state = ex, state
         self.bucket = bucket
         self.excavated = False
-        self.refit_attempted = False
+        self.reserve_iron = False
+        self.refits_left = _refit_capacity(state) if bucket else 0
+        self.refits_done = 0
+        self._iron_reserve_hit = False
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.hp = status["health"]
         self.underground = _underground(ex, state)
@@ -254,24 +304,65 @@ class _Expedition:
         if monotonic() >= self.deadline:
             raise _pause("地下岩浆远征达到本趟预算，保留已走通路供续挖")
 
+    def prepare_budget(self, start, source, saved=()):
+        """Decide the long-trip pick budget before the first cut, not after 100 wasted blocks."""
+        state = self.state
+        self.reserve_iron = False
+        if not self.bucket:
+            self.refits_left = 0
+            return
+        state.invalidate_inventory()
+        state.refresh_inventory(self.ex.client)
+        self.refits_left = _refit_capacity(state)
+        cuts = _route_cut_estimate(start, source, saved)
+        if cuts <= _STONE_PICK_USES:
+            return
+        need = cuts + _REPAIR_RESERVE
+        cheap = _pick_uses(state, CONSERVATION_PICKS)
+        shortfall = max(0, need - cheap)
+        refits = 0 if shortfall == 0 else -(-shortfall // _STONE_PICK_USES)
+        refit_blocks = _REFIT_BLOCK_COST + 3 * (refits - 1) if refits else 0
+        stock = total_placeable(state)
+        if ((cheap or refits) and refits <= self.refits_left
+                and stock >= _SEAL_RESERVE + refit_blocks):
+            self.reserve_iron = True
+            card_hit("C-1547", f"长距装桶远征预计开凿 {cuts} 次：铁镐保留，石镐 {cheap} 次+就地补 {refits} 把")
+            return
+        if _pick_uses(state, {"iron_pickaxe"}) >= need + self.exit_uses:
+            return  # The only iron pick still covers the whole trip and the shelter exit.
+        card_hit("C-1547", f"长距装桶远征出发前拦下：预计开凿 {cuts} 次，石镐 {cheap} 次+可补 {self.refits_left} 把")
+        raise _pause(f"地下岩浆远征出发前预算不足：预计开凿 {cuts} 次，石镐最多 {cheap} 次"
+                     f"（可就地补 {self.refits_left} 把），保留唯一铁镐", delay=60.0)
+
     def _retreat_budget(self, trail_len, cuts, *, allow_refit=False):
         # A verified tread can be walked again; only reserve wear for repairs and the shelter exit.
-        reserve = self.exit_uses + min(24, max(4, trail_len // 4))
+        repair = min(_REPAIR_RESERVE, max(4, trail_len // 4))
         inv = self.state.inventory
         offhand = (inv.get("offhand") or {}).get("slot")
         allowed = set()
-        total = best = 0
+        total = best = reserved_iron = 0
         for row in inv.get("items") or ():
             if (not isinstance(row, dict) or (name := bare(row.get("name"))) not in STONE_OR_BETTER_PICKS
                     or (offhand is not None and row.get("slot") == offhand)):
                 continue
-            if (left := stack_remaining_durability(row) or 0) > 0:
-                allowed.add(name)
-                total += left
-                best = max(best, left)
+            if (left := stack_remaining_durability(row) or 0) <= 0:
+                continue
+            if self.reserve_iron and name == "iron_pickaxe":
+                reserved_iron += left
+                if not self._iron_reserve_hit:
+                    self._iron_reserve_hit = True
+                    card_hit("C-1547", f"长距装桶远征把铁镐剩余 {left} 次耐久移出普通开凿预算")
+                continue
+            allowed.add(name)
+            total += left
+            best = max(best, left)
+        need = cuts + repair + (0 if self.reserve_iron else self.exit_uses)
+        if self.reserve_iron:
+            need += max(0, self.exit_uses - reserved_iron)
         stock = total_placeable(self.state)
-        if total < reserve + cuts or stock < _SEAL_RESERVE:
-            if allow_refit and stock >= _SEAL_RESERVE + _REFIT_BLOCK_COST and empty_slot_count(self.state) != 0:
+        if total < need or stock < _SEAL_RESERVE:
+            if (allow_refit and stock >= _SEAL_RESERVE + _REFIT_BLOCK_COST
+                    and empty_slot_count(self.state) != 0):
                 return frozenset()
             raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
         if cuts and best < self.exit_uses + 2 * trail_len + cuts:
@@ -280,19 +371,24 @@ class _Expedition:
 
     def _budget_for_step(self, here, trail_len, cuts):
         state, ex = self.state, self.ex
-        refit = self.bucket and cuts > 0 and not self.refit_attempted
+        refit = self.bucket and cuts > 0 and self.refits_left > 0
         allowed = self._retreat_budget(trail_len, cuts, allow_refit=refit)
         if allowed:
             return allowed
-        self.refit_attempted = True
         self.check(state.refresh_status(ex.client, max_age_s=0), here)
-        # No recess cuts while on the return reserve; use a reachable table or a dry spot for a portable one.
+        # Replenish while a stone pick still has spare uses; stock and slots were checked above.
         made = yield from try_craft_spare_stone_pick(ex, state, replace_worn=True)
         self.check(state.refresh_status(ex.client, max_age_s=0), here)
         state.refresh_inventory(ex.client)
         allowed = self._retreat_budget(trail_len, cuts)
         if made:
+            self.refits_left = max(0, self.refits_left - 1)
+            self.refits_done += 1
             card_hit("C-1339", "装桶远征就地补石镐，重新确认开凿和返程耐久")
+            if self.refits_done > 1:
+                card_hit("C-1547", f"长距装桶远征第 {self.refits_done} 次就地补石镐，铁镐仍保留")
+        else:
+            self.refits_left = 0
         return allowed
 
     def _work_bank(self, status, here, source, trail):
@@ -631,6 +727,7 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False, only_source=N
     if _night(st) and not trip.underground:
         return False
     cooled = False
+    deferred = None
     for source in leads[:3]:
         st = state.refresh_status(ex.client, max_age_s=0)
         trip.check(st)
@@ -643,6 +740,12 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False, only_source=N
         card_hit("C-1140", f"选择记忆岩浆 {source}，水平距 {distance:.1f} 格，Y={source[1]}")
         if bucket and source[1] >= SURFACE_LAVA_MIN_Y:
             card_hit("C-1364", "高海拔有顶源格转地下干燥阶梯，保留装桶安全复核")
+        try:
+            trip.prepare_budget(start, source, saved)
+        except EnvBlocked as err:
+            deferred = deferred or err
+            card_hit("C-1547", f"装桶远征出发前跳过 {source}：开凿预算不足，保留唯一铁镐")
+            continue
         try:
             routed = yield from _try_route(trip, source, saved, from_rendezvous=only_source is not None)
         except EnvBlocked as err:
@@ -662,6 +765,8 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False, only_source=N
             memo_for(state).cool_lava_source(source, cooldown_s=_COOLDOWN)
             card_hit("C-1304", "已到岸但无法安全取浆，仅冷却所试源格")
             cooled = True
+    if deferred is not None and not cooled:
+        raise deferred
     if cooled and only_source is not None:
         raise _pause("有顶岩浆通路未确认，稍后继续其他台账线索")
     if cooled and any(p not in excluded for p in leads[3:]):
