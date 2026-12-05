@@ -39,6 +39,7 @@ class DiamondBeforeNetherTests(unittest.TestCase):
                 ranked, candidates = self._plans(state, completed)
                 self.assertEqual(ranked[0].step_goal.id, expected)
                 self.assertEqual(candidates[0].goal_id, expected)
+                self.assertTrue(LAVA_OPPORTUNITY_GOALS.isdisjoint(s.step_goal.id for s in ranked))
                 self.assertTrue(LAVA_OPPORTUNITY_GOALS.isdisjoint(c.goal_id for c in candidates))
                 rules = RulePlanner(ledger=LEDGER, target_goal="enter_the_nether")
                 rules.completed_advancements.update(completed)

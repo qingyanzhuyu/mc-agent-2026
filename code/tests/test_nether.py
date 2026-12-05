@@ -269,14 +269,14 @@ class NetherContractTests(unittest.TestCase):
         _, landed = world.session()
         self.assertEqual(BuildAndEnterPortal.blocked(landed), "")
 
-    def test_portal_lava_evidence_bypasses_obsidian_chain(self):
-        _, state = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1}).session()
+    def test_portal_lava_evidence_bypasses_obsidian_chain_after_diamond_gear(self):
+        _, state = NetherWorld(items={_PICK: 1, "water_bucket": 1, "flint_and_steel": 1}).session()
         goal = GOAL_MAP["enter_the_nether"]
-        self.assertIn("form_obsidian", diagnose_goal_gap(goal, state)["missing_prereqs"])
+        completed = {_SHINY_GEAR}
+        self.assertIn("form_obsidian", diagnose_goal_gap(goal, state, completed)["missing_prereqs"])
         memo_for(state).record_landmark("lava_source", (3, 63, 1))
         self.assertEqual(BuildAndEnterPortal.blocked(state), "")
-        self.assertEqual(diagnose_goal_gap(goal, state)["missing_prereqs"], [])
-        self.assertFalse(state.count(_PICK))
+        self.assertEqual(diagnose_goal_gap(goal, state, completed)["missing_prereqs"], [])
         self.assertFalse(state.count("obsidian"))
 
     def test_cooled_cast_anchor_is_not_cast_evidence(self):
@@ -2417,6 +2417,8 @@ class PortalTests(unittest.TestCase):
             world.st.update(is_day=True, time_of_day=1000)
             if staged_low_food:
                 world.st["food"] = 5
+        if staged or unmapped_water:
+            world.items[_PICK] = 1  # These cases enter through the post-diamond planner.
         world.blocks.update({(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)})
         if sand_start:
             world.blocks.update({(0, 63, 0): "sand", (0, 62, 0): "sand", (0, 61, 0): "stone"})
@@ -2518,6 +2520,8 @@ class PortalTests(unittest.TestCase):
         world.queue("advancements", {"advancements": [
             {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
         ex, state = world.session()
+        if staged or unmapped_water:
+            state.completed_advancements.add(_SHINY_GEAR)
         if unreachable_pool:
             memo_for(state).record_seen("lava_source", "lava", (20, -20, 0))
         if pool:
@@ -2563,8 +2567,6 @@ class PortalTests(unittest.TestCase):
             memo = memo_for(state)
             self.assertEqual(memo.active_portals(dimension="overworld"), (_FRAME.inside[0],))
             self.assertFalse(memo.has_active_portal(dimension="the_nether"))
-            world.items[_PICK] = 1
-            state.set_inventory(world.inventory())
             self.assertIsNone(planner.expand_objective_skill(state)[0])
 
             world.observed += _FRAME.inside

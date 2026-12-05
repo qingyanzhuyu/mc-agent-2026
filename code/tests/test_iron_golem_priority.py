@@ -58,8 +58,8 @@ class IronGolemPriorityTests(unittest.TestCase):
 
     def test_funded_golem_still_precedes_ready_portal_cast(self):
         _, state = self._world(iron_ingot=36, carved_pumpkin=1, obsidian=0,
-                               water_bucket=1, lava_bucket=1).session()
-        completed = _DONE | {_DIAMOND}
+                               water_bucket=1, lava_bucket=1, diamond_pickaxe=1).session()
+        completed = _DONE | {_DIAMOND, "minecraft:story/shiny_gear"}
         ranked = rank_actionable_goals(state, _LEDGER, completed_advs=completed)
         self.assertEqual([step.step_goal.id for step in ranked[:2]], [_GOLEM, _NETHER])
         candidates, _ = collect_objective_candidates(state, ledger=_LEDGER, completed_advs=completed)

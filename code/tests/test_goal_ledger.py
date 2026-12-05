@@ -440,9 +440,9 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 candidates, suspended = collect_objective_candidates(state, completed_advs=completed)
                 eligible = [c.goal_id for c in candidates]
                 ranked = [s.step_goal.id for s in rank_actionable_goals(state, GOALS, completed_advs=completed)]
-                # C-1562: the earned diamond pick is no longer a strategic target, but its
-                # tactical rebuild still competes in the ranked step list.
-                self.assertNotIn(core, eligible)
+                # Portal preparation now keeps the diamond pick in the strategic menu;
+                # funded non-lava opportunities can still outrank it.
+                self.assertIn(core, eligible)
                 ready = missing is None and xp > 0 and hostile is None
                 if ready:
                     self.assertIn(goal_id, eligible, suspended)
@@ -496,9 +496,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 self.assertEqual(ranked[0].root_goal.id, first)
                 if stock.get("iron_pickaxe") and not stock.get("iron_boots"):
                     self.assertLess(ids.index("obtain_armor"), ids.index("mine_diamond"))
-                if first == "mine_diamond":
-                    self.assertLess(ids.index("mine_diamond"), ids.index("lava_bucket"))
-                self.assertIn("lava_bucket", ids)
+                self.assertEqual("lava_bucket" in ids, "iron_pickaxe" not in stock)
 
     def test_campaign_crafts_the_full_loadout_before_optional_work(self):
         for strategy, day in (("legacy", True), ("rule", True), ("rule", False)):

@@ -130,7 +130,8 @@ class ObjectiveTierGateTests(unittest.TestCase):
 
     def test_lost_pick_blocks_first_diamond_but_not_recovery_after_first_diamond(self):
         for items, completed in (
-            ((), ("minecraft:story/iron_tools",)), (("diamond",), ()), (("obsidian",), ()),
+            ((), ("minecraft:story/iron_tools",)), (("diamond",), ()),
+            (("obsidian",), ()), (("obsidian",) * 10 + ("flint_and_steel",), ()),
         ):
             with self.subTest(items=items, completed=completed):
                 self.set_items("lapis_lazuli", *items)
@@ -139,7 +140,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
                 recovery_goals = {"shiny_gear", "prep_diamond_pickaxe"}
                 self.assertEqual(recovery_goals & goals, recovery_goals if "diamond" in items else set(), goals)
                 if "obsidian" in items:
-                    self.assertIn("enter_the_nether", goals)
+                    self.assertEqual("enter_the_nether" in goals, items.count("obsidian") == 10)
 
     def test_gate_follows_dependencies_through_goals_outside_active_stages(self) -> None:
         self.set_items("stone_pickaxe", "stick")

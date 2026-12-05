@@ -437,9 +437,8 @@ class PostIronFastTrackTests(unittest.TestCase):
                     state, ledger=self.natural_ledger(goal), completed_advs=_NATURAL_COMPLETED, min_verified="live",
                 )
                 self.assertEqual(candidates[0].goal_id, goal)
-                # C-1562: the earned pick milestone stays out of the strategic menu; its
-                # tactical rebuild still wins the ranked list once the side goal is done.
-                self.assertNotIn(_DIAMOND_PREP, {c.goal_id for c in candidates})
+                # The live pick is a campaign milestone, but not ahead of a funded natural opportunity.
+                self.assertIn(_DIAMOND_PREP, {c.goal_id for c in candidates})
                 ranked = self.assert_natural_rank(
                     goal, state, first=_DIAMOND_PREP, completed=(*_NATURAL_COMPLETED, f"minecraft:husbandry/{goal}"),
                 )

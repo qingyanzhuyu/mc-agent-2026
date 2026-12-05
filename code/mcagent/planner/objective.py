@@ -285,13 +285,19 @@ def _defer_until_core_stage(
 ) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
         LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
-        READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal,
+        READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal, tactical_fishing_live_fish_seen,
     )
     from ..loop.objective_opportunities import LAVA_OPPORTUNITY_GOALS, immediate_opportunity_ready
 
     if diamond_before_lava and candidate.goal_id in LAVA_OPPORTUNITY_GOALS:
         card_hit("C-1608", "战略暂缓岩浆与铸门，先完成钻石护体和钻石镐")
         return "diamond_stage_blocked_or_done", "钻石护体或钻石镐仍可推进，暂缓岩浆与铸门"
+    if diamond_before_lava and candidate.goal_id == "tactical_fishing" and (
+        candidate.progression_priority != QUICK_OPPORTUNITY_PRIORITY
+        or not tactical_fishing_live_fish_seen(state, status, memo)
+    ):
+        card_hit("C-1609", "地下或未见活鱼时禁止捞鱼切断钻石主线")
+        return "diamond_stage_blocked_or_done", "钻石线推进中，未亲眼见到活鱼前暂缓捞鱼"
 
     if candidate.side_trip:
         if candidate.marginal_roi >= core_roi * 0.8:
@@ -497,7 +503,7 @@ def collect_objective_candidates(
         FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, QUICK_OPPORTUNITY_PRIORITY,
         SIDE_TRIP_MAX_S, diamond_armor_is_optional, diamond_goal_priority, diamond_milestone_reached,
         diamond_push_ready, post_iron_core_active, post_iron_core_priority, quick_opportunity_goal,
-        side_trip_estimate, underground_side_work,
+        side_trip_estimate, tactical_fishing_live_fish_seen, underground_side_work,
     )
     from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
@@ -655,7 +661,10 @@ def collect_objective_candidates(
         if mining_detour or (prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"), completed_advs=completed_advs,
         )):
-            progression_priority = QUICK_OPPORTUNITY_PRIORITY
+            if g.id == "tactical_fishing" and not tactical_fishing_live_fish_seen(state, status, memo):
+                card_hit("C-1609", "地下或未见活鱼时禁止捞鱼切断钻石主线")
+            else:
+                progression_priority = QUICK_OPPORTUNITY_PRIORITY
         if focus_ids is None and opening_score_ready(g, chain[0], state, status, memo, completed_advs):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
             card_hit("C-1234", f"战略菜单保留首钻前可做的 {g.id} 及其就地补料")

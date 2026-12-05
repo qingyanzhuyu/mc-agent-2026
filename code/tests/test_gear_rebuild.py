@@ -45,13 +45,14 @@ class GearRebuildTests(unittest.TestCase):
     def test_three_diamonds_are_used_for_pick_before_side_work(self):
         state = setup_state(armor=11, iron_pickaxe=1, diamond=3, wheat_seeds=1)
         planner = CampaignPlanner(strategy="rule")
-        planner.rules.completed_advancements.update({IRON, ARMOR, DIAMONDS})
+        planner.rules.completed_advancements.update({IRON, ARMOR, DIAMONDS, "minecraft:story/shiny_gear"})
         choice = planner.select(state, [])
         self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_diamond_gear", "diamond_pickaxe"))
 
     def test_broken_pick_is_replaced_after_loading_a_checkpoint(self):
         planner = RulePlanner()
         before = setup_state(armor=11, diamond_pickaxe=1)
+        planner.completed_advancements.add("minecraft:story/shiny_gear")
         planner.refresh_environment_blocks(before)
         state = setup_state(armor=11, iron_pickaxe=1, diamond_pickaxe=1)
         inv = state.inventory

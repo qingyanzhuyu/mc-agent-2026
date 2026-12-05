@@ -141,6 +141,11 @@ class ArmorUpTests(unittest.TestCase):
             drive(decision.skill, ex, state)
             self.assertEqual(world.worn[slot], item)
         self.assertEqual(state.count("iron_ingot"), 0)
+        # Three diamonds fund a pick, but not until the armor advancement is earned.
+        decision = planner.select(state, [])
+        self.assertEqual((decision.skill.name, decision.skill.args.get("count")), ("mine_diamond", 4),
+                         decision.reason)
+        planner.rules.completed_advancements.add(SHINY)
         decision = planner.select(state, [])
         self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
                          ("craft_diamond_gear", "diamond_pickaxe"), decision.reason)

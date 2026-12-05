@@ -31,7 +31,7 @@ from ..skills.survival_farm import breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS,
+    HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, _FISH_WATER_MIN_Y,
     BiomeQuickAction, CatchAquaticMob, SummonIronGolem, carried_dried_ghast_ready, fishing_bucket_ready,
     fishing_stance_safe, fishing_water_anchor_seen, live_fish, observed_taming_target, waxed_copper_nearby,
 )
@@ -345,14 +345,27 @@ def _surface_blocked(state, dim, origin):
     return state.is_in_sealed_shelter() or (dim == "overworld" and is_in_known_mine(state, origin))
 
 
+def tactical_fishing_live_fish_seen(state, st, memo, *, radius=TACTICAL_FISHING_RADIUS):
+    """Return True when a live fish was recently observed within tactical fishing range."""
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
+    radius = min(radius, TACTICAL_FISHING_RADIUS)
+    return any(live_fish(row) and math.dist(origin, row["pos"]) <= radius for row in rows)
+
+
 def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISHING_RADIUS):
     try:
         origin = feet_pos(st)
     except Replan:
         return "缺少当前位置，无法确认附近有可捞的鱼"
-    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
-    radius = min(radius, TACTICAL_FISHING_RADIUS)
-    live = any(live_fish(row) and math.dist(origin, row["pos"]) <= radius for row in rows)
+    live = tactical_fishing_live_fish_seen(state, st, memo, radius=radius)
+    dim = state.world_scope()[0]
+    if not live and (origin[1] < _FISH_WATER_MIN_Y or _surface_blocked(state, dim, origin)):
+        card_hit("C-1609", "地下或未见活鱼时禁止捞鱼切断钻石主线")
+        return "身处地下矿道或掩体且未见活鱼，不返表盲目捞鱼"
     if not live and not fishing_water_anchor_seen(state, st, memo):
         return "附近没有观察到可捞的鱼"
     if not fishing_stance_safe(state, st):

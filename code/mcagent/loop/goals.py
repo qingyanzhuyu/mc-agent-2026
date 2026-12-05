@@ -83,7 +83,7 @@ from .diamond_push import (
     diamond_milestone_reached, diamond_pick_available, diamond_pick_earned, iron_armor_earned,
     post_iron_core_active, post_iron_core_priority, quick_opportunity_goal,
     side_target_confirmed_reachable,
-    tactical_fishing_opportunity_reason,
+    tactical_fishing_live_fish_seen, tactical_fishing_opportunity_reason,
 )
 from .gear_rebuild import (
     campaign_rebuild_goal, focus_gear_prerequisite, rebuild_armor_spec, recovery_stock_ready, trial_gear_gated,
@@ -4358,6 +4358,7 @@ def rank_actionable_goals(
             quick_ready = (
                 root_id == step_id and quick_opportunity_goal(root_id, state)
                 and not (root_id == "enter_the_nether" and golem_ready)
+                and (root_id != "tactical_fishing" or tactical_fishing_live_fish_seen(state, status, resolved_memo))
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
                 and immediate_opportunity_ready(
                     root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),

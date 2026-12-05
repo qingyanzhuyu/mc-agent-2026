@@ -639,6 +639,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         ledger = (wax, *reversed(core))
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         self.inventory(iron_pickaxe=1, shears=1)
+        memo_for(self.state).record_active_portal((4, 64, 1), dimension="overworld")
         memo_for(self.state).record_landmark("bee_nest", [30, 64, 0])
         planner = CampaignPlanner(ledger=ledger, registry={**REGISTRY, _Ready.name: _Ready})
         excluded = set()

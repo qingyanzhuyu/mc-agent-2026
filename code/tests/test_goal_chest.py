@@ -32,6 +32,7 @@ class GoalChestWithdrawTests(unittest.TestCase):
             containers={chest: dict(stock)},
         )
         ex, state = world.session()
+        state.completed_advancements.add("minecraft:story/shiny_gear")
         memo = memo_for(state)
         memo.set_camp(chest, chest=chest, chests={"vault": chest})
         memo.update_camp_stored(stock, role="vault")
@@ -94,6 +95,7 @@ class GoalChestWithdrawTests(unittest.TestCase):
             containers={chest: {}},
         )
         ex, state = world.session()
+        state.completed_advancements.add("minecraft:story/shiny_gear")
         memo = memo_for(state)
         memo.set_camp(chest, chest=chest, chests={"vault": chest})
         memo.update_camp_stored({"obsidian": 10}, role="vault")
