@@ -4207,6 +4207,10 @@ class MineDiamond(Skill):
                             ), descending=True, preserve_prospect=True)
                             if rejoined:
                                 card_hit("C-875", "顺采退回上一级后，沿核验干阶回到下探末端")
+                        if state.count("diamond") >= goal_qty:
+                            # 12-05 赛后：C-1619 的下梯顺采可能直接把目标钻石收进包，此时本趟已达标，不再继续下探。
+                            card_hit("C-1619", f"下梯顺采后钻石库存达标 {state.count('diamond')}/{goal_qty}，结束本趟")
+                            return
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:
