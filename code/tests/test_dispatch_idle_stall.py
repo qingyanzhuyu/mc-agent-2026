@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from math import cos, hypot, sin
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from mcagent.client import ApiError
 from mcagent.loop.auditor import SoakObserver
@@ -33,6 +33,7 @@ from tests.test_breakout_skills import TravelWorld, road
 from tests.test_idle_unstick import blocked_scout
 from tests.test_loop_soak import RichGridWorld
 from tests.test_night_respawn_bury import CAP, D1, D2, RespawnWorld, edits, shaft
+from tests.test_underground_night import MineWorld
 
 
 class _Clock:
@@ -145,6 +146,20 @@ class DispatchIdleTests(unittest.TestCase):
         self.assertEqual(result.steps, 1)
         self.assertEqual(self._incidents(), [])
 
+    def test_held_loop_is_logged_even_when_model_request_is_pending(self):
+        planner = CampaignPlanner(ledger=(), registry={}, clock=self.clock)
+        idle = PlanDecision(None, "idle", "同因回环目标暂挂起：lava_bucket（剩余冷却 120.0s）",
+                            blocked_goal_id="lava_bucket", idle_wake_on="held_loop", cooldown_remaining_s=120.0)
+        with (
+            patch.object(planner, "select", return_value=idle),
+            patch.object(CampaignPlanner, "scheduler", new_callable=PropertyMock) as scheduler,
+        ):
+            scheduler.return_value.has_pending.return_value = True
+            self._run(planner, max_seconds=20)
+        rows = [json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines()]
+        recorded = [(row["reason"], row["detail"]) for row in rows if row["event"] == "idle_reason"]
+        self.assertEqual(recorded, [("held_loop", idle.reason), ("held_loop", idle.reason)])
+
     def _diamond_day_planner(self, *, hold_mine_diamond: bool = False):
         self.world = RichGridWorld(pos=(0.5, 70.0, 0.5), items={
             "iron_pickaxe": 1, "stone_sword": 1, "acacia_log": 18,
@@ -207,9 +222,127 @@ class DispatchIdleTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, "gather_wood")
         self.assertTrue(decision.filler)
         self.assertTrue(decision.objective_deferred)
-        self.assertEqual((decision.idle_wake_on, decision.cooldown_remaining_s), ("cooldown", 10.0))
+        self.assertEqual(decision.idle_wake_on, "held_loop")
+        self.assertGreater(decision.cooldown_remaining_s, 0)
         self.assertIsNone(planner._last_selected_goal_id)
         self.assertIsNone(planner.rules._last_selected_goal_id)
+
+    def test_third_held_dispatch_reselects_with_explicit_exclusions(self):
+        planner = self._diamond_day_planner(hold_mine_diamond=True)
+        self.world.items.update(diamond=4, bread=6)
+        self.world.st.update(health=20, food=20)
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        held = PlanDecision(_MineExit(), "rule", "挂起的战术", goal_work_for="mine_diamond")
+        with (
+            patch.object(planner, "_select_skill", return_value=held),
+            patch.object(planner, "_choose_idle_filler", return_value=None),
+            patch.object(planner._strategy, "rule_objective", wraps=planner._strategy.rule_objective) as reselect,
+        ):
+            for elapsed in (0, 15):
+                idle = planner.select(self.state, [])
+                self.assertIsNone(idle.skill)
+                self.assertEqual((idle.idle_wake_on, idle.blocked_goal_id), ("held_loop", "mine_diamond"))
+                self.assertIn(f"{179 - elapsed:.1f}s", idle.reason)
+                self.clock.advance(15)
+            self.assertEqual(reselect.call_count, 0)
+            decision = planner.select(self.state, [])
+
+        self.assertIn("mine_diamond", reselect.call_args.kwargs["exclude_goals"])
+        self.assertEqual(planner.current_objective.goal_id, "shiny_gear")
+        self.assertEqual(decision.skill.name, "craft_diamond_gear")
+        self.assertEqual(decision.objective.goal_id, "shiny_gear")
+
+    def test_held_loop_reconsiders_strategy_when_safe_work_is_still_missing(self):
+        planner = self._diamond_day_planner(hold_mine_diamond=True)
+        self.world.items.update(diamond=4, bread=6)
+        self.world.st.update(health=20, food=20)
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        held = PlanDecision(_MineExit(), "rule", "挂起的战术", goal_work_for="mine_diamond")
+        rule_objective = planner._strategy.rule_objective
+
+        def choose(state, **kwargs):
+            return rule_objective(state, **kwargs) if self.clock.now >= 1075 else None
+
+        # No eligible short work in this scenario; isolate retry after an empty strategy menu.
+        with (
+            patch.object(planner, "_select_skill", return_value=held),
+            patch.object(planner, "_choose_idle_filler", return_value=None),
+            patch("mcagent.loop.policy.choose_held_loop_work", return_value=None),
+            patch.object(planner._strategy, "rule_objective", side_effect=choose),
+        ):
+            for _ in range(5):
+                idle = planner.select(self.state, [])
+                self.assertIsNone(idle.skill)
+                self.assertEqual(idle.idle_wake_on, "held_loop")
+                self.clock.advance(15)
+            decision = planner.select(self.state, [])
+
+        self.assertEqual(decision.objective.goal_id, "shiny_gear")
+        self.assertEqual(decision.skill.name, "craft_diamond_gear")
+
+    def test_failed_night_tactic_does_not_hold_the_strategic_goal(self):
+        planner = self._diamond_day_planner()
+        self.world.items.update(diamond=4, bread=6)
+        self.world.st.update(health=20, food=20)
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        initial = planner.select(self.state, [])
+        self.assertEqual(initial.objective.goal_id, "shiny_gear")
+        self.assertEqual(initial.skill.name, "craft_diamond_gear")
+        obj = initial.objective
+        control = planner.rules.breakout = BreakoutControl(BreakoutConfig(), lambda *_: None)
+        for elapsed in range(-4, 0):
+            tick = self.clock() + elapsed
+            control.observe(tick, chunk_of(self.state), tuple(self.state.pos), {}, 0)
+            control.failure(tick, obj.goal_id, "night_shelter", ("replan", "回封口矿道的原路不再干燥可站"))
+        control.dispatched(2)
+
+        decision = planner.select(self.state, [])
+
+        self.assertEqual(decision.objective, obj)
+        self.assertEqual(decision.skill.name, "craft_diamond_gear")
+
+    def test_held_loop_without_other_objective_mines_a_small_batch(self):
+        self._diamond_day_planner()
+        self.world.items["cobblestone"] = 4
+        self.state.set_inventory(self.world.inventory())
+        planner = CampaignPlanner(ledger=(GOAL_MAP["mine_diamond"],), clock=self.clock)
+        decision = self._select_after_held_idles(planner)
+        self.assertEqual((decision.skill.name, decision.skill.args["count"]), ("mine_stone", 1))
+        self.assertTrue(decision.filler and decision.objective_deferred)
+        self.assertIsNone(planner.current_objective)
+
+    def test_held_loop_at_night_extends_a_safe_sealed_mine(self):
+        with patch.dict(_COOLDOWN, clear=True):
+            world = MineWorld(y=-40, pick="iron_pickaxe", cobble=32)
+            ex, self.state = world.underground_session()
+            drive(RulePlanner().choose(self.state).skill, ex, self.state)
+            self.assertTrue(self.state.is_in_sealed_shelter())
+            plugs = self.state.get_sealed_shelter()["exit_plan"]["seal_cells"]
+            planner = CampaignPlanner(ledger=(GOAL_MAP["mine_diamond"],), clock=self.clock)
+
+            decision = self._select_after_held_idles(planner)
+            self.assertEqual(decision.skill.name, "night_mine_branch")
+            drive(decision.skill, ex, self.state)
+            self.assertTrue(world.dug_with)
+            self.assertTrue(all(world.blocks.get(pos) == "cobblestone" for pos in plugs))
+
+    def _select_after_held_idles(self, planner):
+        control = planner.rules.breakout = BreakoutControl(BreakoutConfig(), lambda *_: None)
+        for i in range(4):
+            control.observe(self.clock() + i - 4, chunk_of(self.state), tuple(self.state.pos), {}, 0)
+            control.failure(self.clock() + i - 4, "mine_diamond", "mine_diamond", ("replan", "stalled"))
+        held = PlanDecision(_MineExit(), "rule", "挂起的战术", goal_work_for="mine_diamond")
+        with (
+            patch.object(planner, "_select_skill", return_value=held),
+            patch.object(planner, "_choose_idle_filler", return_value=None),
+        ):
+            for _ in range(2):
+                self.assertIsNone(planner.select(self.state, []).skill)
+                self.clock.advance(15)
+            return planner.select(self.state, [])
 
     def test_respawn_without_refuge_has_short_recheck(self):
         planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)

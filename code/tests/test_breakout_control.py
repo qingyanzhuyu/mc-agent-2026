@@ -39,6 +39,23 @@ class BreakoutControlTests(unittest.TestCase):
         self.control.arrived(('overworld', 5, 0))
         self.assertEqual(set(), self.control.held_goals(28))
 
+    def test_goal_hold_expires_within_three_minutes(self):
+        self.cycles()
+        self.assertEqual(self.control.held_goals(186), {'A', 'B'})
+        self.assertEqual(self.control.held_goals(187), set())
+
+    def test_night_shelter_loop_only_cools_the_failed_skill(self):
+        for i, objective in enumerate(('shiny_gear', 'lava_bucket', 'lava_bucket', 'lava_bucket')):
+            self.observe(i)
+            self.control.failure(i, objective, 'night_shelter',
+                                 ('replan', '回封口矿道的原路不再干燥可站'))
+        self.assertEqual(self.control.pending_level(), 2)
+        self.assertEqual(self.control.held_goals(4), set())
+        self.assertTrue(self.control.skill_held('night_shelter', self.scope, 4))
+        self.assertFalse(self.control.skill_held('fill_lava_bucket', self.scope, 4))
+        self.assertFalse(self.control.skill_held('night_shelter', ('overworld', 1, 0), 4))
+        self.assertFalse(self.control.skill_held('night_shelter', self.scope, 183))
+
     def test_score_inventory_or_sixteen_blocks_break_a_cycle(self):
         for progress in (
             lambda i: {'score': int(i >= 4)},

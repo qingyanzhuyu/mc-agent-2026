@@ -623,9 +623,13 @@ class StrategyOrchestrator:
             return False
         if not str(state.st.get("dimension") or "overworld").endswith("overworld"):
             return False
-        return (state.count("obsidian") >= 10
-                and portal_igniter(state) is not None
-                and not is_goal_achieved(spec, state, rules.completed_advancements))
+        if (state.count("obsidian") < 10 or portal_igniter(state) is None
+                or is_goal_achieved(spec, state, rules.completed_advancements)):
+            return False
+        if rules.breakout is not None and rules.breakout.goal_hold_remaining(spec.id, self.clock()) > 0:
+            card_hit("C-1578", "下界门因回环挂起，不再锁住战略候选")
+            return False
+        return True
 
     @staticmethod
     def _portal_objective_candidates(
@@ -805,6 +809,13 @@ class StrategyOrchestrator:
         card_hit("C-1534", f"同因回环目标 {obj.goal_id} 暂挂起，战略层改选未挂起目标")
         self._switch_objective(state, trigger="goal_held", old_outcome="held", failure_kind="none", now=t_now)
         return True
+
+    def reselect_held_loop(self, state: State, held: set[str], *, now: float) -> Optional["PlanDecision"]:
+        self._switch_objective(state, trigger="goal_held", old_outcome="held", failure_kind="none",
+                               exclude_goals=held, now=now)
+        if self.current_objective is not None:
+            return self._try_expand_current(state, "goal_held", now)
+        return None
 
     def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
         if (self.planner.target_goal or state.inventory_dirty

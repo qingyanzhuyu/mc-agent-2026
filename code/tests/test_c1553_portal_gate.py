@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
+from mcagent.loop.breakout_control import BreakoutConfig, BreakoutControl, chunk_of
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import base as skill_base
@@ -139,6 +140,21 @@ class NetherStickyTests(unittest.TestCase):
         self.assertIsNotNone(retried.objective)
         self.assertEqual(retried.objective.goal_id, "enter_the_nether")
         self.assertEqual(retried.skill.name, "build_and_enter_portal")
+
+    def test_circuit_breaker_hold_does_not_treat_the_portal_as_an_environment_block(self):
+        fixture = _StickyFixture(self)
+        planner = fixture.planner()
+        control = planner.rules.breakout = BreakoutControl(BreakoutConfig(), lambda *_: None)
+        for elapsed in range(-4, 0):
+            now = fixture.now + elapsed
+            control.observe(now, chunk_of(fixture.state), tuple(fixture.state.pos), {}, 0)
+            control.failure(now, "enter_the_nether", "build_and_enter_portal", ("replan", "stalled"))
+        control.dispatched(2)
+
+        decision = planner.select(fixture.state, [])
+
+        self.assertNotIn("等待下界门环境复核", decision.reason)
+        self.assertNotEqual(getattr(decision.objective, "goal_id", None), "enter_the_nether")
 
     def test_without_the_sticky_gate_the_block_would_switch_away(self):
         # Control for the regression above: disable only the C-1553 gate.

@@ -21,6 +21,8 @@ _NOT_ITEMS = _DROP_ALL | {'', 'air', 'cave_air', 'void_air'}
 
 
 _CAUSE_NUMBER = regex(r"(?<![a-zA-Z_])-?\d+(?:\.\d+)?")
+_MAX_LOOP_HOLD_S = 180.0
+HELD_LOOP_WAKE = "held_loop"
 
 
 def chunk_of(state) -> Chunk:
@@ -156,6 +158,9 @@ class BreakoutControl:
         c = self.config
         while self._history and now - self._history[0][0] > c.failure_window_s:
             self._history.popleft()
+        if skill == 'night_shelter':
+            # The same failed shelter route can be attempted under several strategic goals.
+            goal = skill
         self._history.append((now, (goal, skill, cause)))
         entries = tuple(self._history)
         for length in range(1, min(c.cycle_length, len(self._history) // c.cycle_rounds) + 1):
@@ -167,9 +172,13 @@ class BreakoutControl:
                 confirm()
                 if tuple(self._history) != entries:
                     return  # Progress arrived after the previous sample.
-            goals = {key[0] for key in cycle}
-            for gid in goals:
-                self._holds[gid, self._scope] = now + c.goal_hold_s
+            hold_s = min(c.goal_hold_s, _MAX_LOOP_HOLD_S)
+            for gid, name, _ in cycle:
+                if name == 'night_shelter':
+                    self.hold_skill(now, name, self._scope, hold_s)
+                    card_hit('C-1578', '避难回环只冷却 night_shelter，不挂起战略目标')
+                else:
+                    self._holds[gid, self._scope] = now + hold_s
             detail = {'chunk': self._scope, 'cycle': cycle, 'rounds': c.cycle_rounds}
             self._raise(2, detail)
             if now - self._last_cycle <= c.repeat_cycle_s:
@@ -243,7 +252,8 @@ class BreakoutControl:
             self._pending.discard(3)
 
     def hold_skill(self, now: float, name: str, scope: Chunk, duration_s: float) -> None:
-        self._skills[name, scope] = now + duration_s
+        key = name, scope
+        self._skills[key] = max(self._skills.get(key, -inf), now + duration_s)
 
     def timed_out(self, now: float, name: str, scope: Chunk) -> None:
         self.hold_skill(now, name, scope, self.config.skill_hold_s)
@@ -255,6 +265,9 @@ class BreakoutControl:
             return set()
         self._holds = {key: until for key, until in self._holds.items() if until > now}
         return {gid for gid, _ in self._holds}
+
+    def goal_hold_remaining(self, goal_id: str, now: float) -> float:
+        return max((until - now for (gid, _), until in self._holds.items() if gid == goal_id), default=0.0)
 
     def skill_held(self, name: str, scope: Chunk, now: float) -> bool:
         key = name, scope

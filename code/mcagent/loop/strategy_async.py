@@ -25,6 +25,7 @@ from ..skills.copper_smelt import SmeltCopper
 from ..skills.iron_gear import CraftCopperGear
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.ocean_departure import DepartOceanSpawn
+from .breakout_control import chunk_of
 from .context import is_daytime
 from .goals import first_iron_can_sleep, first_iron_needs_food, is_goal_achieved
 
@@ -125,11 +126,15 @@ class SkillFallbackRetry:
 
 def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, type[Skill]]:
     copper_managed_by_rules = bool(planner.rules.copper_target_goals())
+    breakout = planner.rules.breakout
+    if breakout is not None:
+        scope, now = chunk_of(state), planner._clock()
     return {
         name: cls for name, cls in planner.registry.items()
         if (not copper_managed_by_rules or name not in (SmeltCopper.name, CraftCopperGear.name))
         and planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
         and not planner.rules.brake_blocks(name, state)
+        and (breakout is None or not breakout.skill_held(name, scope, now))
     }
 
 
