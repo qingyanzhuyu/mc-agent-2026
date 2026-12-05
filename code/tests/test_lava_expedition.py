@@ -2,13 +2,14 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron_lava import FillLavaBucket, _fill_expedition
+from mcagent.skills.iron_lava import FillLavaBucket, _fill_expedition, _rescan_landmark
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.lava_expedition import visit_memo_lava
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
 from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.mining import MineStepUnsafe
 from mcagent.skills.sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from test_iron_lava import ExpeditionWorld
 
@@ -422,3 +423,45 @@ class MemoLavaBankTests(unittest.TestCase):
                     with self.assertRaisesRegex(EnvBlocked, '封口材料和出口镐耐久'):
                         drive(task, ex)
                     self.assertEqual(ex.acts, [])
+
+
+class FarLavaApproachTests(unittest.TestCase):
+    def test_far_blocked_bank_route_tries_one_anchor_per_pool_without_cooling_the_rest(self):
+        world = GridWorld(pos=(0.5, 64.0, 0.5))
+        world.st.update(dimension="overworld", is_day=True, time_of_day=6000, on_ground=True)
+        ex, state = world.session()
+        memo = memo_for(state)
+        pool = [(40 + x, 64, z) for x in range(5) for z in range(4)]
+        for cell in pool:
+            memo.observe_lava(cell, {"name": "lava", "properties": {"level": 0}},
+                              dimension="overworld", fresh=True, sky=True)
+        walks = []
+
+        def blocked(*args, **kwargs):
+            walks.append((args[3], kwargs))
+            raise LandmarkRouteBlocked("surface_lava", reason="blocked approach")
+
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", side_effect=blocked):
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(_rescan_landmark(ex, state, state.st, block_cell(state.st["pos"]), set()), ex)
+
+        self.assertEqual(len(walks), 1)
+        representative, kwargs = walks[0]
+        self.assertIs(kwargs["surface"], True)
+        # Only the attempted representative is cooled; the other 19 source cells stay usable.
+        self.assertEqual([cell for cell in pool
+                          if memo.is_blocked(cell, dimension="overworld", category="landmark")],
+                         [representative])
+
+        # Walking around the pool must still allow a fresh attempt on another bank.
+        world.st["pos"] = [56.5, 64.0, 20.5]
+        state.set_status(world.status())
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", return_value=iter(())) as retry:
+            task = _rescan_landmark(ex, state, state.st, block_cell(state.st["pos"]), set())
+            with self.assertRaises(StopIteration) as finished:
+                while True:
+                    next(task)
+            anchor = finished.exception.value
+        self.assertEqual(retry.call_count, 1)
+        self.assertIn(anchor, pool)
+        self.assertNotEqual(anchor, representative)
