@@ -196,7 +196,7 @@ def fill_opportunity_source(ex, state, source) -> bool:
     return False
 
 
-def cast_opportunity_obsidian(ex, state, *, exclude=()) -> bool:
+def cast_opportunity_obsidian(ex, state, *, exclude=(), protected=()) -> bool:
     """C-1529 ②: with a spare water bucket, cast obsidian on a neighbouring source."""
     completed = {bare(adv) for adv in state.completed_advancements}
     if not state.count("water_bucket") or state.count("obsidian") or _CAST_GOAL in completed:
@@ -211,7 +211,9 @@ def cast_opportunity_obsidian(ex, state, *, exclude=()) -> bool:
 
     before = state.count("obsidian")
     try:
-        yield from try_cast_mine_obsidian(ex, state, status, 1, sources=[row[1] for row in rows])
+        yield from try_cast_mine_obsidian(
+            ex, state, status, 1, sources=[row[1] for row in rows], protected=protected,
+        )
     except EnvBlocked:
         return False
     if state.count("obsidian") > before or _CAST_GOAL in {bare(adv) for adv in state.completed_advancements}:
@@ -220,12 +222,12 @@ def cast_opportunity_obsidian(ex, state, *, exclude=()) -> bool:
     return False
 
 
-def run_opportunistic_lava(ex, state, *, cast=True) -> bool:
+def run_opportunistic_lava(ex, state, *, cast=True, protected=()) -> bool:
     """One piggybacked diamond-layer trip: prepare a bucket, tunnel, fill, maybe cast."""
     status = state.refresh_status(ex.client, max_age_s=0)
     if state.count("lava_bucket"):
         # The bucket is already done; still use a spare water bucket on a nearby source.
-        return (yield from cast_opportunity_obsidian(ex, state)) if cast else False
+        return (yield from cast_opportunity_obsidian(ex, state, protected=protected)) if cast else False
     if opportunistic_lava_blocker(state, status):
         return False
     if not (yield from ensure_opportunity_bucket(ex, state)):
@@ -241,7 +243,7 @@ def run_opportunistic_lava(ex, state, *, cast=True) -> bool:
         return False
     card_hit("C-1529", "顺路在钻石层矿道装到岩浆桶")
     if cast:
-        yield from cast_opportunity_obsidian(ex, state, exclude=(source,))
+        yield from cast_opportunity_obsidian(ex, state, exclude=(source,), protected=protected)
     return True
 
 
