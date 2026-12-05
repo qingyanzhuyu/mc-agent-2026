@@ -29,6 +29,7 @@ from .nether_site import (
 )
 from .shelter_repair import BLAST_BLOCKS
 from .sightline import block_center
+from .surface_return import is_underground
 from .survival_food import cooked_food_count, raw_meat_count
 from .world_memo import memo_for
 
@@ -104,7 +105,8 @@ def _entry_options(ex, start, foot, axis=None):
 
 
 def _find_activated_portal(ex, state, start):
-    found = scan_blocks(ex, state, PORTAL, radius=16, limit=8)
+    # C-1527: a surface build searches 32 m; an underground shaft keeps the short scan.
+    found = scan_blocks(ex, state, PORTAL, radius=16 if is_underground(state) else 32, limit=8)  # card_hit: 无（只放大搜索半径常量）
     options = []
     seen = set()
     for block in found["blocks"]:
@@ -211,7 +213,8 @@ def _new_frames(start):
 
 
 def _choose_build_plan(ex, state, start, *, ruins_only=False):
-    found = scan_blocks(ex, state, OBSIDIAN, radius=16, limit=12)
+    radius = 16 if is_underground(state) else 32  # card_hit: 无（只放大搜索半径常量）
+    found = scan_blocks(ex, state, OBSIDIAN, radius=radius, limit=12)
     observed = {tuple(block["pos"]) for block in found["blocks"]}
     candidates = (_candidate_plan(ex, state, frame, start) for frame in _frame_candidates(observed)
                   if not site_cooling(state, "ruin", frame))
@@ -240,7 +243,7 @@ def _choose_build_plan(ex, state, start, *, ruins_only=False):
         raise Replan("缺可回收的门框支撑块，请补一块圆石等整块垫材")
     raise EnvBlocked("未确认可安全到达、建造并进入的门位",
                      missing_predicate="safe_portal_site",
-                     searched_volume="16 格，最多 8 个激活门、16 处残框及 8 处邻近新门位",
+                     searched_volume=f"{radius} 格，最多 8 个激活门、16 处残框及 8 处邻近新门位",
                      wake_on="chunk_moved")
 
 

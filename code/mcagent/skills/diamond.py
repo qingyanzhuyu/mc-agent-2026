@@ -21,8 +21,9 @@ from .diamond_branch import (
     spine_rejoin, walk_spine_rejoin,
 )
 from .diamond_camp import (
-    CAMP_MAX_Y, camp_cell, camp_kit_block, camp_pick_repair_ready, camp_route, camp_tunnel_layer,
-    camp_tunnel_round, diamond_camp, ensure_diamond_camp, only_stone_picks, restore_camp_shaft, route_ready,
+    CAMP_MAX_Y, camp_cell, camp_kit_block, camp_kit_waived, camp_pick_repair_ready, camp_route,
+    camp_tunnel_layer, camp_tunnel_round, diamond_camp, ensure_diamond_camp, only_stone_picks,
+    restore_camp_shaft, route_ready,
 )
 from .diamond_radar import GUIDANCE_RADIUS, OreRadar
 from .diamond_site import (
@@ -530,17 +531,28 @@ def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, 
 
 def _use_prospect_lava(ex, state, status, sources):
     completed = {bare(adv) for adv in state.completed_advancements}
-    if "story/lava_bucket" not in completed:
-        collected = yield from try_fill_mine_lava(ex, state, status, sources=sources, reserve_for_water=True)
+    if "story/lava_bucket" not in completed and not state.count("lava_bucket"):
+        collected = (yield from try_fill_mine_lava(
+            ex, state, status, sources=sources, reserve_for_water=True,
+        )) if sources else None
         if collected is not None and collected[1] < SURFACE_LAVA_MIN_Y:
             card_hit("C-982", "挖钻途中就地装岩浆桶")
+        if not state.count("lava_bucket"):
+            # C-1529: the live five-block scan missed a recorded source in the same mine.
+            from .lava_opportunity import run_opportunistic_lava
+            yield from run_opportunistic_lava(ex, state)
     if "story/form_obsidian" not in completed and not state.count("obsidian"):
         wanted = 1
     elif "story/enchant_item" not in completed and not state.count("enchanting_table"):
         wanted = 4
     else:
         return
-    yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
+    if sources or not state.count("water_bucket"):
+        yield from try_cast_mine_obsidian(ex, state, state.st, wanted, sources=sources)
+    else:
+        # C-1529: the live five-block scan missed a remembered source beside this branch.
+        from .lava_opportunity import cast_opportunity_obsidian
+        yield from cast_opportunity_obsidian(ex, state)
 
 
 def _nearby_loot(ex, state, goals: dict[str, int], status):
@@ -1305,14 +1317,18 @@ class MineDiamond(Skill):
         repair_ready = camp_pick_repair_ready(state, st)
         if held < cls.params["count"].default and not repair_ready:
             camp = diamond_camp(state)
-            if camp is not None and (reason := camp_kit_block(state)) and st.get("pos"):
+            if camp is not None and st.get("pos"):
                 try:
                     at_surface = _cell(st["pos"])[1] >= 50
                 except Replan:
                     at_surface = False
                 if at_surface:
-                    card_hit("C-1508", "钻石层营地补给未齐，先在表层补齐再原路下井")
-                    return reason
+                    reason = camp_kit_block(state)
+                    if reason:
+                        card_hit("C-1528", f"钻石层营地补给未齐：{reason}")
+                        return reason
+                    if waived := camp_kit_waived(state):
+                        card_hit("C-1528", f"营地补给连续 2 次补不齐（{'、'.join(waived)}），带现有物资下井")
         # Class gate checks the smallest batch; the instance checks its actual count.
         if not diamond_mining_supplied(state, cls.params["count"].min - held, bare(st.get("dimension"))):
             if repair_ready:
@@ -2271,7 +2287,7 @@ class MineDiamond(Skill):
                 status = _safe_status(ex, state, "overworld")
                 check_worksite(status)
             sources = prospect_lava(status)
-            if sources and check_budget(optional=True):
+            if check_budget(optional=True):
                 yield from _use_prospect_lava(ex, state, status, sources)
 
         def record_advance(pos, *, hollow_detour=False):

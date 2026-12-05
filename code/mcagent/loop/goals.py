@@ -19,6 +19,7 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
+from ..skills import nether_open
 from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, ARROWS, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
@@ -70,6 +71,7 @@ from ..skills.water_source import remembered_water
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
+from .goal_chest import chest_has_item as _chest_has_item
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS,
     QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
@@ -246,8 +248,12 @@ class GoalSpec:
             return tuple(pid for pid in self.prereq_goals if pid not in ("smelt_iron", "iron_tools"))
         if self.id == "wax_off" and waxed_copper_nearby(state, state.st, memo_for(state)):
             return ()  # An observed waxed block does not require waxing a second one.
-        if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
-            return ()  # Chest loot can unlock the advancement without a diamond pick.
+        if self.id == "form_obsidian" and not state.count("obsidian") and (
+            ruined_portal_site(state) is not None
+            or (bare(state.st.get("dimension") or "overworld") == "overworld"
+                and _chest_has_item(state, "obsidian"))
+        ):
+            return ()  # Chest loot or a nearby overworld camp chest can supply the frame without a diamond pick.
         if self.id == "enter_the_nether":
             if portal_frame_supplied(state):
                 card_hit("C-1077", "门框黑曜石和点火物已齐，不再查前置进度")
@@ -1148,6 +1154,12 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="discover_structure",
         skill_args=(("structure", "bastion_remnant"),),
         prereq_goals=("enter_the_nether",),
+        # 没有金甲进猪灵堡垒等于把装备留在下界：先备金甲再远行（C-1520）。
+        prereq_items=(_NETHER_GOLD_ARMOR_INPUT,),
+        gather_fallbacks=(
+            (_NETHER_GOLD_ARMOR_INPUT, "prepare_nether_armor", ()),
+            *((_NETHER_BUNKER_INPUT, "build_spawn_shelter", (("mode", "nether_bunker"),)),),
+        ),
         done_advancements=("minecraft:nether/find_bastion",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -1289,6 +1301,8 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="hunt_blaze",
+        # 一趟拿到 2 根算完成本趟（C-1520）：酿造与后续链都要用，少于 2 根会再来一趟。
+        skill_args=(("count", 2),),
         prereq_goals=("find_fortress",),
         gather_fallbacks=(*_NETHER_FORTRESS_SUPPLY, *_NETHER_BLAZE_SHIELD_SUPPLY),
         done_advancements=("minecraft:nether/obtain_blaze_rod",),
@@ -4132,6 +4146,8 @@ def rank_actionable_goals(
                 memo=resolved_memo,
                 is_day=is_day,
             )
+            # 下界开局顺序（C-1520）：先扫描写台账，要塞优先、无金甲不去堡垒、群系目标只在差一个时专程补。
+            mult *= nether_open.nether_order_weight(g.id, state, resolved_memo)
             if (
                 p_score > 0 and len(chain) == 1 and g.requires_landmarks
                 and all(check_item_expr(state, expr) for expr in g.prereq_items)

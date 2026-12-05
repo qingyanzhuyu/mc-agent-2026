@@ -1,23 +1,25 @@
 """Return through an observed Nether portal; never navigate to a scaled coordinate."""
 from __future__ import annotations
 
+from collections import deque
 from math import dist
-from time import sleep
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
-from . import nav
+from . import nav, nether_open
 from .base import Skill, rec
-from .camp_plan import EDIBLE_FOODS, compute_withdraw_plan, restart_kit_for
+from .camp_plan import EDIBLE_FOODS, compute_withdraw_plan, empty_slot_count, restart_kit_for
 from .field import scan_blocks
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
+from .interaction import use_item_on
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe, stack_remaining_durability
 from .nether_cast import dry_bank_routes
 from .nether_debris import retrace_debris_exit
 from .nether_portal import _entry_options
 from .nether_site import (
     PORTAL, _cell, _center, _dimension, _grounded_status, _hazard, _name, _neighbors, _pos,
-    _standable, _standing, _step_head, _walk,
+    _standable, _standing, _step_head, _walk, portal_igniter,
 )
 from .observations import observe_block
 from .registry import register
@@ -31,6 +33,8 @@ _SCAN_RADIUS = 32
 _MAX_HOPS = 16
 _HOP_STEPS = 10
 _POLL_COUNT = 24
+_HAZARD_WINDOW_S = 60.0
+_STEP_OUT_HOPS = 2
 _NETHER_KEYS = ("the_nether", "nether")
 _OVERWORLD_STEPS = frozenset({
     "enchant_item", "trade_villager", "cure_zombie_villager", "brew_potion", "enter_the_end",
@@ -74,6 +78,101 @@ def overworld_resupply_needed(state, st):
     return stocked("overworld") and not any(stocked(dim) for dim in _NETHER_KEYS)
 
 
+def _nether_camp(state):
+    camp = memo_for(state).get_camp(dimension="the_nether")
+    return camp if isinstance(camp, dict) and int(camp.get("shelter_tier", 0) or 0) >= 1 else None
+
+
+def _in_nether_bunker(state, st) -> bool:
+    camp = _nether_camp(state)
+    if camp is None:
+        return False
+    try:
+        here, home = _pos(st), _cell(camp.get("pos") or camp.get("chest"))
+    except (Replan, TypeError, ValueError):
+        return False
+    return dist(here, home) <= 8.0
+
+
+def _pick_life_fraction(state):
+    """手持/背包里最好的镐剩余耐久比例；读不到返回 None（不据未知数据触发回门）。"""
+    inv = getattr(state, "inventory", None) or {}
+    best = None
+    for row in inv.get("items") or ():
+        if not isinstance(row, dict) or bare(row.get("name")) not in STONE_OR_BETTER_PICKS:
+            continue
+        life = row.get("durability")
+        left = stack_remaining_durability(row)
+        if left is None or not isinstance(life, (list, tuple)) or len(life) != 2:
+            continue
+        maximum = int(life[1] or 0)
+        if maximum <= 0:
+            continue
+        fraction = left / maximum
+        best = fraction if best is None else max(best, fraction)
+    return best
+
+
+class NetherBail:
+    """下界避险回门触发线：跨拍累计 60 秒内的着火/岩浆次数与进下界时长。"""
+
+    def __init__(self, *, clock=None):
+        self._clock = clock or monotonic
+        self._entered_at = None
+        self._hazard_at: deque[float] = deque(maxlen=16)
+        self.reason_now = ""
+
+    def reset(self) -> None:
+        self._entered_at = None
+        self._hazard_at.clear()
+        self.reason_now = ""
+
+    def reason(self, state, st=None) -> str:
+        snapshot = st if st is not None else (state.st or {})
+        if _dimension(snapshot) != "nether":
+            if self._entered_at is not None:
+                self.reset()
+            return ""
+        now = self._clock()
+        if self._entered_at is None:
+            self._entered_at = now
+        if state.has_contact_fire(snapshot) or snapshot.get("on_fire") or snapshot.get("in_lava"):
+            if not self._hazard_at or now - self._hazard_at[-1] >= 5.0:
+                self._hazard_at.append(now)
+        burns = [at for at in self._hazard_at if now - at <= _HAZARD_WINDOW_S]
+        hp = float(snapshot.get("health", 20) or 0)
+        food = float(snapshot.get("food", 20) or 0)
+        reason = ""
+        if len(burns) >= 2:
+            reason = f"{_HAZARD_WINDOW_S:g} 秒内着火/碰岩浆 {len(burns)} 次"
+        elif hp <= nether_open.BAIL_HP and inventory_food_restore(state) == 0:
+            reason = f"残血 {hp:g} 且没有回血食物"
+        elif food <= nether_open.BAIL_FOOD and inventory_food_restore(state) == 0:
+            reason = f"饱食 {food:g} 且没有粮"
+        else:
+            hostile = snapshot.get("nearest_hostile") or {}
+            if isinstance(hostile, dict) and bare(hostile.get("name")).endswith("ghast"):
+                try:
+                    gdist = float(hostile.get("dist", 99.0))
+                except (TypeError, ValueError):
+                    gdist = 99.0
+                if gdist <= nether_open.GHAST_RANGE and not _in_nether_bunker(state, snapshot):
+                    reason = f"{gdist:.0f} 格恶魂且碉堡外无掩体"
+        if not reason:
+            fraction = _pick_life_fraction(state)
+            if fraction is not None and fraction < nether_open.PICK_MIN_FRACTION:
+                reason = f"镐耐久只剩 {fraction * 100:.0f}%"
+        if not reason and (state.count("blaze_rod") >= nether_open.LOOT_RODS
+                           or state.count("ancient_debris") >= 1):
+            reason = "身上已有烈焰棒/远古残骸，先回主世界存箱"
+        if not reason and (free := empty_slot_count(state)) is not None and free <= nether_open.FREE_SLOTS_MIN:
+            reason = f"背包空格 {free} 个，先回主世界存箱"
+        if not reason and now - self._entered_at >= nether_open.TRIP_MAX_S:
+            reason = f"下界已连续停留 {int(now - self._entered_at)}s（≥20 分钟）"
+        self.reason_now = reason
+        return reason
+
+
 def _visible_portal_feet(ex, blocks):
     feet = {}
     checked = set()
@@ -109,10 +208,96 @@ def _dry_approach(ex, st, start, target, axis, *, visible, tried):
                                 max_y=start[1] + _HOP_STEPS, max_steps=_HOP_STEPS, reserved=()), None)
 
 
+def _retrace_trail(ex, state, memo, door):
+    """先沿①卡记下的返程路标反走（每段都是走过的安全落脚点），路标断了才交给扫描/寻路。"""
+    if door is None:
+        return False
+    tried = set()
+    moved = False
+    for _hop in range(_MAX_HOPS):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if _dimension(st) != "nether" or not _standing(ex, st, through_portal=True):
+            raise Replan("反走回程路标时维度或承重站位已变化")
+        cur = _cell(_pos(st))
+        nxt = nether_open.trail_step(memo, cur, door)
+        if nxt is None:
+            break
+        approach = _dry_approach(ex, st, cur, nxt, None, visible=True, tried=tried)
+        if approach is None:
+            tried.add(nxt)
+            if len(tried) >= 3:
+                break
+            continue
+        dest, route = approach
+        tried.add(dest)
+        card_hit("C-1520", "按记下的下界返程路标反走一段")
+        yield from _walk(ex, state, route, "nether", allow_steps=True)
+        moved = True
+        if dist(_cell(_pos(state.st or st)), door) <= _HOP_STEPS:
+            break
+    return moved
+
+
+def _relight_portal(ex, state, door):
+    """门框被恶魂火球打灭时用打火石补火；没有点火物就明确停下，不硬闯。"""
+    if bare(observe_block(ex, list(door), force=True).get("name")) == PORTAL:
+        return True
+    sill = (door[0], door[1] - 1, door[2])
+    if bare(observe_block(ex, list(sill), force=True).get("name")) != "obsidian":
+        return False
+    igniter = portal_igniter(state)
+    if igniter is None:
+        nether_open.note_door_verified(memo_for(state), door, lit=False)
+        raise Replan("返门时下界门框已熄灭，且身上没有打火石或火焰弹")
+    yield from use_item_on(ex, state, list(sill), igniter)
+    lit = bare(observe_block(ex, list(door), force=True).get("name")) == PORTAL
+    nether_open.note_door_verified(memo_for(state), door, lit=lit)
+    if lit:
+        card_hit("C-1520", f"返门发现下界门框熄灭，用 {igniter} 补火后重新确认活动门")
+    return lit
+
+
+def _step_out_of_frame(ex, state, portal):
+    """回到主世界后先走出门框 2 格，免得站在门里被立刻传回去。"""
+    try:
+        start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
+    except Replan:
+        return False
+    plan = None
+    for first in _neighbors(portal):
+        if not _standable(ex, first, through_portal=True):
+            continue
+        step = (first[0] - portal[0], first[2] - portal[2])
+        second = (first[0] + step[0], first[1], first[2] + step[1])
+        if _standable(ex, second, through_portal=True):
+            plan = (first, second)
+            break
+        plan = plan or (first,)
+    if plan is None:
+        return False
+    reached = 0
+    for dest in plan:
+        if start == dest:
+            reached += 1
+            continue
+        try:
+            yield from _walk(ex, state, (dest,), "overworld", through_portal=True)
+        except Replan:
+            return False
+        reached += 1
+        if reached >= _STEP_OUT_HOPS:
+            break
+    card_hit("C-1520", "回到主世界后先走出门框 2 格")
+    return True
+
+
 def _approach_portal(ex, state):
     memo = memo_for(state)
     tried_stands = set()
     used_mine_trail = False
+    door = nether_open.door_cell(memo, state.st.get("pos"))
+    if door is not None:
+        yield from _retrace_trail(ex, state, memo, door)
     for hop in range(_MAX_HOPS + 1):
         st = state.refresh_status(ex.client, max_age_s=0)
         if _dimension(st) != "nether" or not _standing(ex, st, through_portal=True):
@@ -130,10 +315,14 @@ def _approach_portal(ex, state):
             anchor = min(anchors, key=lambda cell: eye_to_block_dist(st, cell), default=None)
             if anchor is not None and dist(cur, _center(anchor)) <= _HOP_STEPS:
                 feet = _visible_portal_feet(ex, ({"pos": p} for p in (anchor, *_neighbors(anchor))))
+            if not feet and anchor is not None and eye_to_block_dist(st, anchor) <= 4.0:
+                if (yield from _relight_portal(ex, state, anchor)):
+                    feet = _visible_portal_feet(ex, ({"pos": p} for p in (anchor, *_neighbors(anchor))))
         entry = min((entry for foot, axis in feet.items() for entry in _entry_options(ex, start, foot, axis)),
                     key=lambda entry: len(entry.route), default=None)
         if entry is not None:
             yield from _walk(ex, state, entry.route, "nether", allow_steps=True)
+            nether_open.note_door_verified(memo, entry.foot, lit=True)
             return entry.foot
         if not used_mine_trail:
             used_mine_trail = True
@@ -246,4 +435,6 @@ class ReturnToOverworld(Skill):
         if destination is None:
             raise Replan("主世界落点附近未确认活动门，不登记坐标")
         memo.record_active_portal(destination, dimension="overworld")
+        nether_open.note_door_verified(memo, destination, lit=True, dimension="overworld")
         card_hit("C-609", "停步核验主世界干燥落脚并登记活动传送门")
+        yield from _step_out_of_frame(ex, state, destination)

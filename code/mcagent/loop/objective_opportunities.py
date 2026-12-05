@@ -86,6 +86,7 @@ _SNIPER_SIGHTING_MAX_AGE_S = 12.0
 _SNIPER_CLEARANCE = 13.0  # SniperDuel stops on any hostile within 12 blocks.
 _SNIPER_MIN_TARGET_DIST = 16.0  # Leave room to establish the firing stance before the skeleton closes in.
 _SNIPER_MAX_HEIGHT_GAP = 8.0
+_DIAMOND_LAYER_Y = 20  # C-1529: below this the mine memo already has confirmed lava sources.
 
 
 def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
@@ -391,7 +392,7 @@ def _lava_opportunity_ready(
         return False
     dim = state.world_scope()[0]
     if goal_id == "lava_bucket":
-        if not state.count("bucket"):
+        if not (state.count("bucket") or state.count("water_bucket")):
             return False
     elif dim != "overworld" or not state.count("water_bucket") or not (
         state.count("lava_bucket") or "minecraft:story/lava_bucket" in completed_advs
@@ -412,6 +413,13 @@ def _lava_opportunity_ready(
                 return True
         if dim == "overworld" and not tool_ready(state, "pickaxe", "stone"):
             return False
+        if dim == "overworld" and underground and block_cell(origin)[1] < _DIAMOND_LAYER_Y:
+            # C-1529: the diamond layer already remembers confirmed level-0 sources within
+            # one enclosed tunnel; open the bucket opportunity without a fresh wide scan.
+            from ..skills.lava_opportunity import diamond_layer_lava_opportunity
+            if diamond_layer_lava_opportunity(state, status) is not None:
+                card_hit("C-1529", "钻石层 24 格内已有静止岩浆源和桶，开放顺路装桶机会")
+                return True
         radius = 32 if dim == "overworld" else 16
         for entry in memo.query("lava_source", dimension=dim, origin=status):
             distance = math.dist(origin, block_center(entry.pos))
@@ -565,10 +573,17 @@ def local_opportunity_reason(
         return "未观测到可用蜂巢（距离、高差、不可达冷却或身处地下矿道/封口洞）"
     if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:
         dim = state.world_scope()[0]
-        if not (state.count("lava_bucket") or memo.query("lava_source", dimension=dim)
-                or has_surface_lava_lead(memo, dim)):
+        resource = (state.count("lava_bucket") or bool(memo.query("lava_source", dimension=dim))
+                    or has_surface_lava_lead(memo, dim))
+        # C-1529: the diamond-layer scan registers confirmed level-0 cells in the lava
+        # ledger only; without this a target with hundreds of remembered cells stayed
+        # suspended as "尚未观测到岩浆源".
+        ledger = any(pool.sources for pool in memo.lava_pools(dimension=dim))
+        if not (resource or ledger):
             card_hit("C-335", "无岩浆观测，挂起 lava_bucket")
             return "尚未观测到岩浆源，待探明岩浆后再舀"
+        if ledger and not resource:
+            card_hit("C-1529", "台账已有静止岩浆源格，lava_bucket 不再因缺资源条目挂起")
         return ""
     if goal.id == "deflect_arrow" and goal.skill == DeflectSkeletonArrow.name:
         health = status.get("health")

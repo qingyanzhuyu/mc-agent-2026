@@ -64,7 +64,7 @@ _ROOM_SHELL = {
 _SOLID = SOLID_SUPPORT.union(_ROOM_SHELL["trial_chambers"], _ROOM_SHELL["stronghold"])
 _CAVE_SOLID = _SOLID.union(*(_ROOM_SHELL[kind] for kind in CAVE_LANDMARK_FINGERPRINTS))
 _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
-_MAX_ROUTE_CELLS = 384  # 160 horizontal blocks can take 226 cardinal steps, plus the shaft.
+_MAX_ROUTE_CELLS = 768  # Camp-to-trials tunnels may run up to 320 blocks before the shaft is added.
 _SEGMENT_CELLS = 32
 _CHECKPOINT_CELLS = 8
 _UNDERGROUND_Y = 24
@@ -356,9 +356,10 @@ class BuriedTravel:
     def __init__(
         self, ex: Executor, state: State, kind: str, st: dict, *,
         target: Cell | None = None, check_now: bool = True, min_hp: float = DEFAULT_BURIED_MIN_HP,
-        budget_s: float | None = None,
+        budget_s: float | None = None, segment_cells: int | None = None,
     ) -> None:
         self.ex, self.state, self.kind = ex, state, kind
+        self.segment_cells = max(1, int(segment_cells or _SEGMENT_CELLS))
         self.solid = _CAVE_SOLID if kind in CAVE_LANDMARK_FINGERPRINTS else _SOLID
         if kind == "ancient_city":
             self.solid = SOLID_SUPPORT | _ROOM_SHELL[kind]
@@ -404,6 +405,10 @@ class BuriedTravel:
 
     def check_budget(self) -> None:
         if self.deadline is not None and time.monotonic() >= self.deadline:
+            if self.kind == "trial_chambers":
+                # The route is checkpointed every 8 treads; the next trip resumes at the same camp.
+                card_hit("C-1533", "试炼密室隧道用完按距离放宽的本趟预算，保存已掘进段并冷却")
+                raise self.blocked("试炼密室隧道达本趟预算，保留已确认通路下趟续挖", route_failed=False)
             card_hit("C-947", "晶洞接近耗尽 45 秒预算，停止后续动作并冷却该锚点")
             raise self.blocked("晶洞接近耗尽本次预算", route_failed=False, min_delay=GEODE_ACCESS_BACKOFF_S)
 
@@ -676,7 +681,7 @@ class BuriedTravel:
                     return
                 if len(route) >= _MAX_ROUTE_CELLS:
                     raise self.blocked("已达地下结构通路的最大阶梯长度")
-                if underground and len(route) - start_len >= _SEGMENT_CELLS:
+                if underground and len(route) - start_len >= self.segment_cells:
                     card_hit("C-705", f"{kind} 已到本趟掘进上限，保留入口至新落脚点供下一趟续挖")
                     raise self._access_error("本段地下掘进已到步数上限，可沿已确认的通路续挖",
                                              2.0, route_failed=False)

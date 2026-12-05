@@ -23,6 +23,7 @@ from .buried_landmark import (
     access_route, blocked_access, buried_access_retry_remaining, buried_work_ready, is_buried,
     is_buried_route_failure, nearby_shaft_route, shallow_cave_anchor, underground_start,
 )
+from .diamond_camp import trial_tunnel_budget_s, trial_tunnel_cells, trial_tunnel_ready
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .landmark_surface import SurfaceRepairMiss, repair_surface_leg
 from .mine_return import is_in_known_mine, is_underground_in_mine
@@ -350,13 +351,99 @@ def _short_surface_waypoint(
                               reason="复查地表短段和偏移干燥落点")
 
 
+_NEUTRAL_ROUTE_MOBS = frozenset({"enderman"})
+_DAY_NEUTRAL_ROUTE_MOBS = frozenset({"spider"})
+_ROUTE_HOSTILE_RANGE = 8.0
+_ROUTE_LAYER_GAP = 2.0
+
+
+def _route_heading(st: Mapping[str, Any], dest: Any = None) -> tuple[float, float] | None:
+    """优先用实际地标方向，其次用当前朝向；都没有时返回 None（保守拦近敌）。"""
+    pos = st.get("pos")
+    if dest is not None and isinstance(pos, Sequence) and len(pos) >= 3:
+        try:
+            dx, dz = float(dest[0]) - float(pos[0]), float(dest[2]) - float(pos[2])
+        except (TypeError, ValueError, IndexError):
+            dx = dz = 0.0
+        if math.hypot(dx, dz) > 1e-6:
+            return dx, dz
+    yaw = st.get("yaw")
+    if type(yaw) in (int, float) and math.isfinite(yaw):
+        return -math.sin(yaw), -math.cos(yaw)
+    return None
+
+
+def _hostile_ahead(st: Mapping[str, Any], heading: tuple[float, float] | None) -> tuple[str, float] | None:
+    """路线前方 8 格内会主动攻击的怪；身后、隔层与中立怪不算。"""
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping):
+        return None
+    name = bare(hostile.get("name")) or "hostile"
+    if name in _NEUTRAL_ROUTE_MOBS:
+        return None
+    if name in _DAY_NEUTRAL_ROUTE_MOBS and st.get("is_day") is True:
+        return None
+    pos, mob = st.get("pos"), hostile.get("pos")
+    if not (isinstance(pos, Sequence) and len(pos) >= 3 and isinstance(mob, Sequence) and len(mob) >= 3
+            and all(type(v) in (int, float) and math.isfinite(v) for v in (*pos[:3], *mob[:3]))):
+        dist = hostile.get("dist")
+        if type(dist) in (int, float) and math.isfinite(dist) and dist < _ROUTE_HOSTILE_RANGE:
+            return name, float(dist)
+        return None
+    dx, dy, dz = (float(mob[i]) - float(pos[i]) for i in range(3))
+    if abs(dy) >= _ROUTE_LAYER_GAP:
+        return None
+    distance = math.dist((0.0, 0.0), (dx, dz))
+    if distance <= 1e-6 or distance >= _ROUTE_HOSTILE_RANGE:
+        return None
+    if heading is not None and heading[0] * dx + heading[1] * dz <= 0.0:
+        return None
+    return name, distance
+
+
+_BLOCKER_LABELS = {
+    "airborne": "悬空", "health": "血量不足", "recent_hurt": "刚受伤", "not_ready": "状态未就绪",
+    "not_alive": "已阵亡", "safe_mode": "安全模式", "in_water": "涉水", "submerged": "浸没",
+    "in_lava": "岩浆", "on_fire": "着火", "in_vehicle": "载具", "food": "食物不足",
+    "sealed_state": "封口洞状态", "hostile_clearance": "近敌未清", "hostile": "路线前方近敌",
+}
+
+
+def landmark_travel_blocker(
+    state: State, st: Mapping[str, Any], *, night: bool, ignore_recent_hurt: bool = False,
+    dest: Any = None,
+) -> str:
+    """返回白天/夜间地标出行不满足的那一条，供 card_hit 与挂起文案复用。"""
+    from .night_shelter import night_work_safety
+
+    reason = ""
+    if st.get("on_ground") is False:
+        reason = "airborne"
+    else:
+        hp = st.get("health", 20.0)
+        if type(hp) not in (int, float) or not math.isfinite(hp) or hp <= _MIN_DAY_HP:
+            reason = "health"
+        else:
+            blocker, _ = night_work_safety(
+                state, st, clear_dist=_ROUTE_HOSTILE_RANGE, min_hp=10.0 if night else _MIN_DAY_HP,
+                ignore_recent_hurt=ignore_recent_hurt,
+            )
+            if blocker and (night or blocker != "hostile_clearance"):
+                reason = blocker
+            elif blocker and (ahead := _hostile_ahead(st, _route_heading(st, dest))) is not None:
+                reason = f"hostile:{ahead[0]}@{ahead[1]:.1f}m"
+    if not reason:
+        return ""
+    label = _BLOCKER_LABELS.get(reason.split(":", 1)[0], reason)
+    card_hit("C-1530", f"地标出行门槛不满足：{label}（{reason}）")
+    return reason
+
+
 def landmark_travel_ready(
-    state: State, st: dict, *, night: bool, ignore_recent_hurt: bool = False,
+    state: State, st: Mapping[str, Any], *, night: bool, ignore_recent_hurt: bool = False,
+    dest: Any = None,
 ) -> bool:
-    return (st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=8.0, min_hp=10.0 if night else _MIN_DAY_HP,
-                                    ignore_recent_hurt=ignore_recent_hurt)
-            and (night or st.get("health", 20.0) > _MIN_DAY_HP))
+    return not landmark_travel_blocker(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt, dest=dest)
 
 
 def _landmark_escape_pending(state: State) -> bool:
@@ -417,11 +504,11 @@ def _sample_landmark_landing(
 
 
 def _check_landmark_travel(
-    state: State, st: dict, *, passive_geode: bool, ignore_recent_hurt: bool = False,
+    state: State, st: dict, *, passive_geode: bool, ignore_recent_hurt: bool = False, dest: Point3 | None = None,
 ) -> None:
     night = is_night_shelter_window(st)
     ready = (buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP) if passive_geode
-             else landmark_travel_ready(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt))
+             else landmark_travel_ready(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt, dest=dest))
     if not ready:
         wake_on = "day" if night else "health_or_clear_area"
         card_hit("C-417", f"地标安全出行门槛不满足，挂起至 {wake_on}")
@@ -553,7 +640,7 @@ def walk_to_landmark_anchor(
             if status.get("in_water") is True:
                 card_hit("C-1285", "未浸没涉水站位按捞鱼安全条件通过地标出行复核")
             return status
-        _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt)
+        _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt, dest=cell)
         return status
 
     def recover_departure(status):
@@ -585,7 +672,7 @@ def walk_to_landmark_anchor(
             check_interruption()
             if check_damage(status, fresh):
                 raise pause()
-            _check_landmark_travel(state, fresh, passive_geode=False, ignore_recent_hurt=minor_hurt)
+            _check_landmark_travel(state, fresh, passive_geode=False, ignore_recent_hurt=minor_hurt, dest=guide)
             if check_status is not None:
                 check_status(fresh)
             return fresh
@@ -958,9 +1045,14 @@ def approach_buried_structure(
         or (kind == "stronghold" and in_mine and not covered
             and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
     )
-    trial_mine_start = (can_start_locally and not local_start and kind == "trial_chambers" and in_mine and not covered
+    # C-1533: a camp or sealed mine cuts a sealed tunnel to a recorded trials anchor even past 128 blocks.
+    trial_tunnel = (excavate and kind == "trial_chambers" and in_mine
+                    and target[1] <= current[1] and trial_tunnel_ready(state, st, target))
+    trial_start = trial_tunnel and can_start_locally
+    trial_mine_start = (can_start_locally and not local_start and kind == "trial_chambers" and in_mine
+                        and (not covered or trial_start)
                         and target[1] <= current[1] + _TRIAL_ANCHOR_RISE
-                        and _horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS)
+                        and (_horizontal_distance(current, target) <= _LOCAL_MINE_RADIUS or trial_start))
     local_start = local_start or trial_mine_start
     buried = is_buried(kind, st, target) and (excavate or not shallow)
     if not (in_mine or local_geode_descent or local_start or access or buried
@@ -971,10 +1063,15 @@ def approach_buried_structure(
         card_hit("C-972", f"{kind} 地下通路门控：{reason}")
         raise blocked_access(kind, reason, route_failed=False, target=target)
     passive_geode = excavate and kind == "amethyst_geode"
+    if trial_tunnel:
+        card_hit("C-1533", f"试炼密室锚点 {target} 距矿道 {_horizontal_distance(current, target):.0f} 格，"
+                            f"改修封闭隧道（本趟 {trial_tunnel_budget_s(current, target):g}s）")
     travel = BuriedTravel(
         ex, state, kind, st, target=target, check_now=False,
         min_hp=CAVE_ENTRY_MIN_HP if strict_cave else (PASSIVE_GEODE_MIN_HP if passive_geode else DEFAULT_BURIED_MIN_HP),
-        budget_s=GEODE_APPROACH_BUDGET_S if passive_geode else None,
+        budget_s=(GEODE_APPROACH_BUDGET_S if passive_geode
+                  else (trial_tunnel_budget_s(current, target) if trial_tunnel else None)),
+        segment_cells=trial_tunnel_cells(current, target) if trial_tunnel else None,
     )
     if not access and not excavate and not in_mine:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")

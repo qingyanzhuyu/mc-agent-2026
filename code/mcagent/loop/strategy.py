@@ -19,6 +19,7 @@ from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
+from ..skills.diamond_camp import trial_tunnel_objective_budget_s
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
@@ -75,6 +76,8 @@ _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
     "return_to_overworld",
     "loot_structure",
 }
+_REPEAT_ENV_BLOCK_LIMIT = 3
+_REPEAT_ENV_HOLD_S = 1200.0
 
 
 def env_float(name: str, default: float) -> float:
@@ -150,6 +153,7 @@ class StrategyOrchestrator:
         self._side_retry_holds: dict[str, tuple[float, str, Optional[tuple[float, ...]]]] = {}
         self._side_trip_fails: dict[str, int] = {}
         self._side_trip_failed_once: dict[str, int] = {}
+        self._side_env_fails: dict[str, tuple[str, int]] = {}
         self.side_trip_timeouts: set[str] = set()
         self._last_side_core_check = float("-inf")
         self._side_core_attempt: _SideCoreAttempt | None = None
@@ -278,6 +282,33 @@ class StrategyOrchestrator:
 
     def side_trip_fail_history(self) -> Mapping[str, int]:
         return self._side_trip_failed_once
+
+    def _note_repeated_side_env_fail(self, goal_id: str, state: State, detail: str, now: float) -> bool:
+        """同一条支线连续三次同因 env_blocked 就到点冷却，避免每段都重选一次。"""
+        from .goals import CORE_MAINLINE_GOALS
+        from .side_target_gate import MAINLINE_LANDMARK_GOALS
+
+        spec = self.planner.rules.ledger_map.get(goal_id)
+        if (spec is None or not spec.requires_landmarks or goal_id in CORE_MAINLINE_GOALS
+                or goal_id in MAINLINE_LANDMARK_GOALS or state.world_scope()[0] != "overworld"):
+            return False
+        block = self.planner.rules.blocked_targets(state, goal_id, refresh=False).get(goal_id)
+        reason = str(getattr(block, "missing_predicate", "") or "")
+        if not reason:
+            text = " ".join(str(detail or "").split()).split(":", 1)[-1].strip()
+            reason = "".join("#" if ch.isdigit() or ch == "." else ch for ch in text)[:80]
+        if not reason:
+            return False
+        previous = self._side_env_fails.get(goal_id)
+        count = previous[1] + 1 if previous is not None and previous[0] == reason else 1
+        self._side_env_fails[goal_id] = (reason, count)
+        if count < _REPEAT_ENV_BLOCK_LIMIT:
+            return False
+        del self._side_env_fails[goal_id]
+        self.planner.rules._side_trip_holds[goal_id] = now + _REPEAT_ENV_HOLD_S
+        self._empty_retry_at = now
+        card_hit("C-1530", f"{goal_id} 连续 {count} 次同因环境失败（{reason}），冷却 20 分钟换支线")
+        return True
 
     def _side_trip(self) -> Optional[Objective]:
         obj = self.current_objective
@@ -486,10 +517,17 @@ class StrategyOrchestrator:
             excluded.remove("tame_an_animal")
         return excluded
 
+    def _held_goal_ids(self, now: float) -> set[str]:
+        """同因回环挂起的目标在战略菜单里不可见，等待期满后才允许重新入选。"""
+        breakout = self.planner.rules.breakout
+        return set(breakout.held_goals(now)) if breakout is not None else set()
+
     def _rule_candidates(self, state: State, now: float, exclude_goals: Collection[str], *, core_only=False,
                          focus_goals=None):
         p = self.planner
         rules = p.rules
+        excluded = (set(exclude_goals) | self.active_expansion_holds(state, now)
+                    | self._first_iron_exclusions(state) | self._held_goal_ids(now))
         return objective.collect_objective_candidates(
             state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
             include_stages=rules.include_stages, focus_goals=p.target_goal if focus_goals is None else focus_goals,
@@ -497,7 +535,7 @@ class StrategyOrchestrator:
             ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
             environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals | self.side_trip_holds(now),
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, now) | self._first_iron_exclusions(state),
+            exclude_goals=excluded,
             remaining_match_s=self.remaining_match_s(now), side_trip_fails=self.side_trip_fail_history(),
             side_trip_timeouts=self.side_trip_timeouts,
             core_only=core_only,
@@ -582,11 +620,27 @@ class StrategyOrchestrator:
                 card_hit("C-1082", f"规则按记忆地标收益选择 {best.goal_id}，限时 {best.default_budget_s:g} 秒")
         budget_s = (best.default_budget_s if best.side_trip
                     else max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4)))
+        tunnel_budget = trial_tunnel_objective_budget_s(state, memo, best.goal_id)
+        if tunnel_budget > budget_s:
+            card_hit("C-1533", f"{best.goal_id} 改从矿道/营地修隧道，预算 {budget_s:g}s 放宽到 {tunnel_budget:g}s")
+            budget_s = tunnel_budget
         return Objective(
             goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
             side_trip_core_floor=best.side_trip_core_floor if best.side_trip else None,
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
+
+    def drop_held_objective(self, state: State, *, now: Optional[float] = None) -> bool:
+        """同因回环挂起的当前目标不能占着战略位：清掉并改选未挂起目标。"""
+        obj, breakout = self.current_objective, self.planner.rules.breakout
+        if obj is None or breakout is None:
+            return False
+        t_now = self.clock() if now is None else float(now)
+        if obj.goal_id not in breakout.held_goals(t_now):
+            return False
+        card_hit("C-1534", f"同因回环目标 {obj.goal_id} 暂挂起，战略层改选未挂起目标")
+        self._switch_objective(state, trigger="goal_held", old_outcome="held", failure_kind="none", now=t_now)
+        return True
 
     def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
         if self.planner.target_goal or state.inventory_dirty:
@@ -639,7 +693,8 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals | self.side_trip_holds(t_now),
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | self._first_iron_exclusions(state),
+            exclude_goals=(set(exclude_goals) | self.active_expansion_holds(state, t_now)
+                           | self._first_iron_exclusions(state) | self._held_goal_ids(t_now)),
         )
 
     def emit_objective_telemetry(
@@ -701,6 +756,7 @@ class StrategyOrchestrator:
         if skill_name in _NON_OBJECTIVE_BUDGET_SKILLS and not for_objective:
             return
         if ok:
+            self._side_env_fails.pop(gid, None)
             self._consecutive_goal_fails[gid] = 0
         else:
             self._consecutive_goal_fails[gid] = self._consecutive_goal_fails.get(gid, 0) + 1
@@ -863,7 +919,7 @@ class StrategyOrchestrator:
         leaving_trip = self._side_trip() is not None
         prefer_core = leaving_trip and (trigger in _SIDE_TRIP_EXITS or trigger == "goal_achieved")
         held = self.active_expansion_holds(state, now)
-        excluded = set(exclude_goals) | held
+        excluded = set(exclude_goals) | held | self._held_goal_ids(now)
         if landmark is not None:
             fresh_llm = (
                 deferred and prev_obj is not None and prev_obj.source == "llm"
@@ -888,6 +944,9 @@ class StrategyOrchestrator:
                 detail = failure_detail
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
+            if (old_outcome == "env_blocked" and spec is not None
+                    and self._note_repeated_side_env_fail(spec.id, state, detail, now)):
+                excluded.add(spec.id)
             if trigger in ("side_trip_timeout", "side_trip_failed"):
                 if trigger == "side_trip_timeout":
                     self.side_trip_timeouts.add(replaced_gid)

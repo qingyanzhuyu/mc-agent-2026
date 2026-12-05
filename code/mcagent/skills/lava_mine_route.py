@@ -327,6 +327,31 @@ def _lava_work_rock_cover(ex, state, status, threat, pos):
         return False
 
 
+def _shaft_entry_stance_ready(state):
+    """C-1529: reaching an enclosed mine shaft is not a surface landmark trip.
+
+    The landmark gate demanded `landmark_travel_ready` for the shaft entrance, so a
+    hungry or lightly hurt bot at the shaft mouth reported "地标安全出行条件不足"
+    although the actual route only descends its own covered treads. Keep the basic
+    stance, health floor and preemption checks, and drop only the surface travel gate.
+    """
+
+    def ready(st):
+        # Deliberately not `landmark_travel_ready`: that gate adds hostile clearance and
+        # hunger thresholds meant for open-surface travel; this route only reaches its own
+        # covered shaft entrance and descends verified treads.
+        allowed = (st.get("on_ground") is not False and st.get("alive") is not False
+                   and st.get("ready") is not False and not state.safety_intent
+                   and st.get("health", 0.0) >= 6.0
+                   and not any(st.get(flag) for flag in
+                               ("in_lava", "in_water", "submerged", "on_fire", "in_vehicle")))
+        if allowed:
+            card_hit("C-1529", "地下岩浆走封口矿道，主井入口不再套地表出行门槛")
+        return allowed
+
+    return ready
+
+
 def walk_recorded_lava_route(
     ex: Executor, state: State, source: Sequence[float] | None, *,
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
@@ -546,7 +571,7 @@ def walk_recorded_lava_route(
             try:
                 yield from checked_actions(walk_to_landmark_anchor(
                     ex, state, status, entry, label="primary_mine_shaft", surface=True,
-                    follow_surface_grade=True,
+                    follow_surface_grade=True, stance_ready=_shaft_entry_stance_ready(state),
                 ))
             except (LandmarkRouteBlocked, NavRouteBlocked):
                 return False

@@ -18,6 +18,7 @@ from .nether_portal import (
     build_pattern, build_shaped_portal, cast_scaffold,
     nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
+from .nether_portal_gallery import build_gallery_portal, gallery_exhausted
 from .nether_portal_recovery import cast_portal, prepare_portal_buckets
 from .nether_portal_site import record_site_failure
 from .nether_site import (
@@ -30,6 +31,7 @@ from .reach import settle_dry_landing
 from .registry import register
 from .ruined_portal import ruined_portal_site
 from .spawn_shelter import _blast_block_count, build_nether_bunker_flow
+from .surface_return import is_underground
 from .world_memo import memo_for
 
 
@@ -357,7 +359,19 @@ class BuildAndEnterPortal(Skill):
         else:
             prepared = None
         if prepared is None and state.count(OBSIDIAN) >= 10:
-            prepared = yield from build_shaped_portal(ex, state, start, cast=False)
+            if is_underground(state):
+                # C-1527: a full stack is usually earned inside a mine shaft; cut the
+                # backed 4x5 face and its work room before falling back to the surface.
+                prepared = yield from build_gallery_portal(ex, state, start)
+                if prepared is None and gallery_exhausted(state):
+                    card_hit("C-1527", "地下门厅两面墙均不合格，转返地表建门")
+                    raise EnvBlocked(
+                        "地下门厅两面墙均不合格：按返表流程回地面，在地表 32 格内找平地建门",
+                        missing_predicate="safe_portal_site",
+                        searched_volume="地下当前矿道两面邻墙的 4x5x2 门厅及外圈",
+                        wake_on="cooldown", retry_after_s=5.0)
+            if prepared is None:
+                prepared = yield from build_shaped_portal(ex, state, start, cast=False)
         if prepared is not None:
             foot, stand = prepared
         else:

@@ -208,7 +208,7 @@ class NetherContractTests(unittest.TestCase):
         }
         for items in ({}, {"stone_pickaxe": 1}):
             _, state = NetherWorld(items=items).session()
-            ready, _, held = menu(state).partition("暂不可启动（原因）：")
+            ready, _, held = menu(state, include_held=True).partition("暂不可启动（原因）：")
             for skill, args in choices.items():
                 with self.subTest(items=items, skill=skill.name):
                     self.assertTrue(skill.blocked(state))
@@ -2647,7 +2647,7 @@ class PortalTests(unittest.TestCase):
             self.run_skill(world)
         self.assertEqual(caught.exception.missing_predicate, "safe_portal_site")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertIn("16 格", caught.exception.searched_volume)
+        self.assertIn("32 格", caught.exception.searched_volume)
 
     def test_false_ignition_stops_before_entry(self):
         frame = {pos: "obsidian" for pos in _FRAME.ring}

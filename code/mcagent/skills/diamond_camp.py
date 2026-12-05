@@ -12,15 +12,17 @@ Read-only checks accept only observed block names. Cutting reuses
 from __future__ import annotations
 
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
-from math import dist
+from math import ceil, dist, hypot
+from threading import Lock
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import rec
 from .diamond_radar import nearest_layer_ore
 from .items import STONE_OR_BETTER_PICKS, bare
-from .mine_return import _stair_edge
+from .mine_return import _stair_edge, is_in_known_mine
 from .mine_shaft import horizontal_step, saved_shaft_route
 from .mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable
 from .mining_terrain import mining_blocks
@@ -38,11 +40,29 @@ CAMP_TUNNEL_START_Y = -40
 CAMP_TUNNEL_STEPS = 8
 CAMP_TUNNEL_LIMIT = 48
 CAMP_TARGET_RADIUS = 64.0
-KIT_COOKED_FOOD = 8
-KIT_COBBLE = 32
-KIT_TORCHES = 1
+KIT_FOOD_RESTORE = 24  # Four portions of any edible item (raw meat and bread included).
+KIT_FOOD_PORTIONS = 2  # With a near-full bar two bites already buy the walk back.
+KIT_FED_FOOD = 17
+KIT_COBBLE = 12  # The descent itself keeps cutting cobble on the way down.
+KIT_SPARE_STICKS = 2
+KIT_SPARE_COBBLE = 3
 KIT_SPARE_STONE_PICKS = 2
 KIT_SPARE_IRON_USES = 60
+KIT_MISS_LIMIT = 2  # Two failed top-ups, then descend with what we carry.
+KIT_MISS_WINDOW_S = 90.0  # One counted top-up attempt per window at the surface.
+KIT_SURFACE_Y = 50
+# C-1533: a recorded trial_chambers anchor is reached by a sealed tunnel from the camp/mine.
+TRIAL_TUNNEL_MAX_DIST = 320.0
+TRIAL_TUNNEL_MAX_DROP = 64
+TRIAL_TUNNEL_BASE_BUDGET_S = 150.0
+TRIAL_TUNNEL_BUDGET_PER_BLOCK_S = 1.6
+TRIAL_TUNNEL_MAX_BUDGET_S = 600.0
+TRIAL_TUNNEL_MIN_CELLS = 32
+TRIAL_TUNNEL_MAX_CELLS = 640
+_TRIAL_GOALS = frozenset({
+    "minecraft_trials_edition", "under_lock_and_key", "who_needs_rockets", "lighten_up",
+    "craft_decorated_pot_using_only_sherds",
+})
 _IRON_OR_BETTER = frozenset({"netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe"})
 _STONE_PICK = frozenset({"stone_pickaxe"})
 _ROCK = frozenset({
@@ -111,6 +131,74 @@ def camp_tunnel_layer(here: Cell, camp: Mapping | None, *, dy: int = CAMP_LAYER_
             and here[1] <= CAMP_TUNNEL_START_Y)
 
 
+def _trial_tunnel_span(here: Cell, target: Cell) -> tuple[float, int]:
+    """Horizontal reach and descent of a camp-to-trials tunnel; rise is never cut upwards."""
+    return (hypot(target[0] - here[0], target[2] - here[2]), max(0, here[1] - target[1]))
+
+
+def trial_tunnel_budget_s(here: Cell, target: Cell) -> float:
+    """One trip's digging budget for a sealed trial-chambers tunnel, widened with distance (C-1533)."""
+    horizontal, drop = _trial_tunnel_span(here, target)
+    return round(min(TRIAL_TUNNEL_MAX_BUDGET_S,
+                     TRIAL_TUNNEL_BASE_BUDGET_S + TRIAL_TUNNEL_BUDGET_PER_BLOCK_S * (horizontal + drop)), 1)
+
+
+def trial_tunnel_cells(here: Cell, target: Cell) -> int:
+    """Treads one trip may cut before it saves the route; scales with the tunnel length."""
+    horizontal, drop = _trial_tunnel_span(here, target)
+    return int(min(TRIAL_TUNNEL_MAX_CELLS, max(TRIAL_TUNNEL_MIN_CELLS, ceil(horizontal) + drop + 8)))
+
+
+def trial_tunnel_evidence(state, here: Cell) -> bool:
+    """A verified camp, a sealed mine, or a recorded mine tread may start a sealed tunnel."""
+    camp = diamond_camp(state)
+    if camp is not None and route_ready(camp):
+        return True
+    if state.is_in_sealed_shelter():
+        return True
+    return is_in_known_mine(state, (here[0] + 0.5, float(here[1]), here[2] + 0.5), require_record=True)
+
+
+def trial_tunnel_ready(state, st: Mapping | None, target: Cell) -> bool:
+    """The anchor is at/below a dry mine tread and this account can cut a tunnel to it (C-1533)."""
+    if state.world_scope()[0] != "overworld" or state.safety_intent:
+        return False
+    st = st or {}
+    here = _stance(st)
+    if here is None or st.get("alive") is False or st.get("on_ground") is not True:
+        return False
+    try:
+        tgt = tuple(int(v) for v in target)
+    except (TypeError, ValueError):
+        return False
+    if len(tgt) != 3 or tgt[1] > here[1] or here[1] - tgt[1] > TRIAL_TUNNEL_MAX_DROP:
+        return False
+    horizontal, _ = _trial_tunnel_span(here, tgt)
+    if not 1.0 <= horizontal <= TRIAL_TUNNEL_MAX_DIST:
+        return False
+    if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
+        return False
+    return trial_tunnel_evidence(state, here)
+
+
+def trial_tunnel_objective_budget_s(state, memo, goal_id: str) -> float:
+    """Widen a trial goal's objective budget for the camp-to-trials tunnel (C-1533)."""
+    if goal_id not in _TRIAL_GOALS or memo is None or state.world_scope()[0] != "overworld":
+        return 0.0
+    st = state.st or {}
+    here = _stance(st)
+    if here is None or here[1] > 24 or state.safety_intent:
+        return 0.0
+    dim = "overworld"
+    anchors = [tuple(cell) for cell in memo.landmarks("trial_chambers", dimension=dim)
+               if not memo.is_blocked(cell, dimension=dim, category="landmark")]
+    reachable = [cell for cell in anchors if trial_tunnel_ready(state, st, cell)]
+    if not reachable:
+        return 0.0
+    target = min(reachable, key=lambda cell: (dist(here, cell), cell))
+    return trial_tunnel_budget_s(here, target)
+
+
 def restore_camp_shaft(memo, camp: Mapping | None, *, existing: Mapping | None = None):
     """Rebuild `mine_shaft` from the verified camp route; never overwrite a different/deeper shaft."""
     if memo is None or not route_ready(camp):
@@ -144,10 +232,14 @@ def _uses_left(entry: Mapping) -> int:
 
 
 def spare_pick_ready(state) -> bool:
+    """A carried spare pick, or the exact stock to cut one at the camp workbench."""
     entries = _pick_entries(state.inventory)
     iron = [e for e in entries if bare(e.get("name")) in _IRON_OR_BETTER and _uses_left(e) > KIT_SPARE_IRON_USES]
     stone = [e for e in entries if bare(e.get("name")) in _STONE_PICK]
-    return bool(iron) or len(stone) >= KIT_SPARE_STONE_PICKS
+    if iron or len(stone) >= KIT_SPARE_STONE_PICKS:
+        return True
+    return (state.count("stick") >= KIT_SPARE_STICKS
+            and state.count("cobblestone") + state.count("cobbled_deepslate") >= KIT_SPARE_COBBLE)
 
 
 def camp_pick_repair_ready(state, st: Mapping | None = None) -> bool:
@@ -166,22 +258,89 @@ def only_stone_picks(state) -> bool:
     return bool(entries) and not any(bare(e.get("name")) in _IRON_OR_BETTER for e in entries)
 
 
-def camp_kit_missing(state) -> tuple[str, ...]:
-    """Surface-resupply items the card requires before committing another descent."""
-    from .survival_food import cooked_food_count
+_KIT_KEYS = ("food", "pick", "cobble")
+#: Consecutive failed top-ups per gap, keyed by state; tests reset it explicitly.
+_KIT_MISSES: WeakKeyDictionary[object, dict[str, tuple[int, float]]] = WeakKeyDictionary()
+_KIT_MISS_LOCK = Lock()
 
-    missing: list[str] = []
-    if cooked_food_count(state) < KIT_COOKED_FOOD:
-        missing.append(f"熟食<{KIT_COOKED_FOOD}")
+
+def reset_camp_kit_misses(state=None) -> None:
+    """Forget counted top-up attempts (test hook; the counter is otherwise per session)."""
+    with _KIT_MISS_LOCK:
+        if state is None:
+            _KIT_MISSES.clear()
+        else:
+            _KIT_MISSES.pop(state, None)
+
+
+def _at_surface(st: Mapping | None) -> bool:
+    here = _stance(st)
+    return here is not None and here[1] >= KIT_SURFACE_Y
+
+
+def _note_kit_miss(state, key: str, st: Mapping | None) -> int:
+    """Count one failed top-up per window while the bot is at the surface; return the streak."""
+    with _KIT_MISS_LOCK:
+        record = _KIT_MISSES.get(state) or {}
+        count, last = record.get(key, (0, 0.0))
+    if not _at_surface(st):
+        return count
+    now = monotonic()
+    if count and now - last < KIT_MISS_WINDOW_S:
+        return count
+    count += 1
+    with _KIT_MISS_LOCK:
+        _KIT_MISSES.setdefault(state, {})[key] = (count, now)
+    return count
+
+
+def _clear_kit_miss(state, key: str) -> None:
+    with _KIT_MISS_LOCK:
+        record = _KIT_MISSES.get(state)
+        if record is not None:
+            record.pop(key, None)
+
+
+def _kit_gaps(state) -> dict[str, str]:
+    """Currently short kit items, keyed stably so retry counting survives changing counts."""
+    from .survival_food import FOOD_RESTORE, inventory_food_restore
+
+    st = state.snapshot()
+    restore = inventory_food_restore(state)
+    portions = sum(state.count(item) for item in FOOD_RESTORE)
+    fed = float(st.get("food", 20) or 0)
+    gaps: dict[str, str] = {}
+    if not (restore >= KIT_FOOD_RESTORE or (fed >= KIT_FED_FOOD and portions >= KIT_FOOD_PORTIONS)):
+        gaps["food"] = f"食物(可回复 {restore}/{KIT_FOOD_RESTORE}，饱食 {fed:g}，{portions} 份)"
     if not spare_pick_ready(state):
-        missing.append(f"备用镐(石镐>={KIT_SPARE_STONE_PICKS}或铁级耐久>{KIT_SPARE_IRON_USES})")
+        gaps["pick"] = (f"备用镐(石镐>={KIT_SPARE_STONE_PICKS}/铁级耐久>{KIT_SPARE_IRON_USES}"
+                        f"/木棍{KIT_SPARE_STICKS}+圆石{KIT_SPARE_COBBLE})")
     cobble = state.count("cobblestone") + state.count("cobbled_deepslate")
     if cobble < KIT_COBBLE:
-        missing.append(f"圆石<{KIT_COBBLE}")
-    if (state.count("torch") < KIT_TORCHES
-            and (state.count("coal") or state.count("charcoal"))):
-        missing.append("火把")
+        gaps["cobble"] = f"圆石 {cobble}/{KIT_COBBLE}"
+    return gaps
+
+
+def camp_kit_missing(state) -> tuple[str, ...]:
+    """Surface-resupply gaps still worth another trip, dropping any missed twice."""
+    st = state.snapshot()
+    gaps = _kit_gaps(state)
+    missing: list[str] = []
+    for key in _KIT_KEYS:
+        if key not in gaps:
+            _clear_kit_miss(state, key)
+        elif _note_kit_miss(state, key, st) < KIT_MISS_LIMIT:
+            missing.append(gaps[key])
     return tuple(missing)
+
+
+def camp_kit_waived(state) -> tuple[str, ...]:
+    """Gaps already missed twice: descend with what we carry instead of looping topside."""
+    gaps = _kit_gaps(state)
+    with _KIT_MISS_LOCK:
+        record = dict(_KIT_MISSES.get(state) or {})
+    return tuple(gaps[key] for key in _KIT_KEYS
+                 if key in gaps and record.get(key, (0, 0.0))[0] >= KIT_MISS_LIMIT)
 
 
 def camp_kit_block(state) -> str:
@@ -419,7 +578,13 @@ def camp_tunnel_round(
     route = camp_route(camp)
     targets = _tunnel_targets(memo, here)
     if not targets:
-        return 0  # No recorded diamond on this level: leave the existing descent/branch plan alone.
+        # C-1529: no recorded diamond here, so spend the camp round on a nearby recorded
+        # lava source instead of idling; this never replaces the descent/branch plan.
+        from .lava_opportunity import run_opportunistic_lava
+        if (yield from run_opportunistic_lava(ex, state)):
+            card_hit("C-1529", "营地本轮没有可挖矿目标，顺手完成 24 格内岩浆装桶")
+            return 1
+        return 0
     heading = tunnel_heading(st, camp, targets)
     night = night_work_ready(state, st)
     travelled: list[Cell] = []
@@ -487,9 +652,12 @@ def camp_tunnel_round(
 
 __all__ = [
     "CAMP_LAYER_DY", "CAMP_MAX_Y", "CAMP_MIN_Y", "CAMP_RADIUS", "CAMP_TUNNEL_START_Y",
-    "at_camp", "camp_cell", "camp_kit_block", "camp_kit_missing",
+    "at_camp", "camp_cell", "camp_kit_block", "camp_kit_missing", "camp_kit_waived",
+    "reset_camp_kit_misses",
     "camp_route", "camp_tunnel_round", "camp_tunnel_layer", "carve_camp_room",
     "diamond_camp", "ensure_diamond_camp", "night_work_ready",
     "camp_pick_repair_ready", "only_stone_picks", "restore_camp_shaft", "rock_column_ok", "route_ready",
     "spare_pick_ready", "tunnel_heading", "tunnel_roof_ok",
+    "TRIAL_TUNNEL_MAX_DIST", "trial_tunnel_budget_s", "trial_tunnel_cells",
+    "trial_tunnel_evidence", "trial_tunnel_objective_budget_s", "trial_tunnel_ready",
 ]

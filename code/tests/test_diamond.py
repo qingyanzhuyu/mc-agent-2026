@@ -6630,9 +6630,15 @@ class DiamondCampTests(unittest.TestCase):
         _, state = world.session()
         self.assertEqual(camp_kit_missing(state), ())
 
-        hungry = DiamondWorld(items={**base, "cooked_beef": 2}, picks={IRON: 250}, held=IRON)
+        # C-1528: torches are optional and no longer hold the descent.
+        no_torch = DiamondWorld(items={k: v for k, v in base.items() if k != "torch"},
+                                picks={IRON: 250}, held=IRON)
+        _, no_torch_state = no_torch.session()
+        self.assertEqual(camp_kit_missing(no_torch_state), ())
+
+        hungry = DiamondWorld(items={**base, "cooked_beef": 1}, picks={IRON: 250}, held=IRON)
         _, hungry_state = hungry.session()
-        self.assertIn("熟食", " ".join(camp_kit_missing(hungry_state)))
+        self.assertIn("食物", " ".join(camp_kit_missing(hungry_state)))
 
         worn = DiamondWorld(items={"iron_pickaxe": 1, "stone_pickaxe": 1, "cooked_beef": 8,
                                    "cobblestone": 32, "torch": 1}, picks={IRON: 10}, held=IRON)
@@ -6642,6 +6648,37 @@ class DiamondCampTests(unittest.TestCase):
         poor = DiamondWorld(items={**base, "cobblestone": 4, "cobbled_deepslate": 2}, picks={IRON: 250}, held=IRON)
         _, poor_state = poor.session()
         self.assertIn("圆石", " ".join(camp_kit_missing(poor_state)))
+
+    def test_kit_accepts_raw_food_and_sticks_for_a_shaft_crafted_pick(self):
+        # C-1528: the herd is often gone, so four raw beef with a fed bar pass, and
+        # two sticks + three cobble stand in for a second pick cut on the way down.
+        world = DiamondWorld(items={IRON: 1, "beef": 4, "stick": 2, "cobblestone": 12},
+                             picks={IRON: 40}, held=IRON)
+        world.st["food"] = 18
+        _, state = world.session()
+        self.assertEqual(camp_kit_missing(state), ())
+
+    def test_kit_accepts_restore_points_even_with_a_low_bar(self):
+        world = DiamondWorld(items={IRON: 1, "cooked_beef": 3, "stick": 2, "cobblestone": 12},
+                             picks={IRON: 250}, held=IRON)
+        world.st["food"] = 6
+        _, state = world.session()
+        self.assertEqual(camp_kit_missing(state), ())
+
+    def test_two_failed_top_ups_descend_with_the_current_kit(self):
+        world = ScriptedWorld(pos=(0.5, 64.0, 0.5), blocks={(0, 63, 0): "grass_block"})
+        world.st["dimension"] = "overworld"
+        world.items.update({IRON: 1, "cooked_beef": 1, "cobblestone": 12})
+        _, state = world.session()
+        _seed_camp(state)
+
+        with patch("mcagent.skills.diamond_camp.KIT_MISS_WINDOW_S", 0.0):
+            first = MineDiamond.blocked(state)
+            second = MineDiamond.blocked(state)
+
+        self.assertIn("营地补给不足", first)
+        self.assertIn("食物", first)
+        self.assertEqual(second, "")
 
     def test_stone_only_pick_cannot_start_diamond_ore_work(self):
         world = DiamondWorld(items={STONE: 1}, picks={STONE: 250}, held=STONE)
@@ -6678,7 +6715,7 @@ class DiamondCampTests(unittest.TestCase):
         reason = MineDiamond.blocked(state)
 
         self.assertIn("营地补给不足", reason)
-        self.assertIn("熟食", reason)
+        self.assertIn("食物", reason)
 
     def test_camp_ingots_and_table_allow_an_in_place_pick_repair(self):
         world = ScriptedWorld(pos=(2.5, -2.0, 0.5), blocks={(2, -3, 0): "deepslate", (2, 0, 0): "deepslate"})

@@ -1564,6 +1564,9 @@ class ManageCampChest(Skill):
                     _save_chest_view(state, dim, cpos, observed, "withdraw")
 
             stock = _aggregate_container(view)
+            if requested and int(stock.get(requested, 0)) <= 0:
+                # 开箱已在 _record_opened_chest 按实读内容更新台账；这里标记“台账与实际不符”的退路。
+                card_hit("C-1526", f"开箱未见台账中的 {requested}，按实读存货退回采集路线")
             row = memo.chest_record(cpos, dimension=dim)
             camp = memo.get_camp(dimension=dim) or {}
             kit = restart_kit_for(camp)

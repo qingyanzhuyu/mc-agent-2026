@@ -119,6 +119,12 @@ class NightShelterDescentTests(unittest.TestCase):
         world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             world.overrides[dx, 62, dz] = 'water' if dx else 'cave_air'
+            # C-1522: a sealed lateral pocket is now a legal fallback; block it too so this
+            # case still proves that a fully blocked pit keeps its original seal. The
+            # alcove's own seal wall at (-1, 64/65) must stay intact.
+            if (dx, dz) != (-1, 0):
+                world.overrides[dx, 64, dz] = 'water'
+                world.overrides[dx, 65, dz] = 'water'
         info = {**state.get_sealed_shelter(), 'entered_at': float('inf')}
         state.set_sealed_shelter(info)
         work = RulePlanner().choose(state).skill

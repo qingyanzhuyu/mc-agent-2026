@@ -3120,6 +3120,9 @@ _VOID_LAVA = frozenset({"lava", "flowing_lava"})
 _VOID_NON_SOLID = _VOID_LAVA | {"air", "cave_air", "void_air"}
 _FALL_WATER = frozenset({"water", "flowing_water", "bubble_column"})
 _LEGACY_FALL_PROBE_DEPTH = 4
+# Inside a confirmed sealed shelter with no action in flight nothing can change between beats,
+# so one status plus every other frame's events is enough (C-1525).
+_SEALED_IDLE_INTERVAL_S = 1.0
 
 
 def _sleeping_overworld(st: dict) -> bool:
@@ -3162,6 +3165,7 @@ class SafetyMonitor:
         self._err_repeat: int = 0
         self._last_frame: tuple | None = None
         self._quiet_frames = 0
+        self._tick_no = 0
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -3218,12 +3222,30 @@ class SafetyMonitor:
         else:
             self._quiet_frames += 1
 
+    def _sealed_idle(self) -> bool:
+        """Sealed shelter with nothing in flight: no skill action, no escape, no urgent intent."""
+        return (self.executor.active_action not in _ACTIVE_RISK_ACTIONS
+                and not self.state.get_active_escape()
+                and (self.state.safety_intent or {}).get("severity") != "urgent"
+                and self.state.is_in_sealed_shelter())
+
     def next_interval(self) -> float:
         if self.interval_s is not None:
             return self.interval_s
+        if self._sealed_idle():
+            card_hit('C-1525', '封好的洞里没有动作在跑，监视线程放慢到秒级并把取事件减半')
+            return max(_SEALED_IDLE_INTERVAL_S, self.config.observer_min_interval_s)
         risky = self._quiet_frames < 2 or self._is_risk_state(self.state.st)
         return max(self.config.observer_min_interval_s,
                    self.config.poll_risk_s if risky else self.config.poll_safe_s)
+
+    def _poll_events(self) -> bool:
+        """Pull /events on this beat; a sealed idle shell halves the call rate (C-1525)."""
+        if not self.state._events_booted:
+            return True
+        if self._sealed_idle():
+            return self._tick_no % 2 == 0
+        return self._quiet_frames < 2 or self._quiet_frames % 2 == 0
 
     def _get_block_uncached(self, pos: list[int], *, support_since: float | None = None) -> dict:
         if support_since is not None and (view := self.state.terrain_view) is not None:
@@ -3636,6 +3658,7 @@ class SafetyMonitor:
 
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
         wake = self.state._take_safety_wake()
+        self._tick_no += 1
         force = (self.continuous or wake) if force_status is None else force_status
         move = (
             getattr(self.executor, "_in_flight_move", None)
@@ -3655,7 +3678,7 @@ class SafetyMonitor:
         self._update_pacing(wake)
         after_events = None
         # /events is pull-only (§3.6); keep the cursor unchanged on skipped frames.
-        if self._quiet_frames < 2 or self._quiet_frames % 2 == 0 or not self.state._events_booted:
+        if self._poll_events():
             booted = self.state._events_booted
             events = self.state.drain(self.client)
             if booted and any(event.get("type") in ("hurt", "death", "spawn") for event in events):

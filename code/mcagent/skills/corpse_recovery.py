@@ -23,6 +23,7 @@ from .field import LocalMoveMiss, _drop_name, collect_drops, move_local, scan_en
 from .items import AIR, PICKAXE_ORDER, bare, best_pickaxe
 from .mine_return import _blocks_open_ceiling, _dry_reentry_cells, _iron_stair_runs, _stair_edge, recorded_mine_waypoints
 from .mine_shaft import saved_shaft_route
+from . import nether_open
 from .nav import (
     NavRouteBlocked, SegmentedRouteLimit, UnsafeSegmentedRoute, _dry_stance, _hop_stance, _stand_waypoint,
     _wet_block, move_segmented,
@@ -330,6 +331,9 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
     scope = state.world_scope()
     dim = scope[0]
     memo = memo_for(state)
+    if dim == "overworld":
+        # 下界死亡台账按 C-1520 的门槛单独处理：不划算的当场放弃，划算的记回捡窗口。
+        nether_open.review_nether_corpses(state, memo, st=status, origin=origin)
     entries = memo.death_ledger(dimension=dim)
     if not entries or state.is_in_sealed_shelter():
         return None

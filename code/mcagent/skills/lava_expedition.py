@@ -41,6 +41,9 @@ _COOLDOWN = 600.0
 _RADIUS = 128
 _MAX_SECONDS = 175.0
 _DETOUR_STEPS = 8
+# C-1529: a remembered source 30 blocks deep cannot be reached on the flat budget.
+_BUDGET_STEP_S = 60.0
+_BUDGET_STEP_BLOCKS = 16
 # C-1426: a full-hunger 12.7 HP bot was refused a recorded mine route to lava, so the
 # obsidian supply reported "sources exhausted" with a reachable pool on the ledger.
 # 10 HP matches the regular work floor and still leaves two hits before critical.
@@ -52,6 +55,8 @@ _MAX_TUNNEL_PLUGS = 16
 _DRY_AIR = AIR - {"void_air"}
 _ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"protected_region", "dig_unconfirmed", "out_of_reach"}
 _RECENT_MISSES = WeakKeyDictionary()
+# C-1529: the source this bot was already cutting toward when the trip budget ran out.
+_RESUME: WeakKeyDictionary = WeakKeyDictionary()
 
 
 class _RouteMiss(Replan):
@@ -66,14 +71,27 @@ def expedition_cooling(memo, source):
 def _memo_sources(memo, here, *, pools=()):
     covered = {source for pool in pools if pool.sky is False for source in pool.sources
                if source[1] >= SURFACE_LAVA_MIN_Y}
+    seen = set()
+    # C-1529: a fresh pool read is a confirmed source even without a resource entry; the
+    # diamond-layer scan registers many cells only in the lava ledger.
+    for pool in pools:
+        for pos in pool.sources:
+            if pos[1] >= SURFACE_LAVA_MIN_Y and pool.sky is not False:
+                continue  # Open surface lava keeps its landmark route, not a mine expedition.
+            if (pos not in seen and -64 <= pos[1]
+                    and hypot(here[0] - pos[0], here[2] - pos[2]) <= _RADIUS
+                    and not expedition_cooling(memo, pos)):
+                seen.add(pos)
+                yield pos, False
     for category in ("lava_source", "lava"):
         max_y = SURFACE_LAVA_MIN_Y - 1 if category == "lava_source" else 0
         for entry in memo.query(category):
             pos = entry.pos
-            if (entry.block == "lava" and -64 <= pos[1]
+            if (entry.block == "lava" and pos not in seen and -64 <= pos[1]
                     and (pos[1] <= max_y or (category == "lava_source" and pos in covered))
                     and hypot(here[0] - pos[0], here[2] - pos[2]) <= _RADIUS
                     and not expedition_cooling(memo, pos)):
+                seen.add(pos)
                 yield pos, category != "lava_source"
 
 
@@ -107,8 +125,14 @@ def _leads(state, status, excluded, *, bucket, only_source=None):
                 if (rank := {"good": 0, "confirmed": 1}.get(pool.status)) is not None
                 for p in pool.sources}
     starts = [here, *tails, *route]
-    return sorted(leads, key=lambda p: (priority.get(p, 2), leads[p], min(dist(t, p) for t in starts),
-                                        dist(here, p), p)), route
+    ordered = sorted(leads, key=lambda p: (priority.get(p, 2), leads[p], min(dist(t, p) for t in starts),
+                                           dist(here, p), p))
+    resume = _RESUME.get(state)
+    if resume in ordered:
+        ordered.remove(resume)
+        ordered.insert(0, resume)
+        card_hit("C-1529", f"续挖上一趟保留通路的岩浆 {resume}，不换目标也不从地面重来")
+    return ordered, route
 
 
 def _underground(ex, state):
@@ -426,6 +450,12 @@ class _Expedition:
         ex, state = self.ex, self.state
         target_y = source[1] + 1
         here = start
+        remaining = hypot(source[0] - start[0], source[2] - start[2])
+        extra = _BUDGET_STEP_S * int(remaining // _BUDGET_STEP_BLOCKS)
+        if extra:
+            # C-1529: keep the base budget and add one minute per 16 blocks still to cut.
+            self.deadline = max(self.deadline, monotonic() + _MAX_SECONDS + extra)
+            card_hit("C-1529", f"地下岩浆还有 {remaining:.0f} 格，本趟预算按剩余距离放宽 {extra:.0f} 秒")
         compact = self.bucket and source[1] >= SURFACE_LAVA_MIN_Y
         if saved and bypass is None and not from_rendezvous and abs(here[1] - source[1]) > 2:
             endpoint = min(saved, key=lambda p: (abs(p[1] - target_y), dist(p, source)))
@@ -555,6 +585,30 @@ def _try_route(trip, source, saved, *, bypass=None, from_rendezvous=False):
     return True
 
 
+def try_opportunistic_route(ex, state, source):
+    """C-1529: one bounded enclosed tunnel from the current stance to a remembered source.
+
+    Reuses the expedition's cut plan (it allows the target lava block in the final
+    shell), records the walked tunnel for the next trip, and never starts a surface
+    landmark walk. A budget or route miss is a soft False for the calling mining loop.
+    """
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not _ready(state, st, ex):
+        return None
+    trip = _Expedition(ex, state, st, bucket=True)
+    saved = _saved_route(state, memo_for(state))
+    try:
+        if not (yield from _try_route(trip, source, saved)):
+            return None
+    except EnvBlocked as err:
+        if err.missing_predicate != "deep_lava_route":
+            raise
+        _RESUME[state] = source
+        card_hit("C-1529", f"顺路岩浆巷道在 {source} 前停下，保留已走通路供下一趟续挖")
+        return None
+    return state.refresh_status(ex.client, max_age_s=0)
+
+
 def bypass_memo_lava_edge(ex, state, source, stall):
     """Start the safe cut at the verified landing, without entering the shaft again."""
     st = state.st
@@ -589,10 +643,18 @@ def visit_memo_lava(ex, state, work, *, excluded=(), bucket=False, only_source=N
         card_hit("C-1140", f"选择记忆岩浆 {source}，水平距 {distance:.1f} 格，Y={source[1]}")
         if bucket and source[1] >= SURFACE_LAVA_MIN_Y:
             card_hit("C-1364", "高海拔有顶源格转地下干燥阶梯，保留装桶安全复核")
-        if not (yield from _try_route(trip, source, saved, from_rendezvous=only_source is not None)):
+        try:
+            routed = yield from _try_route(trip, source, saved, from_rendezvous=only_source is not None)
+        except EnvBlocked as err:
+            if err.missing_predicate == "deep_lava_route":
+                _RESUME[state] = source
+                card_hit("C-1529", f"本趟在 {source} 前用完预算，下一趟从保留巷道续挖")
+            raise
+        if not routed:
             cooled = True
             continue
         if (yield from work(source)):
+            _RESUME.pop(state, None)
             return True
         card_hit("C-1140", f"已到 {source}，现有装桶/浇铸安全检查未产出")
         if bucket:
