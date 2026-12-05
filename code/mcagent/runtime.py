@@ -183,7 +183,7 @@ def _locked(method):
 _SUPPORT_CACHE_TTL_S = 1.5
 _SUPPORT_SECTION_REUSE_S = 0.35
 _ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
-CONTACT_FIRE_BLOCKS = frozenset({"fire", "soul_fire"})
+CONTACT_FIRE_BLOCKS = frozenset({"fire", "soul_fire", "campfire", "soul_campfire"})
 _CONTACT_FIRE_HURT_S = 4.0
 _FIRE_CELL_TTL_S = 120.0
 _IN_WALL_QUIET_S = 0.75
@@ -215,13 +215,17 @@ class EntityObservation:
 
 
 def fire_contact_cells(pos):
-    """Feet/body footprint including /status horizontal rounding (API §3.1)."""
+    """Feet/body footprint including the floor cell and /status rounding (API §3.1).
+
+    脚下格（站立承重格）也要看：岩浆块、营火这类伤害源常在被踩着的方块里，
+    只查脚格+头格会漏掉它们（C-1558）。
+    """
     if not _move_position(pos):
         return
     x, y, z = pos
     for bx in range(math.floor(x - 0.35), math.floor(x + 0.35) + 1):
         for bz in range(math.floor(z - 0.35), math.floor(z + 0.35) + 1):
-            for by in range(math.floor(y), math.ceil(y + 1.8)):
+            for by in range(math.floor(y) - 1, math.ceil(y + 1.8)):
                 yield bx, by, bz
 
 
