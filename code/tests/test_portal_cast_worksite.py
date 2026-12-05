@@ -71,10 +71,14 @@ class PortalCastWorksiteTests(unittest.TestCase):
             (centered, neighbor, {}, None, True),
             ([0.4, 64, 0.5], neighbor, {}, None, True),
             (centered, neighbor, {"in_water": True}, None, False),
-            (centered, neighbor, {"health": 19}, None, False),
-            (centered, neighbor, {}, (0, 63, 0), False),
-            ([0.2, 64, 0.5], [1.9, 64, 0.5], {}, None, False),
-            ([0.95, 64, 0.5], [2.5, 64, 0.5], {}, None, False),
+            # C-1563: one point of damage is not "hurt"; four is.
+            (centered, neighbor, {"health": 19}, None, True),
+            (centered, neighbor, {"health": 16}, None, False),
+            # The drifted cell itself must have a dry solid floor.
+            (centered, neighbor, {}, (1, 63, 0), False),
+            ([0.2, 64, 0.5], [1.9, 64, 0.5], {}, None, True),
+            ([0.95, 64, 0.5], [2.5, 64, 0.5], {}, None, True),
+            (centered, [4.6, 64, 0.5], {}, None, False),
         ):
             with self.subTest(start=start, drift=drift, status=status_changes, missing_floor=unsafe_floor):
                 world = _CampWorld(self, items={"cobblestone": 2}, extra={(2, 68, 1): "stone"})
@@ -103,6 +107,76 @@ class PortalCastWorksiteTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["place"])
                 self.assertEqual(placed, [target])
                 self.assertEqual(world.blocks[target], "cobblestone")
+
+    def test_gateway_drift_keeps_a_dry_new_stance_when_the_old_floor_is_gone(self):
+        target = (2, 68, 0)
+        world = _CampWorld(self, items={"cobblestone": 2}, extra={(2, 68, 1): "stone"})
+        world.st["pos"] = [0.7, 64, 0.5]
+        ex, state = world.session()
+        place = world.place
+
+        def approach_then_place(item, pos=None, *, stop_on=None):
+            result = place(item, pos, stop_on=stop_on)
+            world.st.update(pos=[1.5, 64, 0.5])
+            del world.blocks[(0, 63, 0)]
+            return result
+
+        world.place = approach_then_place
+        placed = []
+        drive(_put(ex, state, target, "cobblestone", placed,
+                   lambda: _guard(ex, state, (0, 64, 0), 20)), ex, state)
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(world.st["pos"], [1.5, 64, 0.5])
+        self.assertEqual(placed, [target])
+
+    def test_drift_into_a_frame_cell_walks_back_instead_of_adopting(self):
+        target = (2, 68, 0)
+        world = _CampWorld(self, items={"cobblestone": 2}, extra={(2, 68, 1): "stone"})
+        world.st["pos"] = [0.7, 64, 0.5]
+        ex, state = world.session()
+        place = world.place
+
+        def approach_then_place(item, pos=None, *, stop_on=None):
+            result = place(item, pos, stop_on=stop_on)
+            world.st.update(pos=[1.5, 64, 0.5])
+            return result
+
+        world.place = approach_then_place
+        placed = []
+        drive(_put(ex, state, target, "cobblestone", placed,
+                   lambda: _guard(ex, state, (0, 64, 0), 20, reserved=((1, 64, 0),))), ex, state)
+        self.assertEqual(ex.acts, ["place", "move_to"])
+        self.assertEqual(world.st["pos"], [0.7, 64, 0.5])
+        self.assertEqual(placed, [target])
+
+    def test_third_frame_place_drift_restores_the_stance_instead_of_aborting(self):
+        target_cells = ((2, 68, 0), (2, 69, 0), (2, 70, 0))
+        floor = {(x, 67, z): "stone" for x in range(-3, 4) for z in range(-3, 4)}
+        world = _CampWorld(self, items={"cobblestone": 3}, extra={**floor, (2, 68, 1): "stone"})
+        world.st["pos"] = [0.5, 68, 0.5]
+        ex, state = world.session()
+        place = world.place
+        calls = []
+
+        def drift_on_third(item, pos=None, *, stop_on=None):
+            result = place(item, pos, stop_on=stop_on)
+            calls.append(tuple(pos))
+            if len(calls) == 3:
+                world.st.update(pos=[1.5, 68, 0.5])
+            return result
+
+        world.place = drift_on_third
+
+        def place_three():
+            placed = []
+            for cell in target_cells:
+                yield from _put(ex, state, cell, "cobblestone", placed,
+                               lambda: _guard(ex, state, (0, 68, 0), 20))
+
+        drive(place_three(), ex, state)
+        self.assertEqual(ex.acts, ["place", "place", "place", "move_to"])
+        self.assertEqual(world.st["pos"], [0.5, 68, 0.5])
+        self.assertEqual([world.blocks[cell] for cell in target_cells], ["cobblestone"] * 3)
 
     def test_levels_both_sides_and_casts_entire_ring_using_twenty_cobble(self):
         world = _UnevenCastWorld(self)

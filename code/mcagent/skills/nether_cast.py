@@ -32,6 +32,12 @@ _LIMIT = 32
 _STOP = ("hurt", "death")
 _REACH = 4.25
 _CAST_CLEAR = AIR | PASSABLE_COVER
+# C-1563: the gateway may walk the bot a short distance to a placement. Keep that drift.
+_DRIFT = 3.0
+_HURT = 4
+_GRASP = 4.2
+_GATEWAY = 3.5
+_NO_JUMP = 2
 
 
 def _local(pos, sites):
@@ -80,21 +86,26 @@ def _solid_block(block):
     return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
 
 
-def _guard(ex, state, stand, health):
+def _guard(ex, state, stand, health, *, reserved=()):
     status = state.refresh_status(ex.client, max_age_s=0)
     airborne = status.get("on_ground") is False
     if (airborne and status.get("ready") is True and _dimension(status) == "overworld"
-            and status.get("health", 20) >= health and not _hazard(status)):
+            and health - status.get("health", 20) < _HURT and not _hazard(status)):
         scope, epoch = state.world_scope(), ex._preempt_epoch
-        damage, hurt_at = state.damage_epoch, state.last_hurt_at
         status = settle_dry_landing(ex, state)
         if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.get_active_escape()
-                or state.damage_epoch != damage or state.last_hurt_at > hurt_at):
+                or health - status.get("health", 20) >= _HURT):
             raise Replan("站位不稳：铸门等落地时受伤、世界变化或被抢占")
-    if (_dimension(status) != "overworld" or _cell(_pos(status)) != stand
-            or status.get("health", 20) < health or not _work_standing(ex, status, force=True)):
+    cell = _cell(_pos(status))
+    moved = cell != stand
+    # C-1563: a gateway placement may step the bot one or two cells. A short, dry, unhurt
+    # landing is kept; _put tries to walk back and otherwise continues from the new stance.
+    if (_dimension(status) != "overworld" or health - status.get("health", 20) >= _HURT
+            or (moved and (cell in reserved or dist(_center(stand), _pos(status)) > _DRIFT
+                           or not _drift_standing(ex, status)))
+            or (not moved and not _work_standing(ex, status, force=True))):
         raise Replan("站位不稳：铸门时未保持原干燥承重站位，或已受伤")
-    if airborne:
+    if airborne and not moved:
         card_hit("C-1351", "铸门短等后确认原位干燥落地与承重")
     return status
 
@@ -130,7 +141,93 @@ def _clear_cast_cover(ex, cell, check):
         raise Replan("铸门前未确认清除地被后的净空")
     card_hit("C-1288", "浇铸前从干燥踏格清理门框及水道地被")
 
-def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
+def _drift_standing(ex, status):
+    """Feet/floor evidence for a stance the gateway walked us into, ignoring headroom.
+
+    A placement can put the bot one cell under the block it just placed; the caller then
+    walks back. Rejecting that pose aborted the whole portal (C-1563).
+    """
+    cell = _cell(_pos(status))
+    floor = _fresh(ex, _ground(cell))
+    return (status.get("on_ground") is True and not _hazard(status) and _solid_block(floor)
+            and bare(floor.get("name")) not in AIR and _stance_clear(_fresh(ex, cell)))
+
+
+def _place_pose(status, pos):
+    """The gateway walks the bot to a block unless eye/feet reach is already enough without a jump."""
+    feet = _cell(_pos(status))
+    return (_dimension(status) == "overworld"
+            and pos[1] - feet[1] <= _NO_JUMP
+            and dist(_pos(status), pos) <= _GATEWAY
+            and dist(eye_pos(status), block_center(pos)) <= _GRASP)
+
+
+def _walk_into_reach(ex, state, status, pos, check, reserved):
+    feet = _cell(_pos(status))
+    candidates = []
+    for dx in range(-1, 2):
+        for dz in range(-1, 2):
+            if not 0 < abs(dx) + abs(dz) <= 1:
+                continue
+            cell = (pos[0] + dx, feet[1], pos[2] + dz)
+            if cell not in reserved and _standable(ex, cell) and _place_pose({**status, "pos": _center(cell)}, pos):
+                candidates.append(cell)
+    route = _work_route_to(ex, feet, candidates, max_steps=1) if candidates else None
+    if not route:
+        return status
+    pose = _pos(status)
+    yield from _walk(ex, state, route, "overworld", allow_steps=True)
+    try:
+        return check()
+    except Replan as exc:
+        if "站位不稳" not in str(exc):
+            raise
+        yield rec("move_to", ex.move_to(pos=list(pose), rng=0.5, timeout=4.0, stop_on=_STOP),
+                  from_cell=list(_cell(_pos(state.snapshot()))), pos=list(feet),
+                  purpose="portal_cast_restore_stance")
+        return check()
+
+
+def _drift_recoverable(ex, stance, pose, landed):
+    """True when a gateway-caused drift differs only by a short, dry, unhurt step."""
+    return (_cell(_pos(landed)) != _cell(pose) and _dimension(landed) == "overworld"
+            and stance.get("health", 20) - landed.get("health", 20) < _HURT
+            and dist(pose, _pos(landed)) <= _DRIFT and _drift_standing(ex, landed))
+
+
+def _recover_place_drift(ex, state, stance, pose, stand, check, reserved):
+    landed = state.snapshot()
+    if not _work_standing(ex, {**stance, "pos": pose}, force=True):
+        # The old pose is no longer a dry stance; only adopt a full dry new cell.
+        if _cell(_pos(landed)) not in reserved and _work_standing(ex, landed, force=True):
+            card_hit("C-1563", "站位漂移但新位置可用，换站位继续")
+            return
+        raise Replan("站位不稳：铸门放置后漂移格不可用")
+    try:
+        # C-1563: a gateway placement may step us one or two cells. Walk the exact pose back.
+        yield rec("move_to", ex.move_to(pos=list(pose), rng=0.5, timeout=4.0, stop_on=_STOP),
+                  from_cell=list(_cell(_pos(landed))), pos=list(stand), purpose="portal_cast_restore_stance")
+    except Replan:
+        after = check()
+        if _cell(_pos(after)) == stand:
+            card_hit("C-1365", "高处放置后偏到相邻干格，原路返回并复核铸门站位")
+            card_hit("C-1563", "铸门站位漂移，回原位继续")
+            return
+        if _cell(_pos(after)) in reserved or not _work_standing(ex, after, force=True):
+            raise Replan("站位不稳：铸门放置后漂移格不可用")
+        card_hit("C-1563", "站位漂移但新位置可用，换站位继续")
+        return
+    after = check()
+    if _cell(_pos(after)) == stand:
+        card_hit("C-1365", "高处放置后偏到相邻干格，原路返回并复核铸门站位")
+        card_hit("C-1563", "铸门站位漂移，回原位继续")
+        return
+    if _cell(_pos(after)) in reserved or not _work_standing(ex, after, force=True):
+        raise Replan("站位不稳：铸门放置后漂移格不可用")
+    card_hit("C-1563", "站位漂移但新位置可用，换站位继续")
+
+
+def _put(ex, state, pos, item, owned, check, *, clear_cover=False, reserved=()):
     block = _fresh(ex, pos)
     if _solid_block(block):
         return
@@ -139,39 +236,35 @@ def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
         yield from clear_placement_cover(ex, state, pos, stance)
         stance = check()
         block = _fresh(ex, pos)
+    if not _place_pose(stance, pos):
+        # Do not let the gateway's goNear relocate us; step into reach first.
+        stance = yield from _walk_into_reach(ex, state, stance, pos, check, reserved)
     if (not item or bare(block.get("name")) not in AIR
             or not _reach(ex, stance, pos, passable=AIR | PASSABLE_COVER if clear_cover else AIR)
             or not any(_solid(ex, p) for p in (*_neighbors(pos), _ground(pos), _above(pos)))):
         raise Replan("未确认铸门模具的干燥空格、贴面或触达")
-    scope, epoch, hurt = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
-    placed_before = len(owned)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    pose, stand = _pos(stance), _cell(_pos(stance))
     yield from place_block(ex, state, item, pos, check_status=lambda _: check(),
                            on_confirmed=lambda cell, _: owned.append(cell))
     try:
         check()
     except Replan:
-        # A high placement can make the gateway step closer despite valid eye reach.
-        # Restore the exact casting pose; do not adopt a new position for the bucket face.
-        pose = _pos(stance)
-        stand = _cell(pose)
-        after = state.snapshot()  # The guard refreshed status before checking the pose.
-        landed = _pos(after)
-        x, y, z = _cell(landed)
-        drift = dist(pose, landed)
-        if (len(owned) == placed_before or _dimension(after) != "overworld"
-                or y != stand[1] or abs(x - stand[0]) + abs(z - stand[2]) != 1
-                or drift > 1.6 or after.get("health", 20) < stance.get("health", 20)
-                or not _work_standing(ex, after, force=True)
-                or not _work_standing(ex, {**after, "pos": pose}, force=True)
-                or state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt
+        # A reserved (frame/interior) drift is still recoverable by walking back.
+        landed = state.snapshot()
+        if (not _drift_recoverable(ex, stance, pose, landed)
+                or state.world_scope() != scope or ex._preempt_epoch != epoch
                 or state.safety_intent or state.get_active_escape()):
             raise
-        if drift > 1.0:
-            card_hit("C-1403", "高处放置后偏到同高相邻干格，偏移超过旧上限，尝试原路回位")
-        yield rec("move_to", ex.move_to(pos=list(pose), rng=0, stop_on=_STOP),
-                  from_cell=[x, y, z], pos=list(stand), purpose="portal_cast_restore_stance")
-        check()
-        card_hit("C-1365", "高处放置后偏到相邻干格，原路返回并复核铸门站位")
+        yield from _recover_place_drift(ex, state, stance, pose, stand, check, reserved)
+        return
+    landed = state.snapshot()  # The guard refreshed status before checking the pose.
+    if _cell(_pos(landed)) == stand:
+        return
+    if (state.world_scope() != scope or ex._preempt_epoch != epoch
+            or state.safety_intent or state.get_active_escape()):
+        raise Replan("站位不稳：铸门放置后世界变化或被抢占")
+    yield from _recover_place_drift(ex, state, stance, pose, stand, check, reserved)
 
 
 def _remove(ex, state, pos, item, check, *, passable=AIR):

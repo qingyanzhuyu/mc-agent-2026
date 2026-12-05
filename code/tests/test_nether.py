@@ -21,7 +21,7 @@ from mcagent.skills.nether_cast_access import approach_lava_pool
 from mcagent.skills.nether_mining import _cast_site, _require_cast_water, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.surface_departure import _local_blocked
 from mcagent.skills.nether_portal import Frame, _cast_portal_frame_from_lava, nether_preflight_ready
-from mcagent.skills.nether_site import _stable, _standing
+from mcagent.skills.nether_site import _cell, _stable, _standing
 from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -2219,7 +2219,8 @@ class PortalTests(unittest.TestCase):
                 world.properties[target] = {"level": 0}
                 poured.add(target)
                 if hurt:
-                    world.st["health"] -= 1
+                    # C-1563: fewer than 4 points is tolerated; four must still stop the pour.
+                    world.st["health"] -= 4
             elif item == "water_bucket":
                 target = _gateway_pour_target(world, at)
                 self.assertNotIn(target, world.blocks)
@@ -2984,8 +2985,8 @@ class PoolPortalTests(unittest.TestCase):
         self.assertTrue(status["on_ground"])
         world.assert_exhausted()
 
-    def test_cast_guard_rejects_hurt_wet_displaced_or_unsupported_landings(self):
-        for change in ({"health": 19}, {"in_water": True}, {"pos": [1.5, 64, 0.5]}, {}):
+    def test_cast_guard_rejects_hurt_wet_far_or_unsupported_landings(self):
+        for change in ({"health": 16}, {"in_water": True}, {"pos": [4.6, 64, 0.5]}, {}):
             with self.subTest(change=change):
                 world = NetherWorld()
                 if not change:
@@ -2995,6 +2996,20 @@ class PoolPortalTests(unittest.TestCase):
 
                 with self.assertRaisesRegex(Replan, "站位不稳"):
                     _guard(ex, state, (0, 64, 0), 20)
+                world.assert_exhausted()
+
+    def test_cast_guard_keeps_a_near_dry_stance_and_minor_damage(self):
+        # C-1563: a gateway placement can step the bot 1-3 cells; only >=4 damage aborts.
+        for change, shifted in (({"pos": [1.5, 64, 0.5]}, True), ({"health": 19}, False),
+                                ({"pos": [2.5, 64, 1.5], "health": 19}, True)):
+            with self.subTest(change=change):
+                world = NetherWorld()
+                ex, state = world.session()
+                world.queue("status", {**world.st, "on_ground": False}, {**world.st, **change})
+
+                status = _guard(ex, state, (0, 64, 0), 20)
+
+                self.assertEqual(_cell(status["pos"]) != (0, 64, 0), shifted)
                 world.assert_exhausted()
 
     def test_casts_ten_block_frame_below_a_high_pool_bank(self):

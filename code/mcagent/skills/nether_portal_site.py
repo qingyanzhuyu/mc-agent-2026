@@ -262,6 +262,8 @@ def prepare_worksite(ex, state, site):
     frame, front = site.frame, site.front
     health = state.st.get("health", 20)
     origin = _cell(_pos(state.st))
+    # C-1563: a drifted stance may never become a frame or portal-interior cell.
+    reserved = frozenset((*frame.ring, *frame.inside))
     if frame.base[1] != origin[1]:
         card_hit("C-1350", "沿已核验干燥台阶到高低一格的门位")
     yield from _walk(ex, state, site.route, "overworld", allow_steps=True)
@@ -272,12 +274,12 @@ def prepare_worksite(ex, state, site):
     def fill_floor(cell, check):
         if not _dry_full(_fresh(ex, _ground(cell))):
             raise Replan("补平门位之前未确认缺口下方的干燥实底")
-        yield from _put(ex, state, cell, site.fill_item, [], check, clear_cover=True)
+        yield from _put(ex, state, cell, site.fill_item, [], check, clear_cover=True, reserved=reserved)
 
     for columns in (range(site.first, 4), range(site.first - 1, -1, -1)):
         for u in columns:
             dest = site.apron[u]
-            check = lambda: _guard(ex, state, stand, health)
+            check = lambda: _guard(ex, state, stand, health, reserved=reserved)
             # Normalize the adjacent standing strip from its still-dry neighbor.
             for p in (_above(dest), dest, _above(_above(dest))):
                 if p in site.cut:
@@ -306,7 +308,8 @@ def prepare_worksite(ex, state, site):
             if not site.rear_apron:
                 for v in range(5):
                     if (p := _shift(frame.at(u, v), front, -1)) in site.fill:
-                        yield from _put(ex, state, p, site.fill_item, [], check, clear_cover=True)
+                        yield from _put(ex, state, p, site.fill_item, [], check, clear_cover=True,
+                                        reserved=reserved)
             if stand != dest or not _standable(ex, dest):
                 raise Replan("门位施工后未确认干燥站位")
         # The return to the center runs entirely across the already prepared strip.
@@ -342,7 +345,7 @@ def prepare_worksite(ex, state, site):
             raise Replan("站位不稳：浇铸前未确认门后三格干燥净空")
         if not all(_standable(ex, p, fresh=True) for p in dict.fromkeys((*site.route, origin))):
             raise Replan("站位不稳：浇铸前未确认门前干燥退路")
-        _guard(ex, state, stand, health)
+        _guard(ex, state, stand, health, reserved=reserved)
         card_hit("C-1322", "确认无永久背墙的干燥门位、前后站位及退路")
     elif site.cut or site.fill:
         card_hit("C-1249", "挖平或补平门前站位并完成有背墙的 4×5 门位")
