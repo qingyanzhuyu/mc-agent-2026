@@ -4,9 +4,11 @@ from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import mcagent.skills.night_mine_entry as night_mine_entry
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.mining import MineStepUnsafe
 from mcagent.skills.night_mine_entry import NightShelterDescent
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
@@ -210,3 +212,83 @@ class NightShelterDescentTests(unittest.TestCase):
         self.assertEqual(state.count('iron_pickaxe'), 1)
         self.assertEqual(state.pos, origin)
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_local_descent_refusal_cools_shelter_for_45_seconds(self):
+        cases = (
+            ('敌情、血量或补粮变化，暂停支线开挖', lambda msg: Replan(msg)),
+            ('dig_unconfirmed: 下探格开挖结果未确认', lambda msg: Replan(msg)),
+            ('下探格开挖结果未确认', lambda msg: MineStepUnsafe('cut', msg)),
+        )
+        for message, make_error in cases:
+            with self.subTest(message=message):
+                world, ex, state = self.room(
+                    items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2},
+                )
+                info = {**state.get_sealed_shelter(), 'entered_at': float('inf')}
+                state.set_sealed_shelter(info)
+                night_mine_entry._DESCENT_PAUSE_COOLDOWN.pop(state, None)
+                skill = RulePlanner().choose(state).skill
+                self.assertEqual(skill.name, 'night_shelter_descent')
+                with patch.object(night_mine_entry, 'mine_enclosed_branch',
+                                  side_effect=make_error(message)):
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(skill, ex, state)
+                err = caught.exception
+                self.assertEqual(err.missing_predicate, 'safe_descent_work')
+                self.assertEqual(err.searched_volume, '封口避难所下阶作业条件')
+                self.assertEqual(err.wake_on, 'cooldown')
+                self.assertEqual(err.retry_after_s, 45.0)
+                self.assertEqual(str(err), message)
+                self.assertEqual(state.get_sealed_shelter(), info)
+                self.assertEqual(NightShelterDescent.blocked(state), '没有可安全下探的原地封口洞')
+                self.assertFalse(NightShelterDescent._ready(state, state.st, state.get_sealed_shelter()))
+                self.assertNotEqual(RulePlanner().choose(state).skill.name, 'night_shelter_descent')
+
+    def test_descent_pause_cooldown_expires_after_45_seconds(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': float('inf')})
+        night_mine_entry._DESCENT_PAUSE_COOLDOWN.pop(state, None)
+        now = 1000.0
+        with patch.object(night_mine_entry, 'monotonic', return_value=now), patch.object(
+                night_mine_entry, 'mine_enclosed_branch',
+                side_effect=Replan('敌情、血量或补粮变化，暂停支线开挖')):
+            with self.assertRaises(EnvBlocked):
+                drive(RulePlanner().choose(state).skill, ex, state)
+        with patch.object(night_mine_entry, 'monotonic', return_value=now + 44.9):
+            self.assertFalse(NightShelterDescent._ready(state, state.st, state.get_sealed_shelter()))
+            self.assertNotEqual(NightShelterDescent.blocked(state), '')
+        with patch.object(night_mine_entry, 'monotonic', return_value=now + 45.1):
+            self.assertTrue(NightShelterDescent._ready(state, state.st, state.get_sealed_shelter()))
+            self.assertEqual(NightShelterDescent.blocked(state), '')
+
+    def test_urgent_pause_is_not_converted_to_descent_cooldown(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': float('inf')})
+        night_mine_entry._DESCENT_PAUSE_COOLDOWN.pop(state, None)
+
+        def refuse(*_args, **_kwargs):
+            state.safety_intent = {'severity': 'urgent', 'kind': 'flee'}
+            raise Replan('敌情、血量或补粮变化，暂停支线开挖')
+
+        with patch.object(night_mine_entry, 'mine_enclosed_branch', side_effect=refuse):
+            with self.assertRaises(Replan) as caught:
+                drive(RulePlanner().choose(state).skill, ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertNotIn(state, night_mine_entry._DESCENT_PAUSE_COOLDOWN)
+
+    def test_in_flight_cut_is_repaired_instead_of_cooled_down(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': float('inf')})
+        night_mine_entry._DESCENT_PAUSE_COOLDOWN.pop(state, None)
+
+        def refuse(_ex, _state, info, **_kwargs):
+            info['pending_cut'] = (-1, 63, 0)
+            state.set_sealed_shelter(info)
+            raise Replan('下探格开挖结果未确认')
+
+        with patch.object(night_mine_entry, 'mine_enclosed_branch', side_effect=refuse):
+            with self.assertRaises(Replan) as caught:
+                drive(RulePlanner().choose(state).skill, ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertNotIn(state, night_mine_entry._DESCENT_PAUSE_COOLDOWN)
+        self.assertEqual(state.get_sealed_shelter()['pending_cut'], (-1, 63, 0))
