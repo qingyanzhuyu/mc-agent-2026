@@ -25,7 +25,7 @@ from .observations import observe_block
 from .registry import register
 from .sightline import eye_to_block_dist
 from .survival_food import inventory_food_restore
-from .survey import _REQUIRED_DIM
+from .survey import _REQUIRED_DIM, _nether_tunnel_step
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -308,11 +308,9 @@ def _approach_portal(ex, state):
         if not scan["ready"] or _dimension(scan) != "nether":
             raise Replan("下界返门扫描期间世界未就绪或维度已变")
         feet = _visible_portal_feet(ex, scan["blocks"])
-        anchor = None
-        anchors = ()
+        anchors = tuple(pos for dim in _NETHER_KEYS for pos in memo.active_portals(dimension=dim))
+        anchor = min(anchors, key=lambda cell: eye_to_block_dist(st, cell), default=None)
         if not feet:
-            anchors = tuple(pos for dim in _NETHER_KEYS for pos in memo.active_portals(dimension=dim))
-            anchor = min(anchors, key=lambda cell: eye_to_block_dist(st, cell), default=None)
             if anchor is not None and dist(cur, _center(anchor)) <= _HOP_STEPS:
                 feet = _visible_portal_feet(ex, ({"pos": p} for p in (anchor, *_neighbors(anchor))))
             if not feet and anchor is not None and eye_to_block_dist(st, anchor) <= 4.0:
@@ -332,9 +330,19 @@ def _approach_portal(ex, state):
             break
 
         closest = min(feet, key=lambda cell: eye_to_block_dist(st, cell), default=anchor)
-        if closest is None or (approach := _dry_approach(
-            ex, st, start, closest, feet.get(closest), visible=bool(feet), tried=tried_stands,
-        )) is None:
+        if closest is None:
+            break
+        approach = _dry_approach(ex, st, start, closest, feet.get(closest),
+                                 visible=bool(feet), tried=tried_stands)
+        if approach is None:
+            # A door can enter scan range while another stretch of wall still blocks it.
+            if anchor is not None and (not feet or dist(closest, anchor) <= 2):
+                direction = (closest[0] - start[0], closest[2] - start[2])
+                if any(direction) and (yield from _nether_tunnel_step(
+                    ex, state, start, direction, max_steps=min(3, max(map(abs, direction))),
+                )):
+                    card_hit("C-1636", "向已知下界返门开凿安全短巷，推进后重扫")
+                    continue
             break
         dest, route = approach
         tried_stands.add(dest)

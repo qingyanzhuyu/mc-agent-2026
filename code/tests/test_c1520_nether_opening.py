@@ -7,9 +7,12 @@ from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nether_open, nether_return
+from mcagent.skills.corpse_recovery import plan_corpse_recovery
+from mcagent.skills.nether import BuildAndEnterPortal
 from mcagent.skills.nether_open import NetherOpening
+from mcagent.skills.nether_portal import _entry_options
 from mcagent.skills.survey import _is_nether_safe_waypoint, _pick_sector_waypoint
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -387,10 +390,52 @@ class NetherCorpseTests(unittest.TestCase):
         memo.record_landmark(nether_open.TRAIL_KIND, (60, 64, 60), dimension="the_nether", meta={"seq": 1})
         state.st["pos"] = [12.5, 64.0, 10.5]
         state.st["is_day"] = True
-        planner = RulePlanner()
+        plan_corpse_recovery(state, state.st)
+        self.assertEqual(nether_open.nether_corpse_decision(state)["action"], "recover")
+        _, empty = NetherWorld(dimension="overworld").session()
+        with patch.object(state, "inventory", empty.inventory):
+            unarmed = RulePlanner().choose_proactive_survival(state)
+        self.assertNotEqual(getattr(getattr(unarmed, "skill", None), "name", None), "build_and_enter_portal")
+        self.assertEqual(nether_open.nether_corpse_decision(state)["action"], "recover")
+        planner = RulePlanner(target_goal="mine_diamond")
         choice = planner.choose_proactive_survival(state)
         self.assertIsNotNone(choice)
         self.assertEqual(choice.skill.name if choice.skill else None, "build_and_enter_portal")
+        # The same ledger is read immediately after crossing, so dispatch must not
+        # put the actual pickup on cooldown either.
+        death, = memo.death_ledger(dimension="the_nether")
+        self.assertNotIn("recovery_retry_at", death)
+
+
+class NetherPortalHotfixTests(unittest.TestCase):
+    def test_activity_memo_prevents_rebuilding_an_unreachable_portal(self):
+        world = NetherWorld(dimension="overworld")
+        ex, state = world.session()
+        memo_for(state).record_active_portal((5, 64, 0), dimension="overworld")
+        with self.assertRaises(EnvBlocked) as err:
+            drive(BuildAndEnterPortal(), ex, state)
+        self.assertEqual(err.exception.missing_predicate, "reachable_active_portal")
+        self.assertEqual([data["radius"] for op, data in world.calls if op == "find_blocks"], [48, 48])
+        self.assertEqual([data["pos"] for op, data in world.calls if op == "move_to"], [[5.5, 64, 0.5]])
+
+    def test_portal_entry_reaches_neighbor_from_three_blocks_below(self):
+        world = NetherWorld(dimension="overworld", blocks={
+            (1, 64, 0): "stone", (2, 65, 0): "stone", (3, 66, 0): "obsidian",
+            (3, 67, 0): "nether_portal", (3, 68, 0): "nether_portal",
+        })
+        ex, _ = world.session()
+        entry = next(_entry_options(ex, (0, 64, 0), (3, 67, 0), axis="z"))
+        self.assertEqual(entry.route, ((1, 65, 0), (2, 66, 0)))
+
+    def test_portal_entry_can_use_a_higher_stand_even_when_start_matches_door_height(self):
+        world = NetherWorld(dimension="overworld", blocks={
+            (1, 64, 0): "stone", (2, 64, 0): "stone", (3, 63, 0): "obsidian",
+            (3, 64, 0): "nether_portal", (3, 65, 0): "nether_portal",
+            (4, 64, 0): "bedrock", (4, 65, 0): "bedrock", (4, 66, 0): "bedrock",
+        })
+        ex, _ = world.session()
+        entry = next(_entry_options(ex, (0, 64, 0), (3, 64, 0), axis="z"))
+        self.assertEqual(entry.route[-1], (2, 65, 0))
 
 
 class NetherTrailReturnTests(unittest.TestCase):
@@ -407,6 +452,19 @@ class NetherTrailReturnTests(unittest.TestCase):
         self.assertIn((20, 64, 0), moves)  # 先沿返程路标反走
         self.assertEqual(tuple(map(math.floor, moves[-1])), world.door)
         self.assertEqual(memo.active_portals(dimension="overworld"), (world.landing,))
+
+    @patch("mcagent.skills.nether_return.sleep", return_value=None)
+    def test_return_cuts_a_fortress_wall_but_preserves_the_diamond_pick(self, _sleep):
+        world = PortalWorld(door_x=36, items={"copper_pickaxe": 1, "diamond_pickaxe": 1})
+        wall = {(1, 64, 0), (1, 65, 0)}
+        world.blocks.update(dict.fromkeys(wall, "nether_bricks"))
+        ex, state = world.session()
+        memo_for(state).record_active_portal(world.door, dimension="the_nether")
+        with patch.object(world, "dig", wraps=world.dig) as dig:
+            drive(nether_return.ReturnToOverworld(), ex, state)
+        self.assertEqual({tuple(call.args[0]) for call in dig.call_args_list}, wall)
+        self.assertEqual({call.kwargs["tool"] for call in dig.call_args_list}, {"copper_pickaxe"})
+        self.assertEqual(state.world_scope()[0], "overworld")
 
 
 class DoorMemoryTests(unittest.TestCase):

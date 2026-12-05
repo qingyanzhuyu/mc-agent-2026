@@ -351,8 +351,11 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
     dim = scope[0]
     memo = memo_for(state)
     if dim == "overworld":
-        # 下界死亡台账按 C-1520 的门槛单独处理：不划算的当场放弃，划算的记回捡窗口。
-        nether_open.review_nether_corpses(state, memo, st=status, origin=origin)
+        decision = nether_open.nether_corpse_decision(state, memo, st=status, origin=origin)
+        if decision is not None and decision["action"] == "abandon":
+            nether_open.review_nether_corpses(state, memo, st=status, origin=origin)
+        elif decision is not None and decision["action"] == "recover":
+            card_hit("C-1636", "捡尸预规划保留下界回收窗口，不提前冷却")
     entries = memo.death_ledger(dimension=dim)
     if not entries or state.is_in_sealed_shelter():
         return None

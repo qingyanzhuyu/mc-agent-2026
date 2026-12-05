@@ -1225,8 +1225,13 @@ def horizontal_step(
     card_hit("C-336", "水平掘进以 range=0 步入目标格")
     if before_action is not None:
         before_action(cur_st, None)
-    res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
+        res = ex.move_to(pos=dest, rng=0, timeout=15.0, retries=0, stop_on=("hurt", "death"))
+    else:
+        res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
     yield rec("move_to", res, pos=dest)
+    if before_action is not None and res.get("interrupted_by"):
+        card_hit("C-1636", "短巷移步被受伤或死亡打断，停止推进")
+        raise Replan("interrupted: 水平短巷步进被中断")
     after, after_c = _cur_cell(ex, state)
     if before_dig is not None:
         if res.get("interrupted_by") or res.get("dimension_changed"):

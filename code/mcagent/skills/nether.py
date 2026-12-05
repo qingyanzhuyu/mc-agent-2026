@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
+from .items import NAV_FAIL_CODES
 from .iron_lava import stationary_lava_footing
 from .mining_terrain import mining_name
 from .nether_cast import cast_supplied
@@ -27,7 +28,7 @@ from .nether_portal_gallery import build_gallery_portal, gallery_exhausted
 from .nether_portal_recovery import cast_portal, prepare_portal_buckets, recover_partial_portal
 from .nether_portal_site import record_site_failure
 from .nether_site import (
-    FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
+    FLUID, OBSIDIAN, PORTAL, _cell, _center, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
     portal_igniter,
 )
 from .night_shelter import safe_for_night_work
@@ -63,12 +64,11 @@ def _recover_portal_start(ex, state, status):
                 and not state.get_recent_hurt())
 
     if safe(status, shallow=True):
-        from .base import failure
         from .camp_plan import is_protected_cell
-        from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare, best_pickaxe, pick_placeable
+        from .items import AIR, PASSABLE_COVER, bare, best_pickaxe, pick_placeable
         from .nav import PLACE_REACH, overlaps_player_aabb
         from .nether_portal_site import _can_cut, _dig_neighbors
-        from .nether_site import _above, _center, _flag, _neighbors, _stable_block, _standable, _stance_clear
+        from .nether_site import _above, _flag, _neighbors, _stable_block, _standable, _stance_clear
         from .observations import observe_block
         from .sightline import can_reach_block
 
@@ -447,10 +447,34 @@ class BuildAndEnterPortal(Skill):
                 raise Replan(f"下界远征行前检查未通过，缺少：{detail}")
         start = _cell(_pos(status))
         entry = _find_activated_portal(ex, state, start)
+        memo = memo_for(state)
+        if entry is None and memo.has_active_portal(dimension="overworld"):
+            anchors = memo.active_portals(dimension="overworld")
+            if anchors:
+                anchor = min(anchors, key=lambda p: sum((a - b) ** 2 for a, b in zip(p, start)))
+                card_hit("C-1636", "先接近最近的已知主世界活动门，再复扫入口")
+                try:
+                    receipt = ex.move_to(pos=_center(anchor), rng=3, retries=0, stop_on=("hurt", "death"))
+                except Replan as exc:
+                    code, detail = failure(exc)
+                    if code not in NAV_FAIL_CODES and code != "timeout":
+                        raise
+                    yield rec("move_to", pos=list(anchor), error_code=code, error=detail)
+                else:
+                    yield rec("move_to", receipt, pos=list(anchor), purpose="reuse_active_portal")
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if (_dimension(status) != "overworld" or not _standing(ex, status, through_portal=True)
+                        or state.get_recent_hurt()):
+                    raise Replan("接近已知活动门后站位、维度或敌情已变化")
+                entry = _find_activated_portal(ex, state, _cell(_pos(status)))
+            if entry is None:
+                card_hit("C-1636", "已知活动门不可达，挂起而不重找燧石")
+                raise EnvBlocked("主世界已有活动下界门，当前站位暂无法触达该门位",
+                                 missing_predicate="reachable_active_portal",
+                                 searched_volume="已知主世界活动门与相邻干地落脚点", wake_on="chunk_moved")
         constructed = entry is None
         if constructed:
             entry = yield from self._prepare_portal(ex, state, start, unstable_start=unstable_start)
-        memo = memo_for(state)
         if not constructed:
             memo.record_active_portal(entry.foot, dimension="overworld")
         if build_only:

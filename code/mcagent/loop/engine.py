@@ -492,8 +492,11 @@ class MainLoop:
         in_backoff = elapsed < (_RELOG_SPAWN_BACKOFF_S if spawn_backoff else _RELOG_COOLDOWN_S)
         if in_backoff and (not spawn_backoff or elapsed < _RELOG_DEADLOCK_RETRY_S):
             return False
-        if self.state.has_contact_fire(st) or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
-            return False  # Physical hazards need in-world escape.
+        burning_under_pressure = (st.get("on_fire") and bare(st.get("dimension")) in ("nether", "the_nether")
+                                  and self.state.hp <= 10.0)
+        if (st.get("in_lava") or st.get("submerged") or self.state.has_contact_fire(st)
+                or (st.get("on_fire") and not burning_under_pressure)):
+            return False  # Contact hazards still need in-world escape.
         chunk = self._relog_chunk()
         if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
             return False
@@ -588,6 +591,8 @@ class MainLoop:
             card_hit("C-848", "返表区域禁用且连续 45 秒未派发，启动清怪重连")
         elif in_backoff:
             card_hit("C-848", f"逃生死锁提前结束出生点退避：{trigger.reason}")
+        if burning_under_pressure:
+            card_hit("C-1636", "下界残血着火且敌怪施压，触发清怪重连")
         self._relog_clear_hostiles(trigger, chunk)
         return True
 

@@ -93,18 +93,31 @@ def _entry_options(ex, start, foot, axis=None):
         neighbors = [site for site in _neighbors(foot) if site[2] == foot[2]]
     else:
         neighbors = _neighbors(foot)
-    if abs(start[1] - foot[1]) > 1:
+    height = abs(start[1] - foot[1])
+    if height > 3:
         return
     for x, _, z in neighbors:
-        stand = (x, start[1], z)
-        route = _approach(ex, start, stand)
-        if route is not None and (foot[1] <= stand[1] or _name(ex, _above(_above(stand))) in AIR):
-            yield Entry(foot, tuple(route))
+        if height <= 1:
+            stand = (x, start[1], z)
+            route = _approach(ex, start, stand)
+            if route is not None and (foot[1] <= stand[1] or _name(ex, _above(_above(stand))) in AIR):
+                yield Entry(foot, tuple(route))
+                continue
+        goals = ((x, foot[1] + dy, z) for dy in (0, -1, 1))
+        for stand, route in dry_bank_routes(ex, start, goals, min_y=min(start[1], foot[1] - 1),
+                                            max_y=max(start[1], foot[1] + 1), max_steps=6, reserved=()):
+            if foot[1] <= stand[1] or _name(ex, _above(_above(stand))) in AIR:
+                card_hit("C-1636", "沿干燥台阶接近不同高度的活动门")
+                yield Entry(foot, tuple(route))
+                break
 
 
 def _find_activated_portal(ex, state, start):
-    # C-1527: a surface build searches 32 m; an underground shaft keeps the short scan.
-    found = scan_blocks(ex, state, PORTAL, radius=16 if is_underground(state) else 32, limit=8)  # card_hit: 无（只放大搜索半径常量）
+    radius = 16 if is_underground(state) else 32
+    if radius == 32 and _dimension(state.st) == "overworld" and memo_for(state).has_active_portal(dimension="overworld"):
+        radius = 48
+        card_hit("C-1636", "地表已知活动门，扩大扫描至 48 格")
+    found = scan_blocks(ex, state, PORTAL, radius=radius, limit=8)
     options = []
     seen = set()
     for block in found["blocks"]:
@@ -704,7 +717,7 @@ def read_first_touch_landing(ex, state):
 
 def traverse_portal(ex, state, entry, *, first_touch=False):
     """Approach an active gate, take one entry step, stop before destination reads."""
-    yield from _walk(ex, state, entry.route, "overworld")
+    yield from _walk(ex, state, entry.route, "overworld", allow_steps=True)
     status = state.refresh_status(ex.client, max_age_s=0)
     foot = _cell(_pos(status))
     if (_dimension(status) != "overworld" or not _standing(ex, status, through_portal=True)

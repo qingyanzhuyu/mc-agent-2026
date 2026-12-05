@@ -4772,13 +4772,17 @@ class RulePlanner:
                     card_hit("C-1520", f"下界避险回门触发：{bail}")
                 return PlanDecision(return_skill, "rule",
                                     f"下界避险回门：{bail}" if bail else "先经下界门返回主世界营地补给")
-        if not self.target_goal and not state.in_safe_mode:
-            corpse_trip = nether_open.review_nether_corpses(state, st=st)
-            if corpse_trip is not None and corpse_trip.get("action") == "recover":
-                if (trip := self._try_make("build_and_enter_portal", {}, state)) is not None:
-                    card_hit("C-1520", f"下界尸体 #{corpse_trip['id']} 值得回捡：过门后由下界本维度捡尸链路接手")
-                    return PlanDecision(trip, "rule",
-                                        f"下界尸体 #{corpse_trip['id']} 掉了钻石镐/烈焰棒且主世界门 48 格内，先回过门")
+        if not state.in_safe_mode and state.world_scope()[0] == "overworld" and not is_underground(state):
+            corpse_trip = nether_open.nether_corpse_decision(state, st=st)
+            if corpse_trip is not None and corpse_trip["action"] == "recover":
+                if best_pickaxe(state) or any(state.count(s) for s in _camp_plan.SWORD_ORDER):
+                    if (trip := self._try_make("build_and_enter_portal", {}, state)) is not None:
+                        # The Nether pickup planner reads this same ledger. Let portal
+                        # skill failures, not a corpse cooldown, throttle repeated dispatch.
+                        card_hit("C-1636", "地表已备剑或镐，优先过门且保留落地回收窗口")
+                        return PlanDecision(trip, "rule", f"先过门回收下界尸体 #{corpse_trip['id']}")
+                else:
+                    card_hit("C-1636", "空手重生先补剑或镐，保留下界回收窗口")
         if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked) and not wood_block.local_exit:
             scout = self._try_make("scout_island", {"radius": 12}, state)
             if isinstance(scout, ScoutIsland):

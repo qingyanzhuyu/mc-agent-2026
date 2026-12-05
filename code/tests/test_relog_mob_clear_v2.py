@@ -810,6 +810,19 @@ class RelogLoopTests(unittest.TestCase):
         self.threat()
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
 
+    def test_low_hp_nether_fire_allows_relog_only_without_contact_hazard(self):
+        open_ground(self.world)
+        self.world.st.update(dimension="the_nether", health=8.0, on_fire=True)
+        for flag in ("in_lava", "submerged"):
+            with self.subTest(flag=flag):
+                self.world.st[flag] = True
+                self.threat()
+                self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+                self.world.st[flag] = False
+        self.state.set_status(self.world.status())
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertIn("disconnect", [name for name, _ in self.world.calls])
+
     def event_rows(self, event):
         rows = (json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines())
         return [row for row in rows if row["event"] == event]

@@ -30,10 +30,11 @@ _AIR = AIR - {"void_air"}
 _FLUID = frozenset({"lava", "flowing_lava", "water", "flowing_water", "bubble_column"})
 _HAZARDS = _FLUID | {"", "unknown", "void_air", "fire", "soul_fire", "powder_snow"}
 _FALLING = frozenset({"gravel", "sand", "red_sand", "suspicious_gravel", "suspicious_sand"})
-_CUTTABLE = frozenset({"netherrack", "basalt", "smooth_basalt", "blackstone", "soul_soil",
-                       "crimson_nylium", "warped_nylium", "cobblestone", "stone", _DEBRIS, *_BYPRODUCTS})
+_FORTRESS_ROCK = frozenset({"nether_bricks", "cracked_nether_bricks"})
+_CUTTABLE = frozenset({"netherrack", "basalt", "smooth_basalt", "blackstone", "soul_soil", "soul_sand",
+                       "crimson_nylium", "warped_nylium", "cobblestone", "stone", _DEBRIS, *_BYPRODUCTS}) | _FORTRESS_ROCK
 _SUPPORT = _CUTTABLE | {
-    "bedrock", "obsidian", "crying_obsidian", "polished_blackstone", "nether_bricks", "soul_sand", "glowstone",
+    "bedrock", "obsidian", "crying_obsidian", "polished_blackstone", "glowstone",
 }
 _CUT_GEOMETRY = _AIR | _CUTTABLE | {"occluded", "gravel"}
 _FLOOR_GEOMETRY = _SUPPORT | {"occluded"}
@@ -43,7 +44,7 @@ _STOP_ON = ("hurt", "death")
 _LOCAL_CUT_ERRORS = frozenset({"protected_region", "dig_unconfirmed", "out_of_reach"})
 _SOFT_ROCK = frozenset({
     "netherrack", "crimson_nylium", "warped_nylium", "soul_soil", "nether_quartz_ore", "cobblestone", "stone",
-})
+}) | _FORTRESS_ROCK
 _SOFT_PICKS = ("stone_pickaxe", "copper_pickaxe", "iron_pickaxe")
 
 
@@ -246,8 +247,11 @@ class _Excavation:
             name = names[cell]
             if name in _AIR:
                 continue
-            if (cell in self.reserved or (name not in _CUTTABLE and name != "gravel")
-                    or not (yield from self._dig(cell, name, st))):
+            if cell in self.reserved or (name not in _CUTTABLE and name != "gravel"):
+                return False
+            if name in _FORTRESS_ROCK or name == "soul_sand":
+                card_hit("C-1636", "残骸短巷允许开凿要塞砖或灵魂沙")
+            if not (yield from self._dig(cell, name, st)):
                 return False
             opened = cell
             covered = names[roof] not in _AIR

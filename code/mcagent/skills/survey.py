@@ -11,6 +11,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
 from .buried_landmark import blocked_access, buried_access_retry_remaining
+from .camp_plan import is_protected_cell
 from .field import scan_blocks
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import (
@@ -40,11 +41,13 @@ _NETHER_OVERHEAD_HAZARDS: frozenset[str] = frozenset({"lava", "flowing_lava", "f
 _NETHER_TUNNEL_HAZARDS = _NETHER_ADJ_HAZARDS | MINE_FLUIDS | {"gravel", "void_air"}
 _NETHER_TUNNEL_ROCK = frozenset({
     "netherrack", "basalt", "blackstone", "soul_sand", "soul_soil", "crimson_nylium", "warped_nylium",
+    "nether_bricks", "cracked_nether_bricks",
 })
 _NETHER_TUNNEL_CLEARABLE = AIR | _NETHER_TUNNEL_ROCK
 _NETHER_PORTAL_SIGHT = AIR | {"nether_portal"}
 _NETHER_TUNNEL_SUPPORT = _NETHER_TUNNEL_ROCK | SOLID_SUPPORT | {"bedrock", "obsidian", "nether_bricks", "red_nether_bricks"}
-_NETHER_TUNNEL_PICKS = frozenset({"stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"})
+_NETHER_TUNNEL_SOFT_PICKS = frozenset({"copper_pickaxe", "stone_pickaxe", "iron_pickaxe"})
+_NETHER_TUNNEL_PICKS = _NETHER_TUNNEL_SOFT_PICKS | {"diamond_pickaxe"}
 _SURVEY_ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"timeout"}
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _PASSABLE: frozenset[str] = AIR | PASSABLE_COVER
@@ -701,7 +704,9 @@ def _nether_tunnel_step(
                     return None
             if any(bare(blocks[cell]["name"]) not in _NETHER_TUNNEL_SUPPORT for cell in floors):
                 return None
-            if any(bare(blocks[cell]["name"]) not in _NETHER_TUNNEL_CLEARABLE for cell in cuts):
+            if any(bare(blocks[cell]["name"]) not in _NETHER_TUNNEL_CLEARABLE
+                   or (bare(blocks[cell]["name"]) not in AIR and is_protected_cell(cell))
+                   for cell in cuts):
                 return None
             return blocks
 
@@ -733,9 +738,13 @@ def _nether_tunnel_step(
             if not marked:
                 card_hit("C-671", "常规扇区路径受阻后沿安全下界短巷推进")
                 marked = True
+            if cut is not None and allowed_picks == _NETHER_TUNNEL_SOFT_PICKS and state.count("diamond_pickaxe"):
+                card_hit("C-1636", "下界短巷用石、铜或铁镐保留钻镐耐久")
 
+        allowed_picks = (_NETHER_TUNNEL_SOFT_PICKS if any(state.count(p) for p in _NETHER_TUNNEL_SOFT_PICKS)
+                         else _NETHER_TUNNEL_PICKS)
         try:
-            yield from horizontal_step(ex, state, landing, allowed_picks=_NETHER_TUNNEL_PICKS,
+            yield from horizontal_step(ex, state, landing, allowed_picks=allowed_picks,
                                        solid=_NETHER_TUNNEL_SUPPORT, avoid_caves=False,
                                        plug_caves=False, before_action=before_action)
         except (MineStepUnsafe, MiningToolUnavailable):

@@ -1057,6 +1057,12 @@ class StepSearch:
                 candidates.append(step)
         return sorted(candidates, key=lambda s: (len(s.hard), len(s.cuts) + bool(s.pad), s.dest not in self.known))
 
+    @staticmethod
+    def bare_stairs(stairs):
+        return (step for step in stairs if step.pad is None
+                and 0 < len(step.hard) <= LAST_LINK_MAX_ROCK
+                and all(n in LAST_LINK_ROCK for n in step.hard))
+
     def last_links(self, origin, stairs):
         """One supported tread or a flat doorway, never a newly placed pad."""
         x, y, z = origin
@@ -1064,10 +1070,7 @@ class StepSearch:
             step = self._level_step(origin, (x + dx, y, z + dz))
             if step and step.hard and all(n in LAST_LINK_ROCK for n in step.hard):
                 yield step
-        for step in stairs:
-            if (step.pad is None and 0 < len(step.hard) <= LAST_LINK_MAX_ROCK
-                    and all(n in LAST_LINK_ROCK for n in step.hard)):
-                yield step
+        yield from self.bare_stairs(stairs)
 
 
 def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False,
@@ -1470,6 +1473,8 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
                 return origin, "采掘条件变化或剩余硬块超出余镐预算"
         if last_link and n not in _SOFT:
             card_hit("C-474", "仅破开通往已核验矿道或工位的最后一阶硬岩")
+            if not pick_stock(state):
+                card_hit("C-1636", "无镐时允许徒手破除已核验的短阶硬岩")
         if not last_link and dest[1] > origin[1] and p == above(origin, 3):
             card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
         reason = "mine_exit_last_link" if last_link else "mine_surface_tread"
