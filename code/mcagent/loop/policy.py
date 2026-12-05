@@ -70,14 +70,14 @@ from ..skills.mine_shelter import (
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
-from ..skills.nether import MineObsidian
+from ..skills.nether import BuildAndEnterPortal, MineObsidian
 from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
-    focused_nether_entry_ready, nether_blast_block_shortfall, nether_optional_gear_missing,
-    nether_preflight_missing,
+    first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
+    nether_optional_gear_missing, nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -250,6 +250,7 @@ _HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
 _NIGHT_RESPAWN_EXPOSED_SKILLS = frozenset({"gather_wood", "scout_island", "survey_island", "mine_stone"})
+_LOW_FOOD_LOCAL_WORK = frozenset({"mine_stone"})
 _PICKUP_STACK_ITEMS = {
     "smelt_iron": ("raw_iron",),
     "mine_diamond": ("diamond",),
@@ -2236,10 +2237,15 @@ class RulePlanner:
                     and safe_for_night_work(state, state.st, clear_dist=12.0)):
                 card_hit("C-967", "深层封口内采矿不是离站，低血无余粮仍保留已可派作业")
             else:
-                gated = (self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
-                         if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
-                return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
-                               objective_trigger=choice.objective_trigger)
+                if is_underground(state) and not return_deferred(state):
+                    gated = self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
+                else:
+                    gated = choose_critical_food(
+                        self, state, local_work=choice if skill.name in _LOW_FOOD_LOCAL_WORK else None,
+                    )
+                if gated is not choice:
+                    return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
+                                   objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state):
             if skill.name in _SURFACE_TRIP_SKILLS or skill.name == DecoratedPotSherds.name:
                 card_hit("C-1161", f"地下暂不派发地表任务 {skill.name}，交由返表门控")
@@ -2919,6 +2925,13 @@ class RulePlanner:
             inst.opening_kit = self._first_iron_phase(state)
         elif isinstance(inst, SleepInBed):
             inst.ready_materials_only = self.first_iron_rush(state)
+        elif (isinstance(inst, BuildAndEnterPortal) and not inst.args["first_touch"]
+              and not inst.args["build_only"] and not nether_entry_achieved(state)):
+            # Model-selected portal skills do not go through the rule preflight.
+            dim = bare(state.st.get("dimension") or "overworld").strip().lower()
+            if dim in ("the_nether", "nether") or (dim == "overworld" and first_touch_entry_ready(state)):
+                inst.args.update(first_touch=True, strict_preflight=False, auto_bunker=False)
+                card_hit("C-1564", "首次摸门：跳过行前物资直接进")
 
     def _camp_shelter_resume_only(
         self, state: State, camp: Mapping | None, *, has_bed: bool | None = None, night: bool = False,
@@ -3355,32 +3368,34 @@ class RulePlanner:
         args: Optional[Mapping[str, Any]],
         *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
-        """Prepare expedition supplies first; fall back to staging the gate without crossing."""
+        """Cross immediately on the first touch; prepare supplies for later expeditions."""
         eff_args = dict(args or {})
         if skill_name != "build_and_enter_portal" or eff_args.get("build_only"):
             return None, "", eff_args
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        if dim != "overworld":
-            return None, "", eff_args
 
         cls = self.registry.get("build_and_enter_portal")
         cls_params = getattr(cls, "params", {}) or {} if cls is not None else {}
+        if dim != "overworld":
+            if dim in ("nether", "the_nether") and "first_touch" in cls_params and not nether_entry_achieved(state):
+                # Still in the first crossing after a replan: return through the gate.
+                eff_args.update(first_touch=True, build_only=False, strict_preflight=False, auto_bunker=False)
+            return None, "", eff_args
+        if first_touch_entry_ready(state):
+            eff_args.update(build_only=False, strict_preflight=False, auto_bunker=False)
+            if "first_touch" in cls_params:
+                eff_args["first_touch"] = True
+            if not probe:
+                card_hit("C-1564", "首次摸门：跳过行前物资直接进")
+            return None, "", eff_args
+
         if "auto_bunker" in cls_params:
             eff_args["auto_bunker"] = True
         if "strict_preflight" in cls_params:
             eff_args["strict_preflight"] = True
 
         missing = nether_preflight_missing(state)
-        if (not self._autonomous_target and self.target_goal
-                and "enter_the_nether" in normalize_goal_ids(self.target_goal)
-                and focused_nether_entry_ready(state)):
-            # C-1426: the directed goal only needs the advancement; a fed bar and 8 HP are
-            # enough for one crossing even when the four cooked-food expedition item is absent.
-            eff_args["strict_preflight"] = False
-            eff_args["build_only"] = False
-            card_hit("C-1426", "定向下界目标仅缺行前熟食，按现有饱食与血量直接铸门进门")
-            return None, "", eff_args
         if not missing:
             if nether_optional_gear_missing(state):
                 scope = state.world_scope()

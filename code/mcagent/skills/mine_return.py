@@ -2446,6 +2446,7 @@ def _await_trail_tread(
 def _recover_trail_stall(
     ex: Executor, state: State, trail: _MineTrail, scope: tuple[str, int, int],
     wps: Sequence[Sequence[float]], start: Sequence[float], segment_tail: int, failed_idx: int, epoch: int,
+    *, single_tread: bool = False,
 ) -> Generator[dict, None, int | None]:
     """Rebase the return cursor on a grounded, observed tread, not the failed move's goal."""
     before = block_cell(start)
@@ -2456,7 +2457,7 @@ def _recover_trail_stall(
     def safe(st: dict) -> bool:
         _check_trail_preemption(ex, epoch)
         pos = st.get("pos")
-        return (state.world_scope() == scope and _trail_is_fresh(trail) and _dry_stance(st)
+        return (state.world_scope() == scope and (single_tread or _trail_is_fresh(trail)) and _dry_stance(st)
                 and st.get("ready") is True and not (st.get("on_fire") or st.get("in_vehicle"))
                 and state.last_hurt_at <= hurt_at and st.get("health", 20) >= health
                 and isinstance(pos, (list, tuple)) and len(pos) == 3
@@ -2464,26 +2465,32 @@ def _recover_trail_stall(
                 and not any(h["severity"] == "urgent" or h["kind"] == "flee" for h in safety.hazards(state)))
 
     st, pos, _ = _cur_status(ex, state)
-    if (not safe(st) or st.get("on_ground") is not True
-            or math.dist(pos, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS or not _local_waypoint(pos, wps[failed_idx])):
+    if not safe(st) or st.get("on_ground") is not True:
         return None
     stance = block_cell(pos)
-    if (stance == before or stance[1] < before[1]
-            or (stance[1] == before[1] and math.dist(pos, wps[failed_idx]) >= math.dist(start, wps[failed_idx]))):
-        return None
-    cursor = None
-    for idx in range(segment_tail, failed_idx - 1, -1):
-        recorded = block_cell(wps[idx])
-        if recorded == before:
-            cursor = None  # Forget treads behind the pre-stall position, even on a loop.
-        elif recorded == stance and cursor is None:
-            cursor = idx
-    if cursor is None:
-        return None
-    card_hit("C-185", "大跳停滞后在鲜活尾段的记录格重新定位")
+    if single_tread:
+        if stance != before or not _stair_edge(block_cell(wps[failed_idx]), stance):
+            return None
+        cursor = failed_idx + 1  # The adjacent target is wps[cursor - 1].
+    else:
+        if (math.dist(pos, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS or not _local_waypoint(pos, wps[failed_idx])
+                or stance == before or stance[1] < before[1]
+                or (stance[1] == before[1]
+                    and math.dist(pos, wps[failed_idx]) >= math.dist(start, wps[failed_idx]))):
+            return None
+        cursor = None
+        for idx in range(segment_tail, failed_idx - 1, -1):
+            recorded = block_cell(wps[idx])
+            if recorded == before:
+                cursor = None  # Forget treads behind the pre-stall position, even on a loop.
+            elif recorded == stance and cursor is None:
+                cursor = idx
+        if cursor is None:
+            return None
+        card_hit("C-185", "大跳停滞后在鲜活尾段的记录格重新定位")
 
     recentered = False
-    for _ in range(2):
+    for _ in range(1 if single_tread else 2):
         if cursor == failed_idx:
             break
         wp = wps[cursor - 1]
@@ -2492,7 +2499,7 @@ def _recover_trail_stall(
         tx, ty, tz = target
         direction = (tx - x, tz - z)
         if (ty != y + 1 or abs(direction[0]) + abs(direction[1]) != 1
-                or math.dist(wp, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS):
+                or (not single_tread and math.dist(wp, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS)):
             return None
 
         def at_cell(st: dict, cell: Cell) -> bool:
@@ -2518,6 +2525,8 @@ def _recover_trail_stall(
                         if step.get("reason") == "stair_backoff":
                             card_hit("C-408", "原路短阶改走贴墙微退，未直接起跳")
                         if step.get("jump") and step["result"] is not None:
+                            if single_tread:
+                                card_hit("C-1581", "近距返表寻路失败后跳上已复核的原矿梯台阶")
                             card_hit("C-185", "核验通过的原路短阶发出单次跳跃")
                         yield step
             except (ApiError, Replan) as err:
@@ -2577,9 +2586,12 @@ def _try_move_wp(
     ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0,
     trail: _MineTrail | None = None,
     recover_stall: Callable[[int], Generator[dict, None, bool]] | None = None,
-    track_cell: bool = False,
+    track_cell: bool = False, retry_trail: bool = False,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     epoch = ex._preempt_epoch if recover_stall is not None else 0
+    fields = {"pos": list(wp), "reason": reason}
+    if retry_trail:
+        fields["retry_trail"] = True
     try:
         if trail is None:
             if track_cell:
@@ -2596,20 +2608,20 @@ def _try_move_wp(
         if trail is not None and code == "stalled" and recover_stall is not None and _trail_is_fresh(trail):
             recovered = False
             try:
-                yield rec("move_to", pos=list(wp), error_code=code, reason=reason)
+                yield rec("move_to", error_code=code, **fields)
                 outcome = yield from recover_stall(epoch)
                 _check_trail_preemption(ex, epoch)
                 recovered = outcome
                 return recovered, list(state.pos)
             finally:
-                # Also prune if the generator is closed while yielding the failed move or recovery.
-                if not recovered:
+                # Preserve the existing cooldown on safety preemption during recovery.
+                if not recovered and (not retry_trail or ex._preempt_epoch != epoch):
                     _fail_trail(state, trail, code)
-        if trail is not None:
+        if trail is not None and not retry_trail:
             _fail_trail(state, trail, code)
-        yield rec("move_to", pos=list(wp), error_code=code, reason=reason)
+        yield rec("move_to", error_code=code, **fields)
         return False, _cur_status(ex, state)[1]
-    yield rec("move_to", moved, pos=list(wp), reason=reason)
+    yield rec("move_to", moved, **fields)
     if moved.get("interrupted_by"):
         raise Replan("返表移动被中断") from ApiError("interrupted", str(moved["interrupted_by"]))
     return True, _cur_status(ex, state)[1]
@@ -2766,6 +2778,8 @@ def return_to_surface_from_mine(
         tread_index = ({block_cell(wp): i for i, wp in enumerate(wps)}
                        if walked_ascent and not trail.shelter else {})
         last_idx = idx = segment_tail = len(wps) - 1
+        epoch = ex._preempt_epoch
+        short_treads = False
         if stop_at_stance is not None and not trail.shelter:
             # When already on the recorded route, resume from this tread, not its old tail.
             idx = segment_tail = next(
@@ -2775,64 +2789,117 @@ def return_to_surface_from_mine(
             # Resume at the actual recorded tread, not at a farther tail on this fork.
             idx = next(i for i, wp in enumerate(wps) if block_cell(cur) == block_cell(wp)) - 1
 
+        def remember_walked_segment(origin: Cell, landing: Cell) -> None:
+            if tread_index and walked_ascent[-1] == origin:
+                before, after = tread_index.get(origin, -1), tread_index.get(landing, -1)
+                # Only retain the recorded segment bounded by the two actual feet cells.
+                if 0 <= after < before:
+                    walked_ascent.extend(block_cell(wps[i]) for i in range(before - 1, after - 1, -1))
+
         def recover_stall(epoch: int) -> Generator[dict, None, bool]:
-            nonlocal idx
+            nonlocal idx, recovery_attempted
             failed_hops.add(block_cell(wps[idx]))
-            reached = yield from _recover_trail_stall(ex, state, trail, scope, wps, cur, segment_tail, idx, epoch)
+            with closing(_recover_trail_stall(ex, state, trail, scope, wps, cur, segment_tail, idx, epoch)) as flow:
+                while True:
+                    try:
+                        step = next(flow)
+                    except StopIteration as done:
+                        reached = done.value
+                        break
+                    recovery_attempted = True
+                    yield step
             if reached is None:
                 return False
             idx = reached
             return True
 
         while idx >= 0:
+            recovery_attempted = False
+            attempt_idx = idx
+            while not short_treads and not trail.shelter and idx > 0:
+                wp = wps[idx]
+                if ((stop_at_stance is not None and _stair_edge(block_cell(wp), block_cell(cur)))
+                        or math.dist(cur, wp) > (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0)
+                        or not _local_waypoint(cur, wps[idx - 1])):
+                    break
+                idx -= 1
             wp = wps[idx]
-            if not _local_waypoint(cur, wp):
+            if not _local_waypoint(cur, wp) or (short_treads and math.dist(cur, wp) > 8.0):
                 _retire_return_trail(state, trail, reason="trail_hop_out_of_range")
                 trail_failed = True
                 break
-            distance = math.dist(cur, wp)
-            adjacent_tread = stop_at_stance is not None and _stair_edge(block_cell(wp), block_cell(cur))
-            if (not adjacent_tread and not trail.shelter and idx > 0
-                    and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0)):
-                # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
-                if _local_waypoint(cur, wps[idx - 1]):
-                    idx -= 1
-                    continue
-            if block_cell(wp) in failed_hops:
+            prev_cell, target_cell = block_cell(cur), block_cell(wp)
+            if short_treads and prev_cell == target_cell:
+                idx -= 1
+                continue
+            adjacent_tread = stop_at_stance is not None and _stair_edge(target_cell, prev_cell)
+            skipped = idx < attempt_idx
+            retry_trail = skipped or short_treads
+            if not short_treads and target_cell in failed_hops:
                 _fail_trail(state, trail, "stalled")
                 trail_failed = True
                 break  # Never resend the failed long hop.
             may_recover = (
-                not failed_hops and _trail_is_fresh(trail) and distance > _TRAIL_TAIL_SKIP_RADIUS
+                not short_treads and not failed_hops and _trail_is_fresh(trail)
+                and math.dist(cur, wp) > _TRAIL_TAIL_SKIP_RADIUS
                 and math.dist(cur, wps[-1]) <= _TRAIL_STAIR_TAIL_RADIUS and control_available(ex)
             )
-            prev_cell = block_cell(cur)
+            start, target_idx = cur, idx
+            _check_trail_preemption(ex, epoch)
             ok, cur = yield from _try_move_wp(
-                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter or adjacent_tread else 2,
-                recover_stall=recover_stall if may_recover else None,
+                ex, state, wp, reason="return_mine_trail", trail=trail,
+                rng=0 if trail.shelter or adjacent_tread or short_treads else 2,
+                recover_stall=recover_stall if may_recover else None, retry_trail=retry_trail,
             )
             if state.world_scope() != scope or state.st.get("alive") is False:
                 _trail_log(state)
                 return False
             if not _dry_stance(state.st):
                 return False
+            _check_trail_preemption(ex, epoch)
             if stop_at_stance is not None and stop_at_stance(state.st):
                 return False
-            if not ok or (trail.shelter and block_cell(cur) != block_cell(wp)) or (
-                block_cell(cur) == prev_cell and block_cell(wp) != prev_cell
-            ):
-                if ok:
-                    _retire_return_trail(state, trail, reason="no_displacement")
-                failed_hops.add(block_cell(wp))
-                trail_failed = True
-                break
-            if tread_index and walked_ascent[-1] == prev_cell:
-                landed = block_cell(cur)
-                before, after = tread_index.get(prev_cell, -1), tread_index.get(landed, -1)
-                # A ranged hop may stop short of the requested waypoint. Only
-                # retain the recorded segment bounded by the two actual feet cells.
-                if 0 <= after < before:
-                    walked_ascent.extend(block_cell(wps[i]) for i in range(before - 1, after - 1, -1))
+            landed = block_cell(cur)
+            if not ok or (trail.shelter and landed != target_cell) or (
+                landed == prev_cell and target_cell != prev_cell
+            ) or (short_treads and landed != target_cell):
+                if skipped and not recovery_attempted and state.st.get("on_ground") is True:
+                    if _at_surface(cur):
+                        _retire_return_trail(state, trail, reason="returned_to_surface")
+                        return True
+                    # A failed shortcut may still have reached a skipped tread; don't walk back downhill.
+                    reached_idx = next((i for i in range(attempt_idx, target_idx - 1, -1)
+                                        if block_cell(wps[i]) == landed), None)
+                    retry_idx = attempt_idx if reached_idx is None else reached_idx - 1
+                    if (landed == prev_cell or reached_idx is not None) and (
+                        retry_idx != target_idx or landed != prev_cell or _stair_edge(target_cell, landed)
+                    ):
+                        idx = retry_idx
+                        failed_hops.add(target_cell)
+                        remember_walked_segment(prev_cell, landed)
+                        short_treads = True
+                        card_hit("C-1581", "跨段矿梯寻路失败，改为逐个回走原航点")
+                        continue
+                recovered = None
+                if (short_treads and landed == prev_cell and target_cell[1] == prev_cell[1] + 1
+                        and _stair_edge(target_cell, prev_cell) and control_available(ex)):
+                    recovered = yield from _recover_trail_stall(
+                        ex, state, trail, scope, wps, start, idx, idx, epoch, single_tread=True,
+                    )
+                    cur = list(state.pos)
+                    if state.world_scope() != scope or not _dry_stance(state.st):
+                        return False
+                    if stop_at_stance is not None and stop_at_stance(state.st):
+                        return False
+                if recovered is None:
+                    if retry_trail:
+                        _fail_trail(state, trail, "trail_tread_failed")
+                    elif ok:
+                        _retire_return_trail(state, trail, reason="no_displacement")
+                    failed_hops.add(target_cell)
+                    trail_failed = True
+                    break
+            remember_walked_segment(prev_cell, block_cell(cur))
             if _at_surface(cur):
                 _retire_return_trail(state, trail, reason="returned_to_surface")
                 return True

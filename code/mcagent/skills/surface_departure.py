@@ -3,6 +3,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked
 from . import mine_exit_steps as steps
 from .items import total_placeable
+from .mine_return import is_underground_in_mine
 from .sightline import block_cell
 from .surface_return import _Guard, _LandingUnavailable, _MissingVoxels, _sky_obstruction, _surface_footing
 
@@ -117,6 +118,12 @@ def recover_surface_departure(ex, state, *, shelter_exit=False):
     if here is None:
         if shelter_exit:
             raise _local_blocked()
+        return False
+    if not shelter_exit and is_underground_in_mine(ex, state):
+        # C-1575: a roofed mine tunnel is not a surface pocket.  A portal hall is built in
+        # place (C-1553), so the landmark caller keeps its own route diagnosis instead of
+        # failing with "当前起脚地形受困".
+        card_hit("C-1575", "矿道内已有干站位，建门不再要求近场出坑路线")
         return False
 
     moved = False

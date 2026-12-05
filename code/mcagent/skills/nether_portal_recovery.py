@@ -12,7 +12,7 @@ from .mine_return import ensure_crafting_table_ready
 from .nether_cast import cast_supplied
 from .nether_cast_access import UnstableLavaBank, approach_lava_pool, lava_anchors
 from .nether_mining import _obsidian_underground, _work_standing
-from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal
+from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal, cast_leveled_foundation
 from .nether_portal_gallery import gallery_exhausted
 from .nether_portal_site import local_portal_anchors, portal_failure
 from .nether_site import OBSIDIAN, _above, _cell, _center, _pos, _standable, _standing
@@ -244,6 +244,12 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
                     result = yield from cast_from_dry_site(ex, state, sources)
                     if result is not None:
                         return result
+            # C-1576: every flat and prepared site failed.  Level a 4×1 footing from the
+            # current stance and hand it back to the casting loop instead of giving up.
+            start = _cell(_pos(state.refresh_status(ex.client, max_age_s=0)))
+            leveled = yield from cast_leveled_foundation(ex, state, start)
+            if leveled is not None:
+                return leveled
             raise portal_failure("没找到平地", err) from err
         if route_blocked is not None and err.missing_predicate == "portal_lava_sources":
             card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")

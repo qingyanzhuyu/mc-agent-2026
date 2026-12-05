@@ -8,13 +8,13 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .field import is_placement_space
+from .field import is_placement_space, place_block
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_blocks
 from .nether_cast import _STOP, _fresh, _guard, _put, _reach, _shift, dry_bank_routes, plan_shaped_cast
 from .nether_site import (
-    OBSIDIAN, SCAFFOLDS, _above, _approach, _cell, _flag, _ground, _grounded_status,
-    _hazard, _neighbors, _pos, _stable_block, _standable, _walk,
+    OBSIDIAN, SCAFFOLDS, _above, _approach, _cell, _dimension, _flag, _ground, _grounded_status,
+    _hazard, _neighbors, _pos, _stable_block, _standable, _standing, _walk,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .sightline import Cell
@@ -32,6 +32,10 @@ _CUT = frozenset({"stone", "deepslate", "tuff", "andesite", "diorite", "granite"
                   "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block",
                   "short_grass", "tall_grass", "fern", "leaf_litter", "coal_ore", "copper_ore"}) | _BIOME_CUT  # card_hit: 无（只扩充可清除方块白名单）
 _cast_failures = WeakKeyDictionary()
+# Carried blocks used to level a dry 4×1 footing when no flat portal site exists.
+_FOUNDATION_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "blackstone",
+                      "andesite", "diorite", "granite", "tuff", "dirt")
+FOUNDATION_MIN_BLOCKS = 6
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,19 @@ class Worksite:
     cut: frozenset[Cell]
     fill: frozenset[Cell]
     rear_apron: tuple[Cell, ...] = ()
+
+
+@dataclass(frozen=True)
+class GroundFoundation:
+    """A witnessed 4×1 footing leveled next to the current stance (C-1576)."""
+
+    frame: Frame
+    front: tuple[int, int]
+    stand: Cell
+    first: int
+    fill_item: str | None
+    fill: tuple[Cell, ...]
+    cut: tuple[Cell, ...]
 
 
 def site_category(kind, frame):
@@ -256,6 +273,137 @@ def _dig(ex, state, cell, check):
     check()
     if bare(_fresh(ex, cell).get("name")) not in AIR:
         raise Replan(f"门位挖掘后未确认 {cell} 净空")
+
+
+def _adjacent_frame(start, front, column):
+    from .nether_portal import Frame
+
+    sx, sy, sz = start
+    if front[0]:
+        return Frame((sx - front[0], sy, sz - column), "z")
+    return Frame((sx - column, sy, sz - front[1]), "x")
+
+
+def _foundation_order(column, solid):
+    """Fill the four footing cells outward from the stance column, one support face each."""
+    remaining = [u for u in range(4) if u not in solid]
+    order = []
+    if column in remaining:
+        # The cell directly in front of the stance touches the block the bot stands on.
+        order.append(column)
+        remaining.remove(column)
+    supported = {*solid, *order}
+    while remaining:
+        u = next((u for u in remaining if u - 1 in supported or u + 1 in supported), None)
+        if u is None:
+            return None
+        order.append(u)
+        remaining.remove(u)
+        supported.add(u)
+    return order
+
+
+def _foundation_clearance(frame, front):
+    face = tuple(frame.at(u, v) for u in range(4) for v in range(5))
+    side = (front[1], -front[0])
+    # One dry cell on each side of the 4×5 face is cleared so the frame is never walled in.
+    sides = tuple(_shift(p, side, offset) for offset in (-1, 1) for p in face)
+    ground = tuple(_ground(frame.at(u, 0)) for u in range(4))
+    return face, sides, ground
+
+
+def _foundation_fill_items(state, count, reserve):
+    if count == 0:
+        return ()
+    if sum(state.count(item) for item in _FOUNDATION_BLOCKS) < count + reserve:
+        return None
+    picked = []
+    for item in _FOUNDATION_BLOCKS:
+        take = min(state.count(item), count - len(picked))
+        picked.extend([item] * take)
+        if len(picked) == count:
+            break
+    return tuple(picked)
+
+
+def level_ground_foundation(ex, state, start, *, reserve_blocks=1):
+    """C-1576: dig and fill a dry 4×1 footing beside the stance when no flat site exists.
+
+    Returns the leveled ``GroundFoundation`` (stance unchanged) or ``None`` when the
+    carried blocks, the dry terrain or the dig envelope cannot support one.
+    """
+    if best_pickaxe(state) is None:
+        return None
+    if sum(state.count(item) for item in _FOUNDATION_BLOCKS) < FOUNDATION_MIN_BLOCKS:
+        return None
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if (_dimension(status) != "overworld" or _cell(_pos(status)) != start
+            or not _standing(ex, status)):
+        return None
+    health = status.get("health", 20)
+    for front in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        for column in (1, 2):
+            frame = _adjacent_frame(start, front, column)
+            foot = frame.at(column, 0)
+            if _shift(foot, front) != start:
+                continue
+            face, sides, ground = _foundation_clearance(frame, front)
+            blocks = mining_blocks(ex, (*face, *sides, *ground), state=state)
+            if any(cell not in blocks for cell in (*face, *sides, *ground)):
+                continue
+            cut = []
+            for cell in (*face, *sides):
+                block = blocks[cell]
+                name = bare(block.get("name"))
+                if name in AIR or (name == OBSIDIAN and cell in frame.ring):
+                    continue
+                if not _can_cut(block):
+                    cut = None
+                    break
+                cut.append(cell)
+            if cut is None:
+                continue
+            solid, fill = set(), []
+            for u, cell in enumerate(ground):
+                block = blocks[cell]
+                if _stable_block(block):
+                    solid.add(u)
+                elif is_placement_space(block):
+                    fill.append(u)
+                else:
+                    fill = None
+                    break
+            if fill is None:
+                continue
+            order = _foundation_order(column, solid)
+            fill_items = (_foundation_fill_items(state, len(order), reserve_blocks)
+                          if order is not None else None)
+            if order is None or set(order) != set(fill) or fill_items is None:
+                continue
+            envelope = {p for cell in cut for p in _dig_neighbors(cell)} - set(blocks)
+            if envelope:
+                blocks.update(mining_blocks(ex, tuple(envelope), state=state))
+                if any(not (_dry_full(blocks.get(p, {})) or _can_cut(blocks.get(p, {})))
+                       for p in envelope):
+                    continue
+            reserved = frozenset((*frame.ring, *frame.inside))
+            check = lambda: _guard(ex, state, start, health, reserved=reserved)
+            # Dig the protruding face top-down, then fill the footing from the stance outward.
+            for cell in sorted(cut, key=lambda p: (-p[1], p[0], p[2])):
+                yield from _dig(ex, state, cell, check)
+            for u, item in zip(order, fill_items):
+                yield from place_block(ex, state, item, ground[u])
+            after = mining_blocks(ex, (*face, *sides, *ground), state=state, force=True)
+            if any(bare(after.get(cell, {}).get("name")) not in
+                   (AIR | {OBSIDIAN} if cell in frame.ring else AIR) for cell in (*face, *sides)):
+                raise Replan("垫地基建门后未确认四门面及两侧净空")
+            if any(not _stable_block(after.get(cell, {})) for cell in ground):
+                raise Replan("垫地基建门后未确认 4×1 地基干燥承重")
+            if cut or order:
+                card_hit("C-1576", f"没有现成平地，垫地基建门（挖 {len(cut)} 格、垫 {len(order)} 格）")
+            return GroundFoundation(frame, front, start, column, fill_items[0] if fill_items else None,
+                                    tuple(ground[u] for u in order), tuple(cut))
+    return None
 
 
 def prepare_worksite(ex, state, site):

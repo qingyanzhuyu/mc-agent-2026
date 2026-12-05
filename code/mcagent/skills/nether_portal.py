@@ -11,21 +11,24 @@ from math import dist
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .field import equip_item, is_placement_space, place_block, scan_blocks
+from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_block, mining_blocks, mining_name
-from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access, plan_shaped_cast
+from .nether_cast import (
+    _drift_standing, _recover_place_drift, cast_frame_cells, cast_space, dry_bank_routes,
+    plan_cast_access, plan_shaped_cast,
+)
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
-from .nether_mining import _obsidian_underground
+from .nether_mining import _obsidian_underground, _work_route_to
 from .nether_portal_site import (
-    clear_cast_failure, plan_worksite, portal_failure, prepare_worksite, record_site_failure,
-    site_cooling, worksite_candidates,
+    clear_cast_failure, level_ground_foundation, plan_worksite, portal_failure, prepare_worksite,
+    record_site_failure, site_cooling, worksite_candidates,
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _stable_block, _standable, _standing, _step_head,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head,
     _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
@@ -44,10 +47,13 @@ _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
 )
 NETHER_FOOD_MIN = 4
-# The focused story/enter_the_nether run only needs one crossing; expedition food is not
-# worth starving the advancement when the bar is still fed and HP can survive a hit.
-_FOCUSED_ENTRY_MIN_FOOD = 6
-_FOCUSED_ENTRY_MIN_HP = 8.0
+_ENTER_NETHER_ADVANCEMENT = "story/enter_the_nether"
+_FIRST_TOUCH_MIN_FOOD = 6
+_FIRST_TOUCH_MIN_HP = 10.0
+_FIRST_TOUCH_HOSTILE_RADIUS = 3.0
+# The first touch waits inside the gate rather than exploring the landing.
+_FIRST_TOUCH_RETURN_POLLS = 60
+_FIRST_TOUCH_RETURN_SLEEP_S = 0.2
 # C-1557: the crossing only needs enough blocks for the sill and a quick seal; the 3x3
 # landing bunker still requires 20 carried blocks and builds only when that many remain.
 NETHER_BLAST_BLOCK_MIN = 16
@@ -402,6 +408,23 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
+def cast_leveled_foundation(ex, state, start):
+    """C-1576: level a dry 4×1 footing and hand it to the normal frame flow.
+
+    Returns ``(foot, stand)`` like the other builders, or ``None`` when no foundation
+    can be leveled beside the stance (carried blocks under six, or only water/lava/air).
+    """
+    foundation = yield from level_ground_foundation(ex, state, start, reserve_blocks=0)
+    if foundation is None:
+        return None
+    card_hit("C-1576", "没有现成平地，垫地基建门")
+    if state.count(OBSIDIAN) >= 10:
+        yield from build_pattern(ex, state, foundation.frame, stand=foundation.stand)
+        card_hit("C-1576", "没有现成平地，垫地基建门")
+        return foundation.frame.at(foundation.first, 1), foundation.stand
+    return (yield from _cast_portal_frame_from_lava(ex, state, start))
+
+
 def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None):
     """Prepare a witnessed local face, optionally within eight blocks of a live lava source."""
     if not best_pickaxe(state) or (cast and (
@@ -471,6 +494,56 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
     return None
 
 
+_PLACE_REACH = 4.2
+_DRIFT_DISTANCE = 3.0
+
+
+def _stanced(ex, state, stand):
+    """Refresh the stance; a gateway-drifted pose must stay a dry, clear cell."""
+    status = state.refresh_status(ex.client, max_age_s=0)
+    here = _cell(_pos(status))
+    if (_dimension(status) != "overworld"
+            or not (_standing(ex, status) if here == stand else _drift_standing(ex, status))):
+        raise Replan("补框时施工站位或维度已变化")
+    return status
+
+
+def _drift_eligible(ex, status, stand, pose, reserved, health):
+    """C-1575: a short, dry, unhurt gateway step is not a lost construction site."""
+    cell = _cell(_pos(status))
+    return (cell != stand and cell not in reserved and _dimension(status) == "overworld"
+            and status.get("health", 20) >= health and dist(pose, _pos(status)) <= _DRIFT_DISTANCE
+            and _drift_standing(ex, status))
+
+
+def _remaining_order(ex, frame, stand, order, index):
+    """Re-plan the pending ring for an adopted stance; keep the witnessed tail if unobservable."""
+    remaining = _placement_order(ex, frame, stand)
+    if remaining is not None:
+        return remaining
+    # A borrowed corner placed for an earlier cell hides nothing here (corners are not
+    # ring cells), but a changed wall can make the fresh plan unusable; the witnessed tail
+    # still holds when every pending cell stays inside the same reach of the new stance.
+    tail = order[index:]
+    if all(pos[::2] != stand[::2] and _near(_center(stand), pos, radius=4.25) for _, pos in tail):
+        return tail
+    return None
+
+
+def _step_into_reach(ex, state, status, pos, reserved):
+    """C-1575: walk one safe cell so ``pos`` is inside 4.2 eye reach before placing."""
+    feet = _cell(_pos(status))
+    reachable = [cell for cell in ((feet[0] + dx, feet[1], feet[2] + dz)
+                                   for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+                 if cell[::2] != pos[::2] and cell not in reserved and _standable(ex, cell)
+                 and _near({**status, "pos": _center(cell)}, pos, radius=_PLACE_REACH)]
+    route = _work_route_to(ex, feet, reachable, max_steps=1) if reachable else None
+    if not route:
+        return status
+    yield from _walk(ex, state, route, "overworld", allow_steps=True)
+    return state.refresh_status(ex.client, max_age_s=0)
+
+
 def build_pattern(ex, state, frame, *, stand):
     """Place missing cells of the witnessed 4×5 frame and remove any borrowed corner."""
     order = _placement_order(ex, frame, stand)
@@ -482,11 +555,53 @@ def build_pattern(ex, state, frame, *, stand):
     support = _material_scaffold(state, missing) if needs_scaffold else None
     if state.count(OBSIDIAN) < missing or (needs_scaffold and not support):
         raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
-    for op, pos in order:
+    # C-1575: the gateway may walk the bot a short step while placing.  Only the witnessed
+    # ring and interior cells are never a legal stance; a dry unhurt step is kept or undone.
+    reserved = frozenset((*frame.ring, *frame.inside))
+    pose, health = _center(stand), state.st.get("health", 20)
+    index = 0
+    while index < len(order):
+        op, pos = order[index]
         status = state.refresh_status(ex.client, max_age_s=0)
-        if (_dimension(status) != "overworld" or _cell(_pos(status)) != stand
-                or not _standing(ex, status) or not _near(status, pos, radius=4.25)):
+        if _cell(_pos(status)) != stand or not _standing(ex, status):
+            if not _drift_eligible(ex, status, stand, pose, reserved, health):
+                raise Replan("补框时施工站位或维度已变化")
+            yield from _recover_place_drift(ex, state, status, pose, stand,
+                                            lambda: _stanced(ex, state, stand), reserved)
+            status = state.refresh_status(ex.client, max_age_s=0)
+            cell = _cell(_pos(status))
+            if cell == stand:
+                card_hit("C-1575", "补框站位漂移，回原位继续")
+            else:
+                card_hit("C-1575", "补框站位漂移，换站位继续")
+                remaining = _remaining_order(ex, frame, cell, order, index)
+                if remaining is None:
+                    raise Replan("补框时施工站位或维度已变化")
+                if any(op2 == "support" for op2, _ in remaining) and support is None:
+                    state.refresh_inventory(ex.client)
+                    support = _material_scaffold(state, sum(op2 == "obsidian" for op2, _ in remaining))
+                    if support is None:
+                        raise Replan("补框前请补实际缺额的普通黑曜石及所需临时整块支撑")
+                stand, pose = cell, _pos(status)
+                order, index = remaining, 0
+                health = status.get("health", health)
+                continue
+        if (_dimension(status) != "overworld" or not _standing(ex, status)
+                or _cell(_pos(status)) != stand or not _near(status, pos, radius=4.25)):
             raise Replan("补框时施工站位或维度已变化")
+        health = status.get("health", health)
+        if op != "remove" and not _near(status, pos, radius=_PLACE_REACH):
+            # C-1575: walk into 4.2 eye reach instead of letting the gateway move us.
+            status = yield from _step_into_reach(ex, state, status, pos, reserved)
+            cell = _cell(_pos(status))
+            if cell != stand:
+                stand, pose = cell, _pos(status)
+                health = status.get("health", health)
+                if not all(pos2[::2] != stand[::2] and _near(_center(stand), pos2, radius=4.25)
+                           for _, pos2 in order[index + 1:]):
+                    raise Replan("补框时施工站位或维度已变化")
+            if not _near(status, pos, radius=_PLACE_REACH):
+                raise Replan("补框时施工站位或维度已变化")
         if op == "remove":
             if _name(ex, pos) != support:
                 raise Replan("无法确认自己放置的临时支撑")
@@ -505,6 +620,7 @@ def build_pattern(ex, state, frame, *, stand):
             state.refresh_inventory(ex.client)
             if _name(ex, pos) not in AIR or state.count(support) < before + 1:
                 raise Replan("未确认临时施工支撑已拆除并回收")
+            index += 1
             continue
         if not _attachment(ex, pos):
             raise Replan("已观察的相邻施工支撑发生变化")
@@ -515,102 +631,31 @@ def build_pattern(ex, state, frame, *, stand):
         state.refresh_inventory(ex.client)
         if state.count(item) != before - 1:
             raise Replan("放置后背包未确认恰好少一块施工材料")
+        index += 1
     if any(_name(ex, pos) != OBSIDIAN for pos in frame.ring):
         raise Replan("点火前未确认十格有效框架")
     return frame
 
 
-# Placed under the four base cells when the natural surface is not level enough.
-_FOUNDATION_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "blackstone",
-                      "andesite", "diorite", "granite", "tuff", "dirt")
-
-
-def _adjacent_frame(start, front, column):
-    sx, sy, sz = start
-    if front[0]:
-        return Frame((sx - front[0], sy, sz - column), "z")
-    return Frame((sx - column, sy, sz - front[1]), "x")
-
-
-def _foundation_order(column, solid):
-    """Fill the four base cells outward from the stance column, one support face each."""
-    remaining = [u for u in range(4) if u not in solid]
-    order = []
-    if column in remaining:
-        # The cell directly in front of the stance touches the block the bot stands on.
-        order.append(column)
-        remaining.remove(column)
-    supported = {*solid, *order}
-    while remaining:
-        u = next((u for u in remaining if u - 1 in supported or u + 1 in supported), None)
-        if u is None:
-            return None
-        order.append(u)
-        remaining.remove(u)
-        supported.add(u)
-    return order
-
-
 def build_ground_portal(ex, state, start):
-    """C-1553: level a 4×1 foundation and place the minimum ring when no flat site exists.
+    """C-1553/C-1576: level a 4×1 foundation and place the minimum ring when no flat site exists.
 
-    The four base cells are filled outward from the cell directly in front of the
+    Protruding face blocks are dug and low footing cells are filled outward from the
     stance, so every new block has a solid face to click.  The frame itself uses the
     regular ``build_pattern`` (temporary corner supports) and may stand in open air.
     """
     if best_pickaxe(state) is None or state.count(OBSIDIAN) < 10:
         return None
-    status = state.refresh_status(ex.client, max_age_s=0)
-    if (_dimension(status) != "overworld" or _cell(_pos(status)) != start
-            or not _standing(ex, status)):
+    foundation = yield from level_ground_foundation(ex, state, start)
+    if foundation is None:
         return None
-    items = [item for item in _FOUNDATION_BLOCKS if state.count(item)]
-    if not items:
-        return None
-    for front in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-        for column in (1, 2):
-            frame = _adjacent_frame(start, front, column)
-            foot = frame.at(column, 0)
-            if (foot[0] + front[0], foot[1], foot[2] + front[1]) != start:
-                continue
-            cells = (*frame.ring, *frame.inside, *(_ground(frame.at(u, 0)) for u in range(4)))
-            blocks = mining_blocks(ex, cells, state=state)
-            if any(cell not in blocks for cell in cells):
-                continue
-            if any(bare(blocks[cell].get("name")) not in AIR | {OBSIDIAN} for cell in frame.ring):
-                continue
-            if any(bare(blocks[cell].get("name")) not in AIR for cell in frame.inside):
-                continue
-            solid, fill = set(), []
-            for u in range(4):
-                block = blocks[_ground(frame.at(u, 0))]
-                if _stable_block(block):
-                    solid.add(u)
-                elif is_placement_space(block):
-                    fill.append(u)
-                else:
-                    fill = None
-                    break
-            if fill is None:
-                continue
-            order = _foundation_order(column, solid)
-            if order is None or set(order) != set(fill):
-                continue
-            item = next((it for it in items if state.count(it) >= len(order) + 1), None)
-            if item is None:
-                continue
-            if order:
-                card_hit("C-1553", f"找不到平地：先用 {item} 垫 4×1 地基 {len(order)} 格再建门")
-            for u in order:
-                yield from place_block(ex, state, item, _ground(frame.at(u, 0)))
-            yield from build_pattern(ex, state, frame, stand=start)
-            after = mining_blocks(ex, (*frame.ring, *frame.inside), state=state, force=True)
-            if (any(bare(after.get(pos, {}).get("name")) != OBSIDIAN for pos in frame.ring)
-                    or any(bare(after.get(pos, {}).get("name")) not in AIR for pos in frame.inside)):
-                raise Replan("地表垫基门位未确认十格黑曜石门框和门内净空")
-            card_hit("C-1553", "圆石垫平 4×1 地基并放好十格门框，交回点火")
-            return frame.at(column, 1), start
-    return None
+    yield from build_pattern(ex, state, foundation.frame, stand=foundation.stand)
+    after = mining_blocks(ex, (*foundation.frame.ring, *foundation.frame.inside), state=state, force=True)
+    if (any(bare(after.get(pos, {}).get("name")) != OBSIDIAN for pos in foundation.frame.ring)
+            or any(bare(after.get(pos, {}).get("name")) not in AIR for pos in foundation.frame.inside)):
+        raise Replan("地表垫基门位未确认十格黑曜石门框和门内净空")
+    card_hit("C-1553", "圆石垫平 4×1 地基并放好十格门框，交回点火")
+    return foundation.frame.at(foundation.first, 1), foundation.stand
 
 
 def verify_portal_landing(ex, state):
@@ -630,7 +675,22 @@ def verify_portal_landing(ex, state):
     }
 
 
-def traverse_portal(ex, state, entry):
+def read_first_touch_landing(ex, state):
+    """Read the return gate even if the landing would not pass expedition checks."""
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if _dimension(status) != "nether":
+        raise Replan("穿门后未确认下界维度，停止移动")
+    foot = _cell(_pos(status))
+    portal = next((pos for pos in (foot, *_neighbors(foot)) if _name(ex, pos) == PORTAL), None)
+    return {
+        "dimension": "nether", "pos": list(_pos(status)),
+        "return_portal": list(portal) if portal is not None else None,
+        "health": status.get("health"), "hazard": _hazard(status),
+        "hostile": status.get("nearest_hostile"),
+    }
+
+
+def traverse_portal(ex, state, entry, *, first_touch=False):
     """Approach an active gate, take one entry step, stop before destination reads."""
     yield from _walk(ex, state, entry.route, "overworld")
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -651,7 +711,9 @@ def traverse_portal(ex, state, entry):
         for attempt in range(_POLL_LIMIT):
             now = state.refresh_status(ex.client, max_age_s=0)
             if _hazard(now) or now.get("health", 20) < status.get("health", 20):
-                raise Replan("穿门时观察到受伤或流体危险，停止移动")
+                # Once in the Nether, hazard is a reason to return, not to reject the landing.
+                if not (first_touch and _dimension(now) == "nether"):
+                    raise Replan("穿门时观察到受伤或流体危险，停止移动")
             if _dimension(now) == "nether":
                 # §3.1 / §8 1.3.8 ②：切维度后 ready 会先变 false 等下界区块与实体到齐，期间动作报 not_ready。
                 if now.get("ready") is True:
@@ -685,7 +747,8 @@ def traverse_portal(ex, state, entry):
                 f"穿门后 /stop 等待 {stop_receipt.get('wait_ms')}ms 仍未释放动作锁"
                 f"（released=false，action={stop_receipt.get('action')}），暂停后续动作防撞 busy"
             )
-        return verify_portal_landing(ex, state)
+        return (read_first_touch_landing(ex, state) if first_touch
+                else verify_portal_landing(ex, state))
     finally:
         if not stopped:
             ex.stop()
@@ -756,16 +819,67 @@ def nether_preflight_ready(state) -> bool:
     return not nether_preflight_missing(state)
 
 
-def focused_nether_entry_ready(state) -> bool:
-    """A focused enter_the_nether run may cross with expedition food still missing.
+def nether_entry_achieved(state) -> bool:
+    """Whether the server has recorded story/enter_the_nether."""
+    return any(
+        isinstance(aid, str) and bare(aid).strip().lower() == _ENTER_NETHER_ADVANCEMENT
+        for aid in (getattr(state, "completed_advancements", None) or ())
+    )
 
-    The advancement fires on the dimension change, so only the food code item may be
-    waived: the bar must still be fed and HP high enough to survive the landing.
-    """
+
+def first_touch_entry_ready(state) -> bool:
+    """The first crossing needs ignition or a lit gate, a fed bar and ten HP."""
+    if nether_entry_achieved(state):
+        return False
     st = state.snapshot()
     food, health = st.get("food"), st.get("health")
     return (
-        nether_preflight_missing(state) == [NETHER_FOOD_REQUIREMENT]
-        and type(food) in (int, float) and not isinstance(food, bool) and food >= _FOCUSED_ENTRY_MIN_FOOD
-        and type(health) in (int, float) and not isinstance(health, bool) and health >= _FOCUSED_ENTRY_MIN_HP
+        type(food) in (int, float) and food >= _FIRST_TOUCH_MIN_FOOD
+        and type(health) in (int, float) and health >= _FIRST_TOUCH_MIN_HP
+        and (portal_igniter(state) is not None or memo_for(state).has_active_portal(dimension="overworld"))
+    )
+
+
+def _first_touch_danger(status, baseline_hp) -> bool:
+    if _hazard(status):
+        return True
+    health = status.get("health")
+    if (type(health) in (int, float) and type(baseline_hp) in (int, float)
+            and health < baseline_hp - 0.01):
+        return True
+    hostile = status.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+    return type(dist) in (int, float) and 0 <= dist <= _FIRST_TOUCH_HOSTILE_RADIUS
+
+
+def return_from_first_touch(ex, state, landing, *, before_hp=None):
+    """Stay in or step straight back into the gate, then record the overworld return."""
+    card_hit("C-1564", "已到下界，原路回主世界")
+    memo = memo_for(state)
+    portal = landing.get("return_portal")
+    portal_cell = tuple(portal) if portal is not None else None
+    baseline = before_hp if type(before_hp) in (int, float) else landing.get("health")
+    for attempt in range(_FIRST_TOUCH_RETURN_POLLS):
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if _dimension(status) == "overworld":
+            memo.record_active_portal(_pos(status), dimension="overworld")
+            yield rec("portal_return", {"dimension": "overworld", "pos": list(_pos(status))})
+            return status
+        if portal_cell is not None:
+            foot = _cell(_pos(status))
+            if foot != portal_cell and _name(ex, foot) != PORTAL:
+                danger = landing.get("hazard") or _first_touch_danger(status, baseline)
+                if attempt == 0 or danger:
+                    if danger:
+                        card_hit("C-1564", "下界落地危险，立刻回到下界侧门框内")
+                    yield rec("move_to", ex.move_to(pos=_center(portal_cell), rng=0, stop_on=("hurt", "death")),
+                              pos=list(portal_cell), purpose="return_portal")
+        if attempt + 1 < _FIRST_TOUCH_RETURN_POLLS:
+            time.sleep(_FIRST_TOUCH_RETURN_SLEEP_S)
+            yield rec("wait_portal", reason="await_overworld_return")
+    raise EnvBlocked(
+        "首次摸门已到下界，但站在门框内等待仍未传送回主世界",
+        missing_predicate="nether_return_portal",
+        searched_volume=f"下界落点及门框，最多 {_FIRST_TOUCH_RETURN_POLLS} 次状态读取",
+        wake_on="chunk_moved",
     )

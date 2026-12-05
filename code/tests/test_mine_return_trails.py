@@ -272,6 +272,8 @@ class RecentTrailStallTests(unittest.TestCase):
                     world.now += 31
                 if case == "roof":
                     world.blocks[2, 23, 0] = "stone"
+                if case == "far":
+                    world.blocks[7, 25, 0] = "water"  # Adjacent takeoff recovery has no dry landing.
                 world.stalls[world.failed_hop].update({
                     "no_progress": {"pos": world.treads[1]},
                     "off_trail": {"pos": (2.7, 21, 1.5)},
@@ -280,18 +282,70 @@ class RecentTrailStallTests(unittest.TestCase):
                     "death": {"last_death": {"t": 1000}},
                 }.get(case, {}))
                 drive(return_to_surface_from_mine(world.ex, world.state, target_y=28, max_climb_steps=0), world.ex)
-                self.assertEqual(world.moves, [world.failed_hop])
+                # An observed tread can now continue with exact movements even when
+                # it was ineligible for the legacy speculative jump recovery.
+                walked = {
+                    "stale": world.treads[3:8],
+                    "no_progress": world.treads[2:8],
+                    "far": world.treads[7:8],
+                    "missing_tread": world.treads[4:8],
+                }
+                self.assertEqual(world.moves, [world.failed_hop, *walked.get(case, ())])
                 self.assertEqual(world.jumps, [])
                 self.assertEqual(world.read_budgets, [])
                 self.assertFalse(has_return_mine_trail(world.state, world.treads[1]))
 
-    def test_second_stall_neither_recovers_nor_retries_first_hop(self):
+    def test_old_trail_only_falls_back_after_the_adjacent_tread_and_short_control_fail(self):
+        for lands in (True, False):
+            with self.subTest(lands=lands):
+                world = self.replay()
+                world.now += 31
+                world.stalls.clear()
+                move = world.move_to
+                next_step = world.treads[7]
+
+                def fail_initial_and_adjacent(*args, pos, rng=1, **kwargs):
+                    if tuple(pos) == next_step:
+                        world.moves.append(tuple(pos))
+                        raise ApiError("path_not_found", "recorded tread not reachable by pathfinder")
+                    return move(*args, pos=pos, rng=rng, **kwargs)
+
+                def control(*, jump=False, **keys):
+                    if jump:
+                        world.jumps.append(tuple(world.st["pos"]))
+                        if lands:
+                            world.st["pos"] = next_step
+                    return world.status()
+
+                with patch.object(world, "move_to", side_effect=fail_initial_and_adjacent), \
+                        patch.object(world, "control", side_effect=control):
+                    steps = world.run_return(fallback=True)
+                self.assertEqual(world.moves[:7], [world.failed_hop, *world.treads[2:8]])
+                self.assertEqual(world.jumps, [world.treads[6]])
+                self.assertNotIn("dig", world.ex.acts)
+                if lands:
+                    self.assertEqual([s["pos"] for s in steps if s["op"] == "mine_trail_step_confirmed"],
+                                     [list(block_cell(next_step))])
+                    self.assertEqual(tuple(world.state.pos), world.treads[8])  # First tread under open sky.
+                else:
+                    self.assertEqual(steps[-1]["reason"], "return_spawn")
+
+    def test_second_stall_uses_short_moves_without_another_speculative_recovery(self):
         world = self.replay()
         world.air_frames = [{"pos": world.treads[3], "on_ground": True}]
         world.stalls[world.treads[-1]] = {"pos": world.treads[5]}
-        drive(return_to_surface_from_mine(world.ex, world.state, target_y=28, max_climb_steps=0), world.ex)
+        move = world.move_to
+
+        def stall_on_long_hops(*args, pos, rng=1, **kwargs):
+            if rng == 0:
+                world.stalls.pop(tuple(pos), None)
+            return move(*args, pos=pos, rng=rng, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_on_long_hops):
+            drive(return_to_surface_from_mine(world.ex, world.state, target_y=28, max_climb_steps=0), world.ex)
         self.assertEqual(world.jumps, [world.from_tread, world.treads[3]])
-        self.assertEqual(world.moves, [world.failed_hop, world.from_tread, world.treads[-1]])
+        self.assertEqual(world.moves, [world.failed_hop, world.from_tread, world.treads[-1], *world.treads[6:9]])
+        self.assertEqual(tuple(world.state.pos), world.treads[8])
         self.assertFalse(has_return_mine_trail(world.state, world.treads[1]))
 
     def test_failed_press_does_not_poll_or_press_again(self):

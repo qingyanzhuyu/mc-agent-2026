@@ -190,6 +190,32 @@ def _active_world():
     return world
 
 
+def _script_first_touch_return(world, *, after_stop=True):
+    """Return after a few ready status reads with the bot still in the destination portal."""
+    armed = not after_stop
+    reads = 0
+    original_stop = world.stop
+
+    def stop(*args, **kwargs):
+        nonlocal armed
+        armed = True
+        return original_stop(*args, **kwargs)
+
+    def status(timeout=10):
+        nonlocal reads
+        if (armed and world.st["dimension"] == "minecraft:the_nether"
+                and world.blocks.get(_cell(world.st["pos"])) == "nether_portal"):
+            reads += 1
+            if reads >= 4:
+                world.st.update(dimension="overworld", pos=[0.5, 64.0, 0.5],
+                                in_lava=False, on_fire=False, nearest_hostile=None)
+        return GridWorld.status(world)
+
+    if after_stop:
+        world.stop = stop
+    world.status = status
+
+
 class NetherContractTests(unittest.TestCase):
     def test_registers_only_offline_l3_and_blocks_unknown_world(self):
         self.assertIs(REGISTRY["mine_obsidian"], MineObsidian)
@@ -337,7 +363,8 @@ class NetherContractTests(unittest.TestCase):
         state.set_inventory(world.inventory())
         build, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
-        self.assertTrue(build.args["strict_preflight"])
+        self.assertTrue(build.args["first_touch"])
+        self.assertFalse(build.args["strict_preflight"])
 
     def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
         world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1))
@@ -2341,10 +2368,12 @@ class PortalTests(unittest.TestCase):
             self.assertIsInstance(enter, BuildAndEnterPortal, reason)
             self.assertFalse(enter.args["build_only"])
             self.assertFalse(enter.args["strict_preflight"])
+            self.assertTrue(enter.args["first_touch"])
+            _script_first_touch_return(world)
             with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
                 steps = drive(enter, ex, state, max_steps=1200)
-            self.assertEqual(world.st["dimension"], "minecraft:the_nether")
-            self.assertIn("portal_landing", {step["op"] for step in steps})
+            self.assertEqual(world.st["dimension"], "overworld")
+            self.assertIn("portal_return", {step["op"] for step in steps})
         elif staged:
             planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],), target_goal="enter_the_nether")
             gather, reason = planner.expand_objective_skill(state)
@@ -2388,6 +2417,7 @@ class PortalTests(unittest.TestCase):
 
             build, reason = planner.expand_objective_skill(state)
             self.assertIsInstance(build, BuildAndEnterPortal, reason)
+            _script_first_touch_return(world)
             with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
                 steps = drive(build, ex, state, max_steps=1200)
         else:
@@ -2401,7 +2431,8 @@ class PortalTests(unittest.TestCase):
             self.assertTrue(any(step["op"] == "portal_cast_water_pending"
                                 and tuple(step["pos"]) in remaining_water for step in steps))
         self.assertFalse(state.count("obsidian"))
-        self.assertTrue(steps[-1]["advancement_confirmed"])
+        landing = next(step for step in steps if step["op"] == "portal_landing")
+        self.assertTrue(landing["advancement_confirmed"])
         world.assert_exhausted()
 
     def test_active_gate_no_materials_and_stops_before_landing_reads(self):
@@ -2445,6 +2476,7 @@ class PortalTests(unittest.TestCase):
             {"id": "minecraft:story/enter_the_nether", "status": "completed"},
         ]})
         ex, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         planner = RulePlanner()
         # Exercise the actual portal flow. The shelter suite covers placement of the bunker.
         with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())) as bunker:
@@ -2504,6 +2536,7 @@ class PortalTests(unittest.TestCase):
             {"id": "minecraft:story/enter_the_nether", "status": "completed"},
         ]})
         ex, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         self.assertEqual(state.count("flint_and_steel"), 0)
         self.assertTrue(nether_preflight_ready(state))
         supplement, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
@@ -2524,6 +2557,7 @@ class PortalTests(unittest.TestCase):
         world = NetherWorld(items=_departure_supplies(cooked_beef=3, stone_sword=1, sweet_berries=24))
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         self.assertFalse(nether_preflight_ready(state))
         planner = RulePlanner()
         skill, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
@@ -2545,6 +2579,7 @@ class PortalTests(unittest.TestCase):
         world = NetherWorld(items={"obsidian": 10, "flint_and_steel": 1, "dirt": 1})
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         planner = RulePlanner()
         build, reason, _ = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertIsInstance(build, BuildAndEnterPortal, reason)
@@ -2556,6 +2591,7 @@ class PortalTests(unittest.TestCase):
         world = NetherWorld(extra={chest: "chest"}, items=_departure_supplies(obsidian=11, chest=1))
         world.queue("window_view", ApiError("no_window", "fixture chest failed to open"))
         ex, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         memo_for(state).set_camp([0, 64, 0], chest=chest, shelter_tier=1)
         observe_camp_deposit_access(ex, state)
         planner = RulePlanner()
@@ -2586,6 +2622,7 @@ class PortalTests(unittest.TestCase):
 
         world.queue("window_act", put)
         ex, state = world.session()
+        state.completed_advancements = {"minecraft:story/enter_the_nether"}
         memo_for(state).set_camp([0, 64, 0], chest=chest, shelter_tier=1)
         observe_camp_deposit_access(ex, state)
         skill, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
@@ -2603,6 +2640,7 @@ class PortalTests(unittest.TestCase):
             with self.subTest(camp=camp, extras=extras):
                 world = NetherWorld(extra={chest: "chest"}, items=_departure_supplies(**extras))
                 ex, state = world.session()
+                state.completed_advancements = {"minecraft:story/enter_the_nether"}
                 if camp is not None:
                     memo_for(state).set_camp(camp, chest=chest, shelter_tier=1)
                     observe_camp_deposit_access(ex, state)
