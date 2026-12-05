@@ -11,9 +11,9 @@ from math import dist
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .field import equip_item, place_block, scan_blocks
+from .field import equip_item, is_placement_space, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
-from .mining_terrain import mining_block, mining_name
+from .mining_terrain import mining_block, mining_blocks, mining_name
 from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access, plan_shaped_cast
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
@@ -25,7 +25,8 @@ from .nether_portal_site import (
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head, _walk, portal_igniter,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _stable_block, _standable, _standing, _step_head,
+    _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .sightline import block_center
@@ -47,8 +48,9 @@ NETHER_FOOD_MIN = 4
 # worth starving the advancement when the bar is still fed and HP can survive a hit.
 _FOCUSED_ENTRY_MIN_FOOD = 6
 _FOCUSED_ENTRY_MIN_HP = 8.0
-# Carry the actual 3x3 landing bunker's 32-block budget; frame scaffolds are checked separately.
-NETHER_BLAST_BLOCK_MIN = 32
+# C-1557: the crossing only needs enough blocks for the sill and a quick seal; the 3x3
+# landing bunker still requires 20 carried blocks and builds only when that many remain.
+NETHER_BLAST_BLOCK_MIN = 16
 NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
 NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
 
@@ -460,6 +462,12 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
             clear_cast_failure(state, frame)
         card_hit("C-1249", "自建门位的十格门框和净空已确认，交回点火")
         return frame.at(u, 1), goal
+    if not cast:
+        # C-1553: no 4×1 dry prepared site in 32 m; level one and build on it rather
+        # than reporting "没找到平地" and dropping the portal.
+        built = yield from build_ground_portal(ex, state, start)
+        if built is not None:
+            return built
     return None
 
 
@@ -510,6 +518,99 @@ def build_pattern(ex, state, frame, *, stand):
     if any(_name(ex, pos) != OBSIDIAN for pos in frame.ring):
         raise Replan("点火前未确认十格有效框架")
     return frame
+
+
+# Placed under the four base cells when the natural surface is not level enough.
+_FOUNDATION_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "blackstone",
+                      "andesite", "diorite", "granite", "tuff", "dirt")
+
+
+def _adjacent_frame(start, front, column):
+    sx, sy, sz = start
+    if front[0]:
+        return Frame((sx - front[0], sy, sz - column), "z")
+    return Frame((sx - column, sy, sz - front[1]), "x")
+
+
+def _foundation_order(column, solid):
+    """Fill the four base cells outward from the stance column, one support face each."""
+    remaining = [u for u in range(4) if u not in solid]
+    order = []
+    if column in remaining:
+        # The cell directly in front of the stance touches the block the bot stands on.
+        order.append(column)
+        remaining.remove(column)
+    supported = {*solid, *order}
+    while remaining:
+        u = next((u for u in remaining if u - 1 in supported or u + 1 in supported), None)
+        if u is None:
+            return None
+        order.append(u)
+        remaining.remove(u)
+        supported.add(u)
+    return order
+
+
+def build_ground_portal(ex, state, start):
+    """C-1553: level a 4×1 foundation and place the minimum ring when no flat site exists.
+
+    The four base cells are filled outward from the cell directly in front of the
+    stance, so every new block has a solid face to click.  The frame itself uses the
+    regular ``build_pattern`` (temporary corner supports) and may stand in open air.
+    """
+    if best_pickaxe(state) is None or state.count(OBSIDIAN) < 10:
+        return None
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if (_dimension(status) != "overworld" or _cell(_pos(status)) != start
+            or not _standing(ex, status)):
+        return None
+    items = [item for item in _FOUNDATION_BLOCKS if state.count(item)]
+    if not items:
+        return None
+    for front in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        for column in (1, 2):
+            frame = _adjacent_frame(start, front, column)
+            foot = frame.at(column, 0)
+            if (foot[0] + front[0], foot[1], foot[2] + front[1]) != start:
+                continue
+            cells = (*frame.ring, *frame.inside, *(_ground(frame.at(u, 0)) for u in range(4)))
+            blocks = mining_blocks(ex, cells, state=state)
+            if any(cell not in blocks for cell in cells):
+                continue
+            if any(bare(blocks[cell].get("name")) not in AIR | {OBSIDIAN} for cell in frame.ring):
+                continue
+            if any(bare(blocks[cell].get("name")) not in AIR for cell in frame.inside):
+                continue
+            solid, fill = set(), []
+            for u in range(4):
+                block = blocks[_ground(frame.at(u, 0))]
+                if _stable_block(block):
+                    solid.add(u)
+                elif is_placement_space(block):
+                    fill.append(u)
+                else:
+                    fill = None
+                    break
+            if fill is None:
+                continue
+            order = _foundation_order(column, solid)
+            if order is None or set(order) != set(fill):
+                continue
+            item = next((it for it in items if state.count(it) >= len(order) + 1), None)
+            if item is None:
+                continue
+            if order:
+                card_hit("C-1553", f"找不到平地：先用 {item} 垫 4×1 地基 {len(order)} 格再建门")
+            for u in order:
+                yield from place_block(ex, state, item, _ground(frame.at(u, 0)))
+            yield from build_pattern(ex, state, frame, stand=start)
+            after = mining_blocks(ex, (*frame.ring, *frame.inside), state=state, force=True)
+            if (any(bare(after.get(pos, {}).get("name")) != OBSIDIAN for pos in frame.ring)
+                    or any(bare(after.get(pos, {}).get("name")) not in AIR for pos in frame.inside)):
+                raise Replan("地表垫基门位未确认十格黑曜石门框和门内净空")
+            card_hit("C-1553", "圆石垫平 4×1 地基并放好十格门框，交回点火")
+            return frame.at(column, 1), start
+    return None
 
 
 def verify_portal_landing(ex, state):
@@ -613,14 +714,27 @@ def nether_blast_block_shortfall(state) -> int:
     return max(0, NETHER_BLAST_BLOCK_MIN - sum(state.count(item) for item in BLAST_BLOCKS))
 
 
+def nether_optional_gear_missing(state) -> list[str]:
+    """Return advisory crossing gear (shield, iron armor); these never block a first trip."""
+    equipped = _equipped_item_names(state)
+    missing: list[str] = []
+    if not (equipped & _PROTECTION_ARMOR or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)):
+        missing.append("iron_armor")
+    if state.count("shield") < 1 and "shield" not in equipped:
+        missing.append("shield")
+    return missing
+
+
 def nether_preflight_missing(state) -> list[str]:
-    """Return missing mandatory Nether expedition pre-flight checklist item codes."""
+    """Return missing mandatory Nether expedition pre-flight checklist item codes.
+
+    C-1557: a shield or iron armor needs iron ingots hs0-class bots do not have, so they
+    are advisory only. Ignition, four edible portions, and sealing blocks still gate.
+    """
     equipped = _equipped_item_names(state)
     food = cooked_food_count(state)
     blast_blocks = sum(state.count(item) for item in BLAST_BLOCKS)
     checks = (
-        ("iron_armor", bool(equipped & _PROTECTION_ARMOR) or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)),
-        ("shield", state.count("shield") >= 1 or "shield" in equipped),
         (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN or food + raw_meat_count(state) >= NETHER_FOOD_MIN),
         (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
         ("flint_and_steel", portal_igniter(state) is not None),

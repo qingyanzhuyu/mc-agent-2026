@@ -149,6 +149,11 @@ _KNOWN_DIAMOND = "diamond_ore_known"
 _DIAMOND_WEAR_TAG = "pick_uses:"
 _CUT_SCAN_RADIUS = 5
 _DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
+# A stair drifts about one column per two levels, so a 120 级 shaft can end ~60 格 off its
+# start column. The radar only reaches 64 格 (3D), which never covers a remembered ore deep
+# below the surface; a fresh shaft there still needs a bearing.
+_DIAMOND_BEARING_REACH = 96.0
+_DIAMOND_BEARING_MIN_DROP = 16
 _UPPER_FISHBONE_MIN_STAIRS = 25
 _NON_SHAFT_VETOES = ("roof", "visited", "cut_fluid", "face_fluid")
 _DESCENT_OBSERVATION_MAX_AGE_S = 1.0
@@ -251,6 +256,36 @@ def _ore_wear_needed(origin: Cell, ore: Cell) -> int:
     x, y, z = origin
     ox, oy, oz = ore
     return 2 * (abs(x - ox) + abs(z - oz) + max(0, y - oy)) + 2
+
+
+def _memo_descent_heading(memo, origin: Cell):
+    """Aim a fresh shaft at the column of a remembered ore instead of a fixed direction.
+
+    `/status` 站位与记忆里的钻矿常常相距上百格竖直、几十格水平；雷达只覆盖 64 格 3D，
+    地表起井时看不到深部已见钻矿。阶梯每下 ~2 格横移 ~1 格，所以井的方向本身决定了
+    终点列。只在浅层起井（Y>16）且存在明显更深的已见矿时才起作用。
+    """
+    if memo is None or origin[1] <= _DIAMOND_MAX_GEN_Y:
+        return None, None
+    best = None
+    for category in ("diamond_ore", _KNOWN_DIAMOND):
+        for entry in memo.query(category, dimension="overworld", origin=origin):
+            ore = entry.pos
+            if entry.block not in DIAMOND_ORES or ore[1] > origin[1] - _DIAMOND_BEARING_MIN_DROP:
+                continue
+            dx, dz = ore[0] - origin[0], ore[2] - origin[2]
+            lateral = math.hypot(dx, dz)
+            if not (dx or dz) or lateral > _DIAMOND_BEARING_REACH:
+                continue
+            if memo.is_blocked(ore, dimension="overworld", category="diamond_ore"):
+                continue
+            if best is None or lateral < best[0]:
+                best = (lateral, dx, dz, ore)
+    if best is None:
+        return None, None
+    lateral, dx, dz, ore = best
+    heading = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dz) else (0, (1 if dz > 0 else -1))
+    return heading, (lateral, ore)
 
 
 def _known_diamond_approach(state, memo, status, shaft_route, *, target=None):
@@ -1050,6 +1085,26 @@ def _diamond_night_enclosure(state, st) -> bool:
 
 
 _NIGHT_HOSTILE_BLOCK = "夜间矿道作业有同层近敌或未确认隔层"
+_NIGHT_HOSTILE_REACH = 8.0
+
+
+def _night_hostile_distance(st) -> float | None:
+    """Read the nearest hostile distance: prefer the 3D position over the reported field."""
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping):
+        return None
+    pos, mob_pos = st.get("pos"), hostile.get("pos")
+    if (isinstance(pos, (list, tuple)) and len(pos) >= 3
+            and isinstance(mob_pos, (list, tuple)) and len(mob_pos) >= 3):
+        try:
+            return math.dist(tuple(float(axis) for axis in pos[:3]),
+                             tuple(float(axis) for axis in mob_pos[:3]))
+        except (TypeError, ValueError):
+            pass
+    raw = hostile.get("dist")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    return None
 
 
 def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0, verified_tread=None, verify_isolation=False) -> str:
@@ -1058,6 +1113,17 @@ def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0, verified_tread=No
         verify_isolation=verify_isolation,
     )
     if reason == "hostile_clearance":
+        distance = _night_hostile_distance(st)
+        if distance is not None and distance > _NIGHT_HOSTILE_REACH:
+            card_hit("C-1554", "近敌在 8 格外，夜间矿道不再因它停")
+            return ""
+        from .night_mine_threat import isolated_night_mine_hostiles
+        from .night_shelter import _NIGHT_MINE_FULL_BLOCKS
+
+        if isolated_night_mine_hostiles(ex.client, state, st, radius=8.0, min_dist=0.0,
+                                        full_blocks=_NIGHT_MINE_FULL_BLOCKS):
+            card_hit("C-1554", "近敌已由封闭连通域证实隔墙/无通路，夜间矿道继续作业")
+            return ""
         return _NIGHT_HOSTILE_BLOCK
     if reason:
         return "夜间矿道作业安全条件已变化"
@@ -1195,6 +1261,9 @@ _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
 _ShallowChunkKey = tuple[tuple[str, int, int], int, int]
 _SHALLOW_COOLDOWN_S = 300.0
+# `dig_unconfirmed` is a stance-level client/server desync (API §4.2), not evidence about the
+# rock; retry soon from the same shaft instead of cooling the chunk as "shallow stalled".
+_DIG_UNCONFIRMED_RETRY_S = 20.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -2140,6 +2209,7 @@ class MineDiamond(Skill):
         descent_stopped = False
         blocked_descent_origins: set[Cell] = set()
         shallow_stopped = False
+        dig_sync_stall = False
         descent_reasons = {}
         descent_reason_origin: Cell | None = None
         visited_bridge_levels: set[int] = set()
@@ -2167,13 +2237,20 @@ class MineDiamond(Skill):
         shelter_columns = _shelter_columns(shelter) if shelter is not None else set()
         shelter_columns.update((x, z) for x, _, z in map(_cell, shelter_trail))
         visited_columns.update(shelter_columns)
-        heading = (
+        saved_heading = (
             tuple(existing_shaft["heading"])
             if (not bypass_shaft and existing_shaft is not None and tuple(existing_shaft["heading"]) in CARDINALS)
-            else CARDINALS[0]
+            else None
         )
+        heading = saved_heading or CARDINALS[0]
         if resume is not None and resume.heading in CARDINALS and path[0] == resume.tread:
             heading = resume.heading
+        elif saved_heading is None and shelter is None and not night_work:
+            bearing, remembered = _memo_descent_heading(memo, path[0])
+            if bearing is not None:
+                heading = bearing
+                card_hit("C-1551", f"新井按已见钻矿 {remembered[1]}（横距 {remembered[0]:.0f}m）定向 "
+                                   f"{bearing}，默认 {CARDINALS[0]}")
 
         def ensure_pickup_space(item, *, optional=False):
             here = _cell(state.pos)
@@ -3966,8 +4043,15 @@ class MineDiamond(Skill):
                                 radar_misses.add(radar_target)
                             radar_target = None
                         descent_stopped = True
+                        dig_sync_stall = (
+                            bool(descent_reasons) and shelter is None
+                            and sum(reason == "dig_unconfirmed" for reason in descent_reasons.values()) >= 3
+                        )
                         shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None
-                                           and origin[1] > _DIAMOND_MAX_GEN_Y)
+                                           and origin[1] > _DIAMOND_MAX_GEN_Y and not dig_sync_stall)
+                        if dig_sync_stall:
+                            card_hit("C-1551", f"Y={origin[1]} 四向开凿大多被服务端拒绝确认，"
+                                                f"按站位不同步止损而不判岩层受阻")
                         if shallow_stopped and stairs == 0 and len(descent_reasons) == len(CARDINALS):
                             if all(reason in _NON_SHAFT_VETOES for reason in descent_reasons.values()):
                                 shallow_stopped = False
@@ -3982,8 +4066,9 @@ class MineDiamond(Skill):
                                 and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y and not tried_upper_fishbone):
                             card_hit("C-1235", "正 Y 钻石层下阶受阻，不按浅井保留重试")
                         if (descent_reasons and not stop_descent and shelter is None
-                                and _DEEP_BRANCH_Y < origin[1] <= 0):
+                                and _DEEP_BRANCH_Y < origin[1] <= 0 and not dig_sync_stall):
                             # A rewalk adds no stairs; this band can stall without entering deferred_branch.
+                            # A stance-level dig desync is not a dead tip: keep the tip resumable.
                             blocked_diamond_tip = origin
                         continue
                     if step is False:
@@ -4108,6 +4193,7 @@ class MineDiamond(Skill):
         # The terminal foothold can be past the recorded tip after a dry bypass fails to descend.
         diamond_entry_cooled = (
             primary_entry is not None and not deep_spine and same_prospect() and descent_stopped
+            and not dig_sync_stall
             and collected == initial and (approached_shaft_tip is not None or rewalked_diamond_tread)
             and blocked_diamond_tip == origin == path[-1]
         )
@@ -4124,7 +4210,9 @@ class MineDiamond(Skill):
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
                             if descent_reasons else "")
         wait_for_retry = shallow_stopped and not shallow_entry_cooled
-        if diamond_entry_cooled and origin[1] <= 0:
+        if dig_sync_stall:
+            next_step = "本位四向开凿多数被服务端拒绝确认（站位不同步），保留井道与断点，稍后从本位重试"
+        elif diamond_entry_cooled and origin[1] <= 0:
             next_step = "钻石层下阶与绕洞分叉未能延伸，井口已冷却，请换区块另开干燥井道"
         elif diamond_entry_cooled:
             next_step = "正 Y 钻石层下阶、绕洞与鱼骨均受阻，井口已冷却，请换区块另开干燥井道"
@@ -4137,11 +4225,12 @@ class MineDiamond(Skill):
                          if deep_spine else "未找到可核验的安全下阶或近场钻矿")
         raise EnvBlocked(
             f"钻石现持 {collected}/{goal_qty}，{next_step}",
-            missing_predicate="reachable_diamond",
+            missing_predicate="dig_stance_sync" if dig_sync_stall else "reachable_diamond",
             searched_volume=f"半径 {_SCAN_RADIUS} 格暴露面，Y={start_y} 至 {lowest_y}，"
                             f"{stairs}/{descent_depth} 级阶梯，{len(tried_ores)} 个已采矿点{descent_evidence}",
-            wake_on="cooldown" if wait_for_retry else "chunk_moved",
-            retry_after_s=self.cooldown_s if wait_for_retry else 0.0,
+            wake_on="cooldown" if (wait_for_retry or dig_sync_stall) else "chunk_moved",
+            retry_after_s=(_DIG_UNCONFIRMED_RETRY_S if dig_sync_stall
+                           else self.cooldown_s if wait_for_retry else 0.0),
         )
 
     @staticmethod
@@ -4387,7 +4476,7 @@ class MineDiamond(Skill):
     def _cut_descent(
         self, ex, state, origin, path, visited_columns, landing, prospect_lava, *,
         exit_reserve=None, before_dig=None, ore_preserved=None, fork_air=None,
-        known_air=None, before_action=None,
+        known_air=None, before_action=None, unknown_ok=False,
         initial_observed: _DescentObservation | None = None,
     ):
         column = (landing[0], landing[2])
@@ -4404,7 +4493,8 @@ class MineDiamond(Skill):
             observed = initial_observed.blocks
             card_hit("C-600", "开凿前复用选向时已核验的干燥落点与切削方块")
         else:
-            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True)
+            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True,
+                                           unknown_ok=unknown_ok)
             if observed is None:
                 return None
         names = [_dry_name(observed[cell]) for cell in cuts]
@@ -4412,7 +4502,8 @@ class MineDiamond(Skill):
         picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
         if (yield from _rejoin_path_tip(ex, state, path, scope=scope, epoch=epoch)):
             card_hit("C-892", "备镐移位后沿核验过的干阶回到下探末端")
-            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True)
+            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True,
+                                           unknown_ok=unknown_ok)
             if observed is None or names != [_dry_name(observed[cell]) for cell in cuts]:
                 raise MineStepUnsafe("cut", "返回阶梯末端后原开凿列已变化，重新选向")
 
@@ -4425,7 +4516,7 @@ class MineDiamond(Skill):
         def observe_cut():
             status = _safe_status(ex, state, "overworld")
             if (_cell(status["pos"]) != origin
-                    or not _safe_excavation(ex, origin, cuts, path, landing=landing)
+                    or not _safe_excavation(ex, origin, cuts, path, landing=landing, unknown_ok=unknown_ok)
                     or (known_air is not None and column_touches_natural_cave(
                         ex, landing, prev_cell=origin, known_air=known_air,
                     ))):
@@ -4486,12 +4577,13 @@ class MineDiamond(Skill):
         if reasons is None:
             reasons = {}
 
-        def probe(landing, *, issue=None, force=False):
+        def probe(landing, *, issue=None, force=False, unknown_ok=False):
             cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
             n_actions, epoch, scope = ex.n_actions, ex._preempt_epoch, state.world_scope()
             observed = _observe_excavation(
                 ex, origin, cuts, path, landing=landing, force=force, rejected=issue,
                 repair=patch_guard is not None and issue is not None, known_air=patch_air or (),
+                unknown_ok=unknown_ok,
             )
             if observed is not None:
                 return _DescentObservation(origin, landing, n_actions, epoch, scope, monotonic(), observed)
@@ -4603,6 +4695,38 @@ class MineDiamond(Skill):
                 force_probe = True
         card_hit("C-775", "记录下探四向否决原因")
         yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
+        unknown_reasons = {"support", "roof", "face_fluid", "unobserved"}
+        if reasons and all(
+            value in unknown_reasons
+            or (isinstance(value, str) and value.startswith("cut_not_solid:")
+                and value.split(":", 1)[1] in ("None", "", "void_air"))
+            for value in reasons.values()
+        ):
+            # C-1554: four-way rejection made only of unread cells may still dig a dry stair.
+            for dx, dz in dirs:
+                if (x + dx, z + dz) in visited_columns:
+                    continue
+                landing = (x + dx, y - 1, z + dz)
+                if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
+                    continue
+                issue = _DescentRejection()
+                observed = probe(landing, issue=issue, force=True, unknown_ok=True)
+                if observed is None:
+                    continue
+                try:
+                    step = yield from self._cut_descent(
+                        ex, state, origin, path, visited_columns, landing, prospect_lava,
+                        exit_reserve=exit_reserve, before_dig=before_dig, ore_preserved=ore_preserved,
+                        known_air=known_air, before_action=before_action, unknown_ok=True,
+                        initial_observed=observed,
+                    )
+                except MineStepUnsafe as exc:
+                    if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                        raise
+                    continue
+                if step is not None:
+                    card_hit("C-1554", "钻石下阶四向只有未确认读格，挑石/土方向直接开凿")
+                    return step
         remaining_patch = _MAX_STAIR_PATCH
         remaining_fluid = _MAX_DESCENT_FLUID_PLUGS
         allow_scoop = True

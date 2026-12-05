@@ -364,11 +364,11 @@ class BuildAndEnterPortal(Skill):
                 # backed 4x5 face and its work room before falling back to the surface.
                 prepared = yield from build_gallery_portal(ex, state, start)
                 if prepared is None and gallery_exhausted(state):
-                    card_hit("C-1527", "地下门厅两面墙均不合格，转返地表建门")
+                    card_hit("C-1527", "地下门厅四向邻墙均不合格，转返地表建门")
                     raise EnvBlocked(
-                        "地下门厅两面墙均不合格：按返表流程回地面，在地表 32 格内找平地建门",
+                        "地下门厅四向邻墙均不合格：按返表流程回地面，在地表 32 格内找平地或用圆石垫 4×1 地基建门",
                         missing_predicate="safe_portal_site",
-                        searched_volume="地下当前矿道两面邻墙的 4x5x2 门厅及外圈",
+                        searched_volume="地下当前矿道四向邻墙的 4x5x2 门厅及外圈",
                         wake_on="cooldown", retry_after_s=5.0)
             if prepared is None:
                 prepared = yield from build_shaped_portal(ex, state, start, cast=False)

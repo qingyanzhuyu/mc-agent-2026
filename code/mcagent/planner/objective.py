@@ -488,7 +488,7 @@ def collect_objective_candidates(
         diamond_push_ready, post_iron_core_active, post_iron_core_priority, quick_opportunity_goal,
         side_trip_estimate, underground_side_work,
     )
-    from ..loop.gear_rebuild import focus_gear_prerequisite
+    from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
     from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
@@ -539,7 +539,13 @@ def collect_objective_candidates(
         restoring = restore_pick and g.id == "iron_tools"
         if restoring:
             g = iron_pick_restore_spec(g, state)
-        if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
+        if g.id in exclude_goals:
+            continue
+        if g.id not in focused and earned_pick_target_redundant(g.id, state, completed_advs, memo):
+            card_hit("C-1562", "已拿成就且有镐，不选 iron_tools" if g.id == "iron_tools"
+                     else "已拿成就，跳过重造钻石镐")
+            continue
+        if goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
         if g.id == "iron_tools" and iron_tools_redundant(state):
             card_hit("C-1530", "已有铁镐或钻石镐，iron_tools 不进入候选")
@@ -822,7 +828,7 @@ def resolve_objective(
         FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_milestone_reached, diamond_push_ready,
         post_iron_core_active,
     )
-    from ..loop.gear_rebuild import focus_gear_prerequisite
+    from ..loop.gear_rebuild import earned_pick_target_redundant, focus_gear_prerequisite
     from ..loop.goal_success import HUNGRY_SIDE_MIN_FOOD, hungry_without_food, is_side_goal
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
     from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
@@ -863,6 +869,10 @@ def resolve_objective(
         goal = iron_pick_restore_spec(goal, state)
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
+    if (goal_id == "prep_diamond_pickaxe" and not focus_goals
+            and earned_pick_target_redundant(goal_id, state, completed_advs, memo_for(state))):
+        card_hit("C-1562", "已拿成就，跳过重造钻石镐")
+        return None, [f"目标 {goal_id} 已取得过且手中镐仍可用，无需重建"]
     if goal_id == "iron_tools" and iron_tools_redundant(state):
         card_hit("C-1530", "拒绝已持有铁镐或钻石镐的 iron_tools 补镐选择")
         return None, [f"目标 {goal_id} 已持有铁镐或钻石镐，无需再补镐"]

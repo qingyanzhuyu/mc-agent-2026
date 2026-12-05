@@ -73,9 +73,11 @@ from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether import MineObsidian
 from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
+from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
-    focused_nether_entry_ready, nether_blast_block_shortfall, nether_preflight_missing,
+    focused_nether_entry_ready, nether_blast_block_shortfall, nether_optional_gear_missing,
+    nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -120,6 +122,7 @@ from ..skills.spawn_shelter import (
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
+    surface_confirmation,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -176,7 +179,8 @@ from .flee_retry import (
     take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
-from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
+from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, earned_pick_target_redundant,
+                           focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_chest import chain_chest_fill, goal_chest_fill
@@ -1313,6 +1317,16 @@ class _WoodStockFailures:
     retry_at: float
 
 
+def _nether_gate_sheltered(state: State) -> bool:
+    """C-1557: a mining-shaft gate hall does not wait for daylight (y<50 or a known mine)."""
+    pos = (state.st or {}).get("pos")
+    if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        y = pos[1]
+        if isinstance(y, (int, float)) and not isinstance(y, bool) and y < 50:
+            return True
+    return is_underground(state)
+
+
 def build_state_summary(state: State, *, goal_hint: str = "") -> str:
     """给技能级模型选择（兼容 `--llm`）的一屏状态摘要（遵守 J17）。战略层上下文见 `loop/context.py`。"""
     st = state.snapshot()
@@ -1392,6 +1406,7 @@ class RulePlanner:
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
         self._nether_backup_attempt: tuple[State, tuple[str, int, int]] | None = None
+        self._nether_optional_gear_attempt: Optional[tuple[str, int, int]] = None
         self._nether_bail = NetherBail()
         # Outcome callbacks run after the skill; read the latest status, not its dispatch position.
         self._observed_state: State | None = None
@@ -3366,6 +3381,19 @@ class RulePlanner:
             card_hit("C-1426", "定向下界目标仅缺行前熟食，按现有饱食与血量直接铸门进门")
             return None, "", eff_args
         if not missing:
+            if nether_optional_gear_missing(state):
+                scope = state.world_scope()
+                if self._nether_optional_gear_attempt != scope:
+                    if (gear := self._optional_nether_gear(state)) is not None:
+                        if not probe:
+                            self._nether_optional_gear_attempt = scope
+                            card_hit("C-1557", "下界行前只缺盾牌/铁甲，持铁锭顺手合一次")
+                        return gear, "下界行前检查：顺手持铁锭补一次盾牌/铁甲，合不成不拦", eff_args
+                # C-1557: shield/iron armor stay advisory; never stage a build-only gate for them.
+                eff_args["build_only"] = False
+                eff_args["strict_preflight"] = False
+                if not probe:
+                    card_hit("C-1557", "行前检查只缺盾牌/铁甲，直接铸门进下界")
             attempt = state, state.world_scope()
             if self._nether_backup_attempt != attempt and cls is not None and not cls.blocked(state):
                 cand, _, _ = self._diagnose_skill("manage_camp_chest", {"mode": NETHER_BACKUP_MODE}, state)
@@ -3389,21 +3417,6 @@ class RulePlanner:
                 if cand is not None:
                     return cand, "下界行前检查：先采掘砂砾补齐燧石", eff_args
 
-        if "shield" in missing:
-            if state.count("iron_ingot") >= 1 and (total_planks(state) + total_logs(state) * 4) >= 6:
-                cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": "shield"}, state)
-                if cand is not None:
-                    return cand, "下界行前检查：先合成盾牌防恶魂与近战", eff_args
-
-        if "iron_armor" in missing:
-            if (wood := self._choose_iron_pick_wood(state, st)) is not None:
-                return wood, "下界行前检查：先补铁镐所需木料，保留首批铁锭", eff_args
-            for piece in IRON_ARMOR:
-                if state.count("iron_ingot") >= _IRON_RESERVE_COSTS[piece]:
-                    cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": piece}, state)
-                    if cand is not None:
-                        return cand, f"下界行前检查：先合成铁甲({piece})", eff_args
-
         if NETHER_FOOD_REQUIREMENT in missing:
             if is_daytime(state) is not False:
                 cand, _, _ = self._diagnose_skill("gather_food", {"target_cooked": NETHER_FOOD_MIN}, state)
@@ -3421,17 +3434,35 @@ class RulePlanner:
                         card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
                     return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
 
+        sheltered_gate = _nether_gate_sheltered(state)
         if ("build_only" in cls_params and "flint_and_steel" not in missing
-                and is_daytime(state) is True
+                and (is_daytime(state) is True or sheltered_gate)
                 and not memo_for(state).has_active_portal(dimension="overworld")):
             build_args = {**eff_args, "build_only": True, "strict_preflight": False}
             cand, _, _ = self._diagnose_skill(skill_name, build_args, state)
             if cand is not None:
                 if not probe:
+                    if sheltered_gate and is_daytime(state) is not True:
+                        card_hit("C-1557", "地下矿道建门不看昼夜，夜里也派发 build_only 门厅")
                     card_hit("C-1117", "补齐下界行前物资受阻，先派发主世界建门点火")
                 return cand, "下界行前物资暂缺，先建门点火，不进下界", build_args
 
         return None, "", eff_args
+
+    def _optional_nether_gear(self, state: State) -> Optional[Skill]:
+        """C-1557: one opportunistic shield/armor craft; a failure must not stop crossing."""
+        gaps = nether_optional_gear_missing(state)
+        if "shield" in gaps and (total_planks(state) + total_logs(state) * 4) >= 6:
+            cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": "shield"}, state)
+            if cand is not None:
+                return cand
+        if "iron_armor" in gaps:
+            for piece in IRON_ARMOR:
+                if state.count("iron_ingot") >= _IRON_RESERVE_COSTS[piece]:
+                    cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": piece}, state)
+                    if cand is not None:
+                        return cand
+        return None
 
     def expand_objective_skill(self, state: State, *,
                                rebuild_goal: Optional[str] = None) -> tuple[Optional[Skill], str]:
@@ -4048,6 +4079,12 @@ class RulePlanner:
             goal = self.ledger_map.get(gid)
             if goal not in self.active_goals or is_goal_achieved(goal, state, self.completed_advancements):
                 continue
+            if (gid == "prep_diamond_pickaxe" and not self.target_goal
+                    and earned_pick_target_redundant(
+                        gid, state, self.completed_advancements, memo_for(state),
+                    )):
+                card_hit("C-1562", "已拿成就，跳过重造钻石镐")
+                continue
             if gid == FULL_DIAMOND_ARMOR and self._defer_local_full_diamond_armor(state):
                 card_hit("C-1077", "黑曜石或下界尚待推进，全套钻甲交还目标排序")
                 break
@@ -4229,6 +4266,14 @@ class RulePlanner:
         )
         return record_shelter_yield(choice)
 
+    def _nether_portal_sticky(self, state: State) -> bool:
+        """C-1553: a carried frame plus igniter outranks routine supply top-ups."""
+        return (not self.target_goal
+                and str(state.st.get("dimension") or "overworld").endswith("overworld")
+                and state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT
+                and portal_igniter(state) is not None
+                and "minecraft:story/enter_the_nether" not in self.completed_advancements)
+
     def _choose_proactive_survival(
         self, state: State, postponed: list[PlanDecision], *, prefer_side_work: bool = False,
     ) -> Optional[PlanDecision]:
@@ -4342,8 +4387,18 @@ class RulePlanner:
                 scout.wood_descent = wood_block
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
-        if not self.target_goal and (wood := self._surface_wood.take(self, state)) is not None:
-            return PlanDecision(wood, "rule", "返表后顺路补足原木库存")
+        if not self.target_goal:
+            if self._nether_portal_sticky(state):
+                # C-1553: this exact refill used to consume the post-ascent tick while
+                # ten obsidian + igniter were waiting; leave the tick to the portal.
+                returned = surface_confirmation(state)
+                if (returned is not None and self._surface_wood.last_refill != returned
+                        and not state.inventory_dirty and total_logs(state) < 16
+                        and is_daytime(state) is True and not is_night_shelter_window(st)
+                        and st.get("on_ground") is True and safe_for_night_work(state, st, clear_dist=12)):
+                    card_hit("C-1553", "门框与点火物已齐：原本返表补木的这一拍改留给建门")
+            elif (wood := self._surface_wood.take(self, state)) is not None:
+                return PlanDecision(wood, "rule", "返表后顺路补足原木库存")
         if (self.environment_block(_GATHER_FOOD_SPACE_SCOPE) is not None and not state.inventory_dirty
                 and _camp_plan.empty_slot_count(state) == 0 and st.get("on_ground") is True
                 and not is_underground(state) and not field_work_blocker(state, st) and hostile_clear(st, 12)):

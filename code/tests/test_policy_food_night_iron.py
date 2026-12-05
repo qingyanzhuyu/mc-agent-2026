@@ -1153,7 +1153,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, goal.skill)
 
     def test_explicit_nether_supply_requests_only_the_missing_blast_blocks_at_night(self):
-        world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 26, "cobbled_deepslate": 5,
+        world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 10, "cobbled_deepslate": 5,
                                  "obsidian": 10, "flint_and_steel": 1, "shield": 1, "cooked_beef": 8})
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         _, state = world.session()

@@ -100,15 +100,18 @@ class GatherWoodScanCacheTests(unittest.TestCase):
     def test_stationary_failures_exhaust_both_radii_without_rescanning(self):
         a, b, c, d, e = [(x, 64, 0) for x in (8, 16, 36, 44, 52)]
         world = WoodWorld([a, b, c, d, e], failed_moves=[a, b, c, d, e])
+        # 原木悬空且上方是伤害性整块：放宽分段也找不到普通可站落点，仍按真无路挂起。
+        world.blocks.update({(x, 65, 0): "cactus" for x in (8, 16, 36, 44, 52)})
         ex, state = world.session()
 
         with self.assertRaises(EnvBlocked) as caught:
             drive(GatherWood(count=1), ex, state)
 
         self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
+        # 同站位恢复后第三次寻路失败即挂起（C-1540），两个半径仍只扫一次、远区候选不再逐一试。
         self.assertEqual(world.wood_trace(), [
             ("find_blocks", 32), ("move_to", a), ("move_to", b),
-            ("find_blocks", 64), ("move_to", c), ("move_to", d), ("move_to", e),
+            ("find_blocks", 64), ("move_to", c),
         ])
 
     def test_two_path_misses_stop_wood_on_canopy_or_high_perch(self):

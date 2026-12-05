@@ -124,11 +124,15 @@ class NightRespawnBuryTests(unittest.TestCase):
         self.assertFalse(shelter.night_respawn_eligible(state))
 
     def test_preflight_requires_real_floor_four_walls_and_dry_open_shaft(self):
-        for cell, name in ((FLOOR, "air"), (FLOOR, "water"), (FLOOR, "sand"), (FLOOR, "torch"),
+        for cell, name in ((FLOOR, "air"), (FLOOR, "water"), (FLOOR, "lava"), (FLOOR, "torch"),
                            ((1, 62, 0), "lava"), ((1, 63, 0), "air"), (HEAD, "sand"),
                            ((-1, 64, 0), "water"), ((-1, 65, 0), "gravel")):
             with self.subTest(cell=cell, name=name):
                 self.assertIsNone(self.plan({**shaft(), cell: name}))
+
+    def test_covered_sand_floor_is_bearing_under_the_lenient_precheck(self):
+        # C-1554: a gravity floor counts as bearing while a solid block still covers it.
+        self.assertIsNotNone(self.plan({**shaft(), FLOOR: "sand"}))
 
     def test_preflight_budgets_early_anchor_and_two_exit_blocks(self):
         self.assertIsNone(self.plan(shaft(("clay", "dirt"))))

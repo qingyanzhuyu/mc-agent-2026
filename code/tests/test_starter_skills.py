@@ -7,7 +7,9 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop.goals import check_item_expr
 from mcagent.loop.policy import RulePlanner
-from mcagent.loop.starter_skills import GatherWood, KNOWN_TABLES, MineStone, _WoodDigs, _clear_los, reset_world_memo
+from mcagent.loop.starter_skills import (
+    GatherWood, KNOWN_TABLES, MineStone, _WoodDigs, _clear_los, _wood_water_cells, reset_world_memo,
+)
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.furnace_lease import lease_book_for
@@ -666,3 +668,70 @@ class MineStoneStopLossTests(unittest.TestCase):
                 ])
                 self.assertEqual(world.blocks[(first_unsafe_step, 64 - first_unsafe_step, 0)], "calcite")
                 self.assertEqual(world.blocks[(7, 57, 0)], "calcite")
+
+
+def _no_climb_step(self, ex, state, cell):
+    """寻路失败恢复替身：不发动作，直接报告没有可用的上阶逃生。"""
+    if False:  # pragma: no cover - 只为保持生成器形态
+        yield
+    return False
+
+
+class WoodFarMemoTests(unittest.TestCase):
+    far = (120, 65, 0)
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_far_untested_memo_log_skips_neighbor_and_canopy_probes(self):
+        world = RichGridWorld(blocks={(0, 63, 0): "grass_block"})
+        ex, state = world.session()
+        memo = WorldResourceMemo()
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "oak_log", "pos": list(self.far), "dist": 120.0}]},
+            dimension="overworld", origin=state.st,
+        )
+        self.assertEqual([e.status for e in memo.query("wood", include_unreachable=True)], ["untested"])
+
+        with (patch("mcagent.loop.starter_skills.memo_for", return_value=memo),
+              patch("mcagent.loop.starter_skills._wood_water_cells", wraps=_wood_water_cells) as water_cells):
+            with self.assertRaisesRegex(EnvBlocked, "没有可砍的裸露原木"):
+                drive(GatherWood(count=1), ex, state)
+
+        water_cells.assert_not_called()
+        self.assertEqual(ex.acts, [])
+
+
+class WoodRouteGiveUpTests(unittest.TestCase):
+    # Four logs inside the 32-block scan, each outside the failed cluster's cooldown box.
+    positions = ((18, 65, 0), (-18, 65, 0), (0, 65, 18), (0, 65, -18))
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_recovery_then_three_route_failures_give_up_before_remaining_candidates(self):
+        blocks = {(0, 63, 0): "grass_block"}
+        blocks.update(dict.fromkeys(self.positions, "oak_log"))
+        world = RichGridWorld(blocks=blocks)
+        ex, state = world.session()
+        codes = ["path_not_found", "timeout", "path_not_found", "path_not_found"]
+        calls = []
+
+        def fail_move(*args, **kwargs):
+            code = codes[len(calls)] if len(calls) < len(codes) else codes[-1]
+            calls.append(code)
+            err = Replan(f"模拟寻路失败: {code}")
+            err.__cause__ = ApiError(code, f"模拟 {code}")
+            raise err
+
+        with (patch("mcagent.loop.starter_skills.move_or_fallback", side_effect=fail_move),
+              patch.object(GatherWood, "_climb_path_failure_step", _no_climb_step)):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(GatherWood(count=4), ex, state)
+
+        self.assertEqual(calls, codes[:3])
+        self.assertEqual(blocked.exception.missing_predicate, "reachable_log_route")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertIn("附近原木均无可达路线", str(blocked.exception))

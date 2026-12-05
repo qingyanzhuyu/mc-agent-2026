@@ -3525,6 +3525,168 @@ def _douse_from_ledger(ex: Executor, state: State, st: dict, dim: str,
     return st
 
 
+#: 站着不动还在掉血的伤害源：火、灵魂火、营火 + 岩浆 + 岩浆块（C-1558）。
+_BURN_HAZARD_BLOCKS = CONTACT_FIRE_BLOCKS | LAVA_BLOCKS | {"magma_block"}
+_BURN_LOW_HP = 6.0            # 卡面阈值：残血且着火时不再原地等火灭
+_BURN_FAST_WINDOW_S = 2.0     # 掉血速率的采样窗口
+_BURN_FAST_DROP = 3.0         # 窗口内累计掉血 >= 3 点 = 快于单纯着火（每秒 1 点）
+_BURN_EXIT_PULSES = 2         # 一次撤离最多 2 段短控（约 2~3 格）
+
+
+def _burn_sample(samples: list[tuple[float, float]], st: dict, now: float) -> None:
+    hp = st.get("health")
+    if type(hp) in (int, float) and not isinstance(hp, bool) and math.isfinite(hp):
+        samples.append((now, float(hp)))
+    cutoff = now - _BURN_FAST_WINDOW_S
+    while len(samples) > 1 and samples[0][0] < cutoff:
+        samples.pop(0)
+
+
+def _burn_hurting_fast(samples: list[tuple[float, float]]) -> bool:
+    """单纯身上着火每秒只掉 1 点；掉得更快说明脚下/身边还有没识别出的伤害源。"""
+    if len(samples) < 2:
+        return False
+    (t0, h0), (t1, h1) = samples[0], samples[-1]
+    dt, drop = t1 - t0, h0 - h1
+    if drop <= 0 or dt < .25:
+        return False
+    # 1.2 秒内掉 2 点已经是每秒 >1.5 点；更长的窗口按累计 3 点判（仍是 >1.5 点/秒）。
+    return drop >= 2 if dt < 1.2 else drop >= _BURN_FAST_DROP
+
+
+def _burn_low_hp(st: dict) -> bool:
+    hp = st.get("health")
+    return (type(hp) in (int, float) and not isinstance(hp, bool) and math.isfinite(hp)
+            and float(hp) <= _BURN_LOW_HP)
+
+
+def _burn_exit_heading(ex: "Executor", pos: tuple[float, float, float], dim: str,
+                       ) -> tuple[int, int, int] | None:
+    """读脚下/脚/头三层，挑一个 3x3 内无伤害源、脚下实心、头顶两格空的方向。
+
+    返回 (dx, dz, 可验证的连续格数 1~2)；都不安全时返回 None。
+    """
+    x, y, z = block_cell(pos)
+    span = range(-3, 4)
+    cells = [(x + a, h, z + b) for a in span for b in span for h in (y - 1, y, y + 1)]
+    blocks = terrain_blocks(ex.client, cells, dimension=dim, force=True, opaque=False,
+                            reason="着火掉血后扫描脚下、脚、头三层 3x3 选离开伤害源的方向")
+    names = {cell: bare(block.get("name")) for cell, block in blocks.items()}
+    if len(names) != len(cells) or any(not name or name == OCCLUDED for name in names.values()):
+        return None  # 有未观测格就不猜方向，交给垫高兜底。
+    hazards = [cell for cell, name in names.items() if name in _BURN_HAZARD_BLOCKS]
+    hx = sum(c[0] for c in hazards) / len(hazards) if hazards else float(x)
+    hz = sum(c[2] for c in hazards) / len(hazards) if hazards else float(z)
+
+    def clear(dx: int, dz: int) -> bool:
+        for a in (-1, 0, 1):
+            for b in (-1, 0, 1):
+                for h in (y - 1, y, y + 1):
+                    if names[(x + dx + a, h, z + dz + b)] in _BURN_HAZARD_BLOCKS:
+                        return False
+        if (names[(x + dx, y, z + dz)] not in _COVERED_CLEAR
+                or names[(x + dx, y + 1, z + dz)] not in _COVERED_CLEAR):
+            return False
+        floor = blocks[(x + dx, y - 1, z + dz)]
+        return is_safe_solid_floor(floor) and not _is_water_cell(floor)
+
+    scored = []
+    for dx, dz in _CARDINALS:
+        if not clear(dx, dz):
+            continue
+        steps = 2 if clear(dx * 2, dz * 2) else 1
+        away = math.hypot(x + dx + .5 - hx, z + dz + .5 - hz)
+        scored.append((steps, away, (dx, dz)))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    steps, _, (dx, dz) = scored[0]
+    return dx, dz, steps
+
+
+def _burn_hazard_near(ex: "Executor", st: dict, dim: str) -> bool:
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None:
+        return False
+    cells = tuple(lava_buffer_cells(block_cell(pos)))
+    blocks = terrain_blocks(ex.client, cells, dimension=dim, force=True, opaque=False,
+                            reason="着火撤离短控后复查身边伤害源")
+    return any(bare(block.get("name")) in _BURN_HAZARD_BLOCKS for block in blocks.values())
+
+
+def _burn_pillar_up(ex: "Executor", state: "State", pos: tuple[float, float, float], dim: str,
+                    ) -> Generator[dict, None, bool]:
+    """脚下就是伤害源且四周无干地：起跳把脚格垫成实心，站到上面离开火/岩浆块。
+
+    `encounter.pillar_up` 在 on_fire 时直接拒绝（那是战斗用垫高），所以这里单独走一条最窄的垫高。
+    """
+    x, y, z = block_cell(pos)
+    st = state.snapshot()
+    if (st.get("alive") is False or st.get("ready") is False or st.get("on_ground") is not True
+            or st.get("in_lava") or st.get("in_water")):
+        return False
+    cells = ((x, y + 1, z), (x, y + 2, z))
+    blocks = terrain_blocks(ex.client, cells, dimension=dim, force=True, opaque=False,
+                            reason="着火垫高前确认头顶两格可站立")
+    if any(bare(blocks.get(cell, {}).get("name")) not in _COVERED_CLEAR for cell in cells):
+        return False
+    state.refresh_inventory(ex.client)
+    try:
+        block = pick_placeable(state, "cobblestone" if state.count("cobblestone") else None)
+    except Replan as err:
+        yield rec("place", None, tactic="burn_pillar", error_code=failure(err)[0])
+        return False
+    try:
+        ex.posture(jump=True)
+    except (ApiError, Replan) as err:
+        yield rec("place", None, item=block, tactic="burn_pillar", error_code=failure(err)[0])
+        return False
+    for retry in range(2):
+        try:
+            res = ex.place(block, pos=[x, y, z])
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            yield rec("place", None, item=block, pos=[x, y, z], tactic="burn_pillar", error_code=code)
+            if code == "blocked_by_self" and retry == 0:
+                time.sleep(.15)  # 起跳后脚格才会空出来
+                continue
+            return False
+        yield rec("place", res, item=block, pos=[x, y, z], tactic="burn_pillar")
+        card_hit("C-1558", "跳起把脚格垫实，离开脚下的火源")
+        return True
+    return False
+
+
+def _flee_burn_source(ex: "Executor", state: "State", st: dict, scope: tuple,
+                      ) -> Generator[dict, None, dict]:
+    """离开仍在造成伤害的火源；四周都被伤害源包住时原地垫高一层跳上去。"""
+    pos = _valid_vec3(st.get("pos"))
+    dim = scope[0][0] if scope else str(st.get("dimension") or "overworld")
+    heading = _burn_exit_heading(ex, pos, dim) if pos is not None else None
+    if heading is None:
+        card_hit("C-1558", "四周没有安全落地：垫高一层离开脚下伤害源")
+        if pos is not None:
+            yield from _burn_pillar_up(ex, state, pos, dim)
+        return _refresh_status(ex, state)
+    dx, dz, steps = heading
+    yaw = math.atan2(-dx, -dz)
+    card_hit("C-1558", "着火掉血过快，离开伤害源而不是原地等")
+    for _ in range(min(steps, _BURN_EXIT_PULSES)):
+        if not (yield from nav_control._pulse(ex, "burn_flee", forward=True, yaw=yaw, ms=450,
+                                              stop_on=("death",))):
+            break
+        st = _refresh_status(ex, state)
+        if st.get("alive") is False or not st.get("on_ground") or not _dry_grounded(st):
+            break
+        after = _valid_vec3(st.get("pos"))
+        if after is None or math.hypot(after[0] - pos[0], after[2] - pos[2]) < .6:
+            break
+        pos = after
+        if not _burn_hazard_near(ex, st, dim):
+            break
+    return st
+
+
 def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     observed_at = time.monotonic()
     scope = state.world_scope(), state.connection_epoch
@@ -3583,14 +3745,29 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
         st = yield from retreat_from_lava(ex, state, st, reason="burn_retreat", stop_on=("death",))
 
     if active(st) and st.get("on_fire") and no_competing_urgent():
-        card_hit("C-1230", "余火未灭但已不在岩浆，同次应急派发原地复查直至火灭")
-        yield rec("wait_for_fire")
-        until = time.monotonic() + _FIRE_WAIT_S
-        while active(st) and st.get("on_fire") and no_competing_urgent() and (left := until - time.monotonic()) > 0:
-            time.sleep(min(.35, left))
-            st = _refresh_status(ex, state)
-            if active(st) and st.get("on_fire"):
-                yield rec("wait_for_fire")
+        samples: list[tuple[float, float]] = []
+        if _burn_low_hp(st):
+            # 残血还在着火：18 秒原地等火灭足够把人烧死，先离开伤害源（C-1558）。
+            card_hit("C-1558", "残血仍着火：先离开伤害源而不是原地等火灭")
+            st = yield from _flee_burn_source(ex, state, st, scope)
+            _burn_sample(samples, st, time.monotonic())
+        if active(st) and st.get("on_fire") and no_competing_urgent():
+            card_hit("C-1230", "余火未灭但已不在岩浆，同次应急派发原地复查直至火灭")
+            yield rec("wait_for_fire")
+            until = time.monotonic() + _FIRE_WAIT_S
+            _burn_sample(samples, st, time.monotonic())
+            while (active(st) and st.get("on_fire") and no_competing_urgent()
+                   and (left := until - time.monotonic()) > 0):
+                if _burn_hurting_fast(samples):
+                    st = yield from _flee_burn_source(ex, state, st, scope)
+                    samples.clear()
+                    _burn_sample(samples, st, time.monotonic())
+                    continue
+                time.sleep(min(.35, left))
+                st = _refresh_status(ex, state)
+                _burn_sample(samples, st, time.monotonic())
+                if active(st) and st.get("on_fire"):
+                    yield rec("wait_for_fire")
     return active(st) and not st.get("on_fire")
 
 

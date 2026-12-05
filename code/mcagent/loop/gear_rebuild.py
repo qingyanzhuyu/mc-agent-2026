@@ -2,6 +2,7 @@
 from dataclasses import replace
 from weakref import WeakSet
 
+from ..cardhit import card_hit
 from ..runtime import is_night_shelter_window
 from ..skills.camp_access import withdraw_requests
 from ..skills.iron_gear import IRON_ARMOR, next_rebuild_armor
@@ -24,6 +25,46 @@ def trial_gear_gated(goal):
     )
 
 
+def armor_rebuild_funded(state, item) -> bool:
+    """C-1562: equip a carried piece, or craft only from iron already in the bag."""
+    if state.count(item):
+        return True
+    cost = RECIPES[item].ingredients[0][1] + iron_pick_reserve(state, "iron_ingot")
+    return state.count("iron_ingot") >= cost
+
+
+def diamond_pick_rebuild_needed(state, completed, memo) -> bool:
+    """C-1562: rebuild a diamond pick only when the next scoring step truly needs one."""
+    from ..skills.nether_cast import cast_supplied
+    from .goals import GOAL_MAP, PORTAL_OBSIDIAN_COUNT, is_goal_achieved, portal_frame_supplied
+
+    if portal_frame_supplied(state):
+        return False  # Frame stock and an igniter already open the nether.
+    nether_done = is_goal_achieved(GOAL_MAP["enter_the_nether"], state, completed, memo=memo)
+    if not nether_done and not memo.has_active_portal(dimension="overworld"):
+        # mine_obsidian still needs a diamond-tier pick unless a witnessed cast route is stocked.
+        return state.count("obsidian") < PORTAL_OBSIDIAN_COUNT and not cast_supplied(state)
+    for gid in ("obtain_ancient_debris", "netherite_armor"):
+        goal = GOAL_MAP[gid]
+        if (not is_goal_achieved(goal, state, completed, memo=memo)
+                and "prep_diamond_pickaxe" in goal.active_prereqs(state, completed)):
+            return True
+    return False
+
+
+def earned_pick_target_redundant(goal_id, state, completed, memo=None) -> bool:
+    """C-1562: an earned pick milestone is not a target while a working pick is in hand."""
+    if state.inventory_dirty:
+        return False
+    if goal_id == "iron_tools":
+        return IRON_TOOLS_ADVANCEMENT in completed and iron_pick_count(state) > 0
+    if goal_id == "prep_diamond_pickaxe":
+        world = memo if memo is not None else memo_for(state)
+        earned = ("minecraft:story/mine_diamond" in completed or diamond_pick_earned(completed, world))
+        return earned and iron_pick_count(state) > 0
+    return False
+
+
 def campaign_rebuild_goal(state, memo, completed, is_day):
     if (state.inventory_dirty or state.world_scope()[0] != "overworld" or is_day is not True
             or is_night_shelter_window(state.st)):
@@ -36,15 +77,23 @@ def campaign_rebuild_goal(state, memo, completed, is_day):
         return None
     armor = effective_armor_points(state)
     lost_armor = state.death_epoch or (had_iron_armor and not armor and not any(map(state.count, IRON_ARMOR)))
-    if next_rebuild_armor(state) and ((lost_armor and armor < 6) or state in _ARMOR_REBUILDING):
+    armor_item = next_rebuild_armor(state)
+    if armor_item is not None and state in _ARMOR_REBUILDING:
         return REINFORCE_IRON_ARMOR
-    if not diamond_pick_available(state) and (had_diamond_pick or (armor >= 6 and (
-        state.count("diamond") == 3
-        or (memo.has_chest_stock(dimension="overworld")
-            and any(available == 3 - state.count("diamond")
-                    for _, _, _, available in withdraw_requests(state, {"diamond": 3})))
-    ))):
-        return "prep_diamond_pickaxe"
+    if armor_item is not None and lost_armor and armor < 6:
+        if armor_rebuild_funded(state, armor_item):
+            return REINFORCE_IRON_ARMOR
+        card_hit("C-1562", "铁锭不够，重建不专门挖铁补甲")
+    if not diamond_pick_available(state):
+        craft_now = (armor >= 6 and (
+            state.count("diamond") == 3
+            or (memo.has_chest_stock(dimension="overworld")
+                and any(available == 3 - state.count("diamond")
+                        for _, _, _, available in withdraw_requests(state, {"diamond": 3})))))
+        if (had_diamond_pick or craft_now) and diamond_pick_rebuild_needed(state, completed, memo):
+            return "prep_diamond_pickaxe"
+        if had_diamond_pick:
+            card_hit("C-1562", "已拿成就，跳过重造钻石镐")
     return None
 
 

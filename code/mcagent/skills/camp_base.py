@@ -391,6 +391,16 @@ class _DepositDeferred(Replan):
     """Wait for a new local storage opportunity instead of imposing a skill cooldown."""
 
 
+def _chest_opening_reach(ex: "Executor", status: dict, cell: Cell) -> bool:
+    """Strict opening geometry first; then the card's 4.5-block standard opening reach."""
+    if chest_in_opening_reach(ex, status, cell):
+        return True
+    if chest_in_opening_reach(ex, status, cell, relaxed=True):
+        card_hit("C-1554", "营地箱 4 格内普通可站格放行为开箱站位")
+        return True
+    return False
+
+
 def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, chest_pos: Cell):
     scope, epoch = state.world_scope(), ex._preempt_epoch
     dim, origin = scope[0], point3(status.get("pos"), label="当前坐标")
@@ -417,7 +427,7 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
         return geometry
 
     geometry = check_geometry()
-    if chest_in_opening_reach(ex, status, chest_pos):
+    if _chest_opening_reach(ex, status, chest_pos):
         check_context()
         if geometry is None:
             raise Replan(f"营地容器 {chest_pos} 所在区块尚未确认加载")
@@ -428,7 +438,7 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
     unconfirmed_landing = False
     row = memo_for(state).chest_record(chest_pos, dimension=dim)
     preferred = tuple(row["stand"]) if row and row["stand"] else None
-    stands = chest_approach_cells(ex, status, chest_pos, preferred=preferred)
+    stands = chest_approach_cells(ex, status, chest_pos, preferred=preferred, relaxed=True)
     for stand_count, stand in enumerate(islice(stands, 4), start=1):
         check_context()
         dest = list(stand)
@@ -465,7 +475,7 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
             unconfirmed_landing = True
             card_hit("C-359", "开箱站位未确认落地，继续尝试剩余站位")
             continue
-        if chest_in_opening_reach(ex, status, chest_pos):
+        if _chest_opening_reach(ex, status, chest_pos):
             if (geometry := check_geometry()) is not None:
                 return geometry
     check_context()
@@ -494,7 +504,7 @@ def _walk_deposit_chest(ex: "Executor", state: "State", chest_pos: Cell):
     status = state.refresh_status(ex.client, max_age_s=0)
     row = memo_for(state).chest_record(chest_pos, dimension=scope[0])
     preferred = tuple(row["stand"]) if row and row["stand"] else None
-    for stand in islice(chest_approach_cells(ex, status, chest_pos, preferred=preferred), 4):
+    for stand in islice(chest_approach_cells(ex, status, chest_pos, preferred=preferred, relaxed=True), 4):
         check_context()
         dest = list(stand)
         try:
@@ -521,7 +531,7 @@ def _walk_deposit_chest(ex: "Executor", state: "State", chest_pos: Cell):
             raise Replan("接近营地箱后角色未就绪")
         if not _grounded(ex, status):
             continue
-        if chest_in_opening_reach(ex, status, chest_pos):
+        if _chest_opening_reach(ex, status, chest_pos):
             geometry = observe_chest_geometry(ex, chest_pos)
             check_context()
             if geometry is not None and geometry.openable:
@@ -547,10 +557,12 @@ def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos
             memo_for(state).remove_station("chest", chest_pos, dimension=scope[0], exact=True)
         return geometry if geometry is not None and geometry.openable else None
 
+    start_cell = block_cell(status.get("pos"))
     geometry = openable_geometry(status)
     check_context()
     if geometry is None:
         raise _DepositDeferred("营地存仓等待已确认的地表可开箱机会")
+    # 存仓仍先走原有短接近/观察机会语义；4.5 格放宽只用于接近后的开箱判定。
     if chest_in_opening_reach(ex, status, chest_pos):
         check_context()
         card_hit("C-217", "地表近箱已确认可开，原地存仓")
@@ -578,7 +590,10 @@ def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos
         else:
             status = settle_local_status(ex, state)
             check_context()
-            if (_grounded(ex, status, force=True) and chest_in_opening_reach(ex, status, chest_pos)
+            reach_ok = (_chest_opening_reach(ex, status, chest_pos)
+                        if block_cell(status.get("pos")) != start_cell
+                        else chest_in_opening_reach(ex, status, chest_pos))
+            if (_grounded(ex, status, force=True) and reach_ok
                     and (geometry := openable_geometry(status)) is not None):
                 check_context()
                 return geometry

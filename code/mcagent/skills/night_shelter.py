@@ -99,6 +99,10 @@ _WAIT_BREACH_HOSTILE_RANGE = 2.5
 _WAIT_DAMAGE_HOSTILE_RANGE = 16.0
 #: Environmental damage is handled by shelter_hazard / the exit path, not by a wall-breach handoff.
 _WAIT_ENV_HURTS = frozenset({"starve", "hunger", "in_wall", "suffocation", "fallingblock", "falling_anvil"})
+#: C-1542: a hit taken inside a sealed pit must not be swallowed by the wait.
+_WAIT_HURT_WINDOW_S = 20.0
+_WAIT_HP_DROP = 0.5
+_WAIT_MELEE_REACH = 2.5
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -192,6 +196,14 @@ _HARD_DIG_BLOCKS: frozenset[str] = frozenset({
 })
 _SOLID_LANDING_DIG_BLOCKS = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS
 
+#: C-1554: any solid log is a valid seal/cover block; vanilla logs are hand-breakable.
+_LOG_CAP_BLOCKS: tuple[str, ...] = tuple(
+    f"{wood}_{kind}"
+    for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove",
+                 "cherry", "pale_oak", "bamboo", "crimson", "warped")
+    for kind in ("log", "wood", "stem", "hyphae")
+)
+
 #: 封口方块偏好顺序（严格排除沙子/沙砾/混凝土粉末/铁砧等重力方块）
 _PREFERRED_CAP_BLOCKS: tuple[str, ...] = (
     "dirt", "cobblestone", "cobbled_deepslate", "stone",
@@ -228,7 +240,8 @@ _CAP_DROP_ALIASES = {
 }
 
 _BOX_STATIONS = ("crafting_table", "furnace", "smoker", "blast_furnace")
-_BOX_FULL_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | set(PLACEABLE_BLOCKS) | {"bedrock", *_BOX_STATIONS}) - {
+_BOX_FULL_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | set(PLACEABLE_BLOCKS) | set(_LOG_CAP_BLOCKS)
+                    | {"bedrock", *_BOX_STATIONS}) - {
     "farmland", "dirt_path", "soul_sand",
 }
 _NIGHT_MINE_FULL_BLOCKS = _BOX_FULL_BLOCKS - _SHORT_SOFT_FLOORS - _GRAVITY_BLOCKS - {"muddy_mangrove_roots"}
@@ -328,8 +341,8 @@ def _can_dig_cell(blk: Any, *, has_pick: bool, allow_planks: bool = False) -> tu
         return (False, False)
     if is_clear_space(blk):
         return (True, False)
-    if name in _SOFT_DIG_BLOCKS or name.endswith("_leaves"):
-        return (True, False)
+    if name in _SOFT_DIG_BLOCKS or name.endswith(("_leaves", "_log", "_wood", "_stem", "_hyphae")):
+        return (True, False)  # C-1554: logs are a hand-breakable solid seal block
     if allow_planks and name.endswith("_planks"):
         return (True, False)
     if name in _HARD_DIG_BLOCKS:
@@ -727,6 +740,33 @@ def _unblocked_close_hostile(ex: "Executor", state: "State", st: Mapping[str, An
     for name, head, torso in rays:
         if not blocked(head) and not blocked(torso):
             return name
+    return ""
+
+
+def wait_damage_reason(
+    state: "State", st: Mapping[str, Any], hurt_at_entry: float, hp_ref: Optional[float],
+) -> str:
+    """Per-beat damage check for a sealed shelter wait.
+
+    A surface pit (dig2_anchor_fill1 / dig3_fill1 / bury) has neither a work loop nor a seal
+    recheck, so nothing noticed a mob at the pit mouth: ep-001019 waited through 25 spider hits
+    (18.3 -> 0.69 hp) and died. Starvation ticks are excluded because the hungry pit has its own
+    timed exit (C-969); an unexplained hp drop is only damage evidence together with an adjacent
+    attacker, since the mining-safety sample uses bare hp drops for its own purpose.
+    """
+    from .mine_exit_steps import is_starvation_hurt
+
+    hurt = state.get_recent_hurt(max_age_s=_WAIT_HURT_WINDOW_S)
+    if hurt and state.last_hurt_at > hurt_at_entry and not is_starvation_hurt(hurt):
+        return f"避难等待期间新受伤（{bare(hurt.get('source')) or '未知来源'}）"
+    hp = st.get("health")
+    if not (_is_finite_num(hp) and hp_ref is not None and hp < hp_ref - _WAIT_HP_DROP
+            and float(st.get("food", 20)) > 0):
+        return ""
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) and hostile else None
+    if dist is not None and dist <= _WAIT_MELEE_REACH:
+        return f"避难等待期间血量下降且 {dist:.1f}m 内有敌怪"
     return ""
 
 
@@ -1518,12 +1558,41 @@ def _known_box_solid(blk: Any) -> bool:
 def _bury_full(blk) -> bool:
     name = _block_name(blk)
     if name == "snow_block":
-        card_hit("C-959", "保守拒绝将雪块用于紧急埋身方案")
-        return False
+        # C-1554: a full snow block is a solid full block; C-959's blanket veto cost a shelter.
+        card_hit("C-1554", "雪块按实心方块放行封口与承重（原 C-959 保守拒绝）")
     return name not in _SHORT_SOFT_FLOORS and _known_box_solid(blk)
 
 
+def _bury_bearing(snap, cell) -> bool:
+    """C-1554: a gravity block counts as bearing while a solid block covers the cell above."""
+    if _bury_full(snap.get(cell)):
+        return True
+    if _block_name(snap.get(cell)) in _GRAVITY_BLOCKS:
+        above = (cell[0], cell[1] + 1, cell[2])
+        if _bury_full(snap.get(above)):
+            card_hit("C-1554", "沙/沙砾上方有实心块，按速埋承重放行")
+            return True
+    return False
+
+
+def _bury_cuttable(snap, cell, cuts) -> bool:
+    """C-1554: a dry gravity block may be dug when nothing above it can fall on the bot."""
+    blk = snap.get(cell)
+    name = _block_name(blk)
+    above = (cell[0], cell[1] + 1, cell[2])
+    if above not in cuts and _is_hazard_above(snap.get(above)):
+        return False
+    if name in _SOFT_DIG_BLOCKS:
+        return _bury_full(blk) and _can_dig_cell(blk, has_pick=False)[0]
+    if name in _GRAVITY_BLOCKS and not _is_waterlogged(blk):
+        card_hit("C-1554", "速埋要挖的沙/沙砾上方无塌落源，按可挖放行")
+        return True
+    return False
+
+
 def _bury_drop(name: str) -> str | None:
+    if name.endswith(("_log", "_wood", "_stem", "_hyphae")):
+        return name if _bury_full({"name": name}) else None
     if name.endswith("_planks") or (name in _GUARANTEED_CAP_DROPS and name in _SOFT_DIG_BLOCKS):
         item = _CAP_DROP_ALIASES.get(name, name)
         if _bury_full({"name": item}):
@@ -1532,8 +1601,13 @@ def _bury_drop(name: str) -> str | None:
 
 
 def _bury_stock(state: "State") -> dict[str, int]:
-    return {name: count for name in _inventory_cap_names(state)
-            if (count := state.count(name)) > 0 and _bury_full({"name": name})}
+    stock = {name: count for name in _inventory_cap_names(state)
+             if (count := state.count(name)) > 0 and _bury_full({"name": name})}
+    # C-1554: a carried log is a usable solid seal, tried only after every preferred cap.
+    for name in _LOG_CAP_BLOCKS:
+        if (count := state.count(name)) > 0 and name not in stock:
+            stock[name] = count
+    return stock
 
 
 def _bury_credit(stock, blk):
@@ -1547,15 +1621,20 @@ def _bury_materials(stock, *, anchor_stock=None, installed_anchor=None, exit_hei
     needs_anchor = anchor_stock is not None
     reclaim = None
     for cap in stock:
-        if stock[cap] <= 0 or not _can_dig_cell({"name": cap}, has_pick=False, allow_planks=True)[0]:
+        if stock[cap] <= 0 or not (cap in _LOG_CAP_BLOCKS
+                                   or _can_dig_cell({"name": cap}, has_pick=False, allow_planks=True)[0]):
             continue
         for anchor in anchor_stock if needs_anchor else (installed_anchor,):
             if needs_anchor and (not anchor_stock[anchor] or stock[anchor] <= int(cap == anchor)):
                 continue
             exit_stock = total - 1 - needs_anchor + bool(_bury_drop(cap))
             if exit_stock >= exit_height:
+                if cap in _LOG_CAP_BLOCKS:
+                    card_hit("C-1554", "无其他封口方块，原木按实心封口放行")
                 return cap, anchor
             if exit_stock == exit_height - 1 and anchor and _bury_drop(anchor):
+                if cap in _LOG_CAP_BLOCKS:
+                    card_hit("C-1554", "无其他封口方块，原木按实心封口放行")
                 reclaim = cap, anchor
     return reclaim
 
@@ -1584,7 +1663,7 @@ def _bury_stepouts(ex, cap: Cell, dim: str) -> tuple[Cell, ...]:
                     dimension=dim, force=True, reason="速埋侧向出坑前核验实底及起跳净空")
     return tuple(
         cell for cell in targets for floor, feet, head in (_landing_cells(cell),)
-        if _bury_full(snap.get(floor)) and _has_dry_clearance(snap.get(feet), snap.get(head))
+        if _bury_bearing(snap, floor) and _has_dry_clearance(snap.get(feet), snap.get(head))
         and _block_name(snap.get((cell[0], y + 2, cell[2]))) in AIR
         and not (is_protected_cell(feet) or is_protected_cell(head))
     )
@@ -1642,6 +1721,7 @@ def _bury_exit_hostiles_isolated(ex, state, st, info) -> bool:
 
 def _bury_shell(snap, cap: Cell, depth: int, *, height=2) -> bool:
     x, y, z = cap
+    cuts = tuple((x, y - d, z) for d in range(1, height + 1))
     for d in range(1, height + 1):
         cell = x, y - d, z
         blk = snap.get(cell)
@@ -1649,12 +1729,11 @@ def _bury_shell(snap, cap: Cell, depth: int, *, height=2) -> bool:
         if d <= depth:
             if name not in AIR or is_protected_cell(cell):
                 return False
-        elif (name not in _SOFT_DIG_BLOCKS or not _bury_full(blk)
-              or not _can_dig_cell(blk, has_pick=False)[0] or is_protected_cell(cell)):
+        elif not _bury_cuttable(snap, cell, cuts) or is_protected_cell(cell):
             return False
     return (
-        _bury_full(snap.get((x, y - height - 1, z))) and _bury_mouth_dry(snap, cap)
-        and all(_bury_full(snap.get((x + dx, y + dy, z + dz)))
+        _bury_bearing(snap, (x, y - height - 1, z)) and _bury_mouth_dry(snap, cap)
+        and all(_bury_bearing(snap, (x + dx, y + dy, z + dz))
                 for dx, dz in _CARDINAL_DIRS for dy in range(-height, 0))
         and all(_block_name(snap.get((x, y + dy, z))) in AIR for dy in (0, 1, 2))
     )
@@ -1666,7 +1745,7 @@ def _plan_emergency_barehand_bury(snap, fx: int, fy: int, fz: int, *, stock=None
     if is_protected_cell(cap) or not _bury_shell(snap, cap, 0):
         return None
     mouths = tuple((fx + dx, fy, fz + dz) for dx, dz in _CARDINAL_DIRS)
-    support = next((cell for cell in mouths if _bury_full(snap.get(cell))), None)
+    support = next((cell for cell in mouths if _bury_bearing(snap, cell)), None)
     anchor = None
     if support is None:
         # _bury_shell proved the full block directly below each possible anchor.
@@ -4142,6 +4221,11 @@ class NightShelter(Skill):
         cooldowns = _shelter_food_cooldowns.setdefault(state, {})
         self._mining_safe_sample = None
         hp_guard: Optional[float] = None
+        # C-1542: surface pits had no damage guard, so a spider inside the mouth chewed through the
+        # wait. Baseline the hurt time at entry so a hit taken on the way in cannot abort, and take
+        # the hp baseline from the first fresh beat so a stale snapshot cannot fake a drop.
+        hurt_at_entry = state.last_hurt_at
+        hp_ref: Optional[float] = None
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
@@ -4166,6 +4250,11 @@ class NightShelter(Skill):
                 state.set_sealed_shelter(None)
                 card_hit("C-1541", f"封口等待发现洞壁壁龛 {gap} 未回填，标记未封严并中止等待")
                 raise Replan("封口避难所洞壁壁龛未回填，退出等待交回重封")
+            if (damage := wait_damage_reason(state, st, hurt_at_entry, hp_ref)):
+                card_hit("C-1542", f"封口坑内被打：{damage}")
+                return "emergency"
+            if _is_finite_num(st.get("health")):
+                hp_ref = float(st["health"]) if hp_ref is None else max(hp_ref, float(st["health"]))
             breach = _shelter_wait_breach(ex, state, st, hp_guard=hp_guard)
             if breach:
                 state.set_sealed_shelter(None)
@@ -5155,7 +5244,8 @@ class NightShelter(Skill):
                 ex, [x + 0.5, float(y), z + 0.5], rng=0.4, timeout=min(_LANDING_MOVE_TIMEOUT_S, remaining),
                 stop_on=("hurt", "death"), phase="shelter_solid_relocate", allow_timeout_fallback=True,
             )):
-                raise self._route_blocked("实心地避难所移位", (target,))
+                card_hit("C-1554", "实心地移位寻路受阻，换下一个候选而不是放弃避险")
+                continue
             check_stance(target)
             state.refresh_inventory(ex.client)
             plan, snap = probe(target)
@@ -5627,6 +5717,12 @@ class NightShelter(Skill):
         snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋前复核承重及四壁")
         plan = _plan_emergency_barehand_bury(snap, *cap, stock=_bury_stock(state))
         if plan is None:
+            # C-1554: a failed precheck re-reads once before giving up; the terrain may have changed.
+            snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋预检失效后重读一次再挖")
+            plan = _plan_emergency_barehand_bury(snap, *cap, stock=_bury_stock(state))
+            if plan is not None:
+                card_hit("C-1554", "速埋承重/壁面预检失效，重读一次后放行开挖")
+        if plan is None:
             reason = "速埋开挖前承重、壁面或材料预检已失效"
             if self.local_cover:
                 raise _local_cover_site_blocked(reason, "脚下两层及四壁、封顶点和背包")
@@ -6013,7 +6109,12 @@ class NightShelter(Skill):
                 raise Replan("无可确认的狭窄矿道，交回逃生或重连复核")
             cap = self._ground_cell(ex, st)
             if cap is None or not _landing_outside_protection(cap, memo_for(state).get_spawn(dimension=dim)):
-                raise _local_cover_site_blocked("未确认保护区外的干地封口站位", "当前脚格与已知出生保护区")
+                # C-1554: an unconfirmed footing gets one more settle and read before giving up.
+                st = self._settle(ex, state)
+                cap = self._ground_cell(ex, st)
+                if cap is None or not _landing_outside_protection(cap, memo_for(state).get_spawn(dimension=dim)):
+                    raise _local_cover_site_blocked("未确认保护区外的干地封口站位", "当前脚格与已知出生保护区")
+                card_hit("C-1554", "就地封口站位未确认，落地重读一次后确认可封口")
             if _bury_misses(state, cap)[1] >= 2:
                 if not (yield from self._retreat_after_bury_misses(ex, state, st, cap)):
                     raise EnvBlocked(

@@ -58,22 +58,31 @@ def _dry_name(block: dict) -> str:
     return name
 
 
+def _unconfirmed_block(block: dict) -> bool:
+    """C-1554: a cell with no name is unread; void air stays a known hazard."""
+    return not bare(block.get("name"))
+
+
 def _standing(ex, cell: Cell, *, snapshot=None, force=False) -> bool:
     if snapshot is None:
         snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)), force=force)
     return _standing_with(lambda pos: mining_block(ex, pos, force=force, snapshot=snapshot), cell)
 
 
-def _standing_with(read_block, cell: Cell) -> bool:
-    floor = _dry_name(read_block(_above(cell, -1)))
-    if floor not in _STABLE:
+def _standing_with(read_block, cell: Cell, *, unknown_ok: bool = False) -> bool:
+    floor_block = read_block(_above(cell, -1))
+    floor = _dry_name(floor_block)
+    if not (unknown_ok and _unconfirmed_block(floor_block)) and floor not in _STABLE:
         return False
     foot_block = read_block(cell)
     feet = _dry_name(foot_block)
     thin_snow = feet == "snow" and _thin_snow(foot_block)
-    if feet not in AIR and feet not in PASSABLE_COVER and feet not in _TUNNEL_LIGHTS and not thin_snow:
+    if (not (unknown_ok and _unconfirmed_block(foot_block))
+            and feet not in AIR and feet not in PASSABLE_COVER and feet not in _TUNNEL_LIGHTS
+            and not thin_snow):
         return False
-    if _dry_name(read_block(_above(cell, 1))) not in AIR:
+    head_block = read_block(_above(cell, 1))
+    if not (unknown_ok and _unconfirmed_block(head_block)) and _dry_name(head_block) not in AIR:
         return False
     if thin_snow:
         card_hit("C-776", "雪层或格边站位确认承重")
@@ -277,35 +286,43 @@ def _in_reach(ex, stand, target: Cell, *, reach: float) -> bool:
     )
 
 
-def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None = None) -> bool:
-    return _observe_excavation(ex, origin, cuts, protected, landing=landing) is not None
+def _safe_excavation(
+    ex, origin: Cell, cuts, protected, *, landing: Cell | None = None, unknown_ok: bool = False,
+) -> bool:
+    return _observe_excavation(ex, origin, cuts, protected, landing=landing, unknown_ok=unknown_ok) is not None
 
 
-def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_air):
+def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_air, unknown_ok=False):
     """Identify a veto and, only if no other veto exists, the exact cells that could clear it."""
     support, roof, *column = _mine_column_cells(landing)
-    floor = _dry_name(read(support))
+    floor_block = read(support)
+    floor = _dry_name(floor_block)
     ceiling = read(roof)
     ceiling_name = _dry_name(ceiling)
+    ceiling_unread = unknown_ok and _unconfirmed_block(ceiling)
     for cut in cuts:
         block = read(cut)
         name = _dry_name(block)
         if not name:
+            if unknown_ok and _unconfirmed_block(block):
+                continue
             return _DescentRejection("cut_fluid" if bare(block.get("name")) else "unobserved")
         if cuttable_stair_gravity(name, block):
-            if ceiling_name not in SOLID_SUPPORT:
+            if ceiling_name not in SOLID_SUPPORT and not ceiling_unread:
                 return _DescentRejection("roof")
         elif name not in AIR and not (
             (name in SOLID_SUPPORT and block.get("diggable") is not False) or cuttable_ground_cover(name, block)
         ):
             return _DescentRejection(f"cut_not_solid:{name}")
-        if name == "void_air":
+        if name == "void_air" and not unknown_ok:
             return _DescentRejection("unobserved")
-    if ceiling_name not in SOLID_SUPPORT | _PATCH_AIR and not cuttable_ground_cover(ceiling_name, ceiling):
+    if not ceiling_unread and ceiling_name not in SOLID_SUPPORT | _PATCH_AIR and not cuttable_ground_cover(
+        ceiling_name, ceiling,
+    ):
         return _DescentRejection("roof")
     holes = []
     reason = None
-    if floor not in SOLID_SUPPORT:
+    if floor not in SOLID_SUPPORT and not (unknown_ok and _unconfirmed_block(floor_block)):
         if floor not in _PATCH_AIR or support in protected:
             return _DescentRejection("support")
         reason = "landing_air"
@@ -314,6 +331,8 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
         block = read(cell)
         raw = bare(block.get("name"))
         name = _dry_name(block)
+        if unknown_ok and _unconfirmed_block(block):
+            continue
         if name in ("", "void_air") or matches_fluid(block):
             return _DescentRejection("face_fluid" if raw and raw != "void_air" else "unobserved")
         elif (repair and cell not in known_air and cell not in protected
@@ -378,7 +397,7 @@ def _patch_descent_faces(ex, state, origin: Cell, landing: Cell, repairs: tuple[
 
 def _observe_excavation(
     ex, origin: Cell, cuts, protected, *, landing: Cell | None = None, force: bool = False,
-    rejected: _DescentRejection | None = None, repair=False, known_air=(),
+    rejected: _DescentRejection | None = None, repair=False, known_air=(), unknown_ok: bool = False,
 ) -> dict[Cell, dict] | None:
     """Return the validated block observations, or None if this cut is unsafe."""
     def reject(reason, repairs=()):
@@ -415,17 +434,30 @@ def _observe_excavation(
         return batch[cell]
 
     for cell in stances:
-        if not _standing_with(read_blk, cell):
+        if not _standing_with(read_blk, cell, unknown_ok=unknown_ok):
             return reject("support")
     if landing is not None:
         if rejected is not None:
-            issue = _descent_obstruction(read_blk, landing, cuts, preserved, repair=repair, known_air=known_air)
+            issue = _descent_obstruction(read_blk, landing, cuts, preserved, repair=repair,
+                                         known_air=known_air, unknown_ok=unknown_ok)
             if issue is not None:
                 return reject(issue.reason, issue.repairs)
         gravity_cuts = any(_dry_name(read_blk(cut)) in STAIR_GRAVITY_BLOCKS for cut in cuts)
+        skip_column = False
+        column_blocks = batch if section_backed else None
+        if unknown_ok:
+            # C-1554: an unread column may be cut onward; known fluid/support still vetoes.
+            column_blocks = {cell: read_blk(cell) for cell in _mine_column_cells(landing)}
+            if any(_unconfirmed_block(block) for block in column_blocks.values()):
+                issue = _descent_obstruction(read_blk, landing, cuts, preserved, repair=False,
+                                             known_air=known_air, unknown_ok=True)
+                if issue is not None:
+                    return reject(issue.reason, issue.repairs)
+                skip_column = True
         try:
-            if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force,
-                                    ground_cover=True, gravity_cuts=gravity_cuts):
+            if not skip_column and not safe_mine_column(
+                ex, landing, blocks=column_blocks, force=force, ground_cover=True, gravity_cuts=gravity_cuts,
+            ):
                 return reject("landing_column")
         except ApiError as exc:
             if exc.code != "not_loaded":
@@ -436,17 +468,23 @@ def _observe_excavation(
         above = _above(cut, 1)
         roof = read_blk(above)
         roof_name = _dry_name(roof)
-        if roof_name not in _STABLE | AIR and not (
+        if not (unknown_ok and _unconfirmed_block(roof)) and roof_name not in _STABLE | AIR and not (
             landing is not None and (
                 cuttable_ground_cover(roof_name, roof) or (above in cuts and cuttable_stair_gravity(roof_name, roof))
             )
         ):
             return reject("roof")
-        if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
-            return reject("face_fluid")
+        for dx, dy, dz in _FACES:
+            face = read_blk((x + dx, y + dy, z + dz))
+            if unknown_ok and _unconfirmed_block(face):
+                continue
+            if not _dry_name(face):
+                return reject("face_fluid")
         block = read_blk(cut)
         allowed = AIR | SOLID_SUPPORT if landing is not None else DIAMOND_ORES
         name = _dry_name(block)
+        if unknown_ok and _unconfirmed_block(block):
+            continue
         if (name not in allowed or (name not in AIR and block.get("diggable") is False)) and not (
             landing is not None and (cuttable_ground_cover(name, block) or cuttable_stair_gravity(name, block))
         ):

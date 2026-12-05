@@ -1640,7 +1640,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             state.refresh_inventory(ex.client)
             if (recovery_status_ok(after_err) if code == "dig_unconfirmed" else
                     grounded_at(after_err, origin) and (not restricted or guarded_status_ok(after_err))):
-                raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
+                # Keep the server code in the veto so callers can tell a stance-level
+                # dig desync (API §4.2) from rock that cannot be cut.
+                raise MineStepUnsafe(
+                    "cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向", reason=code,
+                ) from exc
             raise
         used = bare(result.get("tool"))
         if tool in CONSERVATION_PICKS and used == tool and not (

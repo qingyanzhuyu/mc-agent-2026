@@ -30,6 +30,7 @@ from .landmark_nav import (
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
 from .lava_ledger import LAVA_BLOCKS
 from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
+from .lava_roof import open_covered_source
 from .lava_safety import retreat_from_lava
 from .lava_source_scan import scan_bucket_sources
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
@@ -1453,9 +1454,21 @@ def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=Fal
         if lava_at_stance_edge(ex, fresh, except_source=source):
             continue
         if not _mine_source_in_reach(ex, fresh, source, reach=reach):
-            if not bucket_attempt:
-                memo.record_lava_failure(source, dimension=scope[0])
-            continue
+            # C-1556: a level-0 source one block under a stone roof has no sightline
+            # from the dry ledge; open that single cover block once, then re-check.
+            if not (yield from open_covered_source(
+                ex, state, fresh, source, reach=reach,
+                protected=lambda cell: any(cell == seal for seal in mine_side_trip_seals(state, fresh)),
+            )):
+                if not bucket_attempt:
+                    memo.record_lava_failure(source, dimension=scope[0])
+                continue
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            if (not valid(fresh) or lava_at_stance_edge(ex, fresh, except_source=source)
+                    or not _mine_source_in_reach(ex, fresh, source, reach=reach)):
+                if not bucket_attempt:
+                    memo.record_lava_failure(source, dimension=scope[0])
+                continue
         remember_lava_stance(ex, state, fresh, source)
         if distance > _BUCKET_EYE_REACH:
             card_hit("C-1304", "新岸位通过 4.5 格眼距与体素视线复核后装桶")

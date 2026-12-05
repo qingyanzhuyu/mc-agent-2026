@@ -362,6 +362,49 @@ class DiamondApproachTests(unittest.TestCase):
             self._approach_result(world, ore)
 
 
+class MemoDescentBearingTests(unittest.TestCase):
+    def setUp(self):
+        self.memo = memo_for(DiamondWorld(items={}).session()[1])
+
+    def test_nearest_remembered_ore_column_sets_the_axis_of_a_fresh_shaft(self):
+        for ore, heading in (((0, -40, -12), (0, -1)), ((0, -40, 12), (0, 1)),
+                             ((12, -40, 3), (1, 0)), ((-12, -40, 3), (-1, 0))):
+            with self.subTest(ore=ore):
+                self.memo = memo_for(DiamondWorld(items={}).session()[1])
+                self.memo.record_seen("diamond_ore", "deepslate_diamond_ore", ore)
+                found, remembered = diamond._memo_descent_heading(self.memo, (0, 64, 0))
+                self.assertEqual(found, heading)
+                self.assertEqual(remembered[1], ore)
+                self.assertAlmostEqual(remembered[0], dist((0, 0), (ore[0], ore[2])))
+
+    def test_closer_lateral_column_wins_over_a_far_deep_ore(self):
+        self.memo.record_seen("diamond_ore", "deepslate_diamond_ore", (20, -58, 0))
+        self.memo.record_seen("diamond_ore", "diamond_ore", (0, -20, 4))
+        found, remembered = diamond._memo_descent_heading(self.memo, (0, 64, 0))
+        self.assertEqual((found, remembered[1], remembered[0]), ((0, 1), (0, -20, 4), 4.0))
+
+    def test_ignores_ores_that_cannot_be_a_descent_target(self):
+        cases = {
+            "too_high": (0, 54, -6),          # Only 10 格 below the stance: not a descent target.
+            "above": (0, 70, -6),
+            "too_far": (0, -58, -120),
+            "blocked": (0, -58, -6),
+        }
+        for name, ore in cases.items():
+            with self.subTest(case=name):
+                self.memo = memo_for(DiamondWorld(items={}).session()[1])
+                self.memo.record_seen("diamond_ore", "deepslate_diamond_ore", ore)
+                if name == "blocked":
+                    self.memo.mark_unreachable(ore, category="diamond_ore", reason="test")
+                self.assertEqual(diamond._memo_descent_heading(self.memo, (0, 64, 0)), (None, None))
+
+    def test_only_aims_a_fresh_shaft_from_above_the_diamond_band(self):
+        self.memo.record_seen("diamond_ore", "deepslate_diamond_ore", (0, -58, -6))
+        self.assertEqual(diamond._memo_descent_heading(self.memo, (0, 16, 0)), (None, None))
+        found, remembered = diamond._memo_descent_heading(self.memo, (0, 17, 0))
+        self.assertEqual((found, remembered[1], remembered[0]), ((0, -1), (0, -58, -6), 6.0))
+
+
 class DiamondTests(unittest.TestCase):
     def test_registered_compatible_arguments_and_offline(self):
         self.assertEqual(make("mine_diamond", {"count": 4}).args["count"], 4)
@@ -2412,6 +2455,61 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 1)
         self.assertNotIn(ore, world.blocks)
 
+    @staticmethod
+    def _first_shaft_landing(world, *, ores=()):
+        ex, state = world.session()
+        for ore in ores:
+            memo_for(state).record_seen("diamond_ore", "deepslate_diamond_ore", ore)
+        skill = MineDiamond(count=4)
+        landings = []
+        try:
+            for _ in range(40):
+                if skill.step(ex, state):
+                    break
+                last = skill.last or {}
+                if last.get("op") == "move_to":
+                    landings.append(tuple(map(floor, last["pos"])))
+                    break
+        except (EnvBlocked, Replan):
+            pass
+        finally:
+            skill.abort()
+        return landings
+
+    def test_first_shaft_step_follows_a_remembered_ore_column_not_the_default_heading(self):
+        # A shaft drifts ~1 格 per 2 levels, and the radar never reaches a remembered ore
+        # 80 格 below the surface (64 格 3D). The fresh-shaft bearing has to.
+        blocks = {(x, y, z): "stone" for x in range(-6, 7) for y in range(54, 64) for z in range(-8, 8)}
+        world = ProspectWorld(start=(0.5, 64.0, 0.5), blocks=blocks, exposures={})
+        self.assertEqual(self._first_shaft_landing(world, ores=[(0, -16, -10)]), [(0, 63, -1)])
+
+    def test_every_unconfirmed_cut_is_a_stance_sync_stall_not_a_shallow_one(self):
+        # API §4.2: dig_unconfirmed means the server did not accept the break (position out of
+        # sync), not that the rock cannot be cut. Four such vetoes must not be reported as a
+        # shallow/terrain stall that cools the shaft, and the retry must be short.
+        class UnconfirmedWorld(DiamondWorld):
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                raise ApiError("dig_unconfirmed", "server did not confirm breaking stone")
+
+        blocks = {(x, y, z): "stone" for x in range(-4, 5) for y in range(50, 67) for z in range(-4, 5)}
+        blocks[(0, 63, 0)] = blocks[(0, 64, 0)] = "air"
+        world = UnconfirmedWorld(items={IRON: 1}, blocks=blocks, picks={IRON: 250}, held=IRON)
+        world.st["pos"] = [0.5, 63.0, 0.5]
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineDiamond(count=4), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "dig_stance_sync")
+        self.assertEqual(caught.exception.wake_on, "cooldown")
+        self.assertAlmostEqual(caught.exception.retry_after_s, diamond._DIG_UNCONFIRMED_RETRY_S)
+        self.assertGreaterEqual(ex.acts.count("dig"), 6, ex.acts)
+
+    def test_first_shaft_step_still_heads_east_without_a_remembered_ore(self):
+        blocks = {(x, y, z): "stone" for x in range(-6, 7) for y in range(54, 64) for z in range(-8, 8)}
+        world = ProspectWorld(start=(0.5, 64.0, 0.5), blocks=blocks, exposures={})
+        self.assertEqual(self._first_shaft_landing(world), [(1, 63, 0)])
+
     def test_descent_does_not_use_a_known_diamond_as_stair_support(self):
         ore = (1, -22, 0)
         blocks = {(x, y, z): "deepslate" for x in range(-3, 5)
@@ -2627,7 +2725,8 @@ class DiamondTests(unittest.TestCase):
         self.addCleanup(skill.abort)
         self.assertFalse(skill.step(ex, state))
         self.assertEqual(skill.last["op"], "dig")
-        world.st["nearest_hostile"] = {"name": "zombie", "dist": 10}
+        # C-1554: >8 blocks no longer pauses night work; an in-range unproven foe still does.
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 7.0}
 
         with self.assertRaises(EnvBlocked) as paused:
             drive(skill, ex, state)

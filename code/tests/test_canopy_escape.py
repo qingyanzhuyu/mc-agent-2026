@@ -490,7 +490,7 @@ class CanopyEscapeTests(unittest.TestCase):
                 self.assertEqual(result.skills_replan, 3)
                 self.assertFalse(world.calls)
 
-    def test_failed_withdraw_landing_exhausts_both_stands_and_records_backoff(self):
+    def test_failed_withdraw_landing_exhausts_the_stand_budget_and_records_backoff(self):
         chest = (7, 64, 0)
         # The gateway reports feet down on the crown, but the skill cannot confirm safe support.
         world = GridWorld(blocks={
@@ -503,7 +503,9 @@ class CanopyEscapeTests(unittest.TestCase):
         with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
             with self.assertRaisesRegex(EnvBlocked, "未确认安全落地") as blocked:
                 drive(_reach_chest_for_withdraw(ex, state, world.status(), chest), ex)
-        self.assertEqual(move.call_count, 2)
-        self.assertNotEqual(move.call_args_list[0].kwargs["pos"], move.call_args_list[1].kwargs["pos"])
+        # C-1554: any standable cell within four blocks counts, so the budget is four stands.
+        self.assertEqual(move.call_count, 4)
+        stands = [tuple(call.kwargs["pos"]) for call in move.call_args_list]
+        self.assertEqual(len(set(stands)), 4)
         self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
         self.assertTrue(withdraw_on_backoff(state, "overworld", chest, origin))

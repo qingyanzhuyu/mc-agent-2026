@@ -208,8 +208,9 @@ class WoodRecoveryTests(unittest.TestCase):
         skill = make("gather_wood", {"count": 1})
         with self.assertRaises(EnvBlocked):
             drive(skill, ex, state)
+        # 同站位恢复后第三次寻路失败即挂起（C-1540），不再遍历剩余树簇。
         self.assertEqual([args["pos"] for name, args in world.calls if name == "move_to"],
-                         [[6, 64, 0], [9, 64, 0], [12, 64, 0], [15, 64, 0]])
+                         [[6, 64, 0], [9, 64, 0], [12, 64, 0]])
         self.assertEqual(skill.last["error_code"], "path_not_found")
         self.assertEqual(state.count("oak_log"), 0)
 

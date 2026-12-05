@@ -17,6 +17,7 @@ from .landmark_nav import SURFACE_LAVA_MIN_Y
 from .lava_mine_route import (
     cut_lava_bank_step, dry_lava_retreat, lava_cut_plan, seal_tunnel_flow, walk_recorded_lava_route,
 )
+from .lava_roof import covered_source_roof, open_covered_source
 from .lava_tunnel import lava_underground
 from .mine_exit_steps import supported_gravity_floor
 from .mine_return import is_underground_in_mine, record_mine_trail, recorded_mine_waypoints
@@ -291,6 +292,7 @@ class _Expedition:
         self.seals = set(mine_side_trip_seals(state, status))
         self.exit_uses = (shelter_at_stance(state, status) or {}).get("exit_pick_uses", 0)
         self.plugs_left = _MAX_TUNNEL_PLUGS
+        self.roof_cuts: set[tuple[int, int, int]] = set()
 
     def check(self, st, here=None):
         if (self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch
@@ -416,6 +418,28 @@ class _Expedition:
         if retreat and gap > 1:
             card_hit("C-1244", "两到三格外已确认眼距、视线和干燥退路，不再凿近")
         return retreat
+
+    def _open_roof(self, status, here, source, trail):
+        """C-1556: a covered source is invisible, not unreachable; cut its cover once."""
+        ex, state = self.ex, self.state
+        if not self.bucket or source in self.roof_cuts:
+            return False
+        if not 1 <= here[1] - source[1] <= 2 or not dry_footing(ex, here, SOLID_SUPPORT):
+            return False
+        if len(trail) < 2 or not dry_lava_retreat(ex, here, trail[-2], allowed_sources=(source,)):
+            return False
+        if covered_source_roof(ex, status, source) is None:
+            return False
+        allowed = yield from self._budget_for_step(here, len(trail), 1)
+        if not (yield from open_covered_source(
+            ex, state, status, source,
+            allowed_picks=allowed,
+            protected=lambda cell: _protected(state, cell) or cell in self.seals,
+        )):
+            return False
+        self.roof_cuts.add(source)
+        card_hit("C-1556", f"岩浆源 {source} 在脚下一格且被整块岩体封顶，从干地侧挖开盖板再装桶")
+        return True
 
     def _try_step(self, here, step, source, *, protected, trail_len, surface):
         ex, state = self.ex, self.state
@@ -599,6 +623,12 @@ class _Expedition:
                 if self._work_bank(status, here, source, trail):
                     card_hit("C-1140", f"抵达可工作干燥站位 {here}，重新确认岩浆源 {source}")
                     return
+                if (yield from self._open_roof(status, here, source, trail)):
+                    status = state.refresh_status(ex.client, max_age_s=0)
+                    self.check(status, here)
+                    if self._work_bank(status, here, source, trail):
+                        card_hit("C-1556", f"挖开有顶岩浆源 {source} 的盖板后，{here} 成为可装桶岸位")
+                        return
                 descending = y > layer
                 rising = y < source[1] or (y == source[1] and _gap(here, source) <= 4)
                 grades = (-1, 0) if descending else (1, 0) if rising else (0,)
