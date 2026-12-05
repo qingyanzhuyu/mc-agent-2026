@@ -115,7 +115,8 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         RuntimeToggleSkill.is_blocked = False
 
     def _fresh_state(self, **st_overrides) -> State:
-        cfg = replace(RuntimeConfig(), model_timeout_s=8.0, model_min_interval_s=0.001)
+        cfg = replace(RuntimeConfig(), model_timeout_s=8.0, model_min_interval_s=0.0,
+                      model_objective_wait_s=0.05)
         state = State(cfg)
         base = {"ready": True, "alive": True, "health": 20, "food": 20, "is_day": True, "pos": [0.5, 64.0, 0.5]}
         base.update(st_overrides)
@@ -139,7 +140,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         )
         with (
             patch.object(planner._strategy, "rule_objective", return_value=None) as rule_objective,
-            patch("mcagent.loop.strategy.dispatch_async_objective") as dispatch,
+            patch("mcagent.loop.strategy_async.dispatch_async_objective") as dispatch,
         ):
             triggers = []
             for _ in range(10):
@@ -412,6 +413,8 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
             EnvBlocked("无树", missing_predicate="wood", searched_volume="r16", wake_on="chunk_moved"),
             st2,
         )
+        # C-1565：模型目标粘性期内首次环境阻塞不换，连续第二次才交给模型改选。
+        p2.select(st2, [])
         p2.select(st2, [])
         self._wait_worker(p2)
         self.assertIn("env_blocked", [r["trigger"] for r in rows2])
@@ -423,8 +426,9 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         self._wait_worker(p3)
         attempt = p3.select(st3, [])  # 采纳 mine_stone，推进其前置步骤
         self.assertEqual(len(calls), 1)
-        self.clock.advance(125.0)
-        p3.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=125.0)
+        # 模型目标有 3 分钟粘性；跨过粘性期后超预算才会触发换目标。
+        self.clock.advance(181.0)
+        p3.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=181.0)
         p3.select(st3, [])
         self._wait_worker(p3)
         self.assertEqual(len(calls), 2)

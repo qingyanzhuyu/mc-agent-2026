@@ -134,8 +134,12 @@ class HungerGuardFoodRecheckTests(unittest.TestCase):
     def planner(self, world):
         return RulePlanner(clock=lambda: self.now, station_client=world)
 
-    def _world(self):
+    def _world(self, *, hostile=False):
         world = FoodWorld(health=5, food=17)
+        if hostile:
+            # Outside the 12-block relocation clearance but inside the 16-block food guard:
+            # cover is considered, rather than taking C-1555's clear-day work handoff.
+            world.st["nearest_hostile"] = {"name": "zombie", "dist": 14.0, "pos": [14.5, 64.0, 0.5], "id": 7}
         _, state = world.session()
         rules = self.planner(world)
         # GatherFood is hung on food_source; its cooldown keeps this guard from re-dispatching it.
@@ -143,7 +147,7 @@ class HungerGuardFoodRecheckTests(unittest.TestCase):
         return world, state, rules
 
     def test_cover_failure_offers_a_food_scout_before_the_bare_idle(self):
-        _, state, rules = self._world()
+        _, state, rules = self._world(hostile=True)
         with patch("mcagent.loop.hunger_guard._cover_skill", return_value=None):
             decision = choose_hunger_guard(rules, state)
         self.assertIsNotNone(decision)

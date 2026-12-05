@@ -97,6 +97,21 @@ class NetherStickyTests(unittest.TestCase):
         self.assertEqual(decision.objective.goal_id, "enter_the_nether")
         self.assertEqual(decision.skill.name, "build_and_enter_portal")
 
+    def test_model_menu_keeps_the_carried_frame_gate(self):
+        fixture = _StickyFixture(self)
+        inv = fixture.state.inventory
+        fixture.state.set_inventory({**inv, "items": [
+            *inv["items"], {"name": "honeycomb", "count": 1}, {"name": "copper_block", "count": 1},
+        ]})
+        planner = fixture.planner()
+
+        with patch.object(planner._strategy, "_nether_portal_sticky", return_value=False):
+            ungated = planner.build_context(fixture.state)
+        self.assertIn("wax_on", [c.goal_id for c in ungated.eligible_goals])
+
+        menu = planner.build_context(fixture.state)
+        self.assertEqual([c.goal_id for c in menu.eligible_goals], ["enter_the_nether"])
+
     @staticmethod
     def _block_portal(planner, fixture):
         first = planner.select(fixture.state, [])

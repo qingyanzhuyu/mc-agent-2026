@@ -48,7 +48,7 @@ from .pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
-    SkillFallbackRetry,
+    SkillFallbackRetry, await_objective_decision,
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
 )
 
@@ -83,6 +83,15 @@ _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
 }
 _REPEAT_ENV_BLOCK_LIMIT = 3
 _REPEAT_ENV_HOLD_S = 1200.0
+# C-1565：这些边界先把失败原因交给模型同步选目标（最多 6 秒），失败才回规则。
+_SYNC_OBJECTIVE_TRIGGERS = _SIDE_TRIP_EXITS | {
+    "initial", "goal_achieved", "respawn", "day_night_changed", "env_blocked", "no_tactical_skill",
+}
+_LLM_HOLD_RELEASE_TRIGGERS = frozenset({"goal_achieved", "respawn"})
+_LLM_HOLD_ASK_TRIGGERS = frozenset({"no_tactical_skill", "day_night_changed"})
+_LLM_OBJECTIVE_HOLD_S = 180.0
+_OBJECTIVE_ASK_LIMIT = 60
+_OBJECTIVE_ASK_WINDOW_S = 3600.0
 # C-1537：主线停滞判定的目标集合与「失败」结局；支线轮换只在这些主线连败后介入。
 _STALL_MAINLINE_GOALS = frozenset({
     FULL_DIAMOND_ARMOR, "shiny_gear", "prep_diamond_pickaxe", "mine_diamond",
@@ -197,6 +206,11 @@ class StrategyOrchestrator:
         self._skill_fallback_retry = SkillFallbackRetry()
         self.goal_revision = 0
         self._goal_changes: dict[str, tuple[int, str]] = {}
+        # C-1565：模型目标粘性、环境阻塞计数与每小时调用额度。
+        self._llm_hold_until = float("-inf")
+        self._llm_hold_goal: Optional[str] = None
+        self._llm_env_block_streak = 0
+        self._objective_ask_log: deque[float] = deque()
         if self.scheduler is not None:
             planner.rules._on_goal_unavailable = self._on_goal_unavailable
 
@@ -254,12 +268,47 @@ class StrategyOrchestrator:
         if self.current_objective is None or self.current_objective.goal_id == goal_id:
             self._reset_empty_retry()
 
+    def objective_ask_allowed(self, state: State, now: float, *, ignore_interval: bool = False) -> bool:
+        """C-1565：每小时最多 60 次目标调用，且两次调用间隔不小于 model_min_interval_s。"""
+        log = self._objective_ask_log
+        while log and now - log[0] >= _OBJECTIVE_ASK_WINDOW_S:
+            log.popleft()
+        if len(log) >= _OBJECTIVE_ASK_LIMIT:
+            card_hit("C-1565", f"目标模型调用达到每小时 {_OBJECTIVE_ASK_LIMIT} 次上限，改回规则")
+            return False
+        if not ignore_interval and log and now - log[-1] < max(0.0, float(state.config.model_min_interval_s)):
+            return False
+        return True
+
+    def note_objective_ask(self, now: float) -> None:
+        self._objective_ask_log.append(float(now))
+
+    def llm_objective_held(self, state: State, now: float) -> bool:
+        """C-1565：模型选定的目标至少保持 3 分钟，规则不得替换。"""
+        obj = self.current_objective
+        if obj is None or obj.source != "llm" or self._llm_hold_goal != obj.goal_id:
+            return False
+        if now >= self._llm_hold_until:
+            return False
+        spec = self.planner.rules.ledger_map.get(obj.goal_id)
+        return not (spec is not None and is_goal_achieved(spec, state, self.planner.rules.completed_advancements))
+
+    def release_llm_hold(self) -> None:
+        self._llm_hold_until = float("-inf")
+        self._llm_hold_goal = None
+        self._llm_env_block_streak = 0
+
     def apply_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         self.current_objective = obj
         self._reset_objective_tracking()
         if obj is not None:
             self._reset_empty_retry()
-            self._last_objective_decision_at = self.clock() if now is None else float(now)
+            decided_at = self.clock() if now is None else float(now)
+            self._last_objective_decision_at = decided_at
+            if obj.source == "llm":
+                self._llm_hold_until = decided_at + _LLM_OBJECTIVE_HOLD_S
+                self._llm_hold_goal = obj.goal_id
+                self._llm_env_block_streak = 0
 
     def _reset_objective_tracking(self) -> None:
         self._last_side_core_check = float("-inf")
@@ -566,7 +615,7 @@ class StrategyOrchestrator:
 
         Side trips used to win the menu while the bot carried a ready frame; after the
         first interrupted build it wandered into wax/trials/axolotl and never came back.
-        Safety preemption stays outside this method; sleep is kept in ``rule_objective``.
+        Safety preemption stays outside this method.
         """
         rules = self.planner.rules
         spec = rules.ledger_map.get("enter_the_nether")
@@ -577,6 +626,20 @@ class StrategyOrchestrator:
         return (state.count("obsidian") >= 10
                 and portal_igniter(state) is not None
                 and not is_goal_achieved(spec, state, rules.completed_advancements))
+
+    @staticmethod
+    def _portal_objective_candidates(
+        candidates: Sequence[objective.ObjectiveCandidate],
+    ) -> list[objective.ObjectiveCandidate]:
+        nether = next((c for c in candidates if c.goal_id == "enter_the_nether"), None)
+        if nether is None or not nether.prereqs_met:
+            # C-1553: wait for the portal recheck rather than dispatching side trips.
+            card_hit("C-1553", "黑曜石与点火物已齐：下界门暂挂，等复核而不改派支线")
+            return []
+        kept = [c for c in candidates if c.goal_id == "enter_the_nether" or c.sleep_now
+                or c.progression_priority == PICK_RESTORE_PRIORITY]
+        card_hit("C-1553", f"黑曜石与点火物已齐：锁住下界门，只保留 {len(kept)} 个候选")
+        return kept
 
     def _first_iron_exclusions(self, state: State) -> set[str]:
         excluded = self.planner.rules.first_iron_exclusions(state)
@@ -631,16 +694,9 @@ class StrategyOrchestrator:
         if not candidates:
             return None
         if direct_goal is None and self._nether_portal_sticky(state):
-            nether = next((c for c in candidates if c.goal_id == "enter_the_nether"), None)
-            if nether is None or not nether.prereqs_met:
-                # C-1553: do not spend the environment block on wax/trials/axolotl; the
-                # generic retry loop re-checks this stance within the 120 s block TTL.
-                card_hit("C-1553", "黑曜石与点火物已齐：下界门暂挂，等复核而不改派支线")
+            candidates = self._portal_objective_candidates(candidates)
+            if not candidates:
                 return None
-            candidates = [c for c in candidates
-                          if c.goal_id == "enter_the_nether" or c.sleep_now
-                          or c.progression_priority == PICK_RESTORE_PRIORITY]
-            card_hit("C-1553", f"黑曜石与点火物已齐：锁住下界门，只保留 {len(candidates)} 个候选")
 
         focused = set(normalize_goal_ids(p.target_goal))
         memo = memo_for(state)
@@ -752,7 +808,7 @@ class StrategyOrchestrator:
 
     def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
         if (self.planner.target_goal or state.inventory_dirty
-                or self._nether_portal_sticky(state)):
+                or self._nether_portal_sticky(state) or self.llm_objective_held(state, now)):
             # C-1553: a carried frame outranks a roadside taming side trip too.
             return None
         held = has_taming_items(state)
@@ -782,13 +838,13 @@ class StrategyOrchestrator:
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
         current_objective_elapsed_s: Optional[float] = None, now: Optional[float] = None,
-        exclude_goals: Collection[str] = (),
+        exclude_goals: Collection[str] = (), failure_hint: str = "",
     ) -> DecisionContext:
         p = self.planner
         t_now = self.clock() if now is None else float(now)
         obj = self.current_objective if current_objective is None else current_objective
         obj_elapsed = self.current_objective_elapsed(t_now) if current_objective_elapsed_s is None else float(current_objective_elapsed_s)
-        return build_decision_context(
+        ctx = build_decision_context(
             state, ledger=p.rules.ledger, registry=p.registry, min_verified=p.min_verified,
             include_stages=p.rules.include_stages, focus_goals=p.target_goal,
             completed_advs=p.rules.completed_advancements, ep_goal_fails=p.rules.ep_goal_fails,
@@ -805,7 +861,14 @@ class StrategyOrchestrator:
             abandoned_goals=p.rules._abandoned_goals | self.side_trip_holds(t_now),
             exclude_goals=(set(exclude_goals) | self.active_expansion_holds(state, t_now)
                            | self._first_iron_exclusions(state) | self._held_goal_ids(t_now)),
+            goal_success=self.goal_success.rates(p.rules.telemetry),
+            goal_failures=self._last_failure_detail,
+            extra_fields={"当前目标最近失败": failure_hint} if failure_hint else None,
         )
+        if ctx.eligible_goals and self._nether_portal_sticky(state):
+            # The synchronous model path must honor the same carried-frame gate as rules.
+            ctx = replace(ctx, eligible_goals=tuple(self._portal_objective_candidates(ctx.eligible_goals)))
+        return ctx
 
     def emit_objective_telemetry(
         self, *, trigger: str, source: str, obj: Optional[Objective], ms: float,
@@ -1041,11 +1104,16 @@ class StrategyOrchestrator:
             )
             rule_obj = None if fresh_llm else self.rule_objective(state, exclude_goals=excluded, now=now)
             unchanged = rule_obj is None or rule_obj.goal_id == replaced_gid
-            if fresh_llm or (landmark.observed and unchanged):
+            # C-1565：模型目标粘性期内，新地标机会交给模型复核，不让规则直接替换。
+            llm_hold = self.llm_objective_held(state, now)
+            review = (fresh_llm or (landmark.observed and (unchanged or llm_hold))
+                      or (landmark.unlocked and llm_hold))
+            if review:
                 # Do not restart the budget or the tactical plan to review a new alternative.
                 if landmark.unlocked and dispatch_async_objective(
                     self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
-                    now=now, landmark_goals=landmark.unlocked, exclude_goals=excluded,
+                    now=now, landmark_goals=frozenset() if llm_hold else landmark.unlocked,
+                    exclude_goals=excluded,
                 ):
                     self._last_landmark_trigger_at = now
                 return False
@@ -1093,6 +1161,41 @@ class StrategyOrchestrator:
                 p.rules.ep_goal_elapsed[spec.id] = max(p.rules.ep_goal_elapsed.get(spec.id, 0.0), prev_obj.budget_s)
                 excluded.add(spec.id)
 
+        # C-1565：模型目标粘性。规则不能在这 3 分钟内把它换掉；只有达成、连续两次环境阻塞、
+        # 死亡重生或安全抢占（安全分支在 select 里先返回）才释放。
+        llm_held = self.llm_objective_held(state, now)
+        if llm_held:
+            if trigger == "env_blocked":
+                self._llm_env_block_streak += 1
+                if self._llm_env_block_streak < 2:
+                    card_hit("C-1565", f"LLM 目标 {replaced_gid} 粘住：首次环境阻塞不换")
+                    return False
+                self.release_llm_hold()
+                llm_held = False
+            elif trigger in _LLM_HOLD_RELEASE_TRIGGERS:
+                self.release_llm_hold()
+                llm_held = False
+            elif trigger not in _LLM_HOLD_ASK_TRIGGERS:
+                card_hit("C-1565", f"LLM 目标 {replaced_gid} 粘住，规则不换（trigger={trigger}）")
+                return False
+
+        # C-1565：目标级边界先把失败原因交给模型，最多等 6 秒；失败或超时才用规则。
+        asked_sync = False
+        if p.strategy == "llm" and trigger in _SYNC_OBJECTIVE_TRIGGERS:
+            asked_sync = True
+            ask_failure = (failure_detail if failure_detail is not None
+                           else self._last_failure_detail.get(replaced_gid or "", ""))
+            adopted = await_objective_decision(
+                self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
+                now=now, exclude_goals=excluded, failure_hint=ask_failure,
+            )
+            if adopted is not None:
+                card_hit("C-1565", f"LLM 同步选目标被采纳 {adopted.goal_id}（trigger={trigger}）")
+                return True
+            if llm_held:
+                card_hit("C-1565", f"LLM 未给出新目标，保留 {replaced_gid}")
+                return False
+
         timed_out = trigger == "budget_exceeded"
         if landmark is None:
             rule_obj = self.rule_objective(
@@ -1127,7 +1230,7 @@ class StrategyOrchestrator:
         )
         if self._side_trip() is not None or leaving_trip:
             invalidate_pending_async(self, "landmark_side_trip")
-        elif p.strategy == "llm":
+        elif p.strategy == "llm" and not asked_sync:
             dispatch_async_objective(
                 self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
                 now=now, exclude_goals=excluded,
@@ -1313,11 +1416,13 @@ class StrategyOrchestrator:
             failed_gid, fired_trigger = self.current_objective.goal_id, "no_tactical_skill"
             missed_goals.add(failed_gid)
             card_hit("C-1343", f"原 C-1315：{failed_gid} 无可执行步骤，同拍复核下一个目标")
-            self._switch_objective(
+            if not self._switch_objective(
                 state, trigger=fired_trigger, old_outcome="no_skill", now=now, exclude_goals=missed_goals,
                 failure_kind="none" if expanded.cooldown_blocked else classify_failure_kind("", expanded.reason),
                 failure_detail=expanded.reason,
-            )
+            ):
+                # C-1565：模型目标仍在粘性期内且模型没有改选，保留它，不再用规则连撞。
+                break
 
         if (self.current_objective is None and shelter_fallback is None
                 and self._nether_portal_sticky(state)):
