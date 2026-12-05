@@ -1086,11 +1086,19 @@ class _UseShortTread(Exception):
 
 
 class _KnownRoute:
-    """Move-only adapter: the legacy helper cannot excavate or place blocks."""
+    """Movement-only adapter: the legacy helper cannot excavate or place blocks."""
 
     def __init__(self, guard, *, resuming):
         self.guard, self.client = guard, guard.ex.client
         self.resuming = resuming
+
+    @property
+    def _preempt_epoch(self):
+        return self.guard.ex._preempt_epoch
+
+    def control(self, **keys):
+        self.guard.check()
+        return self.guard.ex.control(**keys)
 
     def move_to(self, *, pos, rng, timeout=10, **kwargs):
         _, origin = self.guard.landing()
@@ -1099,12 +1107,19 @@ class _KnownRoute:
             # Even an uphill target can make the long-range pathfinder descend first.
             card_hit("C-105", "续爬拒绝旧锚点长寻路，改核验相邻阶梯")
             raise _UseShortTread
-        if target[1] <= origin[1] or sum(abs(origin[i] - target[i]) for i in (0, 2)) <= 1:
+        if rng == 0 and target == origin:
+            pass  # The short-stair recovery can recenter in place.
+        elif rng == 0 and mine_return._stair_edge(target, origin):
+            checks = steps._transition(origin, target)
+            if not steps._open_transition(origin, target, steps.read(self.guard.ex, checks, force=True)):
+                raise Replan("记录矿梯的相邻踏格已不通") from ApiError("path_not_found", "blocked tread")
+        elif target[1] <= origin[1] or sum(abs(origin[i] - target[i]) for i in (0, 2)) <= 1:
             raise _UseShortTread
         try:
             kwargs.setdefault("retries", 0)
+            kwargs.setdefault("stop_on", steps.exit_stop_on(self.guard.state))
             return attempt_cell_action(self.guard.state, "move_to", target, lambda: self.guard.ex.move_to(
-                pos=pos, rng=rng, timeout=min(timeout, 10), stop_on=steps.exit_stop_on(self.guard.state), **kwargs))
+                pos=pos, rng=rng, timeout=min(timeout, 10), **kwargs))
         except (ApiError, Replan) as err:
             if failure(err)[0] not in steps.MOVE_ERRORS or mine_return._is_preemption(err):
                 raise
@@ -1158,9 +1173,23 @@ def _follow_known(guard, mine, cell, *, resuming, ascent):
                 yield record
                 if (record.get("result") or {}).get("interrupted_by"):
                     continue  # Let guard.flow check the receipt; a partial move is not a verified waypoint.
+                if record["op"] not in ("move_to", "mine_trail_step_confirmed") or (
+                    record.get("reason") == "mine_trail_recenter"
+                ):
+                    continue  # A control receipt can precede the confirmed landing.
                 current = guard.landing()[1]
                 if record.get("error_code"):
+                    if record.get("retry_trail"):
+                        continue
                     break
+                if record.get("retry_trail") and current[1] == cell[1]:
+                    if current == cell:
+                        continue
+                    if mine_return._stair_edge(current, cell):
+                        mine.approaches[current] = cell
+                        mine.walked.add(current)
+                        cell = current
+                        continue
                 if current[1] <= cell[1]:
                     # The helper closes here without resuming to record this hop.
                     if (ascent and ascent[-1] == cell and record.get("reason") == "return_mine_trail"

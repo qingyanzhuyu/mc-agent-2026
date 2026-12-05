@@ -1,6 +1,7 @@
 """A surface-confirmed ascent can preserve a deep shaft across mining skills."""
 import unittest
 
+from mcagent.client import ApiError
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shaft import cool_shaft_entry, navigate_to_shaft, saved_shaft_route
 from mcagent.skills.sightline import block_cell
@@ -49,6 +50,32 @@ class MineReturnShaftTests(unittest.TestCase):
 
         drive(navigate_to_shaft(ex, state, target_y=-58), ex)
         self.assertEqual(block_cell(state.pos), ASCENT[0])
+
+    def test_failed_shortcut_retries_recorded_treads_without_cutting_new_stairs(self):
+        for error, progress in (("path_not_found", 0), (None, 0), ("path_not_found", 3)):
+            with self.subTest(error=error, progress=progress):
+                world, ex, state = self.session()
+                move = world.move_to
+                attempts = []
+
+                def short_moves_only(*args, pos, rng=1, **kwargs):
+                    target = block_cell(pos)
+                    attempts.append((target, rng))
+                    if abs(target[0] - block_cell(world.st["pos"])[0]) > 1:
+                        if error:
+                            world.st["pos"] = list(center(ASCENT[progress]))
+                            raise ApiError(error, "cannot path to the distant tread")
+                        return {"pos": list(world.st["pos"])}
+                    return move(*args, pos=pos, rng=rng, **kwargs)
+
+                world.move_to = short_moves_only
+                records = drive(ReturnToSurface(), ex, state, max_steps=120)
+                self.assertGreater(attempts[0][0][0], 1)
+                self.assertEqual(attempts[1:], [(cell, 0) for cell in ASCENT[progress + 1:]])
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("mine_surface_tread", [record.get("reason") for record in records])
+                self.assertEqual(saved_shaft_route(memo_for(state).get_mine_shaft()), ASCENT[::-1])
 
     def test_ranged_move_saves_actual_lower_exit_not_unreached_waypoint(self):
         world, ex, state = self.session()
