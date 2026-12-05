@@ -395,7 +395,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     if pick == "diamond_pickaxe":
                         self.assertEqual(step.path_cost, cost)
 
-    def test_ready_score_goals_overtake_a_diamond_pickaxe_that_still_needs_diamonds(self):
+    def test_ready_score_goals_outrank_the_earned_diamond_pickaxe_rebuild(self):
         core = "prep_diamond_pickaxe"
         completed = {
             f"minecraft:story/{adv}" for adv in
@@ -440,11 +440,12 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 candidates, suspended = collect_objective_candidates(state, completed_advs=completed)
                 eligible = [c.goal_id for c in candidates]
                 ranked = [s.step_goal.id for s in rank_actionable_goals(state, GOALS, completed_advs=completed)]
-                self.assertIn(core, eligible)
+                # C-1562: the earned diamond pick is no longer a strategic target, but its
+                # tactical rebuild still competes in the ranked step list.
+                self.assertNotIn(core, eligible)
                 ready = missing is None and xp > 0 and hostile is None
                 if ready:
                     self.assertIn(goal_id, eligible, suspended)
-                    self.assertLess(eligible.index(goal_id), eligible.index(core))
                     self.assertLess(ranked.index(goal_id), ranked.index(core))
                 else:
                     self.assertNotIn(goal_id, eligible)

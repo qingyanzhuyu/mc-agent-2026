@@ -179,7 +179,8 @@ from .flee_retry import (
     take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
-from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
+from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, earned_pick_target_redundant,
+                           focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_chest import chain_chest_fill, goal_chest_fill
@@ -4077,6 +4078,12 @@ class RulePlanner:
         for gid in (*DIAMOND_GEAR_PHASES, "mine_diamond"):
             goal = self.ledger_map.get(gid)
             if goal not in self.active_goals or is_goal_achieved(goal, state, self.completed_advancements):
+                continue
+            if (gid == "prep_diamond_pickaxe" and not self.target_goal
+                    and earned_pick_target_redundant(
+                        gid, state, self.completed_advancements, memo_for(state),
+                    )):
+                card_hit("C-1562", "已拿成就，跳过重造钻石镐")
                 continue
             if gid == FULL_DIAMOND_ARMOR and self._defer_local_full_diamond_armor(state):
                 card_hit("C-1077", "黑曜石或下界尚待推进，全套钻甲交还目标排序")
