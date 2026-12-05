@@ -33,7 +33,6 @@ from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, choose_food_scout, choose_food_survey,
-    relocation_routes_blocked,
 )
 from .opening_window import OPENING_LOGS
 
@@ -261,14 +260,6 @@ def choose_low_food_work(rules, state: State, st: Mapping):
     return work
 
 
-def _food_recheck_idle(reason: str):
-    from .policy import PlanDecision
-
-    return PlanDecision(None, "idle", reason, objective_deferred=True,
-                        idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
-                        cooldown_remaining_s=FOOD_RECHECK_S)
-
-
 def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelter=None):
     """夹在紧急脱险之后、任何主动目标之前：残血无粮/重生无粮先封口或先补粮。"""
     from .policy import PlanDecision
@@ -350,19 +341,6 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
         if gather is not None:
             card_hit("C-1515", "残血无粮且白天 16 格无敌怪，先补粮")
             return PlanDecision(gather, "rule", reason, objective_deferred=True)
-        # C-1549：补粮派不出时先把两条外迁路线试完；两条都尝试过且仍在冷却/被判不可用
-        # 时保留 food_recheck 唤醒（新食源地标能立刻叫醒）。
-        if (scout := choose_food_scout(rules, state, st)) is not None:
-            card_hit("C-1549", "残血无粮，白天安全但补粮派不出，先短程换位寻粮")
-            return PlanDecision(scout, "rule", "残血无粮：补粮派不出，换站位继续寻粮",
-                                objective_deferred=True, environment_recovery=True)
-        if (survey := choose_food_survey(rules, state, st)) is not None:
-            card_hit("C-1549", "残血无粮，白天安全但短探也不可用，派扇区外迁寻粮")
-            return PlanDecision(survey, "rule", "残血无粮：补粮派不出，短探也不可用，分扇区外迁寻粮",
-                                objective_deferred=True, environment_recovery=True)
-        if relocation_routes_blocked(rules, state):
-            card_hit("C-1549", "残血无粮：两条外迁路线都已尝试且不可用，标记环境停滞等脱困")
-            return _food_recheck_idle("残血无粮：补粮与外迁都不可用，等待脱困条件")
         # C-1555：白天 16 格无敌但补粮派不出去，不再原地空等；先让 C-1549 的换位/扇区外迁
         # 继续找粮，都派不出才交回常规作业（砍树/做木镐/做石剑）。饱食 >0 不会饿死。
         day_gather_blocked = True
@@ -393,5 +371,7 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
             return None
         card_hit("C-1549", "残血无粮：封口不可行且两条外迁路线都不可用，标记环境停滞等脱困")
         card_hit("C-1515", "残血无粮：封口暂不可行，暂停外出作业短等")
-        return _food_recheck_idle("残血无粮：暂停挖矿采木探索，等待补粮或封口条件")
+        return PlanDecision(None, "idle", "残血无粮：暂停挖矿采木探索，等待补粮或封口条件",
+                            objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
+                            cooldown_remaining_s=FOOD_RECHECK_S)
     return None  # 夜间或日相未知：交回现有夜间避险/安全层，不改它原有优先级。
