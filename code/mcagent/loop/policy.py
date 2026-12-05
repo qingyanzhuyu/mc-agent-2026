@@ -119,7 +119,7 @@ from ..skills.spawn_shelter import (
 )
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining,
+    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -2053,6 +2053,13 @@ class RulePlanner:
     def _choose_surface_return(
         self, state: State, reason: str, *, safety_return: bool = False, recheck_mine_work: bool = False,
     ) -> PlanDecision:
+        if (retreat := safety_retry_remaining(state)) is not None:
+            # The safety stop was recorded inside the skill; do not hand the
+            # ascent straight back to the same nearby mob.
+            card_hit("C-1544", "返表连续近敌中断，短退避优先于立即重派")
+            return PlanDecision(None, "idle", f"返表近敌短暂退避：{reason}", objective_deferred=True,
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True,
+                                cooldown_remaining_s=retreat, brake_safety_return=safety_return)
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,

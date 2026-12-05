@@ -318,6 +318,20 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.clock.advance(wait.cooldown_remaining_s)
         self.assertEqual(planner.select(state, []).skill.name, "return_to_surface")
 
+    def test_near_hostile_return_retreat_delays_redispatch(self):
+        _, state = MineWorld(pick="iron_pickaxe").underground_session()
+        surface_return.remember_underground(state)
+        planner = RulePlanner(ledger=())
+
+        with patch("mcagent.loop.policy.safety_retry_remaining", return_value=12.0) as retreat:
+            choice = planner._choose_surface_return(state, "继续已开始的返表任务")
+
+        retreat.assert_called_once_with(state)
+        self.assertIsNone(choice.skill, choice.reason)
+        self.assertEqual(choice.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(choice.cooldown_blocked)
+        self.assertEqual(choice.cooldown_remaining_s, 12.0)
+
     def test_idle_ore_does_not_retry_empty_stance_but_can_work_from_next_stance(self):
         world = RichGridWorld(pos=(0.5, 12, 0.5), blocks={
             (0, 11, 0): "stone", (5, 11, 0): "stone", (6, 13, 0): "coal_ore",
