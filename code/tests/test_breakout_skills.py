@@ -273,6 +273,40 @@ class BreakoutTests(unittest.TestCase):
             prev = step["pos"]
         self.hit.assert_called_once()
 
+    def test_dense_ground_scan_falls_back_to_section_stances_with_cover(self):
+        nearby = {(x, 63, z): "grass_block" for x in range(-10, 11) for z in range(-12, 13)}
+        target = (68, 64, 0)
+        for floor, feet, head, props, expected in (
+            ("grass_block", "snow", "air", {"layers": 1}, target),
+            ("grass_block", "short_grass", "air", {}, target),
+            ("grass_block", "air", "tall_grass", {}, target),
+            ("snow_block", "air", "air", {}, target),
+            ("grass_block", "snow", "air", {"layers": 8}, None),
+            ("grass_block", "glow_lichen", "air", {"waterlogged": True}, None),
+            ("grass_block", "water", "air", {}, None),
+            ("occluded", "short_grass", "air", {}, None),
+        ):
+            with self.subTest(floor=floor, feet=feet, head=head, props=props):
+                world = TravelWorld(nearby | {(68, 63, 0): floor, target: feet, (68, 65, 0): head})
+                ex, state = world.session()
+                skill = breakout.BreakoutTravel()
+                skill._relaxed_target = False
+                point_read = world.get_block
+
+                def get_block(pos):
+                    block = point_read(pos)
+                    if tuple(pos) == target:
+                        block["properties"] = props
+                    return block
+
+                def section_snapshot(_client, cells, **_kwargs):
+                    return {cell: world.blocks.get(cell, "air") for cell in cells}
+
+                with (patch.object(world, "get_block", side_effect=get_block),
+                      patch.object(breakout, "has_terrain_view", return_value=True),
+                      patch.object(breakout, "section_names", side_effect=section_snapshot)):
+                    self.assertEqual(skill._plan(ex, state, tuple(state.pos)), expected)
+
     def test_l3_waits_for_urgent_safety_but_relocates_with_soft_heal(self):
         world = TravelWorld(road())
         world.st.update(health=7.728, food=6)
