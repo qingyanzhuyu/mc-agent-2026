@@ -269,7 +269,7 @@ def select_conservation_pick(
     state: State, target_name: str, allowed_picks: Collection[str], *,
     minimum: int = 2, guarded: bool = False, fast_pick_reserve: int | None = None,
 ) -> str | None:
-    """Choose a named pick for common terrain; only opt-in callers may spend surplus high-tier wear."""
+    """Choose a named pick for common terrain without spending diamond-tier wear first."""
     if bare(target_name) not in CONSERVATION_BLOCKS:
         return None
     reserve = 0
@@ -285,7 +285,6 @@ def select_conservation_pick(
     best = {}
     high_pick = False
     reserve_covered = False
-    iron_uses = 0
     spares = 0
     for row in inv.get("items") or ():
         if (not isinstance(row, Mapping) or not row.get("count")
@@ -296,19 +295,11 @@ def select_conservation_pick(
             continue
         if reserve and left >= reserve:
             spares += 1  # Picks are unstackable; held is a mirror, not a separate tool.
-        if pick in CONSERVATION_PICKS:
-            best[pick] = max(left, best.get(pick, 0))
-        else:
+        best[pick] = max(left, best.get(pick, 0))
+        if pick not in CONSERVATION_PICKS:
             high_pick = True
             if reserve and left > reserve and shelter_mining:
                 reserve_covered = True
-            if fast_pick_reserve is not None and pick in allowed_picks:
-                if pick == "diamond_pickaxe" and left >= max(300, fast_pick_reserve + 200):
-                    return pick
-                if pick == "iron_pickaxe":
-                    iron_uses += left
-    if fast_pick_reserve is not None and iron_uses >= max(350, fast_pick_reserve + 250):
-        return "iron_pickaxe"
     if not high_pick:
         return None
     if spares > 2:
@@ -333,7 +324,16 @@ def select_conservation_pick(
             card_hit("C-1498", f"高阶镐覆盖出口 {reserve} 耐久，普通开凿改用 {pick}")
         if pick == "stone_pickaxe" and "copper_pickaxe" in allowed_picks and best.get("copper_pickaxe", 0) >= minimum:
             card_hit("C-1084", "普通开凿优先使用石镐")
+        if (fast_pick_reserve is not None and "diamond_pickaxe" in allowed_picks
+                and best.get("diamond_pickaxe", 0) >= max(300, fast_pick_reserve + 200)):
+            card_hit("C-1627", f"普通开凿跳过高耐久钻镐，改用 {pick}")
         return pick
+    if "iron_pickaxe" in allowed_picks and (not reserve or shelter_mining):
+        iron_left = held_left if held_name == "iron_pickaxe" else best.get("iron_pickaxe", 0)
+        backup_left = max(best.get("diamond_pickaxe", 0), best.get("netherite_pickaxe", 0))
+        if iron_left >= minimum and max(iron_left - minimum, backup_left) >= max(reserve, fast_pick_reserve or 0):
+            card_hit("C-1627", "普通开凿显式选铁镐，保留钻镐或下界合金镐")
+            return "iron_pickaxe"
     return None
 
 

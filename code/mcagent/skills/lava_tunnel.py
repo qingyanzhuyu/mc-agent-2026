@@ -9,7 +9,7 @@ from ..runtime import Replan
 from .base import failure, rec
 from .block_table import BLOCK_TABLE
 from .field import settle_local_status
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, lowest_usable_pick
 from .mining import CARDINALS, _thin_snow, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_block, mining_blocks
 from .night_shelter import is_night_shelter_window, safe_for_night_work
@@ -199,6 +199,8 @@ class LavaTunnel:
             if not cuts:
                 break
             pos = cuts[0]
+            if state.inventory_dirty:
+                state.refresh_inventory(ex.client)
             if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS) or not can_reach_block(
                 ex, status, pos, reject_waterlogged=True,
                 read_block=lambda p: mining_block(ex, p, force=True),
@@ -208,7 +210,12 @@ class LavaTunnel:
             self.digs += 1
             try:
                 with track_local_mutation(ex, state, pos, dimension=self.dimension):
-                    receipt = ex.dig(list(pos), collect=False, retries=0, stop_on=_STOP_ON)
+                    tool, _ = lowest_usable_pick(state.inventory, STONE_OR_BETTER_PICKS)
+                    if tool in ("stone_pickaxe", "copper_pickaxe", "iron_pickaxe"):
+                        card_hit("C-1627", f"岩浆巷道显式用 {tool}，避免网关自动换钻镐")
+                    else:
+                        tool = None
+                    receipt = ex.dig(list(pos), collect=False, tool=tool, retries=0, stop_on=_STOP_ON)
             except Replan as err:
                 code, detail = failure(err)
                 if (ex._preempt_epoch != self.epoch or "抢占" in str(err)
