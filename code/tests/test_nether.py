@@ -3360,14 +3360,61 @@ class PoolPortalTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         world.assert_exhausted()
 
+    def test_surface_pool_hurt_interrupt_resumes_and_allows_casting(self):
+        start = (0, 64, 0)
+        frame = Frame((40, 63, 1), "x")
+        sills = frame.ring[:2]
+        for build in (False, True):
+            with self.subTest(build=build):
+                ground = {(x, 63, z): "stone" for x in range(45) for z in (-2, -1, 0, 1)}
+                ground.update({(x, 64, -1): "stone" for x in (41, 42)})
+                world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
+                                    extra={**ground, **dict.fromkeys(sills, "lava"),
+                                           **dict.fromkeys(frame.ring[2:], "obsidian")},
+                                    observed=frame.ring)
+                world.st["is_day"] = True
+                world.properties.update(dict.fromkeys(sills, {"level": 0}))
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("lava_source", "lava", sills[0])
+
+                def move(x=None, z=None, *, pos, stop_on=None, **kwargs):
+                    if world.st["health"] == 20:
+                        world.st.update(health=19.14, pos=[3.5, 64, 0.5])
+                        state.last_hurt_at += 1
+                        # Client.move_to's default, per §4: stop on hurt or death.
+                        if stop_on is None or "hurt" in stop_on:
+                            raise ApiError("interrupted", extra={"cause": "hurt", "health": 19.14,
+                                                                 "pos": world.st["pos"]})
+                    return _move(world, pos=pos, **kwargs)
+
+                world.move_to = move
+                if build:
+                    self._script_sill_water(world, sills, then=(_activate(frame),))
+                    drive(BuildAndEnterPortal(build_only=True), ex, state)
+                    self.assertTrue(memo.has_active_portal(dimension="overworld"))
+                    self.assertTrue(all(world.blocks.get(p) == "obsidian" for p in frame.ring))
+                else:
+                    def approach():
+                        bank = yield from approach_lava_pool(ex, state, start)
+                        self.assertEqual(bank, _cell(state.pos))
+                        self.assertLessEqual(dist(state.pos, sills[0]), 4)
+                        self.assertTrue(_work_standing(ex, state.st, force=True))
+
+                    drive(approach(), ex)
+                self.assertEqual(state.hp, 19.14)
+                world.assert_exhausted()
+
     def test_pool_travel_rejects_water_damage_and_unsafe_final_bank(self):
-        for failure in ("water", "hurt", "bank"):
+        for failure in ("water", "hurt", "low_hp", "preempt", "bank"):
             with self.subTest(failure=failure):
                 anchor = (40, 63, 0)
                 ground = {(x, 63, z): "stone" for x in range(45) for z in (-1, 0, 1)}
                 world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
                                     extra={**ground, anchor: "lava"})
                 world.st["is_day"] = True
+                if failure == "low_hp":
+                    world.st["health"] = 12
                 world.properties[anchor] = {"level": 0}
                 ex, state = world.session()
                 memo = memo_for(state)
@@ -3377,15 +3424,18 @@ class PoolPortalTests(unittest.TestCase):
                     receipt = _move(world, x=x, z=z, pos=pos, **kwargs)
                     if failure == "water":
                         world.st["in_water"] = True
-                    elif failure == "hurt":
+                    elif failure in ("hurt", "low_hp"):
+                        world.st["health"] -= 5 if failure == "hurt" else 1
                         state.last_hurt_at += 1
+                    elif failure == "preempt":
+                        ex._preempt_epoch += 1
                     elif dist(pos, anchor) <= 4:
                         bx, by, bz = map(floor, pos)
                         world.blocks[bx, by - 1, bz] = "stone_slab"
                     return receipt
 
                 world.move_to = move
-                with self.assertRaisesRegex(Replan, "岩浆池.*(避险|实底)"):
+                with self.assertRaisesRegex(Replan, "站位不稳"):
                     drive(BuildAndEnterPortal(build_only=True), ex, state)
                 self.assertEqual(ex.acts, ["move_to"] * (2 if failure == "bank" else 1))
                 self.assertFalse(memo.is_blocked(anchor, category="landmark"))
