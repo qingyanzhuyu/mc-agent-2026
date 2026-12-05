@@ -4711,6 +4711,7 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertIsNone(skill._flow)
                 else:
                     world.level = 1
+                    world.queue("find_blocks", {"blocks": []})  # C-1616：源格失效后原岸位复扫一次静止源
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(skill, ex, state)
                     self.assertEqual(caught.exception.missing_predicate, "lava_source")
@@ -5079,13 +5080,17 @@ class FillLavaBucketTests(unittest.TestCase):
         world.queue("advancements", {"ready": True, "advancements": []})
 
     def test_receipt_without_new_lava_bucket_fails(self):
+        # C-1616：装桶回执没换来岩浆桶时只冷却这一格、在原岸位复扫其他静止源（level=0），都没有才报缺岩浆源
         world = LavaFixture()
-        world.queue("interact", {"changed": True})
+        world.queue("interact", {"changed": True}, {"changed": True})
+        world.queue("find_blocks", {"blocks": []})
         ex, state = world.session()
         self.assertEqual(FillLavaBucket.material_plan({}, state), (("bucket", 1, "borrow"),))
-        with self.assertRaisesRegex(Replan, "背包未确认空桶转为岩浆桶"):
+        with self.assertRaises(EnvBlocked) as blocked:
             drive(FillLavaBucket(), ex, state)
-        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(blocked.exception.missing_predicate, "lava_source")
+        self.assertEqual(ex.acts, ["interact", "interact"])
+        self.assertEqual(state.count("lava_bucket"), 0)
         world.assert_exhausted()
 
     def test_filled_bucket_can_be_verified_before_advancement_arrives(self):
@@ -5132,11 +5137,15 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual(state2.count("lava_bucket"), 1)
         cauldron_world.assert_exhausted()
 
+        # C-1616：服务端拒绝交互（cannot_interact）只冷却这一格并复扫其他静止源，都没有才报缺岩浆源
         reject_world = LavaFixture()
-        reject_world.queue("interact", ApiError("cannot_interact", "hit solid block"))
+        reject_world.queue("interact", *(ApiError("cannot_interact", "hit solid block") for _ in range(2)))
+        reject_world.queue("find_blocks", {"blocks": []})
         ex3, state3 = reject_world.session()
-        with self.assertRaisesRegex(Replan, "cannot_interact"):
+        with self.assertRaises(EnvBlocked) as rejected:
             drive(FillLavaBucket(), ex3, state3)
+        self.assertEqual(rejected.exception.missing_predicate, "lava_source")
+        self.assertEqual(state3.count("lava_bucket"), 0)
         reject_world.assert_exhausted()
 
 
