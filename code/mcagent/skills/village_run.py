@@ -9,7 +9,10 @@ from .base import failure, rec
 from .camp_plan import empty_slot_count, full_without_pickup_stack, is_protected_cell, record_protected_cell
 from .combat_control import check_preempted
 from .declutter import drop_junk_in_place
-from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead, village_lead_distance
+from .expedition import (
+    VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, VILLAGE_TRAVEL_RADIUS, OverworldExpedition, village_lead,
+    village_lead_distance,
+)
 from .field import _grounded, _has_silk_touch, _slot_item, _support_cells, scan_entities
 from .items import bare
 from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
@@ -72,9 +75,9 @@ def safe_village_run(state, st):
             and st["health"] > VILLAGE_RUN_HP_FLOOR and not is_underground(state))
 
 
-def village_run_anchor(state, st, memo=None, *, include_blocked=False):
+def village_run_anchor(state, st, memo=None, *, include_blocked=False, max_distance=VILLAGE_RUN_DISTANCE):
     # The include-blocked lookup is for detecting a cooled anchor already occupied by the bot.
-    return village_lead(state, st, memo, max_distance=VILLAGE_RUN_DISTANCE,
+    return village_lead(state, st, memo, max_distance=max_distance,
                         block_category="landmark", include_blocked=include_blocked)
 
 
@@ -98,8 +101,12 @@ class VillageDeparturePaused(EnvBlocked):
 
 def village_departure_hold(state):
     st = state.st
-    if (anchor := village_run_anchor(state, st)) is not None and not village_plan_ready(state, st, anchor):
-        card_hit("C-1214", "保留有已知村庄但暂不能安全出发的定向交易")
+    anchor = village_run_anchor(state, st, max_distance=VILLAGE_TRAVEL_RADIUS)
+    if anchor is not None and not village_plan_ready(state, st, anchor):
+        if eye_to_block_dist(st, anchor) > VILLAGE_RUN_DISTANCE:
+            card_hit("C-1517", "已知村庄超出短程赴村半径但可远征，夜间保留定向交易目标")
+        else:
+            card_hit("C-1214", "保留有已知村庄但暂不能安全出发的定向交易")
         return VillageDeparturePaused(st)
     return None
 

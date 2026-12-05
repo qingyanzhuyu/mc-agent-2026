@@ -25,7 +25,7 @@ from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
 from ..skills.enchant import known_enchanting_table
 from ..skills.enchant_lapis import GatherEnchantLapis
-from ..skills.expedition import OverworldExpedition
+from ..skills.expedition import VILLAGE_TRAVEL_RADIUS, OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import (
     IRON_ARMOR_REINFORCEMENT, first_iron_helmet_due, iron_armor_slot_protected,
@@ -45,7 +45,7 @@ from ..skills.pick_budget import (
 )
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
-from ..skills.sightline import block_cell, block_center, feet_pos
+from ..skills.sightline import block_cell, block_center, eye_to_block_dist, feet_pos
 from ..skills.surface_return import is_underground
 from ..skills.stronghold import known_end_entry
 from ..skills.string_gather import string_source_observed
@@ -62,7 +62,9 @@ from ..skills.t2_overworld import (
 )
 from ..skills.t3_biomes import SpyglassObserve, tadpole_source_ready
 from ..skills.target import bullseye_kit_ready, bullseye_preparation_ready
-from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
+from ..skills.village_run import (
+    VILLAGE_RUN_DISTANCE, village_escort_ready, village_plan_ready, village_run_anchor,
+)
 from ..skills.wool_hunt import bed_shears_funded
 from ..skills.water_source import remembered_water
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
@@ -2601,7 +2603,19 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
 
     if lhs == "@trade_village_nearby":
         # Only C-978's supplied short escort must run before the village visit.
-        cur = int(not village_escort_ready(state, state.st))
+        anchor = village_run_anchor(
+            state, state.st, include_blocked=True, max_distance=VILLAGE_TRAVEL_RADIUS,
+        )
+        near = anchor is not None and eye_to_block_dist(state.st, anchor) <= VILLAGE_RUN_DISTANCE
+        if near:
+            cur = int(not village_escort_ready(state, state.st))
+        elif anchor is not None:
+            # Use the expedition when its loadout gate is open; otherwise the trade skill
+            # itself can walk the same bounded route with its own daylight/hp checks.
+            cur = int(bool(OverworldExpedition.blocked(state, destination="village")))
+            card_hit("C-1517", "已知村庄只剩远征航程，按远征或直达分层接近")
+        else:
+            cur = 0
         return cur >= need, cur, need, f"村庄交易近场 ({cur}/{need})"
     if lhs == "@bed_shears_if_funded":
         cur = int(not bed_shears_funded(state))
@@ -2882,10 +2896,12 @@ def goal_opportunity_available(
         st = state.st or {}
         known = memo_for(state) if memo is None else memo
         if bare(st.get("dimension")) == "overworld" and known.landmarks("village"):
-            village = village_run_anchor(state, st, known)
+            village = village_run_anchor(state, st, known, max_distance=VILLAGE_TRAVEL_RADIUS)
             if village is None or not village_plan_ready(state, st, village):
                 return False
-            if village_escort_ready(state, st, known):
+            if eye_to_block_dist(st, village) > VILLAGE_RUN_DISTANCE:
+                card_hit("C-1517", "已知村庄在远征航程内，保留定向交易目标")
+            elif village_escort_ready(state, st, known):
                 card_hit("C-978", "安全白昼开放短程赴村的交易目标")
     if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear" and not iron_pick_count(state)
             and not iron_pick_lost(state, completed_advs)):

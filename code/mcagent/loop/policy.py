@@ -3090,8 +3090,12 @@ class RulePlanner:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
         # Fill-only uses its own can_start check; the class gate is for mining obsidian.
         fill_only = name == MineObsidian.name and bound["fill_bucket"]
-        if not (local_prep or rebuild_armor or fill_only) and (blk := cls.blocked(state)):
-            return None, f"技能 {name} 前置受阻（{blk}）", None
+        if not (local_prep or rebuild_armor or fill_only):
+            # The village-only loadout gate depends on the bound destination.
+            blocker = (cls.blocked(state, destination=bound["destination"])
+                       if cls is OverworldExpedition else cls.blocked(state))
+            if blocker:
+                return None, f"技能 {name} 前置受阻（{blocker}）", None
         if name == MineDiamond.name and (quota := self._post_diamond_quota(state)) is not None:
             if state.count("diamond") >= quota:
                 card_hit("C-1021", f"钻石已达计分和备用镐预算 {quota}，不派采钻")
