@@ -44,10 +44,19 @@ class WallWorld(GridWorld):
         for entry in snapshot["items"]:
             if entry["name"] == "iron_pickaxe":
                 entry["durability"] = [250, 250]
+        # C-1621 的近场钻矿路径会先 equip 铁镐再挖，需要 /inventory 回报手上的镐
+        held = getattr(self, "held", None)
+        snapshot["held"] = next((dict(entry) for entry in snapshot["items"] if entry["name"] == held), None)
         if not self.equipped:
             return snapshot
         return {**snapshot, "offhand": {"name": "shield"},
                 "armor": {"chest": {"name": "iron_chestplate"}}}
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        if slot == "hand":
+            self.held = item
+        return result
 
     def get_entities(self, radius=32, types=None):
         self.calls.append(("entities", {"radius": radius}))
@@ -210,7 +219,8 @@ class DiamondWallTest(unittest.TestCase):
         def attempt():
             with self.assertRaises(EnvBlocked) as blocked:
                 yield from MineDiamond(count=1).run(ex, state)
-            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            # C-1621：钻石层（Y<=16）下探受阻保留井道、短冷却续探，不再锁区块
+            self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 15.0))
 
         steps = drive(attempt(), ex)
 

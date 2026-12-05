@@ -360,8 +360,8 @@ class MineStepTests(unittest.TestCase):
 
     def test_mine_step_persistent_dig_unconfirmed_raises_cut_unsafe_unless_moved(self):
         blocks = {(0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)}}
+        # C-1627：只有铁镐时 /dig 直接点名铁镐，不再先单独 equip
         world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
-        world.queue("equip", {"equipped": "iron_pickaxe"})
         world.queue("dig", ApiError("dig_unconfirmed", "first attempt unconfirmed"),
                     ApiError("dig_unconfirmed", "retry unconfirmed"))
         ex, state = world.session()
@@ -371,7 +371,6 @@ class MineStepTests(unittest.TestCase):
         world.assert_exhausted()
 
         moved_world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
-        moved_world.queue("equip", {"equipped": "iron_pickaxe"})
 
         def walk_and_fail(w, **kwargs):
             w.st["pos"] = [1.5, 65.0, 0.5]

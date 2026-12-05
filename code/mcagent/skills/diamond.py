@@ -3539,8 +3539,10 @@ class MineDiamond(Skill):
                         and not (local_only or shelter or night_work or deep_spine)):
                     def radar_eligible(entry):
                         ore = entry.pos
-                        if ore in ores and close_lower_ore(ore):
-                            return False  # Try a local dry stance before routing a tunnel to this face.
+                        # Try a local dry stance before routing a tunnel to this face. 12-05 赛后：贴洞穴的钻矿仍走
+                        # 定向封墙（不自动拾取），C-1621 的近场干阶近接不接管，免得自动拾取寻路进洞。
+                        if ore in ores and close_lower_ore(ore) and entry.cave_adjacent is not True:
+                            return False
                         if origin in blocked_descent_origins and ore[1] < origin[1]:
                             card_hit("C-1373", "四向下阶受阻，不再从当前站位选择低层定向目标")
                             return False
