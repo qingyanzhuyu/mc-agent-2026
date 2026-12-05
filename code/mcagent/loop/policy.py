@@ -81,6 +81,7 @@ from ..skills.nether_portal import (
     nether_preflight_ready,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
+from ..skills.nether_cast import cast_supplied
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
@@ -3273,9 +3274,12 @@ class RulePlanner:
                     and not portal_frame_supplied(state)):
                 card_hit("C-1608", "跳过浇筑捷径，等待钻石护体进度与钻石镐")
                 return None, "先完成钻石护体和钻石镐，再准备下界门", None
+            # 12-05 赛后：C-1630 的「先补齐 14 块再建门」只管挖黑曜石建门这条路。包里黑曜石还不够一扇门、
+            # 但已能带桶就地浇筑（C-1607/C-1616 的岩浆捷径）时，交给浇筑流程，附魔台的 4 块之后再补。
             if (goal.id == "enter_the_nether" and not args.get("build_only")
                     and state.world_scope()[0] == "overworld"
-                    and not (memo := memo_for(state)).has_active_portal(dimension="overworld")):
+                    and not (memo := memo_for(state)).has_active_portal(dimension="overworld")
+                    and not (state.count("obsidian") < memo.portal_obsidian_target() and cast_supplied(state))):
                 need = self._portal_obsidian_gather_count(state)
                 effective = self._effective_portal_obsidian(state)
                 stock = state.count("obsidian")

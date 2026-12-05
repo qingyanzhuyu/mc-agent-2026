@@ -242,16 +242,19 @@ class PortalSiteTests(unittest.TestCase):
         self.assertEqual(state.count("bucket"), 1)
         self.assertEqual(state.count("lava_bucket"), 0)
         self.assertEqual(state.count("obsidian"), 0)
-        front = _front(world, frame)
-        self.assertIn(_CAMP, _apron(frame, front))
+        # C-1616 起到了池边就在现有干地直接铸门，门不一定落在营地门前，这里不再断言营地在门前空地上
         for cell in actions.fetched:
             del original[cell]
             self.assertEqual(world.get_block(cell)["properties"], {})
         for cell in sources.keys() - actions.fetched:
             self.assertEqual(world.get_block(cell)["properties"], {"level": 0})
-        expected = {**original, **dict.fromkeys(_backing(frame, front), "dirt"),
-                    **dict.fromkeys(frame.ring, "obsidian"), **dict.fromkeys(frame.inside, "nether_portal")}
-        self.assertEqual(world.blocks.items() ^ expected.items(), set())
+        expected = {**original, **dict.fromkeys(frame.ring, "obsidian"), **dict.fromkeys(frame.inside, "nether_portal")}
+        # 垫背土块的朝向随选址变化（C-1616），只要求多出来的改动都是贴着门框的 dirt
+        shell = {(x + dx, y + dy, z + dz) for x, y, z in (*frame.ring, *frame.inside)
+                 for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)}
+        for cell, _ in world.blocks.items() ^ expected.items():
+            self.assertIn(cell, shell)
+            self.assertEqual(world.blocks.get(cell), "dirt")
         self.assertFalse(any(op == "place" and call["item"] == "obsidian" for op, call in world.calls))
 
         world.queue("move_to", _arrive())

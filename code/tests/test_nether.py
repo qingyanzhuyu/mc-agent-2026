@@ -413,7 +413,8 @@ class NetherContractTests(unittest.TestCase):
         skill, reason = planner.expand_objective_skill(state)
         self.assertIsInstance(skill, MineObsidian, reason)
         self.assertFalse(skill.args["fill_bucket"])
-        self.assertEqual(skill.args["count"], 10)
+        # C-1620：附魔台还没做时，首趟连门带台一次挖齐 10 + 4 块
+        self.assertEqual(skill.args["count"], 14)
 
     def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
         world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1, **{_PICK: 1}))
@@ -466,6 +467,12 @@ class NetherContractTests(unittest.TestCase):
                     planner.completed_advancements.add(_SHINY_GEAR)
 
                 build, reason = planner.expand_objective_skill(state)
+                if supplies == {"obsidian": 10}:
+                    # C-1630：包里够一扇门但附魔台还缺 4 块时，先补齐 14 块再建门；仍不做取水准备
+                    self.assertIsInstance(build, MineObsidian, reason)
+                    self.assertEqual(build.args["count"], 14)
+                    self.assertFalse(build.args["fill_bucket"])
+                    continue
                 self.assertIsInstance(build, BuildAndEnterPortal, reason)
 
     def test_supplied_cast_ranks_first_after_armor_and_pick(self):
@@ -1002,7 +1009,8 @@ class ObsidianTests(unittest.TestCase):
                     w.blocks[side_flow] = "water"
                     w.properties[side_flow] = {"level": 1}
             if floods:
-                w.st["in_water"] = True
+                # C-1625 起浅水沾脚、未受伤仍可续浇；「被淹」指没过头顶
+                w.st["in_water"] = w.st["submerged"] = True
             return {"target": pos, "changed": True}
 
         def scoop(w, *, pos, item, **kwargs):
