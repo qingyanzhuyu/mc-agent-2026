@@ -40,6 +40,7 @@ from .landmark_nav import (
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
 from .nav import PLACE_REACH, NavRouteBlocked, overlaps_player_aabb
+from .nether_gold import in_nether
 from .night_shelter import hostile_clear, safe_for_night_work, shelter_at_stance
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
@@ -229,6 +230,11 @@ def _can_get_leather_boots(state) -> bool:
 
 def _can_craft_dried_ghast(state) -> bool:
     return state.count("soul_sand") >= 1 and state.count("ghast_tear") >= 8
+
+
+def carried_dried_ghast_ready(state) -> bool:
+    return (not state.inventory_dirty and state.world_scope()[0] == "overworld"
+            and state.count("dried_ghast") >= 1)
 
 
 def _can_craft_crossbow(state) -> bool:
@@ -2999,12 +3005,15 @@ class BiomeQuickAction(_OverworldSkill):
         if (
             items
             or _has_leather_boots(state)
-            or dim == "the_nether"
+            or in_nether(state.st)
             or memo.has_landmark("deep_dark", dimension=dim)
             or "deep_dark" in memo.biomes(dimension=dim)
             or memo.has_landmark("dried_ghast", dimension=dim)
             or memo.has_landmark("soul_sand_valley", dimension=dim)
         ):
+            return ""
+        if state.count("dried_ghast") >= 1:
+            card_hit("C-1416", "主物品栏为空时凭随身干涸恶魂块放行群系技能")
             return ""
         return "起步空包且未发现深暗/群系前置，暂不启动群系顺手任务"
 
@@ -3017,7 +3026,7 @@ class BiomeQuickAction(_OverworldSkill):
         if a == "brush_armadillo":
             return _can_craft_brush(state)
         if a == "dried_ghast":
-            return state.count("dried_ghast") >= 1 or _can_craft_dried_ghast(state) or _dim(state) == "the_nether"
+            return state.count("dried_ghast") >= 1 or _can_craft_dried_ghast(state) or in_nether(state.st)
         return _can_craft_crossbow(state) and sum(state.count(k) for k in _ARROWS) >= 2
 
     def _delta_done(self, state, before: dict) -> bool:
@@ -3114,7 +3123,7 @@ class BiomeQuickAction(_OverworldSkill):
 
     def _dried_ghast(self, ex, state, radius: int):
         dim = _dim(state)
-        if dim == "the_nether":
+        if in_nether(state.st):
             if state.count("dried_ghast") >= 1:
                 raise _blocked("已持有干涸恶魂块，下界无法放水，请返回主世界再浸水", "dimension:overworld", "the_nether")
             yield from self._harvest_dried_ghast_in_nether(ex, state, radius)

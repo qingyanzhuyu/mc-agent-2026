@@ -398,7 +398,7 @@ class ChargeRespawnAnchor(Skill):
         return "" if done >= need else f"重生锚充能次数不足（已完成 {done}/{need}）"
 
 _PIGLIN_PROGRESS = "nether/distract_piglin"
-_BARTER_ITEMS = ("crying_obsidian", "ender_pearl", "obsidian")
+_BARTER_ITEMS = ("crying_obsidian", "dried_ghast", "ender_pearl", "obsidian", "fire_charge")
 _BARTER_DROP_RADIUS = 12
 _BARTER_THROW_RADIUS = 8
 _BARTER_POLL_S = 0.9
@@ -512,7 +512,9 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter):
                         if any(math.dist(target["pos"], e["pos"]) > 4.0 or math.dist(st["pos"], e["pos"]) > 8.0
                                for e in reachable):
                             card_hit("C-1354", "沿已核验干路拾取原范围外的猪灵交易掉落")
-                        yield from collect_drops(ex, state, item, radius=_BARTER_DROP_RADIUS, observed=reachable)
+                        gained = yield from collect_drops(ex, state, item, radius=_BARTER_DROP_RADIUS, observed=reachable)
+                        if gained and item in ("dried_ghast", "fire_charge"):
+                            card_hit("C-1416", f"实收本次猪灵交易副产物 {item}")
                 return False
         if time.monotonic() >= deadline:
             return False
@@ -584,7 +586,7 @@ class DistractPiglin(Skill):
                 return
         if barter and not self.verify_done(state):
             # The goal ledger still requires crying obsidian; secondary loot is skill progress only.
-            card_hit("C-1354", "交易预算耗尽但已实收末影珍珠或黑曜石，不计交易失败")
+            card_hit("C-1354", "交易预算耗尽但已实收副产物，不计交易失败")
             return
         raise Replan("交易预算内未拾取哭泣黑曜石" if barter else "未确认普通猪灵拾取金锭并触发进度")
 

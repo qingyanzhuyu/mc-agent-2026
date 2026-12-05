@@ -32,8 +32,8 @@ from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
     HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS,
-    BiomeQuickAction, CatchAquaticMob, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe,
-    fishing_water_anchor_seen, live_fish, observed_taming_target, waxed_copper_nearby,
+    BiomeQuickAction, CatchAquaticMob, SummonIronGolem, carried_dried_ghast_ready, fishing_bucket_ready,
+    fishing_stance_safe, fishing_water_anchor_seen, live_fish, observed_taming_target, waxed_copper_nearby,
 )
 from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest, tadpole_source_ready
 from ..skills.world_memo import memo_for
@@ -143,6 +143,9 @@ def _side_landmark_requirements(goal, state):
         return ("amethyst_geode",)
     if goal.id == "wax_on" and state.count("honeycomb"):
         return ()  # In-hand wax is handled by the immediate-opportunity path.
+    if goal.id == "place_dried_ghast_in_water" and carried_dried_ghast_ready(state):
+        card_hit("C-1416", "随身干涸恶魂块无需估算采集路线")
+        return ()  # The acquisition route is irrelevant once the block is in hand.
     return goal.requires_landmarks
 
 
@@ -407,6 +410,9 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
     if gid == "tadpole_in_a_bucket":
         return "" if tadpole_source_ready(state, status, memo) else "无近场蝌蚪、蛙卵或可用粘液球繁殖线索"
     if gid == "wax_off" and waxed_copper_nearby(state, status, memo):
+        return ""
+    if gid == "place_dried_ghast_in_water" and carried_dried_ghast_ready(state):
+        card_hit("C-1416", "随身干涸恶魂块替代近场采集地标")
         return ""
     if gid == "fishy_business":
         return _fishing_opportunity_reason(state, status, memo)

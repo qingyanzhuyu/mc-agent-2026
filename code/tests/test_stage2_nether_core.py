@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
@@ -240,6 +241,25 @@ class NetherCoreTests(unittest.TestCase):
         self.assertEqual(err.exception.missing_predicate, pred)
         if wake:
             self.assertEqual(err.exception.wake_on, wake)
+
+    def test_barter_collects_dried_ghast_and_fire_charge_from_current_offer(self):
+        from test_nether_gold_barter import GoldWorld
+
+        for item in ("dried_ghast", "fire_charge"):
+            with self.subTest(item=item):
+                piglin = {"id": 31, "type": "hostile", "name": "piglin", "pos": [4.5, 64.0, 0.5]}
+                old_drop = {"id": 35, "type": "item", "name": "item",
+                            "item": f"{item}x1", "pos": [0.5, 64, 3.5]}
+                world = GoldWorld(items={"gold_ingot": 1}, entities=[piglin, old_drop], rewards=(item,))
+                ex, state = world.session()
+                skill = DistractPiglin(mode="barter_crying_obsidian")
+                clock = SimpleNamespace(monotonic=lambda: world.now, sleep=world.sleep)
+                with patch("mcagent.skills.nether_core.time", clock):
+                    drive(skill, ex, state)
+                self.assertEqual(state.count(item), 1)
+                self.assertIn(old_drop, world.entities)
+                self.assertEqual(skill.verify_done(state), "")
+                self.assertEqual(state.count("crying_obsidian"), 0)
 
     def test_nether_preflight_accepts_iron_or_diamond_without_gold_or_camp_kit(self):
         for armor in ("iron_chestplate", "diamond_chestplate"):

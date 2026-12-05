@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.diamond_push import side_target_confirmed_reachable
-from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available, rank_actionable_goals
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
 from mcagent.skills import deep_dark, landmark_nav, t3_biomes, t4_quick_exploits
 from mcagent.skills.axolotl_hunt import axolotl_hunt_blocked
@@ -875,6 +876,65 @@ class BiomeContractTests(unittest.TestCase):
                 self.assertTrue(cls.blocked(empty_ready))
                 self.assertTrue(cls().verify_done(empty_ready))
         self.assertNotIn("lure_entity", REGISTRY)
+
+    def test_carried_dried_ghast_is_a_local_overworld_goal_without_landmarks(self):
+        goal = GOAL_MAP["place_dried_ghast_in_water"]
+        entered = {"minecraft:story/enter_the_nether"}
+        water = (2, 63, 0)
+        world = BiomeWorld(blocks={water: "water"}, items={"dried_ghast": 1, "iron_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
+        ranked = rank_actionable_goals(state, (goal,), completed_advs=entered, memo=memo)
+        self.assertEqual([plan.step_goal.id for plan in ranked], [goal.id])
+        candidates, _ = collect_objective_candidates(state, ledger=(goal,), completed_advs=entered)
+        self.assertEqual([candidate.goal_id for candidate in candidates], [goal.id])
+        skill = BiomeQuickAction(**ranked[0].step_goal.args_dict)
+        self.assertEqual(skill.blocked(state), "")
+        self.assertTrue(skill.can_start(state))
+        drive(skill, ex, state)
+        self.assertEqual(world.blocks[water], "dried_ghast")
+        self.assertEqual(state.count("dried_ghast"), 0)
+
+    def test_dried_ghast_only_waives_landmark_with_current_overworld_stock(self):
+        goal = GOAL_MAP["place_dried_ghast_in_water"]
+        for dimension, count, dirty in (
+            ("overworld", 0, False), ("overworld", 1, True), ("nether", 1, False), ("the_end", 1, False),
+        ):
+            with self.subTest(dimension=dimension, count=count, dirty=dirty):
+                state = State()
+                state.set_status({"ready": True, "dimension": dimension, "pos": [0.5, 64.0, 0.5]})
+                state.set_inventory({"items": [{"name": "dried_ghast", "count": count}]})
+                if dirty:
+                    state.invalidate_inventory()
+                self.assertFalse(goal_opportunity_available(goal, state, memo=memo_for(state)))
+
+        world = BiomeWorld()
+        world.st["dimension"] = "the_nether"
+        _, state = world.session()
+        memo = memo_for(state)
+        memo.record_biome("soul_sand_valley", pos=[0, 64, 0], dimension="the_nether")
+        self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
+
+    def test_dried_ghast_in_offhand_opens_quick_action_with_empty_main_bag(self):
+        state = State()
+        state.set_status({"ready": True, "dimension": "overworld"})
+        state.set_inventory({"items": [], "offhand": {"name": "dried_ghast", "count": 1, "slot": 45}})
+        skill = BiomeQuickAction(action="dried_ghast")
+        self.assertEqual(skill.blocked(state), "")
+        self.assertTrue(skill.can_start(state))
+
+    def test_dried_ghast_nether_alias_harvests_but_never_places_in_water(self):
+        block = (2, 64, 0)
+        world = BiomeWorld(blocks={block: "dried_ghast", (2, 63, 1): "water"})
+        world.st["dimension"] = "nether"
+        ex, state = world.session()
+        drive(BiomeQuickAction(action="dried_ghast"), ex, state)
+        self.assertEqual(state.count("dried_ghast"), 1)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(BiomeQuickAction(action="dried_ghast"), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "dimension:overworld")
+        self.assertNotIn("place", ex.acts)
 
     def test_biome_and_quick_block_approaches_keep_dig_reach_and_blocked_evidence(self):
         target = (8, 64, 3)

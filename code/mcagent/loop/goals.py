@@ -60,7 +60,7 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore, wo
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import (
     HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, GatherGlowInk, HarvestHoneyAndWax,
-    fishing_bucket_ready, waxed_copper_nearby,
+    carried_dried_ghast_ready, fishing_bucket_ready, waxed_copper_nearby,
 )
 from ..skills.t2_workstations import CureZombieVillager, brewing_bottle_supplied
 from ..skills.t3_biomes import SpyglassObserve, tadpole_source_ready
@@ -2873,6 +2873,9 @@ def goal_opportunity_available(
         if state.world_scope()[0] == "the_end" or state.count("ender_eye"):
             return True
         return known_end_entry(memo if memo is not None else memo_for(state))
+    if goal.id == "place_dried_ghast_in_water" and not allow_diamond_prereqs:
+        # Fixed targets can still probe for their own acquisition route.
+        return goal_landmarks_satisfied(goal, memo if memo is not None else memo_for(state), state=state)
     if trial_gear_gated(goal):
         # Live gear, not an advancement or a reason for this side chain to start smelting.
         if not (not state.inventory_dirty and iron_pick_count(state) and subgoals.effective_armor_points(state) >= 6):
@@ -3131,6 +3134,9 @@ def goal_landmarks_satisfied(goal: GoalSpec, memo: Any, *, state: State | None =
 def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None = None) -> tuple[str, ...]:
     """返回目标当前尚未在 WorldResourceMemo 中探明的地标/群系先验表达式元组。"""
     if not goal.requires_landmarks or (goal.id == "wax_on" and state is not None and state.count("honeycomb")):
+        return ()
+    if goal.id == "place_dried_ghast_in_water" and state is not None and carried_dried_ghast_ready(state):
+        card_hit("C-1416", "主世界背包已有干涸恶魂块，免找采集地标")
         return ()
     if memo is None:
         return tuple(goal.requires_landmarks)
