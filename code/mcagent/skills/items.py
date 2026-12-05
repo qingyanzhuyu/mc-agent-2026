@@ -341,6 +341,32 @@ def best_pickaxe(state: "State") -> Optional[str]:
     return None
 
 
+_CONSERVE_DIAMOND_PICK_ORDER = (
+    "stone_pickaxe", "copper_pickaxe", "iron_pickaxe",
+    "wooden_pickaxe", "golden_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
+)
+
+
+def lowest_usable_pick(inv: Mapping, allowed) -> tuple[str | None, bool]:
+    """Prefer stone/copper/iron, then other adequate picks before diamond/netherite."""
+    held = inv.get("held") or {}
+    held_name = bare(held.get("name"))
+    offhand_slot = (inv.get("offhand") or {}).get("slot")
+    usable = set()
+    for stack in chain(inv.get("items") or (), (held,)):
+        if not isinstance(stack, Mapping) or (stack is not held and offhand_slot is not None
+                                              and stack.get("slot") == offhand_slot):
+            continue
+        pick = bare(stack.get("name"))
+        if pick in PICKAXE_ORDER and (stack_remaining_durability(stack) or 0) > 0:
+            usable.add(pick)
+    # A named /dig retains the current instance if it matches (§4.2).
+    if held_name in usable and stack_remaining_durability(held) == 0:
+        usable.discard(held_name)
+    pick = next((pick for pick in _CONSERVE_DIAMOND_PICK_ORDER if pick in usable and pick in allowed), None)
+    return pick, len(usable) > 1
+
+
 def best_axe(state: "State") -> Optional[str]:
     return next((axe for axe in AXE_ORDER if state.count(axe) >= 1), None)
 

@@ -48,11 +48,13 @@ from .escape import _RANGED_HOSTILES
 from .encounter import pillar_up
 from .field import _drop_name, collect_drops
 from .items import (
-    AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
+    AIR, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
+    lowest_usable_pick,
 )
 from .nav import PLACE_REACH, PLAYER_HEIGHT, dig_with_recovery, overlaps_player_aabb
 from .night_mine_threat import isolated_night_mine_hostiles
 from .observations import WORKSITE_HOSTILE_Y_GAP, refresh_inventory, worksite_hostile_position
+from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
 from .pick_budget import iron_pick_status
 from .recipes import EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS, RECIPES, _ingredient_items, craft_recipe
 from .registry import register
@@ -198,6 +200,8 @@ _HARD_DIG_BLOCKS: frozenset[str] = frozenset({
     "deepslate_coal_ore", "deepslate_copper_ore", "deepslate_iron_ore",
     "netherrack", "blackstone", "basalt",
 })
+# Box walls and temporary supports may use solids outside the excavation allowlist.
+_PLACED_PICK_DIG_BLOCKS = frozenset({"end_stone", "stone_bricks", "bricks", "packed_mud", "obsidian"})
 _SOLID_LANDING_DIG_BLOCKS = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS
 
 #: C-1554: any solid log is a valid seal/cover block; vanilla logs are hand-breakable.
@@ -3285,11 +3289,15 @@ class NightShelter(Skill):
                 return "无镐岩面邻近站点正在冷却"
         return ""
 
-    def _ensure_pickaxe(self, ex: "Executor", state: "State"):
+    def _ensure_pickaxe(self, ex: "Executor", state: "State", block: str, *, required: bool):
         # Executor 在 dig 后使背包失效，即使 collect=False 也可能损耗或折断镐。
         inv = state.refresh_inventory(ex.client)
-        pick = best_pickaxe(state)
+        allowed = (DIAMOND_OR_BETTER_PICK_ORDER if block == "obsidian"
+                   else required_picks_for_ore(block) or PICKAXE_ORDER)
+        pick, mixed = lowest_usable_pick(inv, allowed)
         if pick is None:
+            if not required:
+                return None
             if (info := shelter_at_stance(state, state.st)) is not None and info.get("opening"):
                 state.set_sealed_shelter({**info, "exit_pick_blocked": True})
                 self._refuge_wait_scope = _shelter_exit_pick_scope(self.goal, state, info)
@@ -3297,15 +3305,15 @@ class NightShelter(Skill):
                 raise _ShelterExitPickBlocked()
             raise Replan("缺少挖掘硬方块的镐")
         held = bare((inv.get("held") or {}).get("name"))
-        if held == pick:
-            return
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if shelter_at_stance(state, st) is None:
-            _guard_shelter_excavation(state, st)
-        yield rec("equip", ex.equip(pick, slot="hand", stop_on=("hurt", "death")), item=pick, slot="hand")
-        inv = state.refresh_inventory(ex.client)
-        if bare((inv.get("held") or {}).get("name")) != pick:
-            raise Replan(f"挖掘硬方块前未确认手持 {pick}")
+        if held != pick:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if shelter_at_stance(state, st) is None:
+                _guard_shelter_excavation(state, st)
+            yield rec("equip", ex.equip(pick, slot="hand", stop_on=("hurt", "death")), item=pick, slot="hand")
+            inv = state.refresh_inventory(ex.client)
+            if bare((inv.get("held") or {}).get("name")) != pick:
+                raise Replan(f"挖掘硬方块前未确认手持 {pick}")
+        return pick if mixed else None
 
     def _dig_cell(
         self, ex: "Executor", state: "State", cell: Cell, blk: Any, *, collect: bool, dim: str,
@@ -3316,10 +3324,9 @@ class NightShelter(Skill):
         ok, needs_pick = _can_dig_cell(blk, has_pick=True, allow_planks=True)
         if not ok:
             raise Replan(f"挖掘格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
-        if needs_pick:
-            yield from self._ensure_pickaxe(ex, state)
         yield from self._dig_at(
-            ex, state, cell, target_name=_block_name(blk), collect=collect, dim=dim, recenter=True, alcove=alcove,
+            ex, state, cell, target_name=_block_name(blk), collect=collect, dim=dim, recenter=True,
+            alcove=alcove, require_pick=needs_pick,
         )
         if needs_pick and not collect:
             # The last pick can break even when the dig wasn't collecting a cap.
@@ -3328,10 +3335,16 @@ class NightShelter(Skill):
     def _dig_at(
         self, ex: "Executor", state: "State", cell: tuple[int, int, int], *,
         target_name: str, collect: bool, dim: str, recenter: bool = False,
-        alcove: _AlcoveDirection | None = None,
+        alcove: _AlcoveDirection | None = None, require_pick: bool = False,
+        before_dig: Callable[[], None] | None = None,
     ):
         if _in_spawn_column(cell, memo_for(state).get_spawn(dimension=dim)):
             raise Replan("禁止挖掘精确出生柱")
+        tool = None
+        if target_name in _HARD_DIG_BLOCKS or target_name in _PLACED_PICK_DIG_BLOCKS:
+            tool = yield from self._ensure_pickaxe(ex, state, target_name, required=require_pick)
+        if before_dig is not None:
+            before_dig()
         x, _, z = block_cell(state.pos)
 
         def check_stance(st: dict) -> None:
@@ -3378,8 +3391,10 @@ class NightShelter(Skill):
             check_stance(fresh)
 
         try:
+            if tool is not None and tool != best_pickaxe(state):
+                card_hit("C-1618", f"避难所开凿 {target_name} 改用够用的 {tool}")
             res = yield from dig_with_recovery(
-                ex, state, list(cell), collect=collect, target_name=target_name,
+                ex, state, list(cell), collect=collect, target_name=target_name, tool=tool,
                 stop_on=("hurt", "death"), allow_step=False, check_stance=check_stance,
                 before_retry=resync_stance if recenter else None,
             )
@@ -5509,13 +5524,16 @@ class NightShelter(Skill):
         ):
             yield from self._leave_shallow_pit(ex, state, origin, dim=dim)
             raise Replan("首格未取得封顶块，第二格未通过安全取料检查，停止加深")
-        if needs_pick:
-            yield from self._ensure_pickaxe(ex, state)
-            st = self._entry_status(ex, state, guard)
-            if self._ground_cell(ex, st) != pit or not is_night_shelter_window(st):
-                raise Replan("第二格挖掘前站位或时段已变，停止加深")
-        card_hit("C-479", "首格未拾到封顶块，复核干燥实底后下挖第二格取料")
-        yield from self._dig_at(ex, state, cell, target_name=drop, collect=True, dim=dim)
+
+        def before_dig():
+            if needs_pick:
+                st = self._entry_status(ex, state, guard)
+                if self._ground_cell(ex, st) != pit or not is_night_shelter_window(st):
+                    raise Replan("第二格挖掘前站位或时段已变，停止加深")
+            card_hit("C-479", "首格未拾到封顶块，复核干燥实底后下挖第二格取料")
+
+        yield from self._dig_at(ex, state, cell, target_name=drop, collect=True, dim=dim,
+                                require_pick=needs_pick, before_dig=before_dig)
         snap[floor] = observed[floor]
 
         def check_stance():

@@ -15,7 +15,7 @@ from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
     AIR, MINE_WORKSTATION_FLOORS, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
-    bare, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable,
+    bare, is_clear_space, is_safe_solid_floor, lowest_usable_pick, pick_placeable, total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
 from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
@@ -658,7 +658,8 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
             return None
         if _blocked(state, "dig", roof):
             return None
-        tier = required_picks_for_ore(name(blocks[roof]))
+        block = name(blocks[roof])
+        tier = required_picks_for_ore(block)
         allowed = STONE_OR_BETTER_PICKS.intersection(tier) if tier else STONE_OR_BETTER_PICKS
         state.refresh_inventory(ex.client)
         if state.inventory_dirty or _pillar_pick_uses(pick_stock(state), allowed) <= PICK_RESERVE:
@@ -670,13 +671,18 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
                 or not _pillar_centered(pos, cell) or rim is False
                 or (rim is not None and rim != roof[1] + 1) or not _safe_cut(ex, st, roof, blocks, rim=rim)):
             return None
+        tool = None
+        if block not in _NO_PICK:
+            pick, mixed = lowest_usable_pick(state.inventory, allowed)
+            if pick is None:
+                return None
+            if mixed:
+                tool = pick
         card_hit("C-577", "水砂与耐久复核通过，单列破顶后垫脚")
         if rim is not None:
-            dug = yield from _clear_surface_cut(guard, cell, roof, name(blocks[roof]), reason="mine_pillar_cut")
+            dug = yield from _clear_surface_cut(guard, cell, roof, block, reason="mine_pillar_cut", tool=tool)
         else:
-            dug = yield from action("dig", lambda: ex.dig(
-                list(roof), collect=False, stop_on=exit_stop_on(state), retries=0), roof, state=state,
-                reason="mine_pillar_cut")
+            dug = yield from _exit_cut(ex, state, roof, reason="mine_pillar_cut", tool=tool)
         if not dug:
             return None
         blocks = _pillar_space(ex, cell, cut_column=True, sky_open=guard.sky_open)
@@ -1120,15 +1126,20 @@ def _falling_in_column(ex, cell):
     return any(e.get("pos") is None or block_cell(e["pos"])[::2] == cell[::2] for e in entities)
 
 
-def _clear_surface_cut(guard, origin, p, expected, *, reason):
+def _exit_cut(ex, state, target, *, reason, tool):
+    def dig():
+        if tool is not None:
+            card_hit("C-1618", f"搭柱破顶显式使用够用的 {tool}")
+        return ex.dig(list(target), collect=False, tool=tool, stop_on=exit_stop_on(state), retries=0)
+
+    return action("dig", dig, target, state=state, reason=reason, expected_tool=tool)
+
+
+def _clear_surface_cut(guard, origin, p, expected, *, reason, tool=None):
     ex, state = guard.ex, guard.state
 
     def observe(cells):
         return read(ex, cells, force=True)
-
-    def cut(target):
-        return action("dig", lambda: ex.dig(list(target), collect=False, stop_on=exit_stop_on(state), retries=0),
-                      target, state=state, reason=reason)
 
     st, current = guard.landing()
     rim = _cut_rim(observe, p, guard.sky_open)
@@ -1159,7 +1170,7 @@ def _clear_surface_cut(guard, origin, p, expected, *, reason):
             return False
     guard.breach_rims[p[::2]] = max(rim, guard.breach_rims.get(p[::2], rim))
     card_hit("C-769", "干燥浅表砂砾已复核，从安全站位破顶")
-    dug = yield from cut(p)
+    dug = yield from _exit_cut(ex, state, p, reason=reason, tool=tool)
     if remaining:
         # A dig receipt only confirms the broken cell (§4.2), not the settling column.
         for delay in (0.1, 0.15, 0.2, 0.25, 0.4):
@@ -1180,7 +1191,7 @@ def _clear_surface_cut(guard, origin, p, expected, *, reason):
                     or not _pillar_air(blocks[above(cell, 1)]) or not _safe_cut(ex, st, cell, blocks, rim=rim)):
                 return False
             card_hit("C-769", "从侧面自上而下清除已落稳的砂砾")
-            if not (yield from cut(cell)):
+            if not (yield from _exit_cut(ex, state, cell, reason=reason, tool=None)):
                 return False
     blocks = observe(shaft)
     if all(_pillar_air(blocks.get(cell, {})) for cell in shaft):
