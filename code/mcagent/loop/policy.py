@@ -3946,7 +3946,14 @@ class RulePlanner:
                 return seal
             if retreat or mine_night_site(state, st, shaft_only=True) is not None:
                 reason = "矿道破口无法封住" if retreat else "夜间矿道无法安全就地封口"
-                if self._surface_dispatch_deferred(state):
+                deep_healthy_mine = (
+                    isinstance(st.get("pos"), (list, tuple)) and len(st["pos"]) >= 2
+                    and float(st["pos"][1]) < 16.0
+                    and float(st.get("health", 20.0)) >= 12.0
+                    and iron_pick_count(state) > 0
+                    and not self._mine_food_return_needed(state, st)
+                )
+                if deep_healthy_mine or self._surface_dispatch_deferred(state):
                     card_hit("C-1049", "夜间撤离暂缓，继续矿道补给和作业候选")
                     card_hit("C-1046", f"{reason}，返表已暂缓，交还地下调度")
                 else:

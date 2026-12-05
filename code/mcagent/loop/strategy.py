@@ -181,6 +181,7 @@ class StrategyOrchestrator:
         self._side_core_attempt: _SideCoreAttempt | None = None
         self._side_core_misses: dict[str, deque[_SideCoreMiss]] = {}
         self._side_core_miss_steps: set[str] = set()
+        self._night_surface_deferred_goals: dict[str, tuple[tuple[str, int], object, float]] = {}
         self._last_post_diamond = False
         self._expansion_inventory: Optional[dict] = None
         self._expansion_counts: Optional[dict[str, int]] = None
@@ -484,10 +485,16 @@ class StrategyOrchestrator:
         )
         if isinstance(estimate, str):
             return "side_trip_unavailable"
+        scope = state.world_scope()
+        is_day_val = state.st.get("is_day")
+        for gid, (d_scope, d_day, until) in tuple(self._night_surface_deferred_goals.items()):
+            if now >= until or d_scope != scope or d_day != is_day_val:
+                del self._night_surface_deferred_goals[gid]
         # Keep the winner's tactical step ID while preserving objective.current_core_roi's ordering.
         core = max(
             (candidate for candidate in self._rule_candidates(state, now, (), core_only=True)
-             if candidate.core_step_roi is not None and not candidate.env_retry),
+             if candidate.core_step_roi is not None and not candidate.env_retry
+             and candidate.goal_id not in self._night_surface_deferred_goals),
             key=lambda candidate: (candidate.progression_priority or post_iron_core_priority(candidate.goal_id),
                                    candidate.core_step_roi),
             default=None,
@@ -1144,6 +1151,10 @@ class StrategyOrchestrator:
         night_surface_deferred = trigger == _NIGHT_MINE_SURFACE_DEFERRED
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
+        if night_surface_deferred and replaced_gid is not None:
+            self._night_surface_deferred_goals[replaced_gid] = (
+                state.world_scope(), state.st.get("is_day"), now + 60.0,
+            )
         leaving_trip = self._side_trip() is not None
         leaving_deep_dark = replaced_gid in DEEP_DARK_GOALS and state.deep_dark_mining_goal is not None
         prefer_core = leaving_trip and (trigger in _SIDE_TRIP_EXITS or trigger == "goal_achieved")

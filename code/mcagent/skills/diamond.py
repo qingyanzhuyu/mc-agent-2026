@@ -137,14 +137,14 @@ _PROSPECT_BUDGET_S = 420.0  # Initial and deep-branch inactivity budget.
 _DEEP_EXTENSION_S = 150.0
 DIAMOND_MAX_ATTEMPT_S = _PROSPECT_BUDGET_S + _DEEP_EXTENSION_S
 _SCAN_RADIUS = 32
-_ORE_GUIDANCE_REACH = 24
-_LEVEL_ORE_REACH = 16
+_ORE_GUIDANCE_REACH = 30
+_LEVEL_ORE_REACH = 30
 _LEVEL_ORE_MAX_DY = 4
 _ORE_STEP_LIMIT = 6
 _ORE_REVISIT_LIMIT = 2
 _CAVE_APPROACH_DISTANCE = 9.0
 _LOCAL_WALL_RADIUS = 3
-_RADAR_WALL_STEPS = 3
+_RADAR_WALL_STEPS = 16
 _NIGHT_ORE_REACH = 8
 _NIGHT_DEFER_ORE_REACH = 6.0
 _KNOWN_DIAMOND = "diamond_ore_known"
@@ -3521,7 +3521,7 @@ class MineDiamond(Skill):
                         continue
                     check_budget()
                     if ore in memo_ore_cells:
-                        needs_move = not local_only and math.dist(origin, ore) > 5.0
+                        needs_move = not local_only and math.dist(origin, ore) > 30.0
                         if needs_move and (radar_target is not None or resume_workings or night_work):
                             continue  # Don't abandon a verified shaft or guided cut for an unverified detour.
                         if needs_move and on_upper_descent:

@@ -4217,6 +4217,13 @@ def rank_actionable_goals(
     direct_end_entry = not target_ids and end_entry_priority(state, resolved_memo)
     for g, chain, prep in actionable_chains:
         env_retry = any(env_ranks.get(node.id) == GoalEnvRank.RETRY_LAST for node in chain)
+        if (not env_retry and not target_ids and g.id == "enter_the_nether"
+                and state.world_scope()[0] == "overworld"
+                and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                and not resolved_memo.has_active_portal(dimension="overworld")
+                and not cast_supplied(state) and ruined_portal_site(state) is None
+                and env_ranks.get("form_obsidian") == GoalEnvRank.RETRY_LAST):
+            env_retry = True
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = amortized_cost = 0.0
         for x in chain:

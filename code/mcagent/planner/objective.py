@@ -306,6 +306,10 @@ def _defer_until_core_stage(
 
     if candidate.sleep_now or priority == core_priority:
         return None
+    if (candidate.goal_id == "lava_bucket" and state.count("obsidian") < 10
+            and not memo.has_active_portal(dimension="overworld")
+            and "minecraft:story/lava_bucket" not in state.completed_advancements):
+        return None
     if candidate.progression_priority == QUICK_OPPORTUNITY_PRIORITY:
         if candidate.goal_id == "breed_an_animal":
             card_hit("C-824", "铁后核心线可推进时，战略菜单仍保留已就绪的近场繁殖")
@@ -639,6 +643,21 @@ def collect_objective_candidates(
                 dropped_unexpandable += 1
             suspended.append(info)
             continue
+        if (focus_ids is None and g.id == "enter_the_nether"
+                and state.world_scope()[0] == "overworld"
+                and state.count("obsidian") < goals_mod.PORTAL_OBSIDIAN_COUNT
+                and not memo.has_active_portal(dimension="overworld")
+                and not memo.lava_candidates(origin=status)
+                and goals_mod.ruined_portal_site(state) is None
+                and (obs_blocks := (
+                    probe.blocked_targets(state, "form_obsidian", refresh=False)
+                    or probe.blocked_targets(state, "enter_the_nether", refresh=False)
+                ))):
+            obs_err = next(iter(obs_blocks.values()))
+            suspended.append(SuspendedGoalInfo(
+                g.id, g.title, g.score, obs_err.wake_on, obs_err.missing_predicate, str(obs_err),
+            ))
+            continue
 
         if estimate is None:
             rem_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
@@ -656,6 +675,13 @@ def collect_objective_candidates(
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
         progression_priority = (PICK_RESTORE_PRIORITY if restoring else
                                 diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
+        if (focus_ids is None and g.id == "lava_bucket"
+                and not state.inventory_dirty and state.world_scope()[0] == "overworld"
+                and state.count("obsidian") < goals_mod.PORTAL_OBSIDIAN_COUNT
+                and not memo.has_active_portal(dimension="overworld")
+                and "minecraft:story/lava_bucket" not in completed_advs
+                and "minecraft:story/lava_bucket" not in state.completed_advancements):
+            progression_priority = max(progression_priority, post_iron_core_priority("form_obsidian"))
         if restoring and focused == {"lava_bucket"}:
             card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
         if mining_detour or (prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
@@ -690,11 +716,25 @@ def collect_objective_candidates(
             score = 0 if goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo) else step.score
             # 支线让位的阈值仍用核心步原始 ROI：成功率只决定「选谁」，不改已有承诺语义。
             core_step_roi = score / goals_mod.effective_goal_cost(step, telemetry, state=state)
+        nether_obs_blocked = (
+            focus_ids is None and g.id == "enter_the_nether"
+            and state.world_scope()[0] == "overworld"
+            and state.count("obsidian") < goals_mod.PORTAL_OBSIDIAN_COUNT
+            and not memo.has_active_portal(dimension="overworld")
+            and not goals_mod.cast_supplied(state) and goals_mod.ruined_portal_site(state) is None
+            and (
+                memo.goal_env_rank(scope, "form_obsidian") == GoalEnvRank.RETRY_LAST
+                or memo.goal_env_rank(scope, "enter_the_nether") == GoalEnvRank.RETRY_LAST
+                or (not memo.lava_candidates(origin=status) and not memo.query("obsidian", dimension="overworld"))
+            )
+        )
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(budget_s), marginal_roi=roi, sleep_now=sleep_now,
             progression_priority=progression_priority,
-            env_retry=any(memo.goal_env_rank(scope, node.id) == GoalEnvRank.RETRY_LAST for node in chain),
+            env_retry=nether_obs_blocked or any(
+                memo.goal_env_rank(scope, node.id) == GoalEnvRank.RETRY_LAST for node in chain
+            ),
             side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
             success_rate=success_rate,
         ))

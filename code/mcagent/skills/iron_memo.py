@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 Cell = tuple[int, int, int]
 
 MEMO_IRON_RANGE = 48.0  # 单次近接愿意走到的最远台账矿点
-MEMO_IRON_MAX_CUTS = 24  # 同层封闭短隧的岩格上限
+MEMO_IRON_MAX_CUTS = 30  # 同层封闭短隧的岩格上限
 MEMO_IRON_WALK_RADIUS = SHORT_ORE_RADIUS  # 干路也只试近处，远处交给阶梯
 _MEMO_IRON_LEVEL_DY = 1  # 只做同层；1 格高差仍可从同层眼距采到
 _MEMO_IRON_STALL_STEPS = 3  # 连续偏离目标就停手，不盲挖

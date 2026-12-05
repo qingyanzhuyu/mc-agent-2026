@@ -1090,7 +1090,7 @@ def _plan_dry_walk(
     evidence: dict[Cell, dict], require_pickup: bool = False,
 ) -> list[Point3] | None:
     origin = feet_pos(st)
-    radius = max(0.0, min(radius, 24.0))
+    radius = max(0.0, min(radius, 30.0))
     if not reach and target[1] != block_cell(origin)[1]:
         return None
     if reach:
@@ -1124,7 +1124,7 @@ def can_walk_dry_ore_route(
 
 
 def walk_dry_ore_route(
-    ex: "Executor", state: "State", goal: Sequence[float], *, reach: float = 0.0, max_radius: float = 24.0,
+    ex: "Executor", state: "State", goal: Sequence[float], *, reach: float = 0.0, max_radius: float = 30.0,
     floor_guard: set[Cell] | None = None, require_pickup: bool = False,
     on_landing: Callable[[Cell, Cell], None] | None = None,
 ) -> Generator[dict, None, bool]:

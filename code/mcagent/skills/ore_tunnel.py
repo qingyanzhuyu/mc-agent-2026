@@ -26,7 +26,7 @@ from .world_memo import memo_for
 if TYPE_CHECKING:
     from ..runtime import Executor, State
 
-SHORT_ORE_RADIUS = 8
+SHORT_ORE_RADIUS = 30
 SHORT_ORE_DY = 3
 SHORT_IRON_ORES = ("iron_ore", "deepslate_iron_ore")
 _MAX_CUTS = 8  # Four complete two-block-high wall columns.
