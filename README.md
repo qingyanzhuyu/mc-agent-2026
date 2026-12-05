@@ -1,5 +1,10 @@
 # 南大 AI Agent for Minecraft 开发大赛 · Harness 赛道备赛仓库
 
+> **12-05 赛后状态（以此为准）**：正式赛游戏原始分 220、15 个计分 advancement、Harness 组第 4 / 14；赛中热修换版 28 次。注册技能 118 个（87 `live` / 31 `offline`），目标台账 113 项，全量离线单测 8,022 条全绿。
+> **架构文件包**：[`docs/架构说明/`](docs/架构说明/README.md)——bot 代码架构、训练迭代架构（`tools/omp-workflow/`）、比赛运行与热修架构，各一份，附图。报告见 [`report.md`](report.md) 第五、六节。
+>
+> 下面是 11-22 的原始状态说明，保留作历史。
+
 > 状态：**已合入 `main@d9e3f5c`（`feat/arch-converge-v2-agy` 268 commits 已并入主线；85 个注册 L3 技能：`4 live` + `81 offline`；109 项 `GoalSpec` 台账：94/99 计分项 / 2,925 分上限 [86.4%]；另附 `local-target` Sprint 1–4 与 `soak8h_deep` `seg-01..seg-31` 压测）** · 更新 2026-11-22
 > 初赛：**11/22（日）10:00–18:00，8 小时，每人一座虚空岛（v2 草案）** · 决赛：12/6
 > 出线：初赛取 8 队 · 报名截止：**11/18**
