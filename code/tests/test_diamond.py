@@ -688,6 +688,50 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 4)
         world.assert_exhausted()
 
+    def test_main_diamond_pickup_accepts_server_dig_approach_step(self):
+        # §4.2: /dig may first walk within reach, so status.pos can differ from the
+        # pre-dig stance by the time the drop is confirmed (ep-000858 t=1441.2s).
+        ore = (-2, -53, 0)
+        stepped = (-1.5, -53.0, 0.5)
+        blocks = {ore: "diamond_ore", **{(x, -54, 0): "deepslate" for x in (-2, -1, 0)}}
+        world = PackedDiamondWorld(free_slots=3, items={IRON: 1}, held=IRON, picks={IRON: 30},
+                                   blocks=blocks, exposed=(ore,))
+
+        def approach_and_break(world, *, pos, **kwargs):
+            world.st["pos"] = list(stepped)  # the gateway walked toward the ore, then cut it
+            return _dig()(world, pos=pos)
+
+        world.queue("dig", approach_and_break)
+
+        def settle(delay):
+            if delay == 0.5:
+                world.items["diamond"] = 1
+
+        ex, state = world.session()
+        with patch("mcagent.skills.diamond.sleep", side_effect=settle):
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_drop_recovery_survives_a_cleared_out_tread(self):
+        # A clear_los cut can remove the floor under the previous tread. The current
+        # stance is verified, and every pickup/return step re-checks safe_cell, so the
+        # mined diamond must not be abandoned over the stale trail cell.
+        world = DiamondWorld(items={IRON: 1}, blocks={}, picks={IRON: 30}, held=IRON)
+        ex, state = world.session()
+        scope, epoch, hp, last_hurt = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
+
+        def settle(delay):
+            if delay == 0.5:
+                world.items["diamond"] = 1
+
+        with patch("mcagent.skills.diamond.sleep", side_effect=settle):
+            drive(diamond._recover_ore_drop(
+                ex, state, (-2, -53, 0), "diamond", 0, (0, -53, 0),
+                [(0, -53, 0), (-1, -53, 0)],
+                scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt,
+            ), ex)
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_main_diamond_recovers_drop_before_continuing_the_vein(self):
         ore, extra = (-1, -53, 0), (-2, -53, 0)
         low = (-0.5, -54.0, 0.5)
