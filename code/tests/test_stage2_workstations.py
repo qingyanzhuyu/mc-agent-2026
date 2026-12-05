@@ -364,7 +364,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
         self.assertEqual(state.count("bread"), 6)
 
     @patch("mcagent.skills.t2_workstations.time")
-    def test_trade_villager_chases_once_before_cooling_down(self, clock):
+    def test_trade_villager_chases_before_cooling_down(self, clock):
         def arrive_and_drift(world, *, pos, **request):
             world.st["pos"] = list(pos)
             world.entities[0]["pos"] = [pos[0] + 4, pos[1], pos[2]]
@@ -374,27 +374,29 @@ class Stage2WorkstationsTests(unittest.TestCase):
             world.st["pos"] = list(pos)
             return {"pos": pos}
 
-        for drifts_again in (False, True):
-            with self.subTest(drifts_again=drifts_again):
+        # C-1567：村民每次挪开都重读位置，最多追 4 次；移动 3 次后仍能追到。
+        for drifts in (0, 3, 5):
+            with self.subTest(drifts=drifts):
                 world = WorkstationWorld(
-                    blocks={(x, 63, 0): "stone" for x in range(5, 13)},
+                    blocks={(x, 63, 0): "stone" for x in range(5, 60)},
                     items={"emerald": 1}, merchant_options=[_merchant_opts()[2]],
                     entities=[{"id": 101, "name": "villager", "pos": [5.5, 64, 0.5]}],
                 )
-                world.queue("move_to", arrive_and_drift, arrive_and_drift if drifts_again else arrive)
+                world.queue("move_to", *([arrive_and_drift] * drifts), *(() if drifts == 5 else (arrive,)))
                 ex, state = world.session()
                 clock.monotonic.return_value = 100
-                if drifts_again:
+                if drifts == 5:
                     with self.assertRaises(EnvBlocked):
                         drive(TradeVillager(radius=8), ex, state)
                     self.assertNotIn("window/view", ex.acts)
                 else:
                     drive(TradeVillager(radius=8), ex, state)
                     self.assertEqual(state.count("bread"), 6)
-                self.assertEqual([req["pos"] for act, req in world.calls if act == "move_to"],
-                                 [[4.5, 64, 0.5], [7.5, 64, 0.5]])
+                moves = [req["pos"] for act, req in world.calls if act == "move_to"]
+                self.assertEqual(moves, [[4.5 + 3 * i, 64, 0.5] for i in range(len(moves))])
+                self.assertEqual(len(moves), drifts + 1 if drifts < 5 else 5)
                 world.assert_exhausted()
-                if drifts_again:
+                if drifts == 5:
                     # Once the same merchant is in range, only the timer should block it.
                     world.entities[0]["pos"] = [state.pos[0] + 1, *state.pos[1:]]
                     clock.monotonic.return_value = 144

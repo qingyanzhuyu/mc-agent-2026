@@ -16,7 +16,7 @@ from .field import (
     approach_move_limit, move_local, place_block, scan_blocks, scan_entities,
 )
 from .interaction import use_item, use_item_on
-from .items import AIR, PASSABLE_COVER, bare, first_armor_trim_template
+from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, first_armor_trim_template, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
 from .nav import NavRouteBlocked, UnsafeSegmentedRoute, move_segmented
 from .observations import refresh_inventory
@@ -27,10 +27,12 @@ from .recipes import (
 )
 from .registry import register
 from .sightline import (
-    ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
-    eye_to_block_dist, eye_to_point_dist, feet_pos, point3, ray_clear_to_point,
+    API_DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
+    eye_to_block_dist, eye_to_point_dist, feet_pos, foot_center, point3, ray_clear_to_point,
 )
-from .survival import _on_ground, _stand_for
+from .survival import _on_ground, _stand_for, _standing_floor
+from .terrain_scan import terrain_blocks
+from .voxel_cache import voxel_cache_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
 from .village_run import (
     VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR, VILLAGE_TRAVEL_RADIUS,
@@ -53,6 +55,26 @@ _MERCHANT_RECHECK_RADIUS = 8
 _VILLAGE_ROUTE_LEGS = 12
 _MERCHANT_RETRY_S = 45.0
 _MERCHANT_NO_WINDOW_RETRY_S = 120.0
+# 到村民的接近路线：最多 3 个站位，每次站位允许开门/挖一格墙后重试。
+_MERCHANT_STANCES = 3
+_MERCHANT_CHASES = 4
+_MERCHANT_STATION_WAIT_S = 15.0
+_MERCHANT_STATION_POLL_S = 0.5
+_MERCHANT_STATION_POLLS = 30
+_MERCHANT_ROUTE_LEG_REACH = 3.5
+_MERCHANT_ROUTE_SCAN_REACH = 5.5
+_VILLAGER_STATIONS = (
+    "lectern", "composter", "cartography_table", "fletching_table", "smithing_table",
+    "grindstone", "stonecutter", "loom", "barrel", "blast_furnace", "smoker", "cauldron",
+)
+_MERCHANT_ROUTE_FLUIDS = frozenset({
+    "water", "flowing_water", "bubble_column", "lava", "flowing_lava", "powder_snow",
+})
+_VILLAGE_WALL_MATERIALS = frozenset({
+    "cobblestone", "mossy_cobblestone", "glass", "hay_block", "dirt", "coarse_dirt", "rooted_dirt",
+    "stone", "andesite", "diorite", "granite", "stone_bricks", "mossy_stone_bricks", "mud", "clay",
+    "grass_block", "podzol", "sandstone", "cut_sandstone", "terracotta",
+})
 _UNAVAILABLE_MERCHANT_UNTIL: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], int], float]] = WeakKeyDictionary()
 
 
@@ -351,26 +373,232 @@ def _find_merchant(ex, state, eid, scope, radius):
     return status, entity
 
 
-def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=False, max_distance=None):
-    def check(status):
-        _check_merchant_stance(state, status, scope)
-        guard(status)
+def _is_openable_door(name: str) -> bool:
+    return bool(name) and not name.startswith("iron_") and name.endswith(("_door", "_fence_gate"))
 
-    def stand_for(st, merchant, distance):
-        return _stand_for(ex, st, merchant["pos"], max_distance=distance,
-                          clear=lambda pos: _merchant_visible(ex, {**st, "pos": pos}, merchant))
 
-    status = state.refresh_status(ex.client, max_age_s=0)
-    check(status)
-    stand_limit = radius if max_distance is None else max_distance
-    stand = stand_for(status, entity, stand_limit)
+def _is_village_wall_block(name: str) -> bool:
+    """村庄房屋墙体；床、工作站、箱子一律不挖。"""
+    if not name or name in ("air", "cave_air", "void_air"):
+        return False
+    if name.endswith(("_bed", "_chest", "_shulker_box")):
+        return False
+    if name in _VILLAGER_STATIONS or name in (
+        "bell", "crafting_table", "furnace", "bookshelf", "chiseled_bookshelf", "anvil", "flower_pot",
+    ):
+        return False
+    return name in _VILLAGE_WALL_MATERIALS or name.endswith(("_planks", "glass_pane", "_bricks", "_terracotta"))
+
+
+def _merchant_stances(ex, status, merchant, max_distance):
+    """村民另一侧仍可站立且眼距/视线合格的交互站位，按离当前站位由近到远。"""
+    if not _on_ground(status):
+        return []
+    cell = _cell(merchant["pos"])
+    here = feet_pos(status)
+    offsets = (0, 1, -1)
+    candidates = [(cell[0] + dx, cell[1] + dy, cell[2] + dz) for dx, dz in _ADJACENT for dy in offsets]
+    candidates.sort(key=lambda pos: (offsets.index(pos[1] - cell[1]), math.dist(here, foot_center(pos))))
+    terrain = SkillTerrain(ex, standing_cells(tuple(candidates)))
+    out = []
+    for pos in candidates:
+        spot = foot_center(pos)
+        if math.dist(here, spot) > max_distance:
+            continue
+        if not _standing_floor(ex, pos, terrain=terrain):
+            continue
+        if not _merchant_visible(ex, {**status, "pos": list(spot)}, merchant):
+            continue
+        if not _standable_cell(ex, pos):
+            continue
+        out.append(spot)
+    out.sort(key=lambda spot: math.dist(here, spot))
+    return out
+
+
+def _merchant_route_cells(status, stand):
+    """眼睛到站位走廊上脚/头两层的候选格，外加门柱常见的左右各一格。"""
+    start = feet_pos(status)
+    dx, dz = stand[0] - start[0], stand[2] - start[2]
+    length = math.hypot(dx, dz)
+    if length < 0.5:
+        return ()
+    px, pz = -dz / length, dx / length
+    steps = max(1, min(16, int(math.ceil(length * 2))))
+    cells = [(math.floor(stand[0]), math.floor(stand[1]), math.floor(stand[2])),
+             (math.floor(stand[0]), math.floor(stand[1]) + 1, math.floor(stand[2]))]
+    for i in range(1, steps + 1):
+        t = i / steps
+        fx, fz = start[0] + dx * t, start[2] + dz * t
+        fy = start[1] + (stand[1] - start[1]) * t
+        for lat in (0.0, 1.0, -1.0):
+            cx, cz = math.floor(fx + px * lat), math.floor(fz + pz * lat)
+            cy = math.floor(fy)
+            for dy in (0, 1):
+                cell = (cx, cy + dy, cz)
+                if math.dist(start, (cx + 0.5, cy + dy + 0.5, cz + 0.5)) <= _MERCHANT_ROUTE_SCAN_REACH:
+                    cells.append(cell)
+    return tuple(dict.fromkeys(cells))
+
+
+def _merchant_route_hazard(status, stand, blocks):
+    if status.get("in_lava"):
+        return "lava"
+    hostile = status.get("nearest_hostile") or {}
+    dist = hostile.get("dist") if isinstance(hostile, dict) else None
+    if type(dist) in (int, float) and dist <= 3:
+        return "hostile"
+    if abs(float(stand[1]) - feet_pos(status)[1]) >= 4:
+        return "drop"
+    if any(bare((block or {}).get("name")) in _MERCHANT_ROUTE_FLUIDS for block in blocks.values()):
+        return "fluid"
+    return ""
+
+
+def _merchant_route_target(ex, status, cells, blocks, skip):
+    doors, walls = [], []
+    for cell in cells:
+        if cell in skip:
+            continue
+        name = bare((blocks.get(cell) or {}).get("name"))
+        if _is_openable_door(name) and can_reach_block(ex, status, cell, reach=ENTITY_EYE_REACH):
+            doors.append((eye_to_block_dist(status, cell), cell))
+        elif _is_village_wall_block(name) and can_reach_block(ex, status, cell, reach=API_DIG_EYE_REACH):
+            walls.append((eye_to_block_dist(status, cell), cell))
+    if doors:
+        return "door", min(doors)[1]
+    if walls:
+        return "wall", min(walls)[1]
+    return None
+
+
+def _merchant_route_step(ex, status, cells):
+    here = feet_pos(status)
+    best = None
+    for cell in cells:
+        foot = (cell[0] + 0.5, float(cell[1]), cell[2] + 0.5)
+        distance = math.dist(here, foot)
+        if not 1.5 <= distance <= _MERCHANT_ROUTE_LEG_REACH:
+            continue
+        if best is not None and distance <= best[0]:
+            continue
+        if _standable_cell(ex, cell):
+            best = (distance, foot)
+    return best[1] if best else None
+
+
+def _clear_merchant_route(ex, state, stand, *, skip):
+    """开门或挖掉一格村庄墙体，够不到时先沿村民方向短走一格。
+
+    返回 True（已有动作）、False（本次站位无安全可做的事）或 "hazard"
+    （路线上读到岩浆、深水、四格以上落差或三格内敌怪，按原逻辑放弃）。
+    """
+    acted = False
+    for _ in range(2):
+        status = state.refresh_status(ex.client, max_age_s=0)
+        cells = _merchant_route_cells(status, stand)
+        if not cells:
+            return acted
+        blocks = terrain_blocks(
+            ex.client, cells, cache=voxel_cache_for(state),
+            dimension=str(status.get("dimension") or "overworld"),
+            reason="交易接近路线上的门与村庄墙体", need_props=False, opaque=False,
+        )
+        if _merchant_route_hazard(status, stand, blocks):
+            return "hazard"
+        choice = _merchant_route_target(ex, status, cells, blocks, skip)
+        if choice is not None:
+            kind, cell = choice
+            skip.add(cell)
+            if kind == "door":
+                receipt = ex.interact(pos=list(cell), stop_on=("hurt", "death"))
+                yield rec("interact", receipt, pos=list(cell), reason="trade_villager_route_door")
+                card_hit("C-1567", "交易路线开门接近村民")
+            else:
+                receipt = ex.dig(list(cell))
+                yield rec("dig", receipt, pos=list(cell), reason="trade_villager_route_wall")
+                card_hit("C-1567", "交易路线挖开一格村庄墙体接近村民")
+            return True
+        step = _merchant_route_step(ex, status, cells)
+        if step is None:
+            return acted
+        try:
+            yield from move_local(ex, state, step, rng=1, retries=0,
+                                  max_distance=int(_MERCHANT_ROUTE_LEG_REACH) + 1,
+                                  stop_on=("hurt", "death"))
+        except LocalMoveMiss:
+            return acted
+        acted = True
+        card_hit("C-1567", "交易路线走不通，先沿村民方向靠近一格再找门")
+    return acted
+
+
+def _station_beside_merchant(ex, state, merchant, status):
+    cell = _cell(merchant["pos"])
+    cells = [(cell[0] + dx, cell[1] + dy, cell[2] + dz)
+             for dx in range(-2, 3) for dz in range(-2, 3) for dy in (-1, 0, 1) if (dx, dz) != (0, 0)]
+    blocks = terrain_blocks(
+        ex.client, cells, cache=voxel_cache_for(state),
+        dimension=str(status.get("dimension") or "overworld"),
+        reason="村民身边的工作站", need_props=False, opaque=False,
+    )
+    here = feet_pos(status)
+    found = [(math.dist(here, (pos[0] + 0.5, pos[1], pos[2] + 0.5)), pos)
+             for pos, block in blocks.items() if bare(block.get("name")) in _VILLAGER_STATIONS]
+    return min(found)[1] if found else None
+
+
+def _wait_at_merchant_station(ex, state, merchant, scope, status, check, stand_limit):
+    """白天村民在工作站附近时，去工作站旁边等它回到可见交互距离（最多 15 秒）。"""
+    from ..loop.context import is_daytime
+
+    if is_daytime(state) is not True:
+        return None
+    if _merchant_visible(ex, status, merchant):
+        return status, merchant
+    station = _station_beside_merchant(ex, state, merchant, status)
+    if station is None:
+        return None
+    stand = _find_adjacent_stand(ex, station, origin=feet_pos(status), max_dist=stand_limit)
     if stand is None:
-        raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
-    across_village = math.dist(feet_pos(status), stand) > radius
-    if stand != tuple(status["pos"]) and (segmented or across_village):
+        return None
+    point = (stand[0] + 0.5, float(stand[1]), stand[2] + 0.5)
+    if math.dist(feet_pos(status), point) > 0.5:
+        try:
+            yield from move_local(ex, state, point, rng=0.5, retries=0,
+                                  max_distance=int(approach_move_limit(stand_limit)), check_start=check)
+        except LocalMoveMiss:
+            return None
+        card_hit("C-1567", "工作日白天先到村民工作站旁等它现身")
+    deadline = time.monotonic() + _MERCHANT_STATION_WAIT_S
+    for _ in range(_MERCHANT_STATION_POLLS):
+        time.sleep(_MERCHANT_STATION_POLL_S)
+        try:
+            st, current = _find_merchant(ex, state, merchant["id"], scope, _MERCHANT_RECHECK_RADIUS)
+        except TradeUnavailable:
+            return None
+        check(st)
+        if _merchant_visible(ex, st, current):
+            card_hit("C-1567", "工作站旁等到村民重新进入可见交互距离")
+            return st, current
+        if time.monotonic() >= deadline:
+            break
+    return None
+
+
+def _move_merchant_stand(ex, state, merchant, stand, *, scan_radius, stand_limit, segmented, check, on_start=None):
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if on_start is not None:
+        on_start(status)
+    else:
+        check(status)
+    if tuple(status["pos"]) == tuple(stand):
+        return status
+    across_village = math.dist(feet_pos(status), stand) > scan_radius
+    if segmented or across_village:
         def reached(st):
             check(st)
-            return _merchant_visible(ex, st, entity)
+            return _merchant_visible(ex, st, merchant)
 
         departure = state.refresh_status(ex.client, max_age_s=0)
         check(departure)
@@ -387,39 +615,130 @@ def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=Fal
             fresh = state.refresh_status(ex.client, max_age_s=0)
             check(fresh)
             raise LocalMoveMiss(str(exc)) from exc
-    elif stand != tuple(status["pos"]):
-        move_limit = int(approach_move_limit(radius))
-
+    else:
         def check_start(start):
             check(start)
-            if os.getenv("MCAGENT_CARD_HITS") and radius < math.dist(feet_pos(start), stand) <= move_limit:
-                card_hit("C-939", "共用裕度放行原半径外的商人交互站位")
+            if on_start is not None:
+                on_start(start)
 
-        yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+        yield from move_local(ex, state, stand, rng=0.5, retries=0,
+                              max_distance=int(approach_move_limit(scan_radius)),
                               check_start=check_start, stop_on=("hurt", "death"))
+    return state.st
+
+
+def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=False, max_distance=None):
+    def check(status):
+        _check_merchant_stance(state, status, scope)
+        guard(status)
+
+    def stand_for(st, merchant, distance):
+        return _stand_for(ex, st, merchant["pos"], max_distance=distance,
+                          clear=lambda pos: _merchant_visible(ex, {**st, "pos": pos}, merchant))
+
+    status = state.refresh_status(ex.client, max_age_s=0)
+    check(status)
+    stand_limit = radius if max_distance is None else max_distance
+    stand = stand_for(status, entity, stand_limit)
+    if stand is None:
+        waited = yield from _wait_at_merchant_station(ex, state, entity, scope, status, check, stand_limit)
+        if waited is not None:
+            return waited
+        raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
+
+    def start_check(start):
+        check(start)
+        move_limit = int(approach_move_limit(radius))
+        if os.getenv("MCAGENT_CARD_HITS") and radius < math.dist(feet_pos(start), stand) <= move_limit:
+            card_hit("C-939", "共用裕度放行原半径外的商人交互站位")
+
+    tried, edited, last_miss, moved_ok = {tuple(stand)}, set(), None, False
+    for attempt in range(_MERCHANT_STANCES):
+        if attempt:
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            check(fresh)
+            candidates = [spot for spot in _merchant_stances(ex, fresh, entity, stand_limit)
+                          if tuple(spot) not in tried]
+            if not candidates:
+                break
+            stand = candidates[0]
+            tried.add(tuple(stand))
+        try:
+            yield from _move_merchant_stand(
+                ex, state, entity, stand, scan_radius=radius, stand_limit=stand_limit,
+                segmented=(segmented if attempt == 0 else False), check=check,
+                on_start=start_check if attempt == 0 else None,
+            )
+        except LocalMoveMiss as exc:
+            if failure(exc)[0] != "path_not_found":
+                raise
+            last_miss = exc
+            outcome = yield from _clear_merchant_route(ex, state, stand, skip=edited)
+            if outcome == "hazard":
+                raise
+            if not outcome:
+                continue
+            try:
+                yield from _move_merchant_stand(
+                    ex, state, entity, stand, scan_radius=radius, stand_limit=stand_limit,
+                    segmented=False, check=check,
+                )
+            except LocalMoveMiss as retry:
+                if failure(retry)[0] != "path_not_found":
+                    raise
+                last_miss = retry
+                continue
+        moved_ok = True
+        status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
+        check(status)
+        if _merchant_visible(ex, status, current):
+            if attempt:
+                card_hit("C-1567", "换到村民另一侧站位后接近成功")
+            return status, current
+        break
+
+    if not moved_ok:
+        status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
+        check(status)
+        if _merchant_visible(ex, status, current):
+            return status, current
+        if last_miss is not None:
+            raise last_miss
+        raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
+
+    move_limit = int(approach_move_limit(_MERCHANT_RECHECK_RADIUS))
+    for chase in range(_MERCHANT_CHASES):
+        if chase:
+            status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
+            check(status)
+        if _merchant_visible(ex, status, current):
+            if chase:
+                card_hit("C-1567", f"村民挪开后第 {chase} 次追近重新确认可见交互距离")
+            else:
+                card_hit("C-1100", "商人挪开后追近一次，重新确认可见交互距离")
+            return status, current
+        if math.dist(feet_pos(status), current["pos"]) > _MERCHANT_RECHECK_RADIUS:
+            raise TradeUnavailable("未确认商人仍在可见的交互距离")
+        waited = yield from _wait_at_merchant_station(ex, state, current, scope, status, check, stand_limit)
+        if waited is not None:
+            return waited
+        stand = stand_for(status, current, move_limit)
+        if stand is None:
+            continue
+        try:
+            yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+                                  check_start=check, stop_on=("hurt", "death"))
+        except (TradeUnavailable, LocalMoveMiss):
+            card_hit("C-1100", "近处商人挪开，这次追近未恢复可见交互距离")
+            continue
+        if chase:
+            card_hit("C-1567", f"村民挪开后已第 {chase + 1} 次追近")
     status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
     check(status)
     if _merchant_visible(ex, status, current):
+        card_hit("C-1567", f"村民挪开后第 {_MERCHANT_CHASES} 次追近重新确认可见交互距离")
         return status, current
-    if math.dist(feet_pos(status), current["pos"]) > _MERCHANT_RECHECK_RADIUS:
-        raise TradeUnavailable("未确认商人仍在可见的交互距离")
-
-    move_limit = int(approach_move_limit(_MERCHANT_RECHECK_RADIUS))
-    try:
-        stand = stand_for(status, current, move_limit)
-        if stand is None:
-            raise TradeUnavailable("商人挪开后未确认可见的安全交互站位")
-        yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
-                              check_start=check, stop_on=("hurt", "death"))
-        status, current = _find_merchant(ex, state, entity["id"], scope, _MERCHANT_RECHECK_RADIUS)
-        check(status)
-        if not _merchant_visible(ex, status, current):
-            raise TradeUnavailable("追近一次后，商人仍不在可见的交互距离")
-    except (TradeUnavailable, LocalMoveMiss):
-        card_hit("C-1100", "近处商人挪开，一次追近未恢复可见交互距离")
-        raise
-    card_hit("C-1100", "商人挪开后追近一次，重新确认可见交互距离")
-    return status, current
+    raise TradeUnavailable(f"追近 {_MERCHANT_CHASES} 次后，商人仍不在可见的交互距离")
 
 
 @register

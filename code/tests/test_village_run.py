@@ -416,12 +416,15 @@ class VillageRunTests(unittest.TestCase):
                 self.assertEqual(trade.verify_done(state), "")
                 self.assertEqual((state.count("coal"), state.count("emerald")), (0, 1))
 
-    def test_moving_villager_gets_one_short_chase_then_try_the_other_side_of_village(self):
-        for departures, trader in ((1, 1), (2, 2)):
+    def test_moving_villager_is_chased_four_times_then_try_the_other_side_of_village(self):
+        # C-1567：村民挪开后逐次重读位置，最多追 4 次；仍然追不到才换村里的另一个村民。
+        for departures, trader, landings_expected in (
+            (1, 1, 2), (2, 1, 3), (5, 2, None),
+        ):
             with self.subTest(departures=departures):
                 world = VillageWorld(
                     items={"stick": 4}, offers=[offer(0, "stick", 4)],
-                    blocks={(x, 63, z): "stone" for x in range(-28, 24) for z in range(-2, 3)},
+                    blocks={(x, 63, z): "stone" for x in range(-36, 24) for z in range(-2, 3)},
                 )
                 first = world.villagers[0]
                 first["pos"] = [-19.5, 64, 0.5]  # 20 blocks from the initial scan.
@@ -444,11 +447,13 @@ class VillageRunTests(unittest.TestCase):
                 records = drive(TradeVillager(), ex, state)
 
                 self.assertEqual(landings[:2], [-18.5, -21.5])
-                if departures == 1:
-                    self.assertEqual(len(landings), 2)
+                if landings_expected is not None:
+                    self.assertEqual(len(landings), landings_expected)
+                    self.assertEqual(landings[landings_expected - 1], -18.5 - 3 * (landings_expected - 1))
                 else:
-                    # After the short chase, the second villager is 42 blocks away.
-                    self.assertGreater(landings[2], landings[1])
+                    # 4 次追近仍追不到：换村里另一侧的第二位村民。
+                    self.assertEqual(landings[:5], [-18.5, -21.5, -24.5, -27.5, -30.5])
+                    self.assertGreater(landings[-1], 0)
                 self.assertEqual(world.viewed_merchants, [trader])
                 self.assertEqual([r["entity_id"] for r in records if r["op"] == "trade_evidence"], [trader])
                 self.assertEqual(state.count("emerald"), 1)
