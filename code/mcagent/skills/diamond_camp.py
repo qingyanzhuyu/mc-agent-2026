@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from math import dist
+from threading import Lock
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import Replan
@@ -38,11 +40,17 @@ CAMP_TUNNEL_START_Y = -40
 CAMP_TUNNEL_STEPS = 8
 CAMP_TUNNEL_LIMIT = 48
 CAMP_TARGET_RADIUS = 64.0
-KIT_COOKED_FOOD = 8
-KIT_COBBLE = 32
-KIT_TORCHES = 1
+KIT_FOOD_RESTORE = 24  # Four portions of any edible item (raw meat and bread included).
+KIT_FOOD_PORTIONS = 2  # With a near-full bar two bites already buy the walk back.
+KIT_FED_FOOD = 17
+KIT_COBBLE = 12  # The descent itself keeps cutting cobble on the way down.
+KIT_SPARE_STICKS = 2
+KIT_SPARE_COBBLE = 3
 KIT_SPARE_STONE_PICKS = 2
 KIT_SPARE_IRON_USES = 60
+KIT_MISS_LIMIT = 2  # Two failed top-ups, then descend with what we carry.
+KIT_MISS_WINDOW_S = 90.0  # One counted top-up attempt per window at the surface.
+KIT_SURFACE_Y = 50
 _IRON_OR_BETTER = frozenset({"netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe"})
 _STONE_PICK = frozenset({"stone_pickaxe"})
 _ROCK = frozenset({
@@ -144,10 +152,14 @@ def _uses_left(entry: Mapping) -> int:
 
 
 def spare_pick_ready(state) -> bool:
+    """A carried spare pick, or the exact stock to cut one at the camp workbench."""
     entries = _pick_entries(state.inventory)
     iron = [e for e in entries if bare(e.get("name")) in _IRON_OR_BETTER and _uses_left(e) > KIT_SPARE_IRON_USES]
     stone = [e for e in entries if bare(e.get("name")) in _STONE_PICK]
-    return bool(iron) or len(stone) >= KIT_SPARE_STONE_PICKS
+    if iron or len(stone) >= KIT_SPARE_STONE_PICKS:
+        return True
+    return (state.count("stick") >= KIT_SPARE_STICKS
+            and state.count("cobblestone") + state.count("cobbled_deepslate") >= KIT_SPARE_COBBLE)
 
 
 def camp_pick_repair_ready(state, st: Mapping | None = None) -> bool:
@@ -166,22 +178,89 @@ def only_stone_picks(state) -> bool:
     return bool(entries) and not any(bare(e.get("name")) in _IRON_OR_BETTER for e in entries)
 
 
-def camp_kit_missing(state) -> tuple[str, ...]:
-    """Surface-resupply items the card requires before committing another descent."""
-    from .survival_food import cooked_food_count
+_KIT_KEYS = ("food", "pick", "cobble")
+#: Consecutive failed top-ups per gap, keyed by state; tests reset it explicitly.
+_KIT_MISSES: WeakKeyDictionary[object, dict[str, tuple[int, float]]] = WeakKeyDictionary()
+_KIT_MISS_LOCK = Lock()
 
-    missing: list[str] = []
-    if cooked_food_count(state) < KIT_COOKED_FOOD:
-        missing.append(f"熟食<{KIT_COOKED_FOOD}")
+
+def reset_camp_kit_misses(state=None) -> None:
+    """Forget counted top-up attempts (test hook; the counter is otherwise per session)."""
+    with _KIT_MISS_LOCK:
+        if state is None:
+            _KIT_MISSES.clear()
+        else:
+            _KIT_MISSES.pop(state, None)
+
+
+def _at_surface(st: Mapping | None) -> bool:
+    here = _stance(st)
+    return here is not None and here[1] >= KIT_SURFACE_Y
+
+
+def _note_kit_miss(state, key: str, st: Mapping | None) -> int:
+    """Count one failed top-up per window while the bot is at the surface; return the streak."""
+    with _KIT_MISS_LOCK:
+        record = _KIT_MISSES.get(state) or {}
+        count, last = record.get(key, (0, 0.0))
+    if not _at_surface(st):
+        return count
+    now = monotonic()
+    if count and now - last < KIT_MISS_WINDOW_S:
+        return count
+    count += 1
+    with _KIT_MISS_LOCK:
+        _KIT_MISSES.setdefault(state, {})[key] = (count, now)
+    return count
+
+
+def _clear_kit_miss(state, key: str) -> None:
+    with _KIT_MISS_LOCK:
+        record = _KIT_MISSES.get(state)
+        if record is not None:
+            record.pop(key, None)
+
+
+def _kit_gaps(state) -> dict[str, str]:
+    """Currently short kit items, keyed stably so retry counting survives changing counts."""
+    from .survival_food import FOOD_RESTORE, inventory_food_restore
+
+    st = state.snapshot()
+    restore = inventory_food_restore(state)
+    portions = sum(state.count(item) for item in FOOD_RESTORE)
+    fed = float(st.get("food", 20) or 0)
+    gaps: dict[str, str] = {}
+    if not (restore >= KIT_FOOD_RESTORE or (fed >= KIT_FED_FOOD and portions >= KIT_FOOD_PORTIONS)):
+        gaps["food"] = f"食物(可回复 {restore}/{KIT_FOOD_RESTORE}，饱食 {fed:g}，{portions} 份)"
     if not spare_pick_ready(state):
-        missing.append(f"备用镐(石镐>={KIT_SPARE_STONE_PICKS}或铁级耐久>{KIT_SPARE_IRON_USES})")
+        gaps["pick"] = (f"备用镐(石镐>={KIT_SPARE_STONE_PICKS}/铁级耐久>{KIT_SPARE_IRON_USES}"
+                        f"/木棍{KIT_SPARE_STICKS}+圆石{KIT_SPARE_COBBLE})")
     cobble = state.count("cobblestone") + state.count("cobbled_deepslate")
     if cobble < KIT_COBBLE:
-        missing.append(f"圆石<{KIT_COBBLE}")
-    if (state.count("torch") < KIT_TORCHES
-            and (state.count("coal") or state.count("charcoal"))):
-        missing.append("火把")
+        gaps["cobble"] = f"圆石 {cobble}/{KIT_COBBLE}"
+    return gaps
+
+
+def camp_kit_missing(state) -> tuple[str, ...]:
+    """Surface-resupply gaps still worth another trip, dropping any missed twice."""
+    st = state.snapshot()
+    gaps = _kit_gaps(state)
+    missing: list[str] = []
+    for key in _KIT_KEYS:
+        if key not in gaps:
+            _clear_kit_miss(state, key)
+        elif _note_kit_miss(state, key, st) < KIT_MISS_LIMIT:
+            missing.append(gaps[key])
     return tuple(missing)
+
+
+def camp_kit_waived(state) -> tuple[str, ...]:
+    """Gaps already missed twice: descend with what we carry instead of looping topside."""
+    gaps = _kit_gaps(state)
+    with _KIT_MISS_LOCK:
+        record = dict(_KIT_MISSES.get(state) or {})
+    return tuple(gaps[key] for key in _KIT_KEYS
+                 if key in gaps and record.get(key, (0, 0.0))[0] >= KIT_MISS_LIMIT)
 
 
 def camp_kit_block(state) -> str:
@@ -487,7 +566,8 @@ def camp_tunnel_round(
 
 __all__ = [
     "CAMP_LAYER_DY", "CAMP_MAX_Y", "CAMP_MIN_Y", "CAMP_RADIUS", "CAMP_TUNNEL_START_Y",
-    "at_camp", "camp_cell", "camp_kit_block", "camp_kit_missing",
+    "at_camp", "camp_cell", "camp_kit_block", "camp_kit_missing", "camp_kit_waived",
+    "reset_camp_kit_misses",
     "camp_route", "camp_tunnel_round", "camp_tunnel_layer", "carve_camp_room",
     "diamond_camp", "ensure_diamond_camp", "night_work_ready",
     "camp_pick_repair_ready", "only_stone_picks", "restore_camp_shaft", "rock_column_ok", "route_ready",

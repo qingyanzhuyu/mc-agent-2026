@@ -21,8 +21,9 @@ from .diamond_branch import (
     spine_rejoin, walk_spine_rejoin,
 )
 from .diamond_camp import (
-    CAMP_MAX_Y, camp_cell, camp_kit_block, camp_pick_repair_ready, camp_route, camp_tunnel_layer,
-    camp_tunnel_round, diamond_camp, ensure_diamond_camp, only_stone_picks, restore_camp_shaft, route_ready,
+    CAMP_MAX_Y, camp_cell, camp_kit_block, camp_kit_waived, camp_pick_repair_ready, camp_route,
+    camp_tunnel_layer, camp_tunnel_round, diamond_camp, ensure_diamond_camp, only_stone_picks,
+    restore_camp_shaft, route_ready,
 )
 from .diamond_radar import GUIDANCE_RADIUS, OreRadar
 from .diamond_site import (
@@ -1305,14 +1306,18 @@ class MineDiamond(Skill):
         repair_ready = camp_pick_repair_ready(state, st)
         if held < cls.params["count"].default and not repair_ready:
             camp = diamond_camp(state)
-            if camp is not None and (reason := camp_kit_block(state)) and st.get("pos"):
+            if camp is not None and st.get("pos"):
                 try:
                     at_surface = _cell(st["pos"])[1] >= 50
                 except Replan:
                     at_surface = False
                 if at_surface:
-                    card_hit("C-1508", "钻石层营地补给未齐，先在表层补齐再原路下井")
-                    return reason
+                    reason = camp_kit_block(state)
+                    if reason:
+                        card_hit("C-1528", f"钻石层营地补给未齐：{reason}")
+                        return reason
+                    if waived := camp_kit_waived(state):
+                        card_hit("C-1528", f"营地补给连续 2 次补不齐（{'、'.join(waived)}），带现有物资下井")
         # Class gate checks the smallest batch; the instance checks its actual count.
         if not diamond_mining_supplied(state, cls.params["count"].min - held, bare(st.get("dimension"))):
             if repair_ready:
