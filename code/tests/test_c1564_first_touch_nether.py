@@ -115,6 +115,10 @@ class FirstTouchReturnTest(unittest.TestCase):
         memo = memo_for(state)
         self.assertTrue(memo.has_active_portal(dimension="overworld"))
         self.assertTrue(memo.has_active_portal(dimension="the_nether"))
+        survey, = memo.nether_landings()
+        self.assertTrue(survey["complete"])
+        self.assertEqual(survey["source_portal"], landing["source_portal"])
+        self.assertEqual(survey["portal"], [80, 50, -31])
         world.assert_exhausted()
 
     def test_hazards_step_straight_back_into_the_frame(self):
@@ -131,6 +135,24 @@ class FirstTouchReturnTest(unittest.TestCase):
                 self.assertEqual(retreat["pos"], [80, 50, -31])
                 self.assertEqual(world.st["dimension"], "overworld")
                 world.assert_exhausted()
+
+    def test_damage_during_survey_returns_before_waiting(self):
+        world = self._world({})
+
+        def hurt_during_read(w, **kwargs):
+            w.st["health"] -= 3
+            return {"entities": []}
+
+        world.queue("get_entities", hurt_during_read)
+        ex, state = world.session()
+        steps = drive(BuildAndEnterPortal(first_touch=True), ex, state)
+
+        survey, = memo_for(state).nether_landings()
+        self.assertEqual(survey["interrupted"], "hurt")
+        landing = next(i for i, step in enumerate(steps) if step["op"] == "portal_landing")
+        self.assertEqual(steps[landing + 1]["purpose"], "return_portal")
+        self.assertEqual(steps[-1]["op"], "portal_return")
+        world.assert_exhausted()
 
     def test_resuming_in_the_nether_also_returns(self):
         world = NetherWorld()

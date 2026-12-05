@@ -21,6 +21,7 @@ from .nether_cast import (
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
+from .nether_landing_scout import landing_survey_for
 from .nether_mining import _obsidian_underground, _work_route_to
 from .nether_portal_site import (
     clear_cast_failure, level_ground_foundation, plan_worksite, portal_failure, prepare_worksite,
@@ -57,6 +58,13 @@ _FIRST_TOUCH_RETURN_SLEEP_S = 0.2
 # C-1557: the crossing only needs enough blocks for the sill and a quick seal; the 3x3
 # landing bunker still requires 20 carried blocks and builds only when that many remain.
 NETHER_BLAST_BLOCK_MIN = 16
+# 落点有岩浆或落差要垫路；恶魂或开阔地要留掩体材料。
+NETHER_OPEN_BLOCK_MIN = 32
+NETHER_HAZARD_BLOCK_MIN = 48
+_MELEE_WEAPONS = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword",
+                  "stone_axe", "iron_axe", "diamond_axe", "netherite_axe")
+_PIGLIN_GOLD = ("golden_helmet", "golden_boots", "golden_chestplate", "golden_leggings")
+_MOB_LABELS = {"hoglin": "霍格林", "wither_skeleton": "凋灵骷髅", "blaze": "烈焰人"}
 NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
 NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
 
@@ -773,8 +781,145 @@ def _equipped_item_names(state) -> set[str]:
     return names
 
 
+@dataclass(frozen=True)
+class PreflightItem:
+    """Required items block crossing; advisory items explain a precaution."""
+
+    code: str
+    ok: bool
+    reason: str
+    required: bool = True
+
+
+def _food_ok(state) -> bool:
+    food = cooked_food_count(state)
+    return food >= NETHER_FOOD_MIN or food + raw_meat_count(state) >= NETHER_FOOD_MIN
+
+
+def _health(state) -> float:
+    st = state.snapshot() if hasattr(state, "snapshot") else (getattr(state, "st", None) or {})
+    value = st.get("health")
+    return float(value) if type(value) in (int, float) else 0.0
+
+
+def _metres(value) -> float | None:
+    return float(value) if type(value) in (int, float) and value >= 0 else None
+
+
+def nether_preflight_plan(state) -> tuple[PreflightItem, ...]:
+    """Use the surveyed landing for expedition supplies, otherwise keep the original list."""
+    blocks = sum(state.count(item) for item in BLAST_BLOCKS)
+    igniter = PreflightItem("flint_and_steel", portal_igniter(state) is not None, "正式进下界要能再点一扇门")
+    survey = landing_survey_for(state)
+    if survey is None:
+        return (
+            PreflightItem(NETHER_FOOD_REQUIREMENT, _food_ok(state),
+                          f"没有落点侦察记录，按原清单带 {NETHER_FOOD_MIN} 份食物"),
+            PreflightItem(NETHER_BLOCK_REQUIREMENT, blocks >= NETHER_BLAST_BLOCK_MIN,
+                          f"没有落点侦察记录，按原清单带 {NETHER_BLAST_BLOCK_MIN} 块方块封门"),
+            igniter,
+        )
+
+    hazards = survey.get("hazards") or {}
+    lava, fire = _metres(hazards.get("lava")), _metres(hazards.get("fire"))
+    support = survey.get("support") or {}
+    drop = support.get("drop") if type(support.get("drop")) is int else 0
+    entities = survey.get("entities") or {}
+    nearest = survey.get("entity_nearest") or {}
+    lava_near = lava is not None and lava <= 8.0
+    fire_near = fire is not None and fire <= 8.0
+    why: list[str] = []
+    need = NETHER_BLAST_BLOCK_MIN
+    if lava_near:
+        need = NETHER_HAZARD_BLOCK_MIN
+        why.append(f"落点 {lava:.0f} 格有岩浆")
+    if fire_near:
+        need = NETHER_HAZARD_BLOCK_MIN
+        why.append(f"落点 {fire:.0f} 格有火")
+    if drop >= 4:
+        need = NETHER_HAZARD_BLOCK_MIN
+        why.append(f"落点往下 {drop} 格才是实地")
+    if "ghast" in entities:
+        need = max(need, NETHER_OPEN_BLOCK_MIN)
+        distance = _metres(nearest.get("ghast"))
+        why.append(f"落点 {distance:.0f} 格有恶魂" if distance is not None else "落点有恶魂")
+    if survey.get("open") and need < NETHER_OPEN_BLOCK_MIN:
+        need = NETHER_OPEN_BLOCK_MIN
+        why.append("落点是大片开阔地")
+    if need >= NETHER_HAZARD_BLOCK_MIN:
+        block_reason = f"{'，'.join(why)}，方块要 {need}（垫路、挡岩浆）"
+    elif need >= NETHER_OPEN_BLOCK_MIN:
+        block_reason = f"{'，'.join(why)}，方块要 {need}（随时搭掩体）"
+    else:
+        footing = "脚下实心" if support.get("foot_solid") else "脚下不是实心"
+        block_reason = f"落点安全（8 格内没岩浆、{footing}、没看到敌怪），方块要 {need}"
+
+    landing = "安全" if survey.get("safe") else "有危险"
+    items = [
+        PreflightItem(NETHER_FOOD_REQUIREMENT, _food_ok(state),
+                      f"行前 {NETHER_FOOD_MIN} 份食物（{survey.get('biome') or '下界'} 落点{landing}）"),
+        PreflightItem(f"cobblestone>={need}", blocks >= need, block_reason),
+        igniter,
+    ]
+    if lava_near or fire_near:
+        items.append(PreflightItem(
+            "water_bucket", bool(state.count("water_bucket")),
+            f"落点 {lava if lava_near else fire:.0f} 格有{'岩浆' if lava_near else '火'}，带一桶水最好（不拦进门）",
+            required=False,
+        ))
+    threats = [(name, distance) for name in _MOB_LABELS
+               if name in entities and (distance := _metres(nearest.get(name))) is not None]
+    if threats:
+        name, distance = min(threats, key=lambda row: row[1])
+        required = distance <= 16.0
+        equipped = _equipped_item_names(state)
+        weapon = any(item in equipped or state.count(item) for item in _MELEE_WEAPONS)
+        label = _MOB_LABELS[name]
+        items.append(PreflightItem(
+            "weapon>=stone_sword", weapon,
+            f"落点 {distance:.0f} 格有{label}，要石剑以上的武器", required,
+        ))
+        items.append(PreflightItem(
+            "health>=16", _health(state) >= 16.0,
+            f"落点 {distance:.0f} 格有{label}，血量要 ≥16 才进", required,
+        ))
+    if "piglin" in entities:
+        distance = _metres(nearest.get("piglin"))
+        equipped = _equipped_item_names(state)
+        gold = any(item in equipped or state.count(item) for item in _PIGLIN_GOLD)
+        items.append(PreflightItem(
+            "gold_armor_for_piglin", gold,
+            f"落点 {distance:.0f} 格有猪灵，先合金靴/金头盔穿上；做不出就只在门边活动"
+            if distance is not None else "落点有猪灵，先合金甲穿上",
+            required=False,
+        ))
+    for key, label, extra in (("fortress", "要塞", ""), ("bastion", "堡垒", "（猪灵多，排在要塞后面）")):
+        entry = survey.get(key)
+        if not entry:
+            continue
+        items.append(PreflightItem(
+            f"{key}_surveyed", True,
+            f"落点 {entry.get('dist', 0):.0f} 格{entry.get('dir') or ''}有{label}方块，进场先朝那边走{extra}",
+            required=False,
+        ))
+    return tuple(items)
+
+
+def nether_preflight_reasons(state) -> dict[str, str]:
+    return {item.code: item.reason for item in nether_preflight_plan(state)}
+
+
+def nether_preflight_item(state, prefix: str) -> PreflightItem | None:
+    return next((item for item in nether_preflight_plan(state) if item.code.startswith(prefix)), None)
+
+
+def nether_block_requirement(state) -> int:
+    item = nether_preflight_item(state, "cobblestone>=")
+    return int(item.code.split(">=", 1)[1]) if item is not None else NETHER_BLAST_BLOCK_MIN
+
+
 def nether_blast_block_shortfall(state) -> int:
-    return max(0, NETHER_BLAST_BLOCK_MIN - sum(state.count(item) for item in BLAST_BLOCKS))
+    return max(0, nether_block_requirement(state) - sum(state.count(item) for item in BLAST_BLOCKS))
 
 
 def nether_optional_gear_missing(state) -> list[str]:
@@ -793,16 +938,12 @@ def nether_preflight_missing(state) -> list[str]:
 
     C-1557: a shield or iron armor needs iron ingots hs0-class bots do not have, so they
     are advisory only. Ignition, four edible portions, and sealing blocks still gate.
+    C-1566: use the landing's observed lava, drop and mobs to set the expedition thresholds.
     """
     equipped = _equipped_item_names(state)
     food = cooked_food_count(state)
     blast_blocks = sum(state.count(item) for item in BLAST_BLOCKS)
-    checks = (
-        (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN or food + raw_meat_count(state) >= NETHER_FOOD_MIN),
-        (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
-        ("flint_and_steel", portal_igniter(state) is not None),
-    )
-    missing = [code for code, ok in checks if not ok]
+    missing = [item.code for item in nether_preflight_plan(state) if item.required and not item.ok]
     if not missing and food < 8:
         card_hit("C-1117", "随身熟食与可食生肉合计满足四份，放行下界行前检查")
     if not missing and (

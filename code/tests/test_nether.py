@@ -206,7 +206,7 @@ def _script_first_touch_return(world, *, after_stop=True):
         if (armed and world.st["dimension"] == "minecraft:the_nether"
                 and world.blocks.get(_cell(world.st["pos"])) == "nether_portal"):
             reads += 1
-            if reads >= 4:
+            if reads >= 6:  # Include the in-place C-1566 survey before the return polls.
                 world.st.update(dimension="overworld", pos=[0.5, 64.0, 0.5],
                                 in_lava=False, on_fire=False, nearest_hostile=None)
         return GridWorld.status(world)

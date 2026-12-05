@@ -75,9 +75,9 @@ from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
-    NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
+    NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
-    nether_optional_gear_missing, nether_preflight_missing,
+    nether_block_requirement, nether_optional_gear_missing, nether_preflight_item, nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -3402,7 +3402,21 @@ class RulePlanner:
             eff_args["strict_preflight"] = True
 
         missing = nether_preflight_missing(state)
+        food_item = nether_preflight_item(state, "nether_food>=")
+        block_item = nether_preflight_item(state, "cobblestone>=")
+        weapon_item = nether_preflight_item(state, "weapon>=")
+        needed_blocks = nether_block_requirement(state)
+        if missing and not probe:
+            if block_item is not None and not block_item.ok and needed_blocks > NETHER_BLAST_BLOCK_MIN:
+                card_hit("C-1566", f"按侦察结果加严清单：方块要 {needed_blocks}")
+            elif weapon_item is not None and weapon_item.code in missing:
+                card_hit("C-1566", "按侦察结果加严清单：先补石剑以上的武器")
+            elif "health>=16" in missing:
+                card_hit("C-1566", "按侦察结果加严清单：血不满 16 不进")
         if not missing:
+            if (not probe and block_item is not None and needed_blocks <= NETHER_BLAST_BLOCK_MIN
+                    and not block_item.reason.startswith("没有落点侦察记录")):
+                card_hit("C-1566", "按侦察结果放宽清单：落点安全，16 块方块即可")
             if nether_optional_gear_missing(state):
                 scope = state.world_scope()
                 if self._nether_optional_gear_attempt != scope:
@@ -3445,16 +3459,24 @@ class RulePlanner:
                 if cand is not None:
                     if not probe:
                         card_hit("C-592", "按熟食份数派发下界补粮")
-                    return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份食物", eff_args
+                    reason_text = food_item.reason if food_item is not None else f"行前 {NETHER_FOOD_MIN} 份食物"
+                    return cand, f"下界行前检查：{reason_text}", eff_args
 
-        if NETHER_BLOCK_REQUIREMENT in missing:
+        if block_item is not None and not block_item.ok:
             if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
                 shortfall = nether_blast_block_shortfall(state)
-                cand, _, _ = self._diagnose_skill("mine_stone", {"count": shortfall}, state)
+                cand, _, _ = self._diagnose_skill("mine_stone", {"count": min(32, shortfall)}, state)
                 if cand is not None:
                     if not probe:
                         card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
-                    return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
+                    return cand, f"下界行前检查：{block_item.reason}，补挖 {shortfall} 块圆石", eff_args
+
+        if weapon_item is not None and not weapon_item.ok:
+            cand, _, _ = self._diagnose_skill("craft_gear", {"item": "stone_sword"}, state)
+            if cand is not None:
+                if not probe:
+                    card_hit("C-1566", "按侦察结果加严清单：先合石剑再进下界")
+                return cand, f"下界行前检查：{weapon_item.reason}，先补一把石剑", eff_args
 
         sheltered_gate = _nether_gate_sheltered(state)
         if ("build_only" in cls_params and "flint_and_steel" not in missing

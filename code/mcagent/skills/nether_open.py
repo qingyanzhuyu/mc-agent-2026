@@ -206,6 +206,11 @@ def nether_order_weight(goal_id: str, state: Any, memo: Any = None, *, st: Mappi
     memo = memo if memo is not None else memo_for(state)
     ledger = nether_ledger(state, memo)
     weight = 1.0
+    from .nether_landing_scout import landing_gate_only
+
+    if landing_gate_only(state):
+        weight *= 0.1
+        card_hit("C-1566", f"{goal_id}：摸门看到猪灵又没金甲，先在门边活动不深入")
     if in_nether(snapshot) and scan_due(state, memo, st=snapshot):
         weight *= 0.2
         card_hit("C-1520", f"{goal_id} 下界开局扫描未写台账，先压后出发")

@@ -58,10 +58,12 @@ class ScriptedWorld(GridWorld):
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         return self._reply("find_blocks", dict(types=types, radius=radius, limit=limit,
-                                               properties=properties, mature=mature))
+                                               properties=properties, mature=mature),
+                           fallback=lambda **_request: {"total": 0, "blocks": []})
 
     def get_entities(self, radius=32, types=None):
-        return self._reply("get_entities", dict(radius=radius, types=types))
+        return self._reply("get_entities", dict(radius=radius, types=types),
+                           fallback=lambda **_request: {"entities": []})
 
     def advancements(self, status="completed", include_recipes=False):
         return self._reply("advancements", dict(status=status, include_recipes=include_recipes))
