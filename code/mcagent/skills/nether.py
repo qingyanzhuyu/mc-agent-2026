@@ -50,12 +50,132 @@ def _recover_portal_start(ex, state, status):
     scope, epoch = state.world_scope(), ex._preempt_epoch
     health, hurt_at = status.get("health", 20), state.last_hurt_at
 
-    def safe(st):
-        return (st.get("ready") is True and _dimension(st) == "overworld" and not _hazard(st)
+    def safe(st, *, shallow=False):
+        if st is None or st.get("on_lava"):
+            return False
+        if shallow and not (st.get("on_ground") is True and st.get("in_water")):
+            return False
+        hazard = _hazard({**st, "in_water": False}) if shallow else _hazard(st)
+        return (st.get("ready") is True and _dimension(st) == "overworld" and not hazard
                 and state.world_scope() == scope and ex._preempt_epoch == epoch
                 and not state.safety_intent and not state.get_active_escape()
                 and st.get("health", 20) >= health and state.last_hurt_at <= hurt_at
                 and not state.get_recent_hurt())
+
+    if safe(status, shallow=True):
+        from .base import failure
+        from .camp_plan import is_protected_cell
+        from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare, best_pickaxe, pick_placeable
+        from .nav import PLACE_REACH, overlaps_player_aabb
+        from .nether_portal_site import _can_cut, _dig_neighbors
+        from .nether_site import _above, _center, _flag, _neighbors, _stable_block, _standable, _stance_clear
+        from .observations import observe_block
+        from .sightline import can_reach_block
+
+        start = _cell(_pos(status))
+        neighbors = _neighbors(start)
+        stop = ("hurt", "death")
+
+        def read(pos):
+            return observe_block(ex, pos, force=True)
+
+        def still_here(st):
+            return safe(st, shallow=True) and _cell(_pos(st)) == start
+
+        def landed(st):
+            return safe(st) and _standing(ex, st, through_portal=True)
+
+        def attempt(action, target, call, misses):
+            try:
+                receipt = call()
+            except Replan as exc:
+                code, detail = failure(exc)
+                if code not in (*misses, "interrupted", "dimension_changed") or "抢占" in str(exc):
+                    raise
+                step = rec(action, pos=list(target), error_code=code, error=detail)
+                interrupted = (code in ("interrupted", "dimension_changed") or detail.get("interrupted_by")
+                               or detail.get("dimension_changed"))
+            else:
+                step = rec(action, receipt, pos=list(target))
+                interrupted = receipt.get("interrupted_by") or receipt.get("dimension_changed")
+            yield step
+            after = state.refresh_status(ex.client, max_age_s=0)
+            return None if interrupted else after
+
+        fluids = FLUID | {"flowing_water", "flowing_lava"}
+
+        def dry_block(block):
+            name = bare(block.get("name"))
+            return bool(name) and name not in fluids and not _flag(block, "waterlogged")
+
+        if dry_block(read(_ground(start))):
+            for target in (*neighbors, start):
+                if (overlaps_player_aabb(_pos(status), target) or is_protected_cell(target)
+                        or bare(read(target).get("name")) != "water"
+                        or not can_reach_block(ex, status, target, reach=PLACE_REACH, passable=AIR | {"water"})):
+                    continue
+                state.refresh_inventory(ex.client)
+                try:
+                    item = pick_placeable(state)
+                except Replan:
+                    break
+                # field.place_block only accepts dry placement space; use Executor for fluid replacement.
+                status = yield from attempt(
+                    "place", target, lambda: ex.place(item, pos=list(target), stop_on=stop, retries=0),
+                    ("place_failed", "occupied", "no_support", "blocked_by_self", "out_of_reach", "missing_item"),
+                )
+                if landed(status):
+                    card_hit("C-1629", "浅水建门放方块排水后恢复干地站位")
+                    return status
+                if not still_here(status):
+                    return None
+
+        # Prefer a confirmed open bank to cutting any blocks.
+        dest = next((pos for pos in neighbors if _standable(ex, pos, fresh=True)), None)
+        if dest is None:
+            pick = best_pickaxe(state)
+
+            def cuttable(pos, block):
+                name = bare(block.get("name"))
+                soft = name in PASSABLE_COVER or name in {
+                    "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block", "mud", "clay",
+                }
+                return (_can_cut(block) and (soft or pick) and not is_protected_cell(pos)
+                        and all(dry_block(read(adj)) for adj in _dig_neighbors(pos)))
+
+            for pos in neighbors:
+                if not _stable_block(read(_ground(pos)), stance=True):
+                    continue
+                cuts = [(at, block) for at in (_above(pos), pos)
+                        if not _stance_clear(block := read(at))]
+                if not cuts or not all(cuttable(at, block) for at, block in cuts):
+                    continue
+                for at, _ in cuts:
+                    if (not cuttable(at, read(at)) or not can_reach_block(
+                            ex, status, at, passable=AIR | PASSABLE_COVER | {"water"}, reject_waterlogged=True)):
+                        break
+                    card_hit("C-1629", "浅水建门轻清干燥邻格")
+                    status = yield from attempt(
+                        "dig", at, lambda: ex.dig(list(at), collect=False, stop_on=stop, retries=0),
+                        ("dig_unconfirmed", "nothing_to_dig", "undiggable", "out_of_reach", "protected_region"),
+                    )
+                    if not still_here(status):
+                        return None
+                    if not _stance_clear(read(at)):
+                        break
+                if _standable(ex, pos, fresh=True):
+                    dest = pos
+                    break
+
+        if dest is not None:
+            after = yield from attempt(
+                "move_to", dest, lambda: ex.move_to(pos=_center(dest), rng=0, retries=0, stop_on=stop),
+                (*NAV_FAIL_CODES, "timeout"),
+            )
+            if landed(after) and _cell(_pos(after)) == dest:
+                card_hit("C-1629", "浅水建门横移至干燥同层邻格")
+                return after
+        return None
 
     if not safe(status):
         return None
