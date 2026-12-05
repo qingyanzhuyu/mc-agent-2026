@@ -114,7 +114,7 @@ from ..skills.shelter_work import (
     shelter_mining_safety_pause, shelter_mining_spent, shelter_mining_suspended, shelter_score_craft_candidates,
     shelter_work_candidates,
 )
-from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
+from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist, feet_pos
 from ..skills.spawn_shelter import (
     BuildSpawnShelter, near_complete_shelter_offer, near_complete_shelter_ready, nearby_spawn_refuge,
     shelter_resume_paused,
@@ -122,7 +122,7 @@ from ..skills.spawn_shelter import (
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining, safety_retry_remaining,
-    surface_confirmation,
+    confirmed_surface, surface_confirmation,
 )
 from ..skills.survival_camp import SleepInBed, bed_preparation, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -1250,7 +1250,7 @@ class _EnvironmentBlock:
 
 @dataclass
 class _HubSuspension:
-    """核心枢纽目标的可恢复临时挂起记录：位移离开 >= 32 格、切换维度或冷却到期后自动唤醒。"""
+    """枢纽通常按位移、切维或冷却唤醒；同一条命的井下采钻挂起要求先返表外迁。"""
 
     goal_id: str
     dimension: str
@@ -1261,8 +1261,38 @@ class _HubSuspension:
     restart_count: int = 0
     reason: str = ""
     prospecting_iron: bool = False
+    surface_scope: tuple[str, int, int] | None = None
+    surface_anchored: bool = False
+
+    def requires_surface_relocation(self, state: State) -> bool:
+        return self.surface_scope is not None and self.surface_scope == state.world_scope()
+
+    def _surface_wake(self, state: State, move_dist: float) -> Optional[str]:
+        st = state.snapshot()
+        if not _on_ground(st) or st.get("dimension_changing") or is_underground(state):
+            return None
+        try:
+            pos = feet_pos(st)
+        except Replan:
+            return None
+        px, _, pz = pos
+        if not self.surface_anchored:
+            exit_cell = confirmed_surface(state)
+            if exit_cell is not None and block_cell(pos) != exit_cell:
+                # The first planner tick can already be past the verified exit.
+                self.x, self.z = exit_cell[0] + 0.5, exit_cell[2] + 0.5
+            else:
+                self.x, self.z = px, pz
+            self.surface_anchored = True
+            card_hit("C-1573", "采钻返表后以露天出口重置外迁锚点")
+        if math.hypot(px - self.x, pz - self.z) >= move_dist:
+            card_hit("C-1573", "离开采钻出口达到地表位移阈值，恢复目标")
+            return "moved"
+        return None
 
     def should_wake(self, state: State, *, now: float, move_dist: float = DEFAULT_HUB_WAKE_MOVE_DIST) -> Optional[str]:
+        if self.requires_surface_relocation(state):
+            return self._surface_wake(state, move_dist)
         if self.cooldown_s >= 0.0 and (now - self.suspended_at) >= self.cooldown_s:
             return "cooldown"
         st = state.snapshot()
@@ -1614,6 +1644,9 @@ class RulePlanner:
             restart_count=restarts,
             reason=reason,
             prospecting_iron=goal_id == "smelt_iron" and (state is None or not SmeltIron.has_furnace_work(state)),
+            surface_scope=state.world_scope() if (
+                goal_id == MineDiamond.name and state is not None and is_underground(state)
+            ) else None,
         )
         if not mainline:
             self._abandoned_goals.add(goal_id)
@@ -1906,6 +1939,9 @@ class RulePlanner:
                 # side-goal material and may be re-evaluated by the campaign.
                 continue
             suspension = self._hub_suspensions.get(gid)
+            if suspension is not None and suspension.requires_surface_relocation(state):
+                card_hit("C-1573", "无替代目标也不提前解冻尚未完成地表外迁的采钻")
+                continue
             if gid in _CORE_HUB_GOALS and suspension is not None:
                 remaining = max(0.0, suspension.suspended_at + suspension.cooldown_s - t_now)
                 candidates.append((0, remaining, gid))
@@ -2305,6 +2341,15 @@ class RulePlanner:
             return diamond_stock_quota(state, self.completed_advancements)
         return None
 
+    def _diamond_relocation_blocks(self, name: str, state: State) -> bool:
+        if name == MineDiamond.name and (
+            (suspension := self._hub_suspensions.get(name)) is not None
+            and suspension.requires_surface_relocation(state)
+        ):
+            card_hit("C-1573", "地表外迁未完成，拦截绕过目标排序的采钻派发")
+            return True
+        return False
+
     def _hold_diamond_shaft(self, state: State) -> Optional[PlanDecision]:
         if self._post_diamond_quota(state) is not None:
             return None  # An optional diamond refill does not keep the bot at the old shaft.
@@ -2315,6 +2360,10 @@ class RulePlanner:
         if env is not None and env.wake_on == "cooldown" and env.retry_after_s <= MineDiamond.cooldown_s:
             remaining = max(remaining, self._env_cooldown_remaining(env) or 0.0)
         if remaining <= 0.0 or not nearby_deep_diamond_shaft(state):
+            return None
+        suspension = self._hub_suspensions.get(MineDiamond.name)
+        if suspension is not None and suspension.requires_surface_relocation(state):
+            card_hit("C-1573", "待地表外迁时不因旧井短冷却留守井口")
             return None
         # Scout/survey radii bound scans, not landings; they cannot promise to stay within 64 blocks.
         card_hit("C-867", "采钻短冷却且附近有深井，暂停非紧急外迁")
@@ -2958,6 +3007,10 @@ class RulePlanner:
         ignore_environment: bool = False,
         on_blocked: Callable[..., None] | None = None,
     ) -> Optional[Skill]:
+        if self._diamond_relocation_blocks(name, state):
+            if on_blocked is not None:
+                on_blocked("blocked", "采钻挂起，先完成地表外迁")
+            return None
         if (self.breakout is not None and name != "emergency_escape"
                 and self.breakout.skill_held(name, chunk_of(state), self._clock())):
             if on_blocked is not None:
@@ -3115,6 +3168,8 @@ class RulePlanner:
                         rebuild_armor: bool = False,
                         safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
+        if self._diamond_relocation_blocks(name, state):
+            return None, "采钻挂起，先完成地表外迁", None
         if self._requires_surface_skill(name, state, args) and self._surface_dispatch_deferred(state):
             return None, "当前矿道返表暂缓，此技能需要地表", None
         cls = self.registry.get(name)
@@ -5660,6 +5715,8 @@ class RulePlanner:
         return None if underground else self._choose_night_pickaxe(state, st)
 
     def _ready_restricted_work(self, skill: Skill, state: State) -> Optional[Skill]:
+        if self._diamond_relocation_blocks(skill.name, state):
+            return None
         if (self.registry.get(skill.name) is type(skill)
                 and skill_choice.meets_verification(type(skill), self.min_verified)
                 and not self.environment_block(skill.cooldown_key(state)) and not skill.is_cooling(state)
@@ -6791,12 +6848,14 @@ class RulePlanner:
             focus_ids = set() if self._autonomous_target else set(normalize_goal_ids(self.target_goal))
             suspended = sorted(focus_ids & set(self._hub_suspensions))
             if not exhausted and suspended:
-                # 主线聚焦目标只会被枢纽机制临时挂起，不记 EnvBlocked；挂起只在冷却到期或
-                # 水平位移 >= hub_wake_dist 时解除。原地无唤醒死等两个条件都满足不了，
-                # 会一直等到冷却到期（ep-001032 el=674..1217 共 333.6s / 18.5% 在 0 分上）。
-                # 补 15 秒复核并把空转标成环境停滞，交执行层定时外迁解锁。
+                # 仅被枢纽挂起时不记 EnvBlocked，沿用停滞恢复派发返表或外迁。
+                reason = (
+                    "返表后离开井口再恢复"
+                    if self._hub_suspensions[suspended[0]].requires_surface_relocation(state)
+                    else "复核位移或冷却解锁"
+                )
                 card_hit("C-1552", f"聚焦目标 {suspended[0]} 仅被枢纽挂起，补 15 秒复核与环境停滞信号")
-                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，复核位移或冷却解锁",
+                return PlanDecision(None, "idle", f"聚焦目标 {suspended[0]} 挂起中，{reason}",
                                     blocked_goal_id=suspended[0], env_stalled=True,
                                     idle_wake_on=ROUTINE_EXPLORE_WAKE, cooldown_remaining_s=_IDLE_RECHECK_S)
             return PlanDecision(
