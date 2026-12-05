@@ -738,85 +738,6 @@ def _surface_reached(
     return has_open_mine_ceiling(ex, pos)
 
 
-def recorded_mine_descent(state: State, dim: str = "overworld") -> bool:
-    """本号是否确实沿自己记录的矿梯/矿道下过井（下行至少两格）。
-
-    只有走过下行矿道才谈得上「返表失镐」：新号出生在山脊、树下或自挖浅坑里，
-    头顶也常有岩土，但那不是矿道，空手砍原木/挖泥土本来就被允许（C-1555）。
-    """
-    memo = memo_for(state)
-
-    def descended(segment: Mapping) -> bool:
-        try:
-            return float(segment["entry"][1]) - float(segment.get("lowest_y", segment["entry"][1])) >= 2.0
-        except (KeyError, IndexError, TypeError, ValueError):
-            return False
-
-    shaft = memo.get_mine_shaft(dimension=dim)
-    if isinstance(shaft, Mapping) and descended(shaft):
-        return True
-    if any(descended(segment) for segment in memo.mine_network(dimension=dim)):
-        return True
-    return any(
-        len(trail) >= 2 and float(trail[0][1]) - min(float(wp[1]) for wp in trail[1:]) >= 2.0
-        for trail in recorded_mine_waypoints(state)
-    )
-
-
-def _local_surface_y(state: State, pos: Sequence[float]) -> float | None:
-    """该处地表高度：先看井口/营地/出生点锚点，再用返表实测出口。"""
-    from .surface_return import confirmed_surface
-
-    ref = _reference_surface_y(state, "overworld", _return_trail(state, pos))
-    if ref is not None:
-        return ref
-    surface = confirmed_surface(state)
-    return float(surface[1]) if surface else None
-
-
-def surface_depth(state: State, pos: Sequence[float], *, margin: float = 3.0) -> bool | None:
-    """脚下 Y 相对该处地表：True 明显在地表以下，False 明显高于地表，None 同一高度带。
-
-    同一高度带返回 None 而不是 False：出生点锚点可能就是登录时的坑口/矿口，
-    与它齐平不等于回到了露天（C-1555 离线夹具与"登录已在洞里"都靠这条）。
-    """
-    ref = _local_surface_y(state, pos)
-    if ref is None:
-        return None
-    if float(pos[1]) > ref + 1.0:
-        return False
-    if float(pos[1]) < ref - margin:
-        return True
-    return None
-
-
-def mine_exit_block_applies(ex: Executor, state: State) -> bool:
-    """「返表失镐」只在真下过井、且人还埋在地表以下、头顶有实心方块时成立。
-
-    深层（Y<56）不看顶板读数；地表高度未知（开局心跳前、没有锚点的离线夹具）
-    沿用顶板判断，不改变既有返表补镐契约。
-    """
-    if state.world_scope()[0] != "overworld":
-        return False
-    st = state.st if isinstance(state.st, Mapping) else {}
-    pos = st.get("pos") or state.pos
-    if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
-        return False
-    depth = surface_depth(state, pos)
-    if depth is False:
-        return False  # 明确在地表以上（山上、树下、浅坑）：不拦空手砍树/挖土。
-    if float(pos[1]) < 56.0:
-        return True  # 深层必在地表以下；顶板读数在夹具/未加载区块里不可靠。
-    if depth is True and not recorded_mine_descent(state):
-        return False  # 从没走过下行矿道：自然坑洞不是"返表"。
-    try:
-        return _has_solid_mine_ceiling(ex, pos)
-    except ApiError as exc:
-        if exc.kind == FATAL:
-            raise
-        return False  # 读不到顶板就不拦人：地表作业优先，宁可少拦。
-
-
 def is_underground_in_mine(ex: Executor, state: State) -> bool:
     """以已知避难所、矿道记录和头顶岩土区分地下矿道与地表。"""
     from .home_room import active_home
@@ -854,15 +775,7 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
                 card_hit("C-480", "出口邻坡复核露天，跳过旧矿道判定")
                 return False
         return True
-    if _natural_mine_roof(ex, pos) is not True:
-        return False
-    depth = surface_depth(state, pos)
-    if depth is not False:
-        return True
-    # C-1555：出生/行走在山脊悬檐下的新号会被这一列岩土骗成「井下矿道」，
-    # 随后返表补镐把它锁在地表。没有下行记录且不低于该处地表时，就是地表。
-    card_hit("C-1555", "高处无下行记录的岩土悬檐不再判成井下矿道")
-    return False
+    return _natural_mine_roof(ex, pos) is True
 
 
 def is_in_known_mine(
@@ -1646,12 +1559,8 @@ def _blocked_without_pick(reason: str) -> EnvBlocked:
     )
 
 
-def _blocked_climb_pick(ex: Executor, state: State, reason: str) -> EnvBlocked:
+def _blocked_climb_pick(state: State, reason: str) -> EnvBlocked:
     if best_pickaxe(state) is None:
-        if not mine_exit_block_applies(ex, state):
-            # C-1555：人在地表（山上、树下、浅坑）或从没下过井时，砍原木/挖泥土是合法的空手作业。
-            card_hit("C-1555", "返表失镐范围外：未下过井或人已在地表，不拦空手作业")
-            raise Replan(f"返表补镐不适用（未下过井或已在地表）：{reason}")
         return _blocked_without_pick(reason)
     return EnvBlocked(
         f"返表受阻：{reason}，不可用低级镐慢挖开路",
@@ -1842,20 +1751,12 @@ def observe_mine_exit_recovery(ex: Executor, state: State) -> None:
 def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, None]:
     """Try local crafting plus at most two distinct movement targets in 12 s of walking."""
     _, cur, dim = _cur_status(ex, state)
-    shaft = memo_for(state).get_mine_shaft(dimension=dim)
-    entry = shaft["entry"] if shaft else None
-    reference = _reference_surface_y(state, dim)
-    if dim != "overworld" or _surface_reached(ex, cur, reference, shaft_entry=entry):
-        _PICK_WAITS.pop(state, None)
-        return
-    if not mine_exit_block_applies(ex, state):
-        # C-1555：地表/未下井的误报不能留下补镐挂起，否则 gather_wood/craft_gear/scout 全被同一句挡住。
-        _PICK_WAITS.pop(state, None)
-        card_hit("C-1555", "地表或未下过井：清掉返表补镐挂起，交还砍树/挖土")
-        raise Replan("当前不在已记录的井下矿道，返表补镐不适用")
     wait = remember_mine_exit_block(state)
     if wait is None:
         raise Replan("本站位补镐已交还退路规划")
+    shaft = memo_for(state).get_mine_shaft(dimension=dim)
+    entry = shaft["entry"] if shaft else None
+    reference = _reference_surface_y(state, dim)
     budget = _ExitWalkBudget(monotonic() + _EXIT_WALK_S)
     start = block_cell(cur)
     wait.tried.add(start)
@@ -1926,7 +1827,7 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
             and all(p in wait.tried for p in wait.observation.landings)):
         _release_pick_wait(state, wait.scope, wait.exhausted.cell, wait.exhausted_at, "确认缺料且无可用工作台或未试退路")
     reason = wait.exhausted_reason.reason if wait.exhausted_reason is not None else "无可用工作台"
-    raise _blocked_climb_pick(ex, state, f"{reason}；{retreat_block}")
+    raise _blocked_climb_pick(state, f"{reason}；{retreat_block}")
 
 
 def _record_preserved_ore(state: State, cell: Sequence[int], name: str, dim: str, st: dict) -> None:
@@ -2075,16 +1976,12 @@ def _climb_out_stairs(
         return _surface_reached(ex, pos, reference_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
 
     def blocked(failure: _PickFailure, ore: str, *, detail: str = "") -> EnvBlocked:
-        if best_pickaxe(state) is None and not mine_exit_block_applies(ex, state):
-            # C-1555：地表误判时不能登记补镐挂起，否则同一格会把砍树/合成/探图全锁死。
-            card_hit("C-1555", "地表或未下过井：开凿受阻不登记返表补镐挂起")
-            raise Replan(f"返表补镐不适用（未下过井或已在地表）：{detail}{failure.reason}")
         if (wait := remember_mine_exit_block(state)) is not None:
             wait.ore = ore
             wait.checked = _exit_site(state, ore)
             wait.exhausted_reason = failure
             wait.attempts.setdefault(wait.checked.cell, 1)
-        return _blocked_climb_pick(ex, state, detail + failure.reason)
+        return _blocked_climb_pick(state, detail + failure.reason)
 
     def try_pick(stance: Cell, ore: str, left: int | None) -> Generator[dict, None, tuple[_PickFailure | None, bool]]:
         if left is not None:
@@ -2741,10 +2638,6 @@ def return_to_surface_from_mine(
         return True
     if not _dry_stance(st):
         return False
-    if not recorded_mine_descent(state) and surface_depth(state, cur) is False:
-        # C-1555：山上/树下/浅坑里的地表站位没有下行矿道可返，别把地表当井下开凿。
-        card_hit("C-1555", "无下行记录且不低于地表：返表流程直接结束，不走上行开凿")
-        return True
     ref_y = _reference_surface_y(state, dim, trail) if target_y is None else None
     min_target_y = target_y - 3.0 if target_y is not None else None
     shaft = memo_for(state).get_mine_shaft(dimension=dim)

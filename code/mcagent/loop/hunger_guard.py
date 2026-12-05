@@ -20,7 +20,7 @@ from ..skills.night_shelter import (
 )
 from ..skills.recipes import EDIBLE_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.camp_plan import COOKED_FOOD_ORDER
-from ..skills.items import bare, best_pickaxe
+from ..skills.items import bare
 from ..skills.sightline import block_center
 from ..skills.surface_return import is_underground
 from ..skills.survival_farm import _has_farm_tools
@@ -34,7 +34,6 @@ from ..skills.world_memo import memo_for
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, choose_food_scout, choose_food_survey,
 )
-from .opening_window import OPENING_LOGS
 
 _EDIBLE_CARRIED = (*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS)
 DESPERATE_HP = 6.0
@@ -44,9 +43,7 @@ RESPAWN_FOOD_WINDOW_S = 180.0
 _CAMP_WATER_RADIUS = 16.0
 _FIELD_CELLS = 9
 _FIELD_ATTEMPT_GAP_S = 6.0
-_COVER_MISS_LIMIT = 2
 _CAMP_FIELD: WeakKeyDictionary[State, dict] = WeakKeyDictionary()
-_COVER_MISSES: WeakKeyDictionary[State, dict] = WeakKeyDictionary()
 
 
 def carried_food(state) -> bool:
@@ -202,62 +199,12 @@ def _cover_skill(rules, state, st: Mapping):
     return rules._try_make("night_shelter", {}, state)
 
 
-def _cover_phase(state, st: Mapping) -> tuple:
-    return (*state.world_scope(), st.get("is_day") is True)
-
-
-def _cover_misses(state, st: Mapping) -> int:
-    record = _COVER_MISSES.get(state)
-    phase = _cover_phase(state, st)
-    if record is None or record.get("phase") != phase:
-        record = {"phase": phase, "misses": 0}
-        _COVER_MISSES[state] = record
-    return int(record["misses"])
-
-
-def _note_cover_miss(state, st: Mapping) -> int:
-    misses = _cover_misses(state, st) + 1
-    _COVER_MISSES[state]["misses"] = misses
-    return misses
-
-
 def _day_food_safe(state, st: Mapping) -> bool:
     from .policy import _is_urgent_escape_hazard
 
     return (st.get("is_day") is True and not is_night_shelter_window(st)
             and food_hunt_stance_ready(st) and hostile_clear(st, SAFE_FOOD_CLEARANCE)
             and not _is_urgent_escape_hazard(state))
-
-
-def choose_low_food_work(rules, state: State, st: Mapping):
-    """残血无粮、补粮与外迁都派不出去时，白天 16 格无敌就先做能落地的开局活。
-
-    依据 C-1555：饱食 >0 不会饿死，原样空等 15 秒一次 food_recheck 只会让新号
-    10 分钟拿不到木镐/石镐。真饿到 food==0 或附近有怪时仍交回补粮/避险。
-    """
-    from .policy import _SURVIVAL_SWORDS, _is_urgent_escape_hazard
-
-    if (st.get("is_day") is not True or is_night_shelter_window(st)
-            or float(st.get("food") or 20) <= 0 or float(st.get("health") or 20) > DESPERATE_HP
-            or not hostile_clear(st, SAFE_FOOD_CLEARANCE) or not food_hunt_stance_ready(st)
-            or state.in_safe_mode or is_underground(state) or state.is_in_sealed_shelter()
-            or _is_urgent_escape_hazard(state)):
-        return None
-    work = None
-    try:
-        if not any(state.count(sword) for sword in _SURVIVAL_SWORDS):
-            work = rules._try_make("craft_gear", {"item": "stone_sword"}, state)
-        if work is None and best_pickaxe(state) is None:
-            for item in ("stone_pickaxe", "wooden_pickaxe", "crafting_table"):
-                if (work := rules._try_make("craft_gear", {"item": item}, state)) is not None:
-                    break
-    except Replan:
-        work = None
-    if work is None:
-        work = rules._try_make("gather_wood", {"count": OPENING_LOGS}, state)
-    if work is not None:
-        card_hit("C-1555", f"残血无粮但白天 16 格无敌：先做 {work.name}，不做 food_recheck 空等")
-    return work
 
 
 def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelter=None):
@@ -340,19 +287,10 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
         if gather is not None:
             card_hit("C-1515", "残血无粮且白天 16 格无敌怪，先补粮")
             return PlanDecision(gather, "rule", reason, objective_deferred=True)
-        # C-1555：白天 16 格无敌怪时补粮派不出去也不再原地空等。饱食 >0 不会饿死，
-        # 砍树、做木镐、做石剑都比 15 秒一次 food_recheck 强。
-        card_hit("C-1555", "白天 16 格无敌但补粮派不出：残血无粮不再空等，交回常规作业")
-        return None
     cover = _cover_skill(rules, state, st)
     if cover is not None:
-        _COVER_MISSES[state] = {"phase": _cover_phase(state, st), "misses": 0}
         card_hit("C-1515", "残血无粮又无法安全补粮，就地挖洞封口")
         return PlanDecision(cover, "rule", "残血无粮先封口，天亮且 16 格无敌再补粮", objective_deferred=True)
-    misses = _note_cover_miss(state, st)
-    if misses >= _COVER_MISS_LIMIT:
-        card_hit("C-1555", f"封口连续 {misses} 次不可行：不再空等，照常砍树/做木镐/做石剑")
-        return None
     if st.get("is_day") is True:
         # Cover prechecks can fail at run time after dispatch. Before waiting on food_recheck,
         # offer the two relocation routes the ordinary planner would use; a blocked survey must

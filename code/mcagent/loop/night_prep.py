@@ -515,12 +515,6 @@ def choose_critical_food(rules, state):
     if (survey := choose_food_survey(rules, state, st)) is not None:
         return PlanDecision(survey, "rule", "残血短探不可用，扇区外迁寻粮",
                             objective_deferred=True, environment_recovery=True)
-    from .hunger_guard import choose_low_food_work
-
-    if (work := choose_low_food_work(rules, state, st)) is not None:
-        card_hit("C-1555", f"补粮与外迁都受阻：白天 16 格无敌，改派 {work.name} 而不是 food_recheck 空等")
-        return PlanDecision(work, "rule", "残血无粮但白天无敌：先砍树/做工具，不做空等",
-                            objective_deferred=True)
     return PlanDecision(None, "idle", "残血且本地补给和外迁受阻，短期复核",
                         objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
                         blocked_goal_id="gather_food", cooldown_remaining_s=FOOD_RECHECK_S)
