@@ -568,7 +568,18 @@ def _extract_escape_intent(
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
     night_water = bool(st.get("in_water") or st.get("submerged")) and is_daytime(state) is False
-    if night_water and record_night_water:
+    shallow_night_water = False
+    water_hostile = None
+    if (night_water and st.get("in_water") and not st.get("in_vehicle") and not st.get("submerged")
+            and st.get("on_ground") is True and not st.get("in_lava")
+            and type(oxygen := st.get("oxygen")) in (int, float) and math.isfinite(oxygen) and oxygen >= 12
+            and (pos := st.get("pos")) and (pos[1] < 50 or is_underground(state))
+            and not state.get_recent_hurt(max_age_s=6.0)):
+        water_hostile = {} if hostile_isolated else safety_proximity_hostile(state, st, client=client)
+        distance = water_hostile.get("dist")
+        shallow_night_water = not water_hostile or (
+            type(distance) in (int, float) and math.isfinite(distance) and distance > 12)
+    if night_water and not shallow_night_water and record_night_water:
         state.note_night_water_escape()
     if (hit := state.get_in_wall()) is not None:
         if st.get("in_lava"):
@@ -617,7 +628,9 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
-    hostile = {} if hostile_isolated or physical_only else safety_proximity_hostile(state, st, client=client)
+    hostile = {}
+    if not (hostile_isolated or physical_only):
+        hostile = water_hostile if water_hostile is not None else safety_proximity_hostile(state, st, client=client)
     if kind == "flee" and _flee_intent_disproved(state, st, hostile, raw):
         kind = ""
     if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
@@ -649,8 +662,10 @@ def _extract_escape_intent(
         if state.get_recent_hurt(max_age_s=6.0):
             return "surface", "in_water_recent_hurt"
         if night_water:
-            return "surface", "in_water_night"
-        if isinstance(hostile, Mapping) and hostile:
+            if not shallow_night_water:
+                return "surface", "in_water_night"
+            card_hit("C-1625", "地下夜间浅水站立，氧气充足且无伤无近敌，不派登岸")
+        elif isinstance(hostile, Mapping) and hostile:
             try:
                 hdist_w = float(hostile.get("dist", 99.0))
             except (TypeError, ValueError):
