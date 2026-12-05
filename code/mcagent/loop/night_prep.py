@@ -492,7 +492,7 @@ def choose_stalled_food_relocation(rules, state, minimum_distance: float):
     return skill
 
 
-def choose_critical_food(rules, state, *, local_work=None):
+def choose_critical_food(rules, state):
     from .policy import PlanDecision, _night_shelter_reason
 
     st = state.snapshot()
@@ -515,11 +515,8 @@ def choose_critical_food(rules, state, *, local_work=None):
     if (survey := choose_food_survey(rules, state, st)) is not None:
         return PlanDecision(survey, "rule", "残血短探不可用，扇区外迁寻粮",
                             objective_deferred=True, environment_recovery=True)
-    from .hunger_guard import choose_low_food_work, low_food_work_release
+    from .hunger_guard import choose_low_food_work
 
-    if local_work is not None and low_food_work_release(state, st):
-        card_hit("C-1570", f"残血无粮且补粮/外迁受阻：放行本地 {local_work.skill.name} 先做工具，不再换成 food_recheck")
-        return local_work
     if (work := choose_low_food_work(rules, state, st)) is not None:
         card_hit("C-1555", f"补粮与外迁都受阻：白天 16 格无敌，改派 {work.name} 而不是 food_recheck 空等")
         return PlanDecision(work, "rule", "残血无粮但白天无敌：先砍树/做工具，不做空等",

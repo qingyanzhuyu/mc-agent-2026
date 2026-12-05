@@ -229,22 +229,19 @@ def _day_food_safe(state, st: Mapping) -> bool:
             and not _is_urgent_escape_hazard(state))
 
 
-def low_food_work_release(state: State, st: Mapping) -> bool:
-    """安全白天且仍有饱食时，补粮路线用尽后允许本地开局作业。"""
-    return (float(st.get("food", 20)) > 0 and 0 < float(st.get("health", 20)) <= DESPERATE_HP
-            and not state.in_safe_mode and not is_underground(state) and not state.is_in_sealed_shelter()
-            and _day_food_safe(state, st))
-
-
 def choose_low_food_work(rules, state: State, st: Mapping):
     """残血无粮、补粮与外迁都派不出去时，白天 16 格无敌就先做能落地的开局活。
 
     依据 C-1555：饱食 >0 不会饿死，原样空等 15 秒一次 food_recheck 只会让新号
     10 分钟拿不到木镐/石镐。真饿到 food==0 或附近有怪时仍交回补粮/避险。
     """
-    from .policy import _SURVIVAL_SWORDS
+    from .policy import _SURVIVAL_SWORDS, _is_urgent_escape_hazard
 
-    if not low_food_work_release(state, st):
+    if (st.get("is_day") is not True or is_night_shelter_window(st)
+            or float(st.get("food") or 20) <= 0 or float(st.get("health") or 20) > DESPERATE_HP
+            or not hostile_clear(st, SAFE_FOOD_CLEARANCE) or not food_hunt_stance_ready(st)
+            or state.in_safe_mode or is_underground(state) or state.is_in_sealed_shelter()
+            or _is_urgent_escape_hazard(state)):
         return None
     work = None
     try:
@@ -328,7 +325,7 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
                 return PlanDecision(gather, "rule", "重生无粮，第一件事先补粮", objective_deferred=True)
         return None
 
-    misses = 0
+    day_gather_blocked = False
     if day_safe:
         carried = choose_carried_food(rules, state, st)
         if carried is not None:
@@ -344,16 +341,16 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
         if gather is not None:
             card_hit("C-1515", "残血无粮且白天 16 格无敌怪，先补粮")
             return PlanDecision(gather, "rule", reason, objective_deferred=True)
-        # should_open_shelter 会在这个安全窗口把 food_cover 立刻挖开。
-        # ep-001063 t=132..258：反复封口/开口；只在确实需要掩体时才尝试封口。
-        card_hit("C-1570", "白天 16 格无敌且补粮派不出去：不再原地封口（天亮会立刻挖开），改走外迁/常规作业")
-    else:
-        cover = _cover_skill(rules, state, st)
-        if cover is not None:
-            _COVER_MISSES[state] = {"phase": _cover_phase(state, st), "misses": 0}
-            card_hit("C-1515", "残血无粮又无法安全补粮，就地挖洞封口")
-            return PlanDecision(cover, "rule", "残血无粮先封口，天亮且 16 格无敌再补粮", objective_deferred=True)
-        misses = _note_cover_miss(state, st)
+        # C-1555：白天 16 格无敌但补粮派不出去，不再原地空等；先让 C-1549 的换位/扇区外迁
+        # 继续找粮，都派不出才交回常规作业（砍树/做木镐/做石剑）。饱食 >0 不会饿死。
+        day_gather_blocked = True
+    cover = _cover_skill(rules, state, st)
+    if cover is not None:
+        _COVER_MISSES[state] = {"phase": _cover_phase(state, st), "misses": 0}
+        card_hit("C-1515", "残血无粮又无法安全补粮，就地挖洞封口")
+        return PlanDecision(cover, "rule", "残血无粮先封口，天亮且 16 格无敌再补粮", objective_deferred=True)
+    misses = _note_cover_miss(state, st)
+    cover_blocked = misses >= _COVER_MISS_LIMIT
     if st.get("is_day") is True:
         # Cover prechecks can fail at run time after dispatch. Before waiting on food_recheck,
         # offer the two relocation routes the ordinary planner would use; a blocked survey must
@@ -366,10 +363,10 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
             card_hit("C-1549", "残血无粮，短探仍不可用，派扇区外迁寻粮")
             return PlanDecision(survey, "rule", "残血无粮：短探不可用，分扇区外迁寻粮",
                                 objective_deferred=True, environment_recovery=True)
-        if day_safe:
+        if day_gather_blocked:
             card_hit("C-1555", "白天 16 格无敌但补粮/换位/外迁都派不出：不再空等，交回常规作业")
             return None
-        if misses >= _COVER_MISS_LIMIT:
+        if cover_blocked:
             card_hit("C-1555", f"封口连续 {misses} 次不可行：不再空等，照常砍树/做木镐/做石剑")
             return None
         card_hit("C-1549", "残血无粮：封口不可行且两条外迁路线都不可用，标记环境停滞等脱困")
