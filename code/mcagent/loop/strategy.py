@@ -486,10 +486,17 @@ class StrategyOrchestrator:
             excluded.remove("tame_an_animal")
         return excluded
 
+    def _held_goal_ids(self, now: float) -> set[str]:
+        """同因回环挂起的目标在战略菜单里不可见，等待期满后才允许重新入选。"""
+        breakout = self.planner.rules.breakout
+        return set(breakout.held_goals(now)) if breakout is not None else set()
+
     def _rule_candidates(self, state: State, now: float, exclude_goals: Collection[str], *, core_only=False,
                          focus_goals=None):
         p = self.planner
         rules = p.rules
+        excluded = (set(exclude_goals) | self.active_expansion_holds(state, now)
+                    | self._first_iron_exclusions(state) | self._held_goal_ids(now))
         return objective.collect_objective_candidates(
             state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
             include_stages=rules.include_stages, focus_goals=p.target_goal if focus_goals is None else focus_goals,
@@ -497,7 +504,7 @@ class StrategyOrchestrator:
             ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
             environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals | self.side_trip_holds(now),
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, now) | self._first_iron_exclusions(state),
+            exclude_goals=excluded,
             remaining_match_s=self.remaining_match_s(now), side_trip_fails=self.side_trip_fail_history(),
             side_trip_timeouts=self.side_trip_timeouts,
             core_only=core_only,
@@ -588,6 +595,18 @@ class StrategyOrchestrator:
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
 
+    def drop_held_objective(self, state: State, *, now: Optional[float] = None) -> bool:
+        """同因回环挂起的当前目标不能占着战略位：清掉并改选未挂起目标。"""
+        obj, breakout = self.current_objective, self.planner.rules.breakout
+        if obj is None or breakout is None:
+            return False
+        t_now = self.clock() if now is None else float(now)
+        if obj.goal_id not in breakout.held_goals(t_now):
+            return False
+        card_hit("C-1534", f"同因回环目标 {obj.goal_id} 暂挂起，战略层改选未挂起目标")
+        self._switch_objective(state, trigger="goal_held", old_outcome="held", failure_kind="none", now=t_now)
+        return True
+
     def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
         if self.planner.target_goal or state.inventory_dirty:
             return None
@@ -639,7 +658,8 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals | self.side_trip_holds(t_now),
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | self._first_iron_exclusions(state),
+            exclude_goals=(set(exclude_goals) | self.active_expansion_holds(state, t_now)
+                           | self._first_iron_exclusions(state) | self._held_goal_ids(t_now)),
         )
 
     def emit_objective_telemetry(
@@ -863,7 +883,7 @@ class StrategyOrchestrator:
         leaving_trip = self._side_trip() is not None
         prefer_core = leaving_trip and (trigger in _SIDE_TRIP_EXITS or trigger == "goal_achieved")
         held = self.active_expansion_holds(state, now)
-        excluded = set(exclude_goals) | held
+        excluded = set(exclude_goals) | held | self._held_goal_ids(now)
         if landmark is not None:
             fresh_llm = (
                 deferred and prev_obj is not None and prev_obj.source == "llm"

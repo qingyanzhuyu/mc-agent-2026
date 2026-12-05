@@ -7292,8 +7292,9 @@ class CampaignPlanner:
                 or idle.stop_episode or not (recovery_hold or wake in
                 (None, "day", "cooldown", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
             return None
-        if immediate and wake is not None:
-            return None  # Explicit safety, day and mine holds retain their own wake/filler logic.
+        if immediate and wake is not None and wake != "cooldown":
+            # 有明确冷却期限的等待可以派安全短工；避险/天光/矿道等待保留各自的唤醒逻辑。
+            return None
         remaining = idle.cooldown_remaining_s
         if remaining is not None and remaining < FILLER_MIN_COOLDOWN_S:
             if remaining >= 1.0:
@@ -7336,12 +7337,28 @@ class CampaignPlanner:
                 and self.rules.breakout is not None):
             held = self.rules.breakout.held_goals(self._clock())
             objective = choice.objective
-            if held.intersection((choice.goal_work_for, self._last_selected_goal_id,
-                                  getattr(objective, "goal_id", None), choice.skill.goal)):
+            hit = held.intersection((choice.goal_work_for, self._last_selected_goal_id,
+                                     getattr(objective, "goal_id", None), choice.skill.goal))
+            if hit:
                 self._last_selected_goal_id = self.rules._last_selected_goal_id = None
                 card_hit("C-1352", "回环目标解绑，短冷却期间允许安全填充")
-                return PlanDecision(None, "idle", "同因回环目标暂挂起", objective_deferred=True,
-                                    idle_wake_on="cooldown", cooldown_remaining_s=10.0)
+                # 挂起的是当前战略目标时先换目标重选；只命中战术步骤时直接让位给填充短工，
+                # 不能让目标占着战略位每个复核周期都重新派同一个被挂起的任务。
+                if self._strategy.drop_held_objective(state, now=self._clock()):
+                    choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
+                    choice = self._apply_pre_mine_food_gate(state, choice)
+                    choice = self._apply_pre_mine_wood_gate(state, choice)
+                    objective = choice.objective
+                    held = self.rules.breakout.held_goals(self._clock())
+                    hit = set() if (choice.skill is None or not held) else held.intersection(
+                        (choice.goal_work_for, self._last_selected_goal_id,
+                         getattr(objective, "goal_id", None), choice.skill.goal))
+                if hit:
+                    idle = PlanDecision(None, "idle", "同因回环目标暂挂起", objective_deferred=True,
+                                        idle_wake_on="cooldown", cooldown_remaining_s=10.0)
+                    choice = self._choose_idle_filler(state, idle, immediate=True) or idle
+                    if choice.skill is not None:
+                        card_hit("C-1534", "同因回环目标暂挂起，改派安全填充短工")
         if choice.skill is None and (choice.objective or choice.objective_trigger
                                      or (self.scheduler and self.scheduler.has_pending())):
             if (filler := self._choose_idle_filler(state, choice, immediate=True)) is not None:
