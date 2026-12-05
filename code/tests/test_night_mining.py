@@ -263,6 +263,10 @@ class NightMiningTests(unittest.TestCase):
         for y, exhausted in ((12, False), (-54, True)):
             with self.subTest(y=y):
                 ex, state, rules = self.enclosed_dead_end(y=y)
+                if not exhausted:
+                    # The shallow route is abandoned only after all directions show a fluid veto.
+                    ex.client.blocks.update({(x, y - 2, z): 'lava'
+                                             for x, z in ((-1, 0), (0, -1), (1, 0), (0, 1))})
                 diamond = make('mine_diamond', {'count': 5})
                 self.assertTrue(diamond.can_start(state))
                 with self.assertRaises(EnvBlocked):
