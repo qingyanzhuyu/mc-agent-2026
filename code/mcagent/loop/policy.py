@@ -179,6 +179,7 @@ from .floating_surface import FloatingSurfaceBudget
 from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
                            record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
+from .goal_chest import chain_chest_fill, goal_chest_fill
 from .goal_environment import goal_env_hold, record_goal_env_failure
 from .goals import (
     CORE_MAINLINE_GOALS, FIRST_IRON_GOALS, FIRST_IRON_TERMINAL_GOALS,
@@ -3297,6 +3298,10 @@ class RulePlanner:
             inst, why = self._expand_unmet_prereq_chain(parent, state, seen)
             if inst is not None:
                 return inst, why
+            if (fill := goal_chest_fill(state, parent)) is not None:
+                if (stored := self._chest_supply(state, {fill[0]: fill[1]})) is not None:
+                    self._last_selected_goal_id = parent.id
+                    return stored, f"从营地箱取回 {fill[0]} 补齐 {parent.id}"
             ready = all(check_item_expr(state, expr) for expr in parent.prereq_items)
             if not ready and (stored := self._chest_prerequisite(state, parent.prereq_items)) is not None:
                 self._last_selected_goal_id = parent.id
@@ -3477,6 +3482,10 @@ class RulePlanner:
             g = step.step_goal
             if rebuild_goal and step.root_goal.id != rebuild_goal:
                 continue
+            if (fill := chain_chest_fill(state, step.chain)) is not None:
+                if (stored := self._chest_supply(state, {fill[0]: fill[1]})) is not None:
+                    self._last_selected_goal_id = fill[2]
+                    return stored, self._gear_reason(step, f"从营地箱取回 {fill[0]} 补齐 {fill[2]}")
             if stored := self._rebuild_stock(step, state):
                 return stored, self._gear_reason(step, f"从已知箱子取 {stored.args['item']}")
             if iron_rush and (kit := self._opening_kit_step(g.id, state)) is not None:
@@ -6422,6 +6431,12 @@ class RulePlanner:
                     self._last_selected_goal_id = g.id
                     card_hit("C-372", "采铁前一次补齐石器与熔炉")
                     return self._goal_decision(kit, self._gear_reason(step, "一次备齐开局石器与熔炉"))
+                if (fill := chain_chest_fill(state, step.chain)) is not None:
+                    if (stored := self._chest_supply(state, {fill[0]: fill[1]})) is not None:
+                        self._last_selected_goal_id = fill[2]
+                        return self._goal_decision(
+                            stored, self._gear_reason(step, f"从营地箱取回 {fill[0]} 补齐 {fill[2]}"),
+                        )
                 ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
                 needs_return = overworld_return_needed(g, state)
                 funded_pick = (g.id == "iron_tools" and g.skill == CraftIronGear.name

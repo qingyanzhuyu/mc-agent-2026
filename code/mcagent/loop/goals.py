@@ -71,6 +71,7 @@ from ..skills.water_source import remembered_water
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
+from .goal_chest import chest_has_item as _chest_has_item
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS,
     QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
@@ -247,8 +248,12 @@ class GoalSpec:
             return tuple(pid for pid in self.prereq_goals if pid not in ("smelt_iron", "iron_tools"))
         if self.id == "wax_off" and waxed_copper_nearby(state, state.st, memo_for(state)):
             return ()  # An observed waxed block does not require waxing a second one.
-        if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
-            return ()  # Chest loot can unlock the advancement without a diamond pick.
+        if self.id == "form_obsidian" and not state.count("obsidian") and (
+            ruined_portal_site(state) is not None
+            or (bare(state.st.get("dimension") or "overworld") == "overworld"
+                and _chest_has_item(state, "obsidian"))
+        ):
+            return ()  # Chest loot or a nearby overworld camp chest can supply the frame without a diamond pick.
         if self.id == "enter_the_nether":
             if portal_frame_supplied(state):
                 card_hit("C-1077", "门框黑曜石和点火物已齐，不再查前置进度")

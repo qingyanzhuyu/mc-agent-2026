@@ -335,6 +335,36 @@ def reserved_item_counts(state: Any, book: Optional[ReservationBook] = None) -> 
     return counts
 
 
+PORTAL_OBSIDIAN_HOLD = 10
+ENCHANT_OBSIDIAN_HOLD = 4
+
+
+def goal_deposit_hold(state: State, item: str, carried: int = 0) -> int:
+    """C-1526: stock the next mainline build consumes is not bankable surplus.
+
+    This is a deposit-time hold, not a ``ReservationBook`` entry: a booking would also hide the
+    obsidian from ``BuildAndEnterPortal.material_plan`` and block the very skill it feeds.
+    """
+    name = bare(item)
+    qty = int(carried) if carried else state.count(name)
+    if name != "obsidian" or qty <= 0:
+        return 0
+    snap = state.snapshot()
+    if bare(snap.get("dimension") or "overworld") != "overworld":
+        return 0
+    from ..skills.nether_site import portal_igniter
+    from ..skills.world_memo import memo_for
+
+    if memo_for(state).has_active_portal(dimension="overworld"):
+        return 0
+    if portal_igniter(state) is not None or (state.count("flint") >= 1 and state.count("iron_ingot") >= 1):
+        return min(qty, PORTAL_OBSIDIAN_HOLD)
+    if (not state.count("enchanting_table") and state.count("lapis_lazuli") >= 1
+            and state.count("diamond") >= 2):
+        return min(qty, ENCHANT_OBSIDIAN_HOLD)
+    return 0
+
+
 def check_craft_pick_reserve(state: State, item: str, count: int, client: Any) -> None:
     """Protect the same stock when a skill crafts internally without a material plan."""
     from ..skills.recipes import RECIPES

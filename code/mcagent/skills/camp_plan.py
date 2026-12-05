@@ -25,6 +25,12 @@ def _reserved_item_counts(state: "State", reservations: Optional["ReservationBoo
     from ..loop.reserve import reserved_item_counts
     return reserved_item_counts(state, reservations)
 
+
+def _goal_deposit_hold(state: "State", item: str, carried: int) -> int:
+    from ..loop.reserve import goal_deposit_hold
+    return goal_deposit_hold(state, item, carried)
+
+
 INTERACT_EYE_REACH: float = STATION_EYE_REACH
 CAMP_CHEST_ACCESS = "camp_chest_access"
 _DEPOSIT_FAILURE_LIMIT = 2
@@ -390,6 +396,9 @@ def compute_deposit_plan(
         if item == "diamond" and (hold := _diamond_deposit_hold(state, carried)):
             keep = max(keep, hold)
             card_hit("C-578", f"存仓清单保留 {hold} 颗钻石供钻石护体或钻石镐")
+        if item == "obsidian" and (hold := _goal_deposit_hold(state, item, carried)):
+            keep = max(keep, hold)
+            card_hit("C-1526", f"存仓清单保留 {hold} 块黑曜石给下界门或附魔台")
         avail = carried - quota - keep
         if avail > 0:
             plan.append((item, avail))
@@ -475,6 +484,8 @@ def has_surplus_for_deposit(state: "State", *, reservations: Optional["Reservati
         keep = reserved.get(item, 0)
         if item == "diamond":
             keep = max(keep, _diamond_deposit_hold(state, carried))
+        if item == "obsidian":
+            keep = max(keep, _goal_deposit_hold(state, item, carried))
         return max(0, carried - keep)
     if (
         unres("iron_ingot") >= 8
