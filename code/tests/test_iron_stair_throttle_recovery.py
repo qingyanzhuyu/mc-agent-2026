@@ -97,7 +97,8 @@ class IronStairScanTests(unittest.TestCase):
         world = ProspectWorld(start_y=79, length=8, ore=(19, 71, 0), exposed_by=(8, 71, 0))
         self.assertEqual(self.prospect(world), [[19, 71, 0]])
         self.assertEqual(world.st["pos"], [8.5, 71.0, 0.5])
-        self.assertEqual(world.iron_scans, [(x, 16) for x in range(9)])
+        # 0e0ba97 赛中把高处井梯的浅层扫铁半径从 16 扩到 30（_HIGH_ORE_RADIUS）
+        self.assertEqual(world.iron_scans, [(x, 30) for x in range(9)])
 
     def test_ore_exposed_by_upper_cut_is_found_after_landing(self):
         world = ProspectWorld(start_y=64, length=1, ore=(2, 63, 0), exposed_by=(1, 65, 0))

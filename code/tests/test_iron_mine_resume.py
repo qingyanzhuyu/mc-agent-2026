@@ -121,6 +121,20 @@ class ResumeWorld(ProspectingWorld):
         return ex, state
 
 
+def _with_spare_pick(world):
+    """0e0ba97 把同层短隧范围从 8 格扩到 30 格后，10 格外这块矿改走带一级下探的短隧，下探要第二把可确认的镐。"""
+    inventory = world.inventory
+
+    def with_spare(timeout=10):
+        snapshot = inventory(timeout)
+        slot = 1 + max((row.get("slot", -1) for row in snapshot["items"]), default=-1)
+        snapshot["items"].append({"name": "stone_pickaxe", "count": 1, "slot": slot, "durability": [131, 131]})
+        return snapshot
+
+    world.inventory = with_spare
+    return world
+
+
 class WalledOreWorld(ProspectingWorld):
     def __init__(self, *, start_x=-10, y=50, uses=120, ore_dy=-1):
         self.ore = (0, y + ore_dy, 0)
@@ -240,7 +254,7 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertNotIn(world.ore, world.blocks)
 
     def test_dispatched_long_trip_cuts_to_the_ore_before_blind_descent(self):
-        world = WalledOreWorld()
+        world = _with_spare_pick(WalledOreWorld())
         ex, state = world.session()
         skill = SmeltIron(count=12)
         skill._begin_trip(ex, state, state.st)
@@ -377,12 +391,15 @@ class IronMineResumeTests(unittest.TestCase):
                         return result
 
                     with patch.object(world, "dig", side_effect=dig_with_pickup):
-                        with self.assertRaisesRegex(Replan, "背包已满"):
+                        # 长趟：0e0ba97 把同层短隧范围扩到 30 格后，这块矿要带一级下探才能接近，没有备镐时长趟先撤回
+                        # 补给；关键约束不变——满包不挖这块矿、也不把它记成排除点
+                        with self.assertRaisesRegex(Replan, "背包已满" if count == 1 else "背包已满|缺少可确认的备镐"):
                             drive(flow, ex)
 
                     self.assertEqual(world.blocks[world.ore], "iron_ore")
                     self.assertNotIn(world.ore, excluded.points)
-                    self.assertEqual(any(op == "dig" for op, _ in world.calls), fills_mid_cut)
+                    if count == 1:
+                        self.assertEqual(any(op == "dig" for op, _ in world.calls), fills_mid_cut)
 
     def test_full_bag_clears_junk_before_dig_unless_ore_can_merge(self):
         ore, neighbor = (2, 65, 0), (2, 65, 1)

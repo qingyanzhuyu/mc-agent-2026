@@ -1225,9 +1225,15 @@ def horizontal_step(
     card_hit("C-336", "水平掘进以 range=0 步入目标格")
     if before_action is not None:
         before_action(cur_st, None)
-        res = ex.move_to(pos=dest, rng=0, timeout=15.0, retries=0, stop_on=("hurt", "death"))
-    else:
-        res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
+    try:
+        if before_action is not None:
+            res = ex.move_to(pos=dest, rng=0, timeout=15.0, retries=0, stop_on=("hurt", "death"))
+        else:
+            res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
+    except (Replan, ApiError) as exc:
+        # §9.2-1：失败的移动也算一次阻塞动作，先交还一次再抛，免得调用方接着发下一个动作（12-05 赛后）
+        yield rec("move_to", pos=dest, error_code=failure(exc)[0])
+        raise
     yield rec("move_to", res, pos=dest)
     if before_action is not None and res.get("interrupted_by"):
         card_hit("C-1636", "短巷移步被受伤或死亡打断，停止推进")
