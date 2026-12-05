@@ -198,7 +198,6 @@ from .goals import (
 )
 from .hunger_guard import choose_carried_food, choose_hunger_guard
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
-from . import opening_window
 from .night_mine_work import mine_supply_candidates
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
@@ -4655,8 +4654,7 @@ class RulePlanner:
         if not mine_window:
             self._night_diamond_wait_until = None
         if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-            if night_safe and (starter := self._choose_night_starter(
-                    state, allow_wood=near_surface_for_camp, st=st)) is not None:
+            if night_safe and (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
                 return starter
         elif mine_window and (night_safe or safe_for_night_work(state, st, clear_dist=12.0)):
             if night and diamond is None and _exposed_mine_stance(state):
@@ -5619,8 +5617,7 @@ class RulePlanner:
                 return PlanDecision(craft, "rule", f"黄昏/夜间先就地合成 {item}，再转地下作业")
         return None
 
-    def _choose_night_starter(self, state: State, *, allow_wood: bool, st: Mapping | None = None) -> Optional[PlanDecision]:
-        st = state.st if st is None else st
+    def _choose_night_starter(self, state: State, *, allow_wood: bool) -> Optional[PlanDecision]:
         wooden_pick_ready = can_afford_gear(state, "wooden_pickaxe")
         if not any(state.count(sword) for sword in _SURVIVAL_SWORDS) and can_afford_gear(state, "stone_sword"):
             if (craft := self._try_make("craft_gear", {"item": "stone_sword"}, state)) is not None:
@@ -5629,15 +5626,11 @@ class RulePlanner:
         if pick == "wooden_pickaxe" and total_cobble(state) < 16:
             if (mine := self._try_make("mine_stone", {"count": 12, "night_start": True}, state)) is not None:
                 return PlanDecision(mine, "rule", "夜间安全采集开局圆石")
-        retry = opening_window.night_wood_retry(state, st)
-        if pick is None and not wooden_pick_ready and (allow_wood or retry) and (
-                not self._night_wood_attempted or retry):
-            count = opening_window.OPENING_LOGS if retry else 3
-            if (wood := self._try_make("gather_wood", {"count": count, "night_start": True}, state)) is not None:
+        if allow_wood and pick is None and not wooden_pick_ready and not self._night_wood_attempted:
+            if (wood := self._try_make("gather_wood", {"count": 3, "night_start": True}, state)) is not None:
                 choice = self._gate_surface_dispatch(state, PlanDecision(wood, "rule", "夜间安全短程补木"))
                 if choice.skill is wood and not is_underground(state):
                     self._night_wood_attempted = True
-                    opening_window.record_night_wood_attempt(state)
                 return choice
         return None
 
