@@ -1486,7 +1486,7 @@ def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, 
         if not _at_work_site(ex, state, dimension, pos, wet=not dry_only):
             continue
         condition = _ore_environment(ex, pos)
-        if condition == "lava" and not cooled and not dry_only and state.count("water_bucket"):
+        if condition == "lava" and not cooled and not dry_only and (state.count("water_bucket") or state.count("bucket")):
             cooled = True
             if not (yield from _cool_ore(ex, state, pos, dimension)):
                 continue
