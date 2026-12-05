@@ -490,6 +490,7 @@ def collect_objective_candidates(
     from ..loop.goal_environment import goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
+    from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
 
     goals_mod, _ = _loop_modules()
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
@@ -536,6 +537,9 @@ def collect_objective_candidates(
             g = iron_pick_restore_spec(g, state)
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
+        if g.id == "iron_tools" and iron_tools_redundant(state):
+            card_hit("C-1530", "已有铁镐或钻石镐，iron_tools 不进入候选")
+            continue
         gear = focus_gear_prerequisite(g, state, memo, completed_advs) if g.id in focused else None
         if gear not in ledger_map:
             gear = None
@@ -569,6 +573,14 @@ def collect_objective_candidates(
         ) for node in chain[:-1]):
             continue
         if focus_ids is None and _chain_required_landmarks(chain, state, memo):
+            continue
+        if focus_ids is None and (
+            reason := side_goal_entry_blocked(
+                g, state, status, memo, registry=registry, chain=chain, side_trip=estimate is not None,
+            )
+        ):
+            card_hit("C-1530", f"支线 {g.id} 不进入候选：{reason}")
+            suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, "", "side_entry_not_ready", reason))
             continue
         if any(
             node.id not in susp_hub_map and (
@@ -792,6 +804,7 @@ def resolve_objective(
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
+    from ..loop.side_target_gate import iron_tools_redundant, side_goal_entry_blocked
 
     if errs := _choice_shape_errors(obj):
         return None, errs
@@ -829,6 +842,9 @@ def resolve_objective(
         goal = iron_pick_restore_spec(goal, state)
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
+    if goal_id == "iron_tools" and iron_tools_redundant(state):
+        card_hit("C-1530", "拒绝已持有铁镐或钻石镐的 iron_tools 补镐选择")
+        return None, [f"目标 {goal_id} 已持有铁镐或钻石镐，无需再补镐"]
     if not focus_goals:
         tier_reason = campaign_tier_exclusions(state, ledger_map, completed_advs).get(goal_id)
         if tier_reason:
@@ -861,6 +877,14 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 的未完成前置尚缺启动机会或物资，请改选其他目标"]
     if not focus_goals and (unmet := _chain_required_landmarks(chain, state, memo)):
         return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
+    if not focus_goals and (
+        reason := side_goal_entry_blocked(
+            goal, state, status, memo, registry=registry, chain=chain,
+            side_trip=diamond_milestone_reached(state, completed_advs),
+        )
+    ):
+        card_hit("C-1530", f"拒绝选中不可达的支线 {goal_id}：{reason}")
+        return None, [f"目标 {goal_id} 当前不可选：{reason}"]
     probe = _make_probe_planner(state, **common_kw)
     probe._allow_diamond_prereqs = bool(focus_goals)
     if info := _objective_suspension(

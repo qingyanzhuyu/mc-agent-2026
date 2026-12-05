@@ -76,6 +76,8 @@ _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
     "return_to_overworld",
     "loot_structure",
 }
+_REPEAT_ENV_BLOCK_LIMIT = 3
+_REPEAT_ENV_HOLD_S = 1200.0
 
 
 def env_float(name: str, default: float) -> float:
@@ -151,6 +153,7 @@ class StrategyOrchestrator:
         self._side_retry_holds: dict[str, tuple[float, str, Optional[tuple[float, ...]]]] = {}
         self._side_trip_fails: dict[str, int] = {}
         self._side_trip_failed_once: dict[str, int] = {}
+        self._side_env_fails: dict[str, tuple[str, int]] = {}
         self.side_trip_timeouts: set[str] = set()
         self._last_side_core_check = float("-inf")
         self._side_core_attempt: _SideCoreAttempt | None = None
@@ -279,6 +282,33 @@ class StrategyOrchestrator:
 
     def side_trip_fail_history(self) -> Mapping[str, int]:
         return self._side_trip_failed_once
+
+    def _note_repeated_side_env_fail(self, goal_id: str, state: State, detail: str, now: float) -> bool:
+        """同一条支线连续三次同因 env_blocked 就到点冷却，避免每段都重选一次。"""
+        from .goals import CORE_MAINLINE_GOALS
+        from .side_target_gate import MAINLINE_LANDMARK_GOALS
+
+        spec = self.planner.rules.ledger_map.get(goal_id)
+        if (spec is None or not spec.requires_landmarks or goal_id in CORE_MAINLINE_GOALS
+                or goal_id in MAINLINE_LANDMARK_GOALS or state.world_scope()[0] != "overworld"):
+            return False
+        block = self.planner.rules.blocked_targets(state, goal_id, refresh=False).get(goal_id)
+        reason = str(getattr(block, "missing_predicate", "") or "")
+        if not reason:
+            text = " ".join(str(detail or "").split()).split(":", 1)[-1].strip()
+            reason = "".join("#" if ch.isdigit() or ch == "." else ch for ch in text)[:80]
+        if not reason:
+            return False
+        previous = self._side_env_fails.get(goal_id)
+        count = previous[1] + 1 if previous is not None and previous[0] == reason else 1
+        self._side_env_fails[goal_id] = (reason, count)
+        if count < _REPEAT_ENV_BLOCK_LIMIT:
+            return False
+        del self._side_env_fails[goal_id]
+        self.planner.rules._side_trip_holds[goal_id] = now + _REPEAT_ENV_HOLD_S
+        self._empty_retry_at = now
+        card_hit("C-1530", f"{goal_id} 连续 {count} 次同因环境失败（{reason}），冷却 20 分钟换支线")
+        return True
 
     def _side_trip(self) -> Optional[Objective]:
         obj = self.current_objective
@@ -726,6 +756,7 @@ class StrategyOrchestrator:
         if skill_name in _NON_OBJECTIVE_BUDGET_SKILLS and not for_objective:
             return
         if ok:
+            self._side_env_fails.pop(gid, None)
             self._consecutive_goal_fails[gid] = 0
         else:
             self._consecutive_goal_fails[gid] = self._consecutive_goal_fails.get(gid, 0) + 1
@@ -913,6 +944,9 @@ class StrategyOrchestrator:
                 detail = failure_detail
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
+            if (old_outcome == "env_blocked" and spec is not None
+                    and self._note_repeated_side_env_fail(spec.id, state, detail, now)):
+                excluded.add(spec.id)
             if trigger in ("side_trip_timeout", "side_trip_failed"):
                 if trigger == "side_trip_timeout":
                     self.side_trip_timeouts.add(replaced_gid)

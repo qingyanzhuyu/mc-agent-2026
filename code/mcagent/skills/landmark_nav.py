@@ -351,13 +351,99 @@ def _short_surface_waypoint(
                               reason="复查地表短段和偏移干燥落点")
 
 
+_NEUTRAL_ROUTE_MOBS = frozenset({"enderman"})
+_DAY_NEUTRAL_ROUTE_MOBS = frozenset({"spider"})
+_ROUTE_HOSTILE_RANGE = 8.0
+_ROUTE_LAYER_GAP = 2.0
+
+
+def _route_heading(st: Mapping[str, Any], dest: Any = None) -> tuple[float, float] | None:
+    """优先用实际地标方向，其次用当前朝向；都没有时返回 None（保守拦近敌）。"""
+    pos = st.get("pos")
+    if dest is not None and isinstance(pos, Sequence) and len(pos) >= 3:
+        try:
+            dx, dz = float(dest[0]) - float(pos[0]), float(dest[2]) - float(pos[2])
+        except (TypeError, ValueError, IndexError):
+            dx = dz = 0.0
+        if math.hypot(dx, dz) > 1e-6:
+            return dx, dz
+    yaw = st.get("yaw")
+    if type(yaw) in (int, float) and math.isfinite(yaw):
+        return -math.sin(yaw), -math.cos(yaw)
+    return None
+
+
+def _hostile_ahead(st: Mapping[str, Any], heading: tuple[float, float] | None) -> tuple[str, float] | None:
+    """路线前方 8 格内会主动攻击的怪；身后、隔层与中立怪不算。"""
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping):
+        return None
+    name = bare(hostile.get("name")) or "hostile"
+    if name in _NEUTRAL_ROUTE_MOBS:
+        return None
+    if name in _DAY_NEUTRAL_ROUTE_MOBS and st.get("is_day") is True:
+        return None
+    pos, mob = st.get("pos"), hostile.get("pos")
+    if not (isinstance(pos, Sequence) and len(pos) >= 3 and isinstance(mob, Sequence) and len(mob) >= 3
+            and all(type(v) in (int, float) and math.isfinite(v) for v in (*pos[:3], *mob[:3]))):
+        dist = hostile.get("dist")
+        if type(dist) in (int, float) and math.isfinite(dist) and dist < _ROUTE_HOSTILE_RANGE:
+            return name, float(dist)
+        return None
+    dx, dy, dz = (float(mob[i]) - float(pos[i]) for i in range(3))
+    if abs(dy) >= _ROUTE_LAYER_GAP:
+        return None
+    distance = math.dist((0.0, 0.0), (dx, dz))
+    if distance <= 1e-6 or distance >= _ROUTE_HOSTILE_RANGE:
+        return None
+    if heading is not None and heading[0] * dx + heading[1] * dz <= 0.0:
+        return None
+    return name, distance
+
+
+_BLOCKER_LABELS = {
+    "airborne": "悬空", "health": "血量不足", "recent_hurt": "刚受伤", "not_ready": "状态未就绪",
+    "not_alive": "已阵亡", "safe_mode": "安全模式", "in_water": "涉水", "submerged": "浸没",
+    "in_lava": "岩浆", "on_fire": "着火", "in_vehicle": "载具", "food": "食物不足",
+    "sealed_state": "封口洞状态", "hostile_clearance": "近敌未清", "hostile": "路线前方近敌",
+}
+
+
+def landmark_travel_blocker(
+    state: State, st: Mapping[str, Any], *, night: bool, ignore_recent_hurt: bool = False,
+    dest: Any = None,
+) -> str:
+    """返回白天/夜间地标出行不满足的那一条，供 card_hit 与挂起文案复用。"""
+    from .night_shelter import night_work_safety
+
+    reason = ""
+    if st.get("on_ground") is False:
+        reason = "airborne"
+    else:
+        hp = st.get("health", 20.0)
+        if type(hp) not in (int, float) or not math.isfinite(hp) or hp <= _MIN_DAY_HP:
+            reason = "health"
+        else:
+            blocker, _ = night_work_safety(
+                state, st, clear_dist=_ROUTE_HOSTILE_RANGE, min_hp=10.0 if night else _MIN_DAY_HP,
+                ignore_recent_hurt=ignore_recent_hurt,
+            )
+            if blocker and (night or blocker != "hostile_clearance"):
+                reason = blocker
+            elif blocker and (ahead := _hostile_ahead(st, _route_heading(st, dest))) is not None:
+                reason = f"hostile:{ahead[0]}@{ahead[1]:.1f}m"
+    if not reason:
+        return ""
+    label = _BLOCKER_LABELS.get(reason.split(":", 1)[0], reason)
+    card_hit("C-1530", f"地标出行门槛不满足：{label}（{reason}）")
+    return reason
+
+
 def landmark_travel_ready(
-    state: State, st: dict, *, night: bool, ignore_recent_hurt: bool = False,
+    state: State, st: Mapping[str, Any], *, night: bool, ignore_recent_hurt: bool = False,
+    dest: Any = None,
 ) -> bool:
-    return (st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=8.0, min_hp=10.0 if night else _MIN_DAY_HP,
-                                    ignore_recent_hurt=ignore_recent_hurt)
-            and (night or st.get("health", 20.0) > _MIN_DAY_HP))
+    return not landmark_travel_blocker(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt, dest=dest)
 
 
 def _landmark_escape_pending(state: State) -> bool:
@@ -418,11 +504,11 @@ def _sample_landmark_landing(
 
 
 def _check_landmark_travel(
-    state: State, st: dict, *, passive_geode: bool, ignore_recent_hurt: bool = False,
+    state: State, st: dict, *, passive_geode: bool, ignore_recent_hurt: bool = False, dest: Point3 | None = None,
 ) -> None:
     night = is_night_shelter_window(st)
     ready = (buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP) if passive_geode
-             else landmark_travel_ready(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt))
+             else landmark_travel_ready(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt, dest=dest))
     if not ready:
         wake_on = "day" if night else "health_or_clear_area"
         card_hit("C-417", f"地标安全出行门槛不满足，挂起至 {wake_on}")
@@ -554,7 +640,7 @@ def walk_to_landmark_anchor(
             if status.get("in_water") is True:
                 card_hit("C-1285", "未浸没涉水站位按捞鱼安全条件通过地标出行复核")
             return status
-        _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt)
+        _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt, dest=cell)
         return status
 
     def recover_departure(status):
@@ -586,7 +672,7 @@ def walk_to_landmark_anchor(
             check_interruption()
             if check_damage(status, fresh):
                 raise pause()
-            _check_landmark_travel(state, fresh, passive_geode=False, ignore_recent_hurt=minor_hurt)
+            _check_landmark_travel(state, fresh, passive_geode=False, ignore_recent_hurt=minor_hurt, dest=guide)
             if check_status is not None:
                 check_status(fresh)
             return fresh

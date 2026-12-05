@@ -75,6 +75,8 @@ class ObjectiveTierGateTests(unittest.TestCase):
                           ("stronghold", [7, 36, 0]), ("warm_ocean_ruins", [8, 60, 0]),
                           ("pillager_outpost", [12, 64, 0])):
             memo.record_landmark(kind, pos)
+        # C-1530: 深暗支线还要有已知矿井接入才进候选；这里补一条矿道记录。
+        memo.record_landmark("mineshaft", (0, 40, 0))
         memo.record_objective_entities(self.state.world_scope(), [
             {"id": 3, "name": "armadillo", "pos": [3, 64, 0]},
             {"id": 4, "name": "goat", "pos": [4, 64, 0]},
