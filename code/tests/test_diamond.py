@@ -25,7 +25,7 @@ from mcagent.skills.mine_shaft import (
     cool_shaft_entry, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked,
     sweep_descent_side_ores,
 )
-from mcagent.skills.mining import MiningToolUnavailable, try_craft_spare_stone_pick
+from mcagent.skills.mining import MiningToolUnavailable, select_conservation_pick, try_craft_spare_stone_pick
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_mining_safety_pause
@@ -3906,6 +3906,60 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(shaft["lowest_pos"], list(saved[-1]))
                 self.assertEqual(world.blocks[cap], "cobblestone")
                 self.assertEqual(state.count("diamond"), 1)
+
+    def test_covered_stair_spends_stone_pick_and_keeps_the_last_iron_uses(self):
+        root, cap = (0, 28, 0), (0, 30, 0)
+        blocks = {(x, y, z): "andesite" if z >= 5 else "stone" for x in range(-1, 2)
+                  for y in range(20, 33) for z in range(-2, 15)}
+        blocks.update({root: "air", (0, 29, 0): "air", cap: "cobblestone"})
+        world = ProspectWorld(start=(0.5, 28, 0.5), blocks=blocks, exposures={})
+        world.items[STONE], world.picks[STONE] = 1, 50
+        world.picks[IRON] = 2
+        world.st.update(is_day=False, time_of_day=14000)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "dig2", "dim": "overworld", "pos": root, "cap": cap,
+            "exit_cells": ((1, 29, 0), (2, 30, 0)), "exit_pick_uses": 1, "mining_exhausted": True,
+        })
+        world.queue("get_entities", {"entities": []})
+        skill = MineDiamond(count=1)
+        skill.covered_mining = skill.start_from_shelter = True
+
+        with self.assertRaises(EnvBlocked) as stopped:
+            drive(skill, ex, state)
+        self.assertNotIsInstance(stopped.exception, MiningToolUnavailable)
+
+        digs = [req for op, req in world.calls if op == "dig" and req.get("collect") is False]
+        self.assertGreater(len(digs), 15)
+        self.assertEqual({req.get("tool") for req in digs}, {STONE})
+        self.assertEqual(world.picks[IRON], 2)
+        self.assertEqual(world.picks[STONE], 50 - len(digs))
+        self.assertEqual(world.blocks[cap], "cobblestone")
+
+    def test_guarded_conservation_pick_keeps_stone_when_iron_covers_the_exit_reserve(self):
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks={(0, -21, 0): "deepslate"}, exposures={})
+        world.items[STONE] = 1
+        world.picks.update({IRON: 250, STONE: 12})
+        _, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "dig2", "dim": "overworld", "pos": (0, -20, 0), "cap": (0, -19, 0),
+            "exit_cells": ((1, -19, 0),), "exit_pick_uses": 5,
+        })
+        allowed = frozenset((IRON, STONE))
+
+        self.assertEqual(select_conservation_pick(state, "stone", allowed, guarded=True), STONE)
+        for stone_uses in (17, 18):
+            with self.subTest(stone_uses=stone_uses):
+                world.picks[STONE] = stone_uses
+                state.set_inventory(world.inventory())
+                self.assertEqual(select_conservation_pick(state, "stone", allowed, guarded=True), STONE)
+        # Open-trip work keeps its two-spare rule even when an iron pick covers MIN_EXIT_USES.
+        state.set_sealed_shelter(None)
+        for stone_uses in (17, 18):
+            with self.subTest(open_trip_stone_uses=stone_uses):
+                world.picks[STONE] = stone_uses
+                state.set_inventory(world.inventory())
+                self.assertIsNone(select_conservation_pick(state, "stone", allowed, guarded=True))
 
     def test_surface_reenters_deep_shaft_a_hundred_blocks_away(self):
         start, entry = (0.5, 72, 0.5), (100, 72, 0)
