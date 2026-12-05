@@ -4,10 +4,14 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop import reset_world_memo
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import State
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.nether import BuildAndEnterPortal
 from mcagent.skills.nether_portal import first_touch_entry_ready, nether_preflight_missing
+from mcagent.skills.portal_frame import Frame
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_nether import NetherWorld, _active_world, _arrive, _move, _script_first_touch_return
@@ -80,6 +84,70 @@ class FirstTouchReadinessTest(unittest.TestCase):
         RulePlanner().configure_dispatch(skill, _state())
         self.assertTrue(skill.args["first_touch"])
         self.assertFalse(skill.args["auto_bunker"])
+
+
+class PreparedNetherDispatchTest(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        _COOLDOWN.clear()
+        self.addCleanup(_COOLDOWN.clear)
+
+    @staticmethod
+    def _night_state(*, active=False, prepared=False, health=20.0, food=20):
+        state = _state(health=health, food=food)
+        state.set_status({**state.st, "is_day": False, "time_of_day": 15000})
+        state.set_inventory({"items": [
+            {**item, "count": {"bread": 8, "cobblestone": 40}.get(item["name"], item["count"])}
+            if prepared else dict(item)
+            for item in _HS0_ITEMS
+            if not active or (item["name"] != "obsidian" and (prepared or item["name"] != "flint_and_steel"))
+        ]})
+        if active:
+            memo_for(state).record_active_portal((1, 64, 0), dimension="overworld")
+        else:
+            frame = Frame((1, 64, 0), "x")
+            memo_for(state).record_partial_portal(
+                "overworld", frame.base, frame.axis, frame.ring[:3], stand=(0, 64, 0),
+            )
+        return state
+
+    def test_prepared_first_crossing_stays_and_requests_bunker(self):
+        state = self._night_state(active=True, prepared=True)
+        self.assertEqual(nether_preflight_missing(state), [])
+        planner = RulePlanner()
+        supply, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNone(supply, reason)
+        self.assertFalse(args["first_touch"])
+        self.assertTrue(args["auto_bunker"])
+        model = BuildAndEnterPortal(first_touch=True)
+        planner.configure_dispatch(model, state)
+        self.assertFalse(model.args["first_touch"])
+        self.assertTrue(model.args["auto_bunker"])
+
+        state.set_status({**state.st, "dimension": "minecraft:the_nether"})
+        _, _, resumed = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertFalse(BuildAndEnterPortal(**resumed).args["first_touch"])
+
+    def test_night_dispatch_crosses_only_an_active_portal(self):
+        for active, prepared, health, food, should_cross in (
+            (True, False, 20.0, 20, True),
+            (True, True, 20.0, 20, True),
+            (False, True, 20.0, 20, False),
+            (True, True, 13.0, 20, False),
+            (True, True, 20.0, 5, False),
+        ):
+            with self.subTest(active=active, prepared=prepared, health=health, food=food):
+                reset_world_memo()
+                state = self._night_state(active=active, prepared=prepared, health=health, food=food)
+                planner = RulePlanner(ledger=(GOAL_MAP["enter_the_nether"],))
+                choice = planner.choose(state)
+                if should_cross:
+                    self.assertIsInstance(choice.skill, BuildAndEnterPortal, choice.reason)
+                    self.assertEqual(choice.skill.args["first_touch"], not prepared)
+                    self.assertEqual(choice.skill.args["auto_bunker"], prepared)
+                else:
+                    self.assertNotIsInstance(choice.skill, BuildAndEnterPortal, choice.reason)
 
 
 class FirstTouchReturnTest(unittest.TestCase):

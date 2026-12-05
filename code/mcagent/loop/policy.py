@@ -78,6 +78,7 @@ from ..skills.nether_portal import (
     NETHER_BLAST_BLOCK_MIN, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
     nether_block_requirement, nether_optional_gear_missing, nether_preflight_item, nether_preflight_missing,
+    nether_preflight_ready,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -2346,6 +2347,9 @@ class RulePlanner:
                 and pos
                 and (known_mine or camp_hold)
                 and safe_for_night_work(state, st, clear_dist=12.0)):
+            if self._active_portal_night_crossing_ready(state):
+                card_hit("C-1634", "已有活动门，夜间矿道不再挂起常规目标至天亮")
+                return None
             self._last_selected_goal_id = None
             if (shelter := shelter_at_stance(state, st)) is not None:
                 return self._choose_shelter_work(state, st, shelter)
@@ -3106,11 +3110,16 @@ class RulePlanner:
             inst.opening_kit = self._first_iron_phase(state)
         elif isinstance(inst, SleepInBed):
             inst.ready_materials_only = self.first_iron_rush(state)
-        elif (isinstance(inst, BuildAndEnterPortal) and not inst.args["first_touch"]
-              and not inst.args["build_only"] and not nether_entry_achieved(state)):
+        elif (isinstance(inst, BuildAndEnterPortal) and not inst.args["build_only"]
+              and not nether_entry_achieved(state)):
             # Model-selected portal skills do not go through the rule preflight.
             dim = bare(state.st.get("dimension") or "overworld").strip().lower()
-            if dim in ("the_nether", "nether") or (dim == "overworld" and first_touch_entry_ready(state)):
+            ready = nether_preflight_ready(state)
+            if dim == "overworld" and ready:
+                inst.args.update(first_touch=False, auto_bunker=True)
+                card_hit("C-1634", "首次进下界已符合行前要求，直接建碉堡并留驻做下界成就")
+            elif (not ready and not inst.args["first_touch"]
+                  and (dim in ("the_nether", "nether") or (dim == "overworld" and first_touch_entry_ready(state)))):
                 inst.args.update(first_touch=True, strict_preflight=False, auto_bunker=False)
                 card_hit("C-1564", "首次摸门：跳过行前物资直接进")
 
@@ -3614,7 +3623,7 @@ class RulePlanner:
         args: Optional[Mapping[str, Any]],
         *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
-        """Cross immediately on the first touch; prepare supplies for later expeditions."""
+        """Use the expedition route when prepared; otherwise allow a short first touch."""
         eff_args = dict(args or {})
         if skill_name != "build_and_enter_portal" or eff_args.get("build_only"):
             return None, "", eff_args
@@ -3625,10 +3634,14 @@ class RulePlanner:
         cls_params = getattr(cls, "params", {}) or {} if cls is not None else {}
         if dim != "overworld":
             if dim in ("nether", "the_nether") and "first_touch" in cls_params and not nether_entry_achieved(state):
-                # Still in the first crossing after a replan: return through the gate.
-                eff_args.update(first_touch=True, build_only=False, strict_preflight=False, auto_bunker=False)
+                if not nether_preflight_ready(state):
+                    # Still in the short first crossing after a replan: return through the gate.
+                    eff_args.update(first_touch=True, build_only=False, strict_preflight=False, auto_bunker=False)
+                elif not probe:
+                    card_hit("C-1634", "首次跨门后重规划且物资齐备，不强制原路折返")
             return None, "", eff_args
-        if first_touch_entry_ready(state):
+        missing = nether_preflight_missing(state)
+        if missing and first_touch_entry_ready(state):
             eff_args.update(build_only=False, strict_preflight=False, auto_bunker=False)
             if "first_touch" in cls_params:
                 eff_args["first_touch"] = True
@@ -3641,7 +3654,8 @@ class RulePlanner:
         if "strict_preflight" in cls_params:
             eff_args["strict_preflight"] = True
 
-        missing = nether_preflight_missing(state)
+        if not missing and "first_touch" in cls_params and not nether_entry_achieved(state):
+            eff_args["first_touch"] = False
         food_item = nether_preflight_item(state, "nether_food>=")
         block_item = nether_preflight_item(state, "cobblestone>=")
         weapon_item = nether_preflight_item(state, "weapon>=")
@@ -4044,9 +4058,14 @@ class RulePlanner:
             card_hit("C-1186", "跳夜超时后仍有本会话睡眠证据，暂停封口和普通作业")
             return PlanDecision(None, "idle", "跳夜超时，等待确认下床")
         mine = shelter is not None and shelter.get("kind") == MINE_SHELTER
-        if shelter is not None and (not mine or shelter.get("opening") or shelter.get("pending_cut")
-                                    or shelter.get("hunt_window") or should_open_shelter(state, st)):
-            return self._choose_shelter_work(state, st, shelter)
+        if shelter is not None:
+            if (shelter.get("opening") or shelter.get("pending_cut")
+                    or shelter.get("hunt_window") or should_open_shelter(state, st)):
+                return self._choose_shelter_work(state, st, shelter)
+            portal_night = ((is_mine_night_window(st) or is_night_shelter_window(st))
+                            and self._active_portal_night_crossing_ready(state))
+            if not mine and not portal_night:
+                return self._choose_shelter_work(state, st, shelter)
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
@@ -4075,6 +4094,9 @@ class RulePlanner:
                     card_hit("C-285", "夜间中低血且周边安全，先吃食回血")
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
+            if portal_night:
+                card_hit("C-1634", "已有活动门，封口内补给完成后放行常规目标")
+                return None
             defer_corpse_for_safety(state, st, "封口避难和开口撤离优先")
             if mine and defer_mine_work and not state.in_safe_mode and not state.safety_intent:
                 if (hunt := choose_guarded_hunt(self, state, st)) is not None:
@@ -4601,6 +4623,19 @@ class RulePlanner:
                 and portal_frame_supplied(state)
                 and "minecraft:story/enter_the_nether" not in self.completed_advancements)
 
+    def _active_portal_night_crossing_ready(self, state: State) -> bool:
+        st = state.st
+        return (
+            state.world_scope()[0] == "overworld"
+            and memo_for(state).has_active_portal(dimension="overworld")
+            and not state.in_safe_mode
+            and not getattr(state, "safety_intent", None)
+            and state.hp >= 14.0 and float(st.get("food", 20.0)) >= 6.0
+            and not _is_urgent_escape_hazard(state)
+            and (first_touch_entry_ready(state) or nether_preflight_ready(state))
+            and self._try_make("build_and_enter_portal", {}, state) is not None
+        )
+
     def _choose_proactive_survival(
         self, state: State, postponed: list[PlanDecision], *, prefer_side_work: bool = False,
     ) -> Optional[PlanDecision]:
@@ -4609,7 +4644,16 @@ class RulePlanner:
             return bunker
 
         st = state.snapshot()
-        if (shelter := shelter_at_stance(state, st)) is not None:
+        shelter = shelter_at_stance(state, st)
+        if ((is_mine_night_window(st) or is_night_shelter_window(st))
+                and (shelter is None or not (
+                    shelter.get("opening") or shelter.get("pending_cut") or shelter.get("hunt_window")
+                    or shelter_hazard(state, st) or should_open_shelter(state, st)
+                ))
+                and self._active_portal_night_crossing_ready(state)):
+            card_hit("C-1634", "已有活动门，跳过夜间睡眠和避难优先级，交还常规调度")
+            return None
+        if shelter is not None:
             if prefer_side_work and shelter.get("kind") == MINE_SHELTER:
                 return None
             return self._choose_shelter_work(state, st, shelter)
@@ -5912,16 +5956,24 @@ class RulePlanner:
                 or (food <= 0 and best_food(state) is None))
 
     def _choose_dusk_mine_entry(self, state: State) -> Optional[PlanDecision]:
-        if (is_mine_night_window(state.st) and not is_underground(state)
-                and (skill := self._try_make("night_mine_entry", {}, state)) is not None):
+        if is_mine_night_window(state.st) and not is_underground(state):
+            if self._active_portal_night_crossing_ready(state):
+                card_hit("C-1634", "已有活动门，黄昏不进矿井避难")
+                return None
+            if (skill := self._try_make("night_mine_entry", {}, state)) is None:
+                return None
             skill.prepare_home = True
             return PlanDecision(skill, "rule", "黄昏优先沿旧井或新干燥斜梯下矿封口", objective_deferred=True)
         return None
 
     def _choose_dusk_mine_seal(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
-        if (not return_pending(state) and shelter_at_stance(state, st) is None and can_seal_mine(state, st)
-                and (skill := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
-                                             ignore_environment=True)) is not None):
+        if not return_pending(state) and shelter_at_stance(state, st) is None and can_seal_mine(state, st):
+            if self._active_portal_night_crossing_ready(state):
+                card_hit("C-1634", "已有活动门，暂缓黄昏或夜间封矿道")
+                return None
+            skill = self._try_make(NightShelter.name, {}, state, ignore_cooldown=True, ignore_environment=True)
+            if skill is None:
+                return None
             if not is_night_shelter_window(st):
                 card_hit("C-986", "黄昏在地下不再返表")
             return PlanDecision(skill, "rule", "黄昏/夜间就地封住已记录的矿道，随后继续矿务",
