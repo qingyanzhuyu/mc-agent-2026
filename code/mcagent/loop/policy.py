@@ -70,14 +70,14 @@ from ..skills.mine_shelter import (
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
-from ..skills.nether import MineObsidian
+from ..skills.nether import BuildAndEnterPortal, MineObsidian
 from ..skills import nether_open
 from ..skills.nether_mining import obsidian_cast_missing_buckets
 from ..skills.nether_site import portal_igniter
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
-    focused_nether_entry_ready, nether_blast_block_shortfall, nether_optional_gear_missing,
-    nether_preflight_missing,
+    first_touch_entry_ready, nether_blast_block_shortfall, nether_entry_achieved,
+    nether_optional_gear_missing, nether_preflight_missing,
 )
 from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import NetherBail, ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
@@ -2919,6 +2919,16 @@ class RulePlanner:
             inst.opening_kit = self._first_iron_phase(state)
         elif isinstance(inst, SleepInBed):
             inst.ready_materials_only = self.first_iron_rush(state)
+        elif isinstance(inst, BuildAndEnterPortal) and not nether_entry_achieved(state):
+            # C-1564: also covers a model-selected portal skill; the first touch earns
+            # the advancement and returns instead of turning into an expedition.
+            dim = bare(state.st.get("dimension") or "overworld").strip().lower()
+            if dim in ("the_nether", "nether") or (dim == "overworld" and first_touch_entry_ready(state)):
+                inst.args["first_touch"] = True
+                inst.args["build_only"] = False
+                inst.args["strict_preflight"] = False
+                inst.args["auto_bunker"] = False
+                card_hit("C-1564", "首次摸门：模型选门也立刻原路返回")
 
     def _camp_shelter_resume_only(
         self, state: State, camp: Mapping | None, *, has_bed: bool | None = None, night: bool = False,
@@ -3355,14 +3365,12 @@ class RulePlanner:
         args: Optional[Mapping[str, Any]],
         *, probe: bool = False,
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
-        """Prepare expedition supplies first; fall back to staging the gate without crossing."""
+        """C-1564: a first touch crosses at once; later trips prepare the expedition list."""
         eff_args = dict(args or {})
         if skill_name != "build_and_enter_portal" or eff_args.get("build_only"):
             return None, "", eff_args
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        if dim != "overworld":
-            return None, "", eff_args
 
         cls = self.registry.get("build_and_enter_portal")
         cls_params = getattr(cls, "params", {}) or {} if cls is not None else {}
@@ -3370,17 +3378,26 @@ class RulePlanner:
             eff_args["auto_bunker"] = True
         if "strict_preflight" in cls_params:
             eff_args["strict_preflight"] = True
-
-        missing = nether_preflight_missing(state)
-        if (not self._autonomous_target and self.target_goal
-                and "enter_the_nether" in normalize_goal_ids(self.target_goal)
-                and focused_nether_entry_ready(state)):
-            # C-1426: the directed goal only needs the advancement; a fed bar and 8 HP are
-            # enough for one crossing even when the four cooked-food expedition item is absent.
+        if dim != "overworld":
+            if dim in ("nether", "the_nether") and "first_touch" in cls_params and not nether_entry_achieved(state):
+                # C-1564: still inside the first crossing (e.g. after a replan); go back.
+                eff_args["first_touch"] = True
+                eff_args["build_only"] = False
+                eff_args["auto_bunker"] = False
+            return None, "", eff_args
+        if first_touch_entry_ready(state):
+            # C-1564: the advancement is the only prize; skip food/blocks/shield/armor,
+            # build or reuse the lit gate, then return through it instead of exploring.
             eff_args["strict_preflight"] = False
             eff_args["build_only"] = False
-            card_hit("C-1426", "定向下界目标仅缺行前熟食，按现有饱食与血量直接铸门进门")
+            eff_args["auto_bunker"] = False
+            if "first_touch" in cls_params:
+                eff_args["first_touch"] = True
+            if not probe:
+                card_hit("C-1564", "首次摸门：跳过行前物资直接进")
             return None, "", eff_args
+
+        missing = nether_preflight_missing(state)
         if not missing:
             if nether_optional_gear_missing(state):
                 scope = state.world_scope()
