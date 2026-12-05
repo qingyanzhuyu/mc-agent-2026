@@ -4255,6 +4255,13 @@ class NightShelter(Skill):
                 return "emergency"
             if _is_finite_num(st.get("health")):
                 hp_ref = float(st["health"]) if hp_ref is None else max(hp_ref, float(st["health"]))
+            if (damage := wait_damage_reason(state, st, hurt_at_entry, hp_ref)):
+                # C-1542 与 C-1541 合并顺序：新受击先按"坑内被打"退出等待交还安全层，
+                # 让封口坑不成为免费击杀箱；壁龛缺口与无受击的掉血+近敌仍走 C-1541。
+                card_hit("C-1542", f"封口坑内被打：{damage}")
+                return "emergency"
+            if _is_finite_num(st.get("health")):
+                hp_ref = float(st["health"]) if hp_ref is None else max(hp_ref, float(st["health"]))
             breach = _shelter_wait_breach(ex, state, st, hp_guard=hp_guard)
             if breach:
                 state.set_sealed_shelter(None)

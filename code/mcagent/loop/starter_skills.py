@@ -5632,6 +5632,8 @@ class MineStone(Skill):
     _FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel"})
     _ORDINARY_ROCK = frozenset((*STONE_Targets, "andesite", "diorite", "granite", "tuff"))
     _CHEAP_PICKS = ("stone_pickaxe", "copper_pickaxe")
+    #: 用镐清掉但本来就不掉落的覆盖层；雪原/树冠下开阶几乎每格都会遇到。
+    _NO_PICK_CLEARANCE = frozenset(("snow", "snow_layer", "snow_block", "powder_snow", "leaves"))
 
     def _collected(self, state: "State", start: int) -> int:
         return total_cobble(state) - start + self._upgrade_spent
@@ -5747,7 +5749,14 @@ class MineStone(Skill):
 
     def _check_dig_tool(self, state: "State", result: dict) -> None:
         if result.get("warning"):
-            raise Replan(f"挖掘工具告警，停止采石：{result['warning']}")
+            # 用镐顺带清掉的松软覆盖层（雪层/雪块/细雪/树叶）本来就无掉落，
+            # 服务端 no proper tool 告警不代表镐级不可用；workstations(C-1111)、
+            # mine_return(C-1309) 对同一告警已按"只清覆盖层、不拾取"豁免。
+            dug = bare(result.get("dug"))
+            if dug and (dug in self._NO_PICK_CLEARANCE or dug.endswith("_leaves")):
+                card_hit("C-1560", f"清掉覆盖层 {dug} 的无掉落告警不当作镐废，继续采石")
+            else:
+                raise Replan(f"挖掘工具告警，停止采石：{result['warning']}")
         self._require_pickaxe(state)
 
     @staticmethod
