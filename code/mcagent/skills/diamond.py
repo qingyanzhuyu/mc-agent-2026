@@ -178,6 +178,18 @@ _BONUS_ORE_INFO = {
     "redstone_ore": ("redstone_ore", REDSTONE_ORES, "redstone"),
     "deepslate_redstone_ore": ("redstone_ore", REDSTONE_ORES, "redstone"),
 }
+
+
+def _record_descent_diamonds(memo, blocks):
+    if memo is None:
+        return
+    for block in blocks:
+        if block["name"] in DIAMOND_ORES:
+            memo.record_seen("diamond_ore", block["name"], block["pos"],
+                             dimension="overworld", dist=block.get("dist"))
+            card_hit("C-1619", "下梯扫到暴露钻石，先记台账再尝试顺采")
+
+
 _BONUS_STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | BONUS_ORES | {"bedrock", "obsidian"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
@@ -1729,13 +1741,14 @@ class MineDiamond(Skill):
             night_work = True
             card_hit("C-562", "白天深钻进入黄昏且身处安全矿道，无缝切入夜间续挖")
 
-        def within_budget(flow, *, descending=False, preserve_prospect=False, optional=False):
+        def within_budget(flow, *, descending=False, preserve_prospect=False, optional=False, return_to=None):
             move_target = None
             pickup_in_progress = False
             with closing(flow):
                 while True:
-                    # Timing out must not interrupt a dry pickup before its retrace.
-                    if not pickup_in_progress and not check_budget(optional=optional):
+                    # A bounded dry detour may retrace after the deadline, but cannot start another cut.
+                    away = return_to is not None and _cell(state.pos) != return_to
+                    if not (pickup_in_progress or away) and not check_budget(optional=optional):
                         return
                     check_worksite(move_target=move_target)
                     if preserve_prospect and not same_prospect():
@@ -2480,22 +2493,25 @@ class MineDiamond(Skill):
 
         def sweep_side(origin, protected=(), blocks=None, *, previous_tread=None, dig_guard=None):
             def side_budget(_):
-                check_budget()
+                away = _cell(state.pos) != origin
+                if not check_budget(optional=away) or state.count("diamond") >= goal_qty:
+                    return False
                 check_worksite()
                 if not same_prospect():
                     raise Replan("顺采伴生矿前角色状态变化或安全抢占")
-                if origin[1] <= DIAMOND_SHAFT_RESUME_Y and empty_slot_count(state) in (0, 1):
+                if not away and origin[1] <= DIAMOND_SHAFT_RESUME_Y and empty_slot_count(state) in (0, 1):
                     yield from ensure_pickup_space("raw_iron", optional=True)
                     check_worksite()
 
                 return True
 
             if blocks is None:
-                observed = scan_blocks(ex, state, (*DESCENT_SIDE_ORES, *STRONGHOLD_SCAN_BLOCKS),
+                observed = scan_blocks(ex, state, (*DESCENT_SIDE_ORES, *DIAMOND_ORES, *STRONGHOLD_SCAN_BLOCKS),
                                        radius=5, limit=24, verify=False)
                 if bare(observed["dimension"]) != "overworld":
                     raise Replan("阶梯扫矿期间切换维度")
                 blocks = observed["blocks"]
+                _record_descent_diamonds(memo, blocks)
             floors_and_stairs = {_above(cell, dy) for cell in path for dy in (-1, 0, 1, 2)}
             excluded = floors_and_stairs.union(protected)
             iron_before = state.count("raw_iron")
@@ -2507,6 +2523,7 @@ class MineDiamond(Skill):
                 previous_tread=previous_tread,
                 skip_ore=lambda cell: ore_preserved(cell, origin),
                 dig_guard=dig_guard,
+                approach_ores=DIAMOND_ORES,
             )
             if origin[1] <= DIAMOND_SHAFT_RESUME_Y and (iron := state.count("raw_iron") - iron_before) > 0:
                 card_hit("C-1343", f"原 C-1330：井下顺采粗铁实收 {iron}，复用矿点耗尽与背包记账")
@@ -4114,15 +4131,18 @@ class MineDiamond(Skill):
                             observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
                             if bare(observed["dimension"]) != "overworld":
                                 raise Replan("阶梯扫矿期间切换维度")
+                            _record_descent_diamonds(memo, observed["blocks"])
                             yield from within_budget(
                                 sweep_side(tip, blocks=observed["blocks"], previous_tread=previous_tread),
-                                preserve_prospect=True,
+                                descending=True, preserve_prospect=True, return_to=tip,
                             )
                             if observed["blocks"]:
                                 yield rec("diamond_prospect", observed)
                         else:
-                            yield from within_budget(sweep_side(tip, previous_tread=previous_tread),
-                                                     preserve_prospect=True)
+                            yield from within_budget(
+                                sweep_side(tip, previous_tread=previous_tread),
+                                descending=True, preserve_prospect=True, return_to=tip,
+                            )
                         # The sweeper can stop one dry tread back. Rejoin the tip
                         # before the next pass applies its off-staircase stop.
                         if previous_tread is not None and _cell(state.pos) == previous_tread:

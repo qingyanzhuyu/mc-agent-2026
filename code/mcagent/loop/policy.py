@@ -2250,8 +2250,19 @@ class RulePlanner:
         camp = diamond_camp(state)
         return camp is not None and at_camp(state.st, camp) and not camp_kit_block(state)
 
+    def _resume_night_diamond_prep(self, state: State) -> Optional[PlanDecision]:
+        if (is_underground(state) and not state.inventory_dirty
+                and not state.count("diamond_pickaxe") and not diamond_pick_available(state)
+                and state.count("diamond") < 3
+                and (mine := self._try_make(MineDiamond.name, {"count": 3}, state)) is not None):
+            self._last_selected_goal_id = "prep_diamond_pickaxe"
+            card_hit("C-1619", "夜间暂缓地表任务，在井下续挖至三钻补首把钻镐")
+            return PlanDecision(mine, "rule", "夜间留井续挖三钻以备钻石镐",
+                                objective_deferred=True, goal_work_for="prep_diamond_pickaxe")
+        return None
+
     def _night_mine_surface_wait(
-        self, state: State, skill_name: str, *, food_return: bool,
+        self, state: State, skill_name: str, *, food_return: bool, resume_diamond: bool = True,
     ) -> Optional[PlanDecision]:
         st = state.st
         pos = st.get("pos")
@@ -2269,6 +2280,8 @@ class RulePlanner:
             if (seal := self._choose_dusk_mine_seal(state, st)) is not None:
                 return seal
             if is_night_shelter_window(st):
+                if resume_diamond and (mine := self._resume_night_diamond_prep(state)) is not None:
+                    return mine
                 if camp_hold:
                     card_hit("C-1508", "夜间把已核验钻石层营地视作已知矿道，不派返表")
                 card_hit("C-894", f"安全矿道夜间推迟 {skill_name} 返表至天亮")
@@ -6714,6 +6727,7 @@ class RulePlanner:
                         and self._requires_surface_skill(skill.name, state, skill.args) and is_underground(state)
                         and (hold := self._night_mine_surface_wait(
                             state, skill.name, food_return=self._mine_food_return_needed(state, state.st),
+                            resume_diamond=False,
                         )) is not None and hold.night_mine_surface_hold):
                     night_surface_hold = hold
                     card_hit("C-1604", "规则队列暂缓夜间返表目标，继续寻找地下目标或补矿")
@@ -6794,6 +6808,9 @@ class RulePlanner:
             if night_surface_hold is not None:
                 if shelter_fallback is not None:
                     return shelter_fallback
+                if night_surface_hold.night_mine_surface_hold:
+                    if (mine := self._resume_night_diamond_prep(state)) is not None:
+                        return mine
                 return self._choose_explore_fallback(
                     state, scout_radius=36, scout_reason=night_surface_hold.reason,
                     night_surface_hold=night_surface_hold,

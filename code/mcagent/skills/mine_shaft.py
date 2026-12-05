@@ -1616,8 +1616,9 @@ def sweep_descent_side_ores(
     before_dig: BeforeMiningDig | None = None, skip_ore: Callable[[Cell], bool] | None = None,
     previous_tread: Cell | None = None,
     dig_guard: Callable[[Cell, str], bool] | None = None,
+    approach_ores: Collection[str] = (),
 ) -> Generator[dict, None, int]:
-    """Dig exposed ore from the landing; use the ledger's dry paths only for pickup."""
+    """Sweep selected ores by dry detour; keep other digs anchored to the landing."""
     def side_picks(name: str) -> tuple[str, ...]:
         kind = ore_category(name)
         if kind == "coal_ore":
@@ -1641,10 +1642,30 @@ def sweep_descent_side_ores(
         surplus = tuple(p for p in strong if p != "iron_pickaxe" or spare)
         return (*_CHEAP_SIDE_PICKS, *surplus) if kind == "lapis_ore" else surplus
 
-    return (yield from mine_reachable_ores_and_record(
+    mined = 0
+    if approach_ores and blocks:
+        candidates = [(name, row["pos"]) for row in blocks if (name := bare(row.get("name"))) in approach_ores]
+        if candidates and side_picks(candidates[0][0]):
+            def detour_guard(cell, name):
+                if dig_guard is not None and not dig_guard(cell, name):
+                    return False
+                if block_cell(state.pos) != origin:
+                    card_hit("C-1619", "沿核验干路近接到位，开挖阶梯外侧钻矿")
+                return True
+
+            mined = yield from mine_reachable_ores_and_record(
+                ex, state, candidates=candidates, dimension="overworld", excluded=protected,
+                eligible_ores=approach_ores, allowed_picks=allowed_picks, allow_step=True,
+                step_radius=6.0, max_mine=6, pick_order=side_picks, before_dig=before_dig,
+                skip_ore=skip_ore, dig_guard=detour_guard,
+            )
+            if mined == 6 or block_cell(state.pos) != origin:
+                return mined
+
+    return mined + (yield from mine_reachable_ores_and_record(
         ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=5, dimension="overworld",
         excluded=protected, target_ores=target_ores, eligible_ores=eligible_ores, allowed_picks=allowed_picks,
-        allow_step=False, pickup_origin=origin, max_mine=6, pick_order=side_picks,
+        allow_step=False, pickup_origin=origin, max_mine=6 - mined, pick_order=side_picks,
         before_dig=before_dig, skip_ore=skip_ore, previous_tread=previous_tread,
         dig_guard=dig_guard,
     ))
