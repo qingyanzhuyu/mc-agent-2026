@@ -5497,6 +5497,19 @@ class SmeltIron(Skill):
                 raise _missing_iron_furnace(nearby_radius=nearby_radius, mine_local=mine_local is True)
             station_item = "furnace"
         st = _furnace_stance(ex, state, dim)
+        if st.get("in_water") or st.get("submerged"):
+            # check_stance 只接受干燥站位：水坑里放炉会在第一个动作前就抛中断，整轮原地空转。
+            card_hit("C-1496", "临时炉站位在水中，先登上近处干岸再选炉位")
+            try:
+                st = yield from _land_for_prospect(ex, state, st)
+            except EnvBlocked as exc:
+                if exc.missing_predicate != "dry_ground":
+                    raise
+                raise EnvBlocked(
+                    "临时熔炉站位在浅水中，附近没有可站立的干燥岸边", missing_predicate="dry_ground",
+                    searched_volume=f"{_SHORE_RADIUS} 格内已观察的干燥落脚",
+                    wake_on="chunk_moved",
+                ) from exc
         hp, hurt_at = state.hp, state.last_hurt_at
         if st.get("on_ground") is not True:
             _check_ore_context(ex, state, epoch, scope)

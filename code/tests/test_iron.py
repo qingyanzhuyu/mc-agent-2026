@@ -3430,9 +3430,15 @@ class SmeltIronTests(unittest.TestCase):
                 world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1, "coal": 1, "raw_iron": 3})
                 world.st.update(danger)
                 ex, state = world.session()
-                with self.assertRaisesRegex(Replan, "井下补炉未确认安全干地站位"):
+                with self.assertRaises(Replan) as caught:
                     drive(SmeltIron(), ex, state)
-                self.assertFalse(ex.acts)
+                if danger.get("submerged"):
+                    # C-1496: 水域站位先尝试登上 12 格内干岸（允许 move_to），仍不确认安全站位就不开工位。
+                    self.assertTrue(set(ex.acts) <= {"move_to"})
+                    self.assertIn("站位", str(caught.exception))
+                else:
+                    self.assertRegex(str(caught.exception), "井下补炉未确认安全干地站位")
+                    self.assertFalse(ex.acts)
 
     def test_mine_furnace_craft_stops_at_safety_preemption_between_actions(self):
         world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1, "coal": 1, "raw_iron": 3})
