@@ -53,14 +53,16 @@ class CloseThreatDispatchTests(unittest.TestCase):
         self.world.blocks.update({(1, y, 0): "stone" for y in (64, 65)})
         self.assertEqual(self.select().skill.name, "gather_wood")
 
-    def test_third_failed_retreat_dispatches_fight_and_attacks_without_moving(self):
+    def test_third_failed_retreat_dispatches_locked_counter_and_attacks_without_moving(self):
         from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
 
         self.state.set_status(self.world.status())
         for _ in range(3):
             record_flee_result(self.state, flee_retry_scope(self.state), tuple(self.state.pos), STALLED, fast=True)
         decision = self.select()
-        self.assertEqual(decision.skill.args["intent"], "fight")
+        self.assertEqual(decision.skill.args["intent"], "flee")
+        self.assertTrue(decision.skill.stalled_flee)
+        self.assertEqual(decision.skill.counter_target, ("zombie", 7))
         drive(decision.skill, self.ex, self.state)
         self.assertEqual(self.ex.acts, ["attack"])
         hit, = [args for action, args in self.world.calls if action == "attack"]
@@ -508,6 +510,10 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
             skill = self.surface(planner, state)
             with self.assertRaisesRegex(Replan, "实心顶板下无已验证脱险路径"):
                 drive(skill, ex, state)
+            self.assertIn("dig", ex.acts)  # C-1514: each dispatch cuts the head block once.
+            ex.acts.clear()
+            world.blocks[(0, 44, 0)] = "stone_bricks"
+            world.invalidate_block_cache()
             skill.mark_failed(cooldown_s=12 if i == 2 else 1)
             self.now += 1
 

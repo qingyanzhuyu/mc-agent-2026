@@ -9,15 +9,15 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import (
-    State, _move_coordinate, _move_position, effective_hostile_flee_dist, safety_flee_required,
-    safety_hostiles_overwhelming, safety_proximity_hostile,
+    State, _move_coordinate, _move_position, effective_hostile_flee_dist, safety_counter_veto,
+    safety_flee_required, safety_hostiles_overwhelming, safety_proximity_hostile,
 )
 from ..skills.combat_eval import (
     STALLED_FLEE_CONTACT_RANGE, STALLED_FLEE_COUNTER_DETECT_RANGE, STALLED_FLEE_STRIKE_RANGE,
     STALLED_FLEE_TRACK_RANGE, best_melee_weapon, contact_threat_behind_cover, stalled_flee_kind,
 )
 from ..skills.escape import FLEE_MIN_HORIZONTAL_PROGRESS, flee_progress_start_dist, ranged_hold_isolated
-from ..skills.items import bare, total_placeable
+from ..skills.items import bare, best_pickaxe, total_placeable
 from ..skills.sightline import block_cell
 from ..skills.stalled_defense import can_defend_from_stance
 from ..skills.tunnel_seal import tunnel_hostile_isolated
@@ -31,7 +31,10 @@ _CLOSE_MELEE_FAILURES = 3
 _CLOSE_MELEE_RETRY_RANGE = STALLED_FLEE_COUNTER_DETECT_RANGE
 _CLOSE_MELEE_BACKOFF_S = 5.0
 _STALLED_COUNTER_WINDOW_S = 60.0
-_STALLED_COUNTER_FAILURES = 3
+_STALLED_COUNTER_FAILURES = 2
+_STALLED_COUNTER_HURT_FAILURES = 1
+_STALLED_COUNTER_HURT_HP = 6.0
+_COMPLETED_CHASE_FAILURES = 3
 _COMPLETED_CHASE_WINDOW_S = 25.0
 _COMPLETED_CHASE_CLEAR_RANGE = 12.0
 _COMPLETED_CHASE_CONTACT_S = 4.0
@@ -277,8 +280,15 @@ def _recent_completed_chase(state: State, scope: _Scope, now: float) -> _Complet
     return None
 
 
+def _counter_threshold_met(attempts, hp: float) -> bool:
+    """Two stationary retreats, or a single one when a hit or two can kill us."""
+    return len(attempts) >= _STALLED_COUNTER_FAILURES or (
+        len(attempts) >= _STALLED_COUNTER_HURT_FAILURES and hp <= _STALLED_COUNTER_HURT_HP
+    )
+
+
 def _completed_chase_ready(chase: _CompletedChase, target: _Threat, dist: float, now: float) -> bool:
-    return (len(chase.attempts) == _STALLED_COUNTER_FAILURES and chase.threat == target
+    return (len(chase.attempts) >= _COMPLETED_CHASE_FAILURES and chase.threat == target
             and (dist <= STALLED_FLEE_COUNTER_DETECT_RANGE
                  or dist <= STALLED_FLEE_TRACK_RANGE and now - chase.contact_at <= _COMPLETED_CHASE_CONTACT_S))
 
@@ -337,12 +347,12 @@ def _record_completed_chase(
         return False  # A temporary gap does not add a chase observation or erase recent ones.
     if chase is None:
         chase = _completed_flee_chases[state] = _CompletedChase(
-            scope, target, deque(maxlen=_STALLED_COUNTER_FAILURES),
+            scope, target, deque(maxlen=_COMPLETED_CHASE_FAILURES),
         )
     if hurt and isinstance(candidate, _FleeCandidate):
         chase.contact_at = max(chase.contact_at, _completed_contact_at(state, target, candidate.event_seq, now))
     chase.attempts.append((now, tuple(pos)))
-    if len(chase.attempts) < _STALLED_COUNTER_FAILURES:
+    if len(chase.attempts) < _COMPLETED_CHASE_FAILURES:
         return False
     creeper = target[0] == "creeper"
     if not creeper:
@@ -352,7 +362,9 @@ def _record_completed_chase(
         history.completed = chase
     if not can_defend_from_stance(state, st) or not _completed_chase_ready(chase, target, dist, now):
         return False
-    if creeper or safety_flee_required(state, st, client):
+    if creeper or safety_counter_veto(state, st, client):
+        if not creeper:
+            card_hit("C-1514", "撤退仍被追击，但苦力怕、群怪或无遮挡远程仍保留掩护")
         return _arm_completed_cover(state, scope, pos, now)
     return True
 
@@ -399,18 +411,27 @@ def stalled_counter_target(state: State, client=None) -> tuple[str, int] | None:
         return None
     target, dist = observed
     failed = (dist <= STALLED_FLEE_COUNTER_DETECT_RANGE
-              and len(history.attempts.get(target, ())) >= _STALLED_COUNTER_FAILURES)
+              and _counter_threshold_met(history.attempts.get(target, ()), state.hp))
     completed = chase is not None and _completed_chase_ready(chase, target, dist, now)
     if failed or completed:
-        if safety_flee_required(state, st, client):
-            card_hit("C-1346", "已达反击门槛，但真实危险保留撤退或取掩护")
+        if failed and state.hp <= _STALLED_COUNTER_HURT_HP:
+            card_hit("C-1514", "残血且同一近战怪仍贴身，单只普通近战怪不再保留撤退")
+        if safety_counter_veto(state, st, client):
+            card_hit("C-1514", "已达反击门槛，仅苦力怕、群怪或无遮挡远程保留撤退或掩护")
             return None
+        if failed:
+            card_hit("C-1514", "两次水平位移不足 0.35m 或残血一次即达反击门槛")
         if completed and not failed:
             card_hit("C-1378", "同一近战怪连续三次撤退完成仍追击，锁定反击")
         if failed and dist > STALLED_FLEE_STRIKE_RANGE:
             card_hit("C-1347", "三次撤退停滞后锁定旧挥击圈外的同一近战怪")
         return target
     return None
+
+
+def stalled_counter_mode(state: State, st: dict) -> str:
+    """'attack' with any melee tool (sword > axe > pickaxe); 'cover' with empty hands."""
+    return "attack" if best_melee_weapon(state, st) or best_pickaxe(state) else "cover"
 
 
 def clear_stalled_counter(state: State, target: tuple[str, int]) -> None:
@@ -447,7 +468,10 @@ def _record_stalled_counter(
     if attempts is None:
         attempts = history.attempts[target] = deque(maxlen=_STALLED_COUNTER_FAILURES)
     attempts.append(now)
-    return len(attempts) >= _STALLED_COUNTER_FAILURES and dist <= STALLED_FLEE_COUNTER_DETECT_RANGE
+    if not _counter_threshold_met(attempts, state.hp) or dist > STALLED_FLEE_COUNTER_DETECT_RANGE:
+        return False
+    card_hit("C-1514", "同一近战怪再次无位移撤退，已达反击门槛")
+    return True
 
 
 def close_flee_failure_reason(reason: str, code: str = "") -> str:
@@ -512,7 +536,7 @@ def stalled_flee_ready(state: State, client=None) -> bool:
         if observed is None or observed[0] != chase.threat or observed[1] > _COMPLETED_CHASE_CLEAR_RANGE:
             _completed_flee_chases.pop(state, None)
         elif (_completed_chase_ready(chase, *observed, now)
-              and (chase.threat[0] == "creeper" or safety_flee_required(state, st, client))):
+              and (chase.threat[0] == "creeper" or safety_counter_veto(state, st, client))):
             return _arm_completed_cover(state, scope, pos, now)
     prior = _recent_close_stall(state, scope, pos, now)
     if prior is None or prior.completed or prior.count < 2:

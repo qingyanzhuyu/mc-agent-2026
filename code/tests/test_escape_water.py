@@ -1214,7 +1214,7 @@ class TestEscapeWater(unittest.TestCase):
         self.assertFalse(state.st["submerged"])
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_frozen_roof_respects_tool_oxygen_and_dig_safety(self) -> None:
+    def test_frozen_roof_last_resort_makes_one_cut_except_protected_cells(self) -> None:
         for roof, upper, held, oxygen, protected in (
             ("packed_ice", (), None, 20, None),
             ("blue_ice", (), {"name": "iron_pickaxe"}, 11, None),
@@ -1234,7 +1234,10 @@ class TestEscapeWater(unittest.TestCase):
                     with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
                         drive(EmergencyEscape(intent="surface"), ex, state)
 
-                self.assertEqual(ex.acts, [])
+                if protected is not None:
+                    self.assertNotIn("dig", ex.acts)
+                else:
+                    self.assertEqual(ex.acts.count("dig"), 1)
 
     def test_surface_never_digs_protected_natural_roof(self) -> None:
         for roof in ("andesite", "dirt"):

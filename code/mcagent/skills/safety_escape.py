@@ -11,7 +11,7 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import STALLED_COUNTER_ESCAPE, Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
 from .base import Param, Skill, failure, rec
-from .items import bare
+from .items import SkillTerrain, bare, is_clear_space, is_safe_solid_floor
 from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
 from .ocean_surface import SEA_SURFACE_Y, surface_wave_pos
@@ -28,6 +28,13 @@ if TYPE_CHECKING:
 BlockReader = Callable[[tuple[int, int, int]], Mapping[str, Any] | None]
 _HEAD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _OPEN_OCEAN_SURFACE_Y = 62.2
+_CONTACT_HAZARDS = frozenset({
+    "cactus", "sweet_berry_bush", "fire", "soul_fire", "lava", "flowing_lava",
+    "magma_block", "campfire", "soul_campfire", "wither_rose", "powder_snow",
+})
+_HAZARD_EJECT_RADIUS = 3
+_HAZARD_EJECT_MIN_DIST = 2.0
+_HAZARD_EJECT_HOSTILE_DIST = 8.0
 
 
 def _head_water_props(name: str) -> bool:
@@ -173,6 +180,89 @@ def _observed_threat(ex: Any, hostile: Mapping) -> Optional[tuple[float, float, 
     return next((_valid_pos(ent.get("pos")) for ent in entities if ent.get("id") == entity_id), None)
 
 
+def _entity_hurt(hurt: Mapping[str, Any]) -> bool:
+    if isinstance(hurt.get("source_entity"), Mapping):
+        return True
+    source = str(hurt.get("source") or "").strip().lower().removeprefix("minecraft:")
+    return any(word in source for word in ("mob", "arrow", "projectile", "trident", "explosion", "fireball"))
+
+
+def _hazard_cells(ex: Any, st: dict, *, feet_only: bool) -> list[tuple[int, int, int]]:
+    pos = _valid_pos(st.get("pos"))
+    if pos is None:
+        return []
+    x, y, z = block_cell(pos)
+    cells = [(x, y, z)] if feet_only else [
+        (x, y + dy, z + dz) for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)) for dy in (0, 1)
+    ]
+    terrain = SkillTerrain(ex, cells, fresh=True)
+    return [cell for cell in cells if bare(terrain.name(cell)) in _CONTACT_HAZARDS]
+
+
+def eject_from_contact_hazard(ex: Any, state: Any, st: dict | None = None, *,
+                              feet_only: bool = False, force: bool = False) -> Generator[dict, None, bool]:
+    """Step 2+ blocks off cactus/berry/fire before a non-combat skill continues.
+
+    Only a real non-mob hurt (or ``force`` for a start-of-skill stance check) and no
+    hostile within 8m qualify; otherwise the caller keeps its normal safety path.
+    """
+    st = st if isinstance(st, Mapping) else _state_dict(state)
+    pos = _valid_pos(st.get("pos"))
+    if (pos is None or st.get("ready") is False or st.get("alive") is False or st.get("on_ground") is not True
+            or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))):
+        return False
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+    dist = hostile.get("dist")
+    if _is_number(dist) and dist <= _HAZARD_EJECT_HOSTILE_DIST:
+        return False
+    hazard = _hazard_cells(ex, st, feet_only=feet_only)
+    if not hazard:
+        return False
+    if not force:
+        hurt = state.get_recent_hurt(max_age_s=6.0)
+        if not isinstance(hurt, Mapping) or _entity_hurt(hurt):
+            return False
+    x, y, z = block_cell(pos)
+    candidates = [
+        (x + dx, y + dy, z + dz)
+        for dx in range(-_HAZARD_EJECT_RADIUS, _HAZARD_EJECT_RADIUS + 1)
+        for dz in range(-_HAZARD_EJECT_RADIUS, _HAZARD_EJECT_RADIUS + 1)
+        for dy in (0, -1, 1)
+        if math.hypot(dx, dz) >= _HAZARD_EJECT_MIN_DIST
+    ]
+    terrain = SkillTerrain(ex, ((tx, ty + dy, tz) for tx, ty, tz in candidates for dy in (-1, 0, 1)), fresh=True)
+
+    def name(cell):
+        return bare(terrain.name(cell))
+
+    safe = [
+        cell for cell in candidates
+        if name(cell) not in _CONTACT_HAZARDS
+        and is_safe_solid_floor({"name": name((cell[0], cell[1] - 1, cell[2]))})
+        and is_clear_space({"name": name(cell)}) and is_clear_space({"name": name((cell[0], cell[1] + 1, cell[2]))})
+    ]
+    safe.sort(key=lambda cell: (math.dist(pos, (cell[0] + 0.5, cell[1], cell[2] + 0.5)), cell[1] != y))
+    for cell in safe[:3]:
+        target = [cell[0] + 0.5, float(cell[1]), cell[2] + 0.5]
+        try:
+            result = ex.move_to(pos=target, rng=0, timeout=2.0, retries=0, stop_on=("death",))
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            yield rec("move_to", pos=target, error_code=code, tactical="hazard_eject")
+            continue
+        yield rec("move_to", result, pos=target, tactical="hazard_eject")
+        latest = state.refresh_status(ex.client, max_age_s=0) if hasattr(state, "refresh_status") else _state_dict(state)
+        after = _valid_pos(latest.get("pos")) if isinstance(latest, Mapping) else None
+        if after is None:
+            return False
+        here = block_cell(after)
+        if (here not in hazard and math.hypot(after[0] - pos[0], after[2] - pos[2]) >= _HAZARD_EJECT_MIN_DIST
+                and latest.get("on_ground") is not False):
+            card_hit("C-1514", f"受伤来自接触性危险块 {bare(hazard[0]) if hazard else ''}，先移到两格外安全地面")
+            return True
+    return False
+
+
 def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, None, bool]:
     """Prefer guarded controls, then the bounded legacy pathfinder fallback."""
 
@@ -309,7 +399,7 @@ class EmergencyEscape(Skill):
     def _defend_after_retreat_stall(self, ex, state, scope):
         from ..loop.flee_retry import close_melee_stall, flee_retry_scope
         from .combat_eval import best_melee_weapon
-        from .items import total_placeable
+        from .items import best_pickaxe, total_placeable
 
         if (self._stalled_defense is not None or self._landing_recovery
                 or not callable(getattr(ex.client, "get_entities", None))
@@ -319,7 +409,7 @@ class EmergencyEscape(Skill):
         if (flee_retry_scope(state) != scope
                 or not close_melee_stall(state, st, self._start_pos, client=ex.client)
                 or not (state.inventory_dirty or total_placeable(state)
-                        or (not state.in_safe_mode and best_melee_weapon(state, st)))):
+                        or (not state.in_safe_mode and (best_melee_weapon(state, st) or best_pickaxe(state))))):
             return False
         card_hit("C-1230", "实测贴身撤退停滞，本次派发内原地反击或取掩护")
         return (yield from self._defend_stall(ex, state))
@@ -598,6 +688,12 @@ class EmergencyEscape(Skill):
                 return True
             return ok
         except (ApiError, Replan) as err:
+            if intent == "surface" and "实心顶板下无已验证脱险路径" in str(err):
+                from .escape import surface_roof_last_resort
+
+                card_hit("C-1514", "上浮无已验证路线，改挖头顶一格或横游最近露天水面")
+                if (yield from surface_roof_last_resort(ex, state)):
+                    return True
             if flee_scope is not None:
                 from ..loop.flee_retry import CLOSE_FLEE_MOVE_FAILURES
                 from .escape import _is_preemption

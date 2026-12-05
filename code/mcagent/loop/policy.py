@@ -171,7 +171,8 @@ from .diamond_push import (
 from .breakout_control import BreakoutControl, chunk_of
 from .breakout_dispatch import choose_breakout, choose_breakout_defense, choose_breakout_pit_work, isolated_breakout_hostile
 from .flee_retry import (
-    flee_hostile_isolated, flee_stall_active, stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
+    flee_hostile_isolated, flee_stall_active, stalled_counter_mode, stalled_counter_target, stalled_flee_ready,
+    take_flee_fallback_reason,
 )
 from .floating_surface import FloatingSurfaceBudget
 from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
@@ -2549,7 +2550,11 @@ class RulePlanner:
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
         if counter_target is not None and (extracted is None or extracted[0] == "flee") and relog_reason is None:
-            extracted = "fight", "同一近战怪三次撤退无位移"
+            extracted = "flee", (
+                "无近战武器且贴身，改下挖两格封顶"
+                if stalled_counter_mode(state, state.st) == "cover"
+                else "同一近战怪两次撤退无位移，锁定反击"
+            )
         if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
         resume_covered = extracted is None and covered_recovery and not close_only
@@ -2632,6 +2637,9 @@ class RulePlanner:
             esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
             if isinstance(esc, EmergencyEscape):
                 esc.stalled_flee = True
+                if counter_target is not None:
+                    esc.counter_target = counter_target
+                    card_hit("C-1514", "已达门槛，锁敌后原地反击或下挖封顶")
             else:
                 esc = None
         defending = esc is not None
@@ -2665,8 +2673,8 @@ class RulePlanner:
             if fight is not None:
                 fight.attempted_escape = True
             if defending and counter_target is not None:
-                card_hit("C-1328", "同一近战怪 60 秒内三次撤退无位移，派发锁定自保")
-                reason = "同一近战怪三次撤退无位移，改用锁定反击或封口"
+                card_hit("C-1328", "同一近战怪 60 秒内两次撤退无位移，派发锁定自保")
+                reason = "同一近战怪两次撤退无位移，改用锁定反击或下挖封顶"
             else:
                 reason = "两次撤退无位移，改用有界近距自保" if defending else f"安全意图应急脱险 ({intent}: {why})"
             return PlanDecision(esc, "rule", reason, safety_escape=True)

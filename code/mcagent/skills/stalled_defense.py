@@ -6,7 +6,7 @@ import time
 from contextlib import closing
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import ApiError, _is_falling_block
 from ..runtime import Replan, safety_hostiles_overwhelming, safety_mob_screened
 from .base import failure, rec
 from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
@@ -21,7 +21,10 @@ from .escape import (
     _avoids_recent_seal, _is_fast_breachable, _is_soft_overhang, _try_seal_underground_tunnel, _tunnel_mouth,
     is_dry_landing,
 )
-from .items import AIR, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, total_placeable
+from .camp_plan import is_protected_cell
+from .items import (
+    AIR, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, pick_placeable, total_placeable,
+)
 from .safety_escape import _active_safety_kind
 from .sightline import (
     ENTITY_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_point_dist, feet_pos, point3,
@@ -38,6 +41,7 @@ _RETURN_WAIT_S = 1.2
 _EXTENDED_RETURN_WAIT_S = 2.0
 _RETURN_POLL_S = 0.15
 _PILLAR_STRIKE_RANGE = 3.5
+_LOW_HP_LAST_STAND = frozenset({"zombie", "husk", "zombie_villager", "spider", "cave_spider", "drowned"})
 _PILLAR_RANGED_RADIUS = 16  # Same outer threat ring as the tactical evaluator.
 # §3.5 does not expose mob equipment; don't assume drowned or piglins are melee-only.
 _PILLAR_RANGED = RANGED_MOBS | {
@@ -280,6 +284,83 @@ def _counter_cover(ex, state, st, target, scope):
     return None
 
 
+def _dig_stance_ok(state, st, scope) -> bool:
+    return ((state.world_scope(), state.connection_epoch) == scope and st.get("ready") is not False
+            and st.get("alive") is not False and st.get("on_ground") is True and state.hp > 0
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+            and not state.has_contact_fire(st) and state.get_in_wall() is None
+            and not state.get_support().get("risk"))
+
+
+def _dig_down_cover(ex, state, st, target, scope):
+    """Empty hands: cut two cells under us and cap the shaft with any placeable block.
+
+    Returns "sealed" only after reading the placed cap back; anything else returns None
+    so the caller can fall through to the ordinary retreat.
+    """
+    if bare(target.get("name")).strip().lower() == "creeper":
+        return None
+    pos = st.get("pos")
+    if not _dig_stance_ok(state, st, scope) or pos is None:
+        return None
+    dist = target.get("dist")
+    if type(dist) not in (int, float) or dist > STALLED_FLEE_COUNTER_DETECT_RANGE:
+        return None
+    x, y, z = block_cell(pos)
+    cap = (x, y, z)
+    floors = ((x, y - 1, z), (x, y - 2, z))
+    walls = tuple((x + dx, y + dy, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                  for dy in (-1, -2))
+    terrain = SkillTerrain(ex, (*floors, *walls, cap), fresh=True)
+    for cell in floors:
+        block = terrain.block(cell)
+        name = bare(block.get("name"))
+        if (name not in SOLID_SUPPORT or _is_falling_block(name) or block.get("diggable") is False
+                or is_protected_cell(cell)):
+            return None
+    if any(bare(terrain.block(cell).get("name")) not in SOLID_SUPPORT for cell in walls):
+        return None
+    if bare(terrain.name(cap)) not in _OPEN_HEADROOM or bare(terrain.name((x, y + 1, z))) not in _OPEN_HEADROOM:
+        return None
+    card_hit("C-1514", "无近战武器且贴身达门槛，原地下挖两格并封顶")
+    for cell in floors:
+        if not _dig_stance_ok(state, state.refresh_status(ex.client, max_age_s=0), scope):
+            return None
+        try:
+            result = ex.dig(pos=list(cell), collect=True, tool=None, stop_on=("death",))
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            yield rec("dig", pos=list(cell), collect=True, error_code=code, tactical="stalled_dig_cover")
+            return None
+        yield rec("dig", result, pos=list(cell), collect=True, tactical="stalled_dig_cover")
+        check_interrupted(result)
+        deadline = time.monotonic() + 2.0
+        while state.st.get("on_ground") is not True and time.monotonic() < deadline:
+            time.sleep(_RETURN_POLL_S)
+            state.refresh_status(ex.client, max_age_s=0)
+    fresh = state.refresh_status(ex.client, max_age_s=0)
+    fresh_pos = fresh.get("pos") if isinstance(fresh, dict) else None
+    if (fresh_pos is None or not _dig_stance_ok(state, fresh, scope)
+            or block_cell(fresh_pos) != (x, y - 2, z)):
+        return None
+    state.refresh_inventory(ex.client)
+    item = pick_placeable(state)
+    if not item:
+        return None
+    try:
+        result = ex.place(item, pos=list(cap), stop_on=("death",))
+    except (ApiError, Replan) as err:
+        code, _ = failure(err)
+        yield rec("place", item=item, pos=list(cap), error_code=code, tactical="stalled_dig_cover")
+        return None
+    yield rec("place", result, item=item, pos=list(cap), tactical="stalled_dig_cover")
+    check_interrupted(result)
+    if bare(SkillTerrain(ex, (cap,), fresh=True).name(cap)) != bare(item):
+        return None
+    card_hit("C-1514", "两格竖井封顶后重新读取，原地掩护已建立")
+    return "sealed"
+
+
 def _locked_counterattack(ex, state, identity, *, breakout=None):
     """Hold this target through knockback and cooldown; physical hazards can still preempt."""
     scope = (state.world_scope(), state.connection_epoch)
@@ -318,13 +399,25 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
                 card_hit("C-1342", "L5 已围成可验收且能出洞的四壁封顶")
                 return "sealed"
             return None  # Do not wait or swing after a failed seal.
+        if (breakout is None and not (best_melee_weapon(state, st) or best_pickaxe(state))
+                and target["dist"] <= strike_range):
+            if (yield from _dig_down_cover(ex, state, st, target, scope)) == "sealed":
+                return "sealed"
+            if total_placeable(state):
+                if (cover := (yield from _counter_cover(ex, state, st, target, scope))) is not None:
+                    return cover
+            return None  # Do not keep backpedalling empty-handed; the caller falls back to escape.
         close = [mob for mob in seen if mob["dist"] <= strike_range
                  and not safety_mob_screened(state, st, mob, client=ex.client)]
         if evaluate_combat_power(state, close).force_flee:
             return None  # A new hard-veto threat takes precedence over the locked melee target.
         if state.inventory_dirty:
             state.refresh_inventory(ex.client)
-        if (breakout is None and state.hp < retreat_hp) or state.in_safe_mode:
+        last_stand = (state.hp <= 4 and len(seen) == 1 and len(close) == 1
+                      and bare(close[0]["name"]).strip().lower() in _LOW_HP_LAST_STAND)
+        if last_stand:
+            card_hit("C-1514", f"残血 {state.hp:.1f} 仍对单只 {bare(close[0]['name'])} 原地还手")
+        if (breakout is None and state.hp < retreat_hp and not last_stand) or state.in_safe_mode:
             return (yield from _counter_cover(ex, state, st, target, scope))
         if last_hit is not None:
             wait_attack_cooldown(last_hit, cooldown)
@@ -358,10 +451,13 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
                 return (yield from _counter_cover(ex, state, st, target, scope)) or "hold"
             break
         weapon = weapon if breakout is not None else best_melee_weapon(state, st) or best_pickaxe(state) or "hand"
+        if breakout is None and weapon == "hand":
+            cover = yield from _counter_cover(ex, state, st, target, scope)
+            return cover if cover is not None else "hold"
         # §4.6: chase=false faces the target automatically, without chasing or auto-pickup.
         if extended:
             card_hit("C-1347", "锁定目标在旧挥击圈外但眼距和射线通过，原地挥击")
-        card_hit("C-1328", f"三次撤退无位移后锁定 {name}，原地用 {weapon} 反击")
+        card_hit("C-1328", f"两次撤退无位移后锁定 {name}，原地用 {weapon} 反击")
         try:
             result = ex.attack(target_id, timeout_ms=600, max_hits=1, chase=False, weapon=weapon, stop_on=("death",))
         except (ApiError, Replan) as err:

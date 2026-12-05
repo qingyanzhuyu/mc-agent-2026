@@ -1933,6 +1933,145 @@ def _try_break_covered_roof(
     return st, steps_left, attempted
 
 
+_ROOF_LAST_RESORT_RADIUS = 6
+_ROOF_LAST_RESORT_PULSES = 3
+
+
+def surface_roof_last_resort(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    """Bounded last resort after "实心顶板下无已验证脱险路径".
+
+    Cut the one block over the head with any tool (hand allowed), then swim toward the
+    nearest scanned open-air water column. At oxygen <= 5, also try one block-displaced
+    air pocket above the head. Each path yields one blocking action at a time.
+    """
+    st = _refresh_status(ex, state)
+    dim = str(st.get("dimension") or "overworld")
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is None or not _water_escape_active(st, dim) or not (st.get("submerged") or st.get("in_water"))
+            or state.get_in_wall() is not None):
+        return False
+    cache = voxel_cache_for(state)
+    feet = block_cell(pos)
+    fx, fy, fz = feet
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((cx, cy, cz) for cx in range(fx - _ROOF_LAST_RESORT_RADIUS, fx + _ROOF_LAST_RESORT_RADIUS + 1)
+         for cz in range(fz - _ROOF_LAST_RESORT_RADIUS, fz + _ROOF_LAST_RESORT_RADIUS + 1)
+         for cy in range(fy - 1, fy + 5)),
+        reason="实心顶板脱困兜底扫描", fresh=True, prefetch_legacy=True,
+    )
+
+    def head_wet(latest: dict) -> bool:
+        from .safety_escape import _read_head_cell, head_in_water
+
+        return head_in_water(latest, lambda cell: _read_head_cell(ex.client, cell)) is not False
+
+    roof = _solid_overhead(read, feet, pos=pos)
+    if roof is not None:
+        rx, ry, rz = roof
+        block = read(roof)
+        material = _covered_block_name(block)
+        steps = _water_step_backoff(state)
+        recent_steps = set(steps.pending) | set(steps.blocked) if steps is not None else set()
+        if (not block or material in _COVERED_CLEAR or block.get("diggable") is False or roof in recent_steps
+                or is_protected_cell(roof)
+                or is_protected_cell((rx, ry + 1, rz)) or _is_falling_block(material)
+                or not can_reach_block(ex, st, roof, reach=DIG_EYE_REACH, passable=_COVERED_CLEAR,
+                                       reject_waterlogged=False, cache={roof: block})):
+            card_hit("C-1514", "头顶顶板不可安全开挖，改查横游或气泡")
+        else:
+            state.refresh_inventory(ex.client)
+            tool = best_pickaxe(state) or "hand"
+            card_hit("C-1514", f"实心顶板下无路线，任意工具开挖 {material} 头顶一格")
+            if (yield from _exec_step(
+                "dig", lambda: ex.dig(list(roof), collect=False, tool=tool, stop_on=("death",), retries=0),
+                on_ok=lambda: cache.invalidate(roof, dimension=dim), pos=list(roof), tactical="surface_roof_break",
+            )):
+                latest = _refresh_status(ex, state)
+                if not _water_escape_active(latest, dim):
+                    return False
+                if not latest.get("submerged") and not head_wet(latest):
+                    return True
+                pos = _valid_vec3(latest.get("pos")) or pos
+                feet = block_cell(pos)
+
+    oxygen = st.get("oxygen")
+    if _valid_oxygen(oxygen) and oxygen <= 5 and total_placeable(state):
+        bubble = (fx, fy + 2, fz)
+        current = read(bubble)
+        if (_covered_block_name(current) in _WATER_BLOCKS
+                and not nav.overlaps_player_aabb(pos, bubble) and not is_protected_cell(bubble)):
+            item = pick_placeable(state)
+            card_hit("C-1514", "氧气见底，先在头顶水格放方块挤掉水再挖回空气")
+            if (yield from _exec_step(
+                "place", lambda: ex.place(item, pos=list(bubble), stop_on=("death",), retries=0),
+                on_ok=lambda: cache.invalidate(bubble, dimension=dim), item=item, pos=list(bubble),
+                tactical="surface_air_pocket",
+            )):
+                if (yield from _exec_step(
+                    "dig", lambda: ex.dig(list(bubble), collect=False, tool="hand", stop_on=("death",), retries=0),
+                    on_ok=lambda: cache.invalidate(bubble, dimension=dim), pos=list(bubble),
+                    tactical="surface_air_pocket",
+                )):
+                    latest = _refresh_status(ex, state)
+                    if not latest.get("submerged") and not head_wet(latest):
+                        return True
+
+    target = _nearest_open_air_column(read, feet, radius=_ROOF_LAST_RESORT_RADIUS)
+    if target is None:
+        card_hit("C-1514", "近场未扫描到露天空气或水面，无法横游")
+        return False
+    card_hit("C-1514", f"改向最近露天空气/水面横游 {target}")
+    for _ in range(_ROOF_LAST_RESORT_PULSES):
+        latest = _refresh_status(ex, state)
+        if not _water_escape_active(latest, dim):
+            return False
+        if not latest.get("submerged") and not head_wet(latest):
+            return True
+        here = _valid_vec3(latest.get("pos"))
+        if here is None:
+            return False
+        dx, dz = target[0] + 0.5 - here[0], target[2] + 0.5 - here[2]
+        if math.hypot(dx, dz) < 0.6:
+            break
+        before = block_cell(here)
+        ok, code = yield from _control_step(
+            ex, forward=True, yaw=math.atan2(-dx, -dz), ms=350, record_extra={"tactical": "surface_last_resort"},
+        )
+        latest = _refresh_status(ex, state)
+        if not _water_escape_active(latest, dim):
+            return False
+        if not latest.get("submerged") and not head_wet(latest):
+            return True
+        after = _valid_vec3(latest.get("pos"))
+        if not ok or code == "unsupported_api" or after is None or block_cell(after) == before:
+            break
+    return False
+
+
+def _valid_oxygen(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def _nearest_open_air_column(read: Callable[[Cell], Optional[dict]], feet: Cell, *, radius: int) -> Optional[Cell]:
+    """A water foot cell whose two cells overhead are both observed air."""
+    fx, fy, fz = feet
+    best = None
+    for cx in range(fx - radius, fx + radius + 1):
+        for cz in range(fz - radius, fz + radius + 1):
+            if (cx, cz) == (fx, fz):
+                continue
+            for cy in range(fy - 1, fy + 3):
+                if (_covered_block_name(read((cx, cy, cz))) not in _COVERED_CLEAR
+                        or _covered_block_name(read((cx, cy + 1, cz))) not in _COVERED_AIR
+                        or _covered_block_name(read((cx, cy + 2, cz))) not in _COVERED_AIR):
+                    continue
+                key = (abs(cx - fx) + abs(cz - fz), cy - fy, math.hypot(cx - fx, cz - fz))
+                if best is None or key < best[0]:
+                    best = (key, (cx, cy, cz))
+    return best[1] if best is not None else None
+
+
 def _water_escape_active(st: dict, dim: str) -> bool:
     return (st.get("alive") is not False and st.get("ready") is not False
             and not st.get("in_lava") and str(st.get("dimension") or "overworld") == dim)
