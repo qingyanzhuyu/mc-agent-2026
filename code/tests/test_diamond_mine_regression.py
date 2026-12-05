@@ -137,7 +137,8 @@ class ConservationDigTests(unittest.TestCase):
 
     def test_stone_then_copper_priority_with_fallback_without_eligible_low_pick(self):
         pos = (1, 64, 0)
-        for stock, expected in (([], None), ([(COPPER, 2)], COPPER), ([(STONE, 100), (COPPER, 2)], STONE)):
+        # C-1627：没有可用的石/铜镐时显式点名铁镐（原先交给网关自选，传 None）
+        for stock, expected in (([], IRON), ([(COPPER, 2)], COPPER), ([(STONE, 100), (COPPER, 2)], STONE)):
             with self.subTest(stock=stock):
                 world = MiningWorld({pos: "stone", (1, 63, 0): "stone"}, tools=[(IRON, 15), *stock])
                 cut(world, staircase=False)
@@ -179,11 +180,12 @@ class ConservationDigTests(unittest.TestCase):
         self.assertEqual(world.tools, [(IRON, 36), (STONE, 0)])
 
     def test_diamond_descent_spends_surplus_wear_without_restocking_stone(self):
+        # C-1627 起普通岩层不再先用富余的钻石镐（原 C-1044 快镐）：先用完能用的石镐，再交给剩下的镐；都不补石镐
         cases = (
-            ([(DIAMOND, 1000), (IRON, 120)], 100, None, DIAMOND),
-            ([(DIAMOND, 1000)], 1, None, DIAMOND),
-            ([(DIAMOND, 300)], 1, 100, DIAMOND),
-            ([(DIAMOND, 30), (IRON, 200), (IRON, 150)], 1, 100, IRON),
+            ([(DIAMOND, 1000), (IRON, 120)], 100, None, [STONE] * 3),
+            ([(DIAMOND, 1000)], 1, None, [STONE, DIAMOND, DIAMOND]),
+            ([(DIAMOND, 300)], 1, 100, [STONE, DIAMOND, DIAMOND]),
+            ([(DIAMOND, 30), (IRON, 200), (IRON, 150)], 1, 100, [IRON] * 3),
         )
         for stock, cheap_wear, reserve, expected in cases:
             with self.subTest(stock=stock, cheap_wear=cheap_wear, reserve=reserve):
@@ -203,8 +205,7 @@ class ConservationDigTests(unittest.TestCase):
 
                 drive(descend(), ex)
                 self.assertNotIn("craft", ex.acts)
-                self.assertEqual([tool for _, tool, *_ in world.digs], [expected] * 3)
-                self.assertEqual(world.tools[-1], (STONE, cheap_wear))
+                self.assertEqual([tool for _, tool, *_ in world.digs], expected)
 
     def test_diamond_descent_keeps_stone_when_fast_pick_wear_is_committed_or_too_low(self):
         cases = (
