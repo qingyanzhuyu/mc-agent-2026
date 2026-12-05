@@ -47,10 +47,13 @@ _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
 )
 NETHER_FOOD_MIN = 4
-# The focused story/enter_the_nether run only needs one crossing; expedition food is not
-# worth starving the advancement when the bar is still fed and HP can survive a hit.
-_FOCUSED_ENTRY_MIN_FOOD = 6
-_FOCUSED_ENTRY_MIN_HP = 8.0
+_ENTER_NETHER_ADVANCEMENT = "story/enter_the_nether"
+_FIRST_TOUCH_MIN_FOOD = 6
+_FIRST_TOUCH_MIN_HP = 10.0
+_FIRST_TOUCH_HOSTILE_RADIUS = 3.0
+# The first touch waits inside the gate rather than exploring the landing.
+_FIRST_TOUCH_RETURN_POLLS = 60
+_FIRST_TOUCH_RETURN_SLEEP_S = 0.2
 # C-1557: the crossing only needs enough blocks for the sill and a quick seal; the 3x3
 # landing bunker still requires 20 carried blocks and builds only when that many remain.
 NETHER_BLAST_BLOCK_MIN = 16
@@ -672,7 +675,22 @@ def verify_portal_landing(ex, state):
     }
 
 
-def traverse_portal(ex, state, entry):
+def read_first_touch_landing(ex, state):
+    """Read the return gate even if the landing would not pass expedition checks."""
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if _dimension(status) != "nether":
+        raise Replan("穿门后未确认下界维度，停止移动")
+    foot = _cell(_pos(status))
+    portal = next((pos for pos in (foot, *_neighbors(foot)) if _name(ex, pos) == PORTAL), None)
+    return {
+        "dimension": "nether", "pos": list(_pos(status)),
+        "return_portal": list(portal) if portal is not None else None,
+        "health": status.get("health"), "hazard": _hazard(status),
+        "hostile": status.get("nearest_hostile"),
+    }
+
+
+def traverse_portal(ex, state, entry, *, first_touch=False):
     """Approach an active gate, take one entry step, stop before destination reads."""
     yield from _walk(ex, state, entry.route, "overworld")
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -693,7 +711,9 @@ def traverse_portal(ex, state, entry):
         for attempt in range(_POLL_LIMIT):
             now = state.refresh_status(ex.client, max_age_s=0)
             if _hazard(now) or now.get("health", 20) < status.get("health", 20):
-                raise Replan("穿门时观察到受伤或流体危险，停止移动")
+                # Once in the Nether, hazard is a reason to return, not to reject the landing.
+                if not (first_touch and _dimension(now) == "nether"):
+                    raise Replan("穿门时观察到受伤或流体危险，停止移动")
             if _dimension(now) == "nether":
                 # §3.1 / §8 1.3.8 ②：切维度后 ready 会先变 false 等下界区块与实体到齐，期间动作报 not_ready。
                 if now.get("ready") is True:
@@ -727,7 +747,8 @@ def traverse_portal(ex, state, entry):
                 f"穿门后 /stop 等待 {stop_receipt.get('wait_ms')}ms 仍未释放动作锁"
                 f"（released=false，action={stop_receipt.get('action')}），暂停后续动作防撞 busy"
             )
-        return verify_portal_landing(ex, state)
+        return (read_first_touch_landing(ex, state) if first_touch
+                else verify_portal_landing(ex, state))
     finally:
         if not stopped:
             ex.stop()
@@ -798,16 +819,67 @@ def nether_preflight_ready(state) -> bool:
     return not nether_preflight_missing(state)
 
 
-def focused_nether_entry_ready(state) -> bool:
-    """A focused enter_the_nether run may cross with expedition food still missing.
+def nether_entry_achieved(state) -> bool:
+    """Whether the server has recorded story/enter_the_nether."""
+    return any(
+        isinstance(aid, str) and bare(aid).strip().lower() == _ENTER_NETHER_ADVANCEMENT
+        for aid in (getattr(state, "completed_advancements", None) or ())
+    )
 
-    The advancement fires on the dimension change, so only the food code item may be
-    waived: the bar must still be fed and HP high enough to survive the landing.
-    """
+
+def first_touch_entry_ready(state) -> bool:
+    """The first crossing needs ignition or a lit gate, a fed bar and ten HP."""
+    if nether_entry_achieved(state):
+        return False
     st = state.snapshot()
     food, health = st.get("food"), st.get("health")
     return (
-        nether_preflight_missing(state) == [NETHER_FOOD_REQUIREMENT]
-        and type(food) in (int, float) and not isinstance(food, bool) and food >= _FOCUSED_ENTRY_MIN_FOOD
-        and type(health) in (int, float) and not isinstance(health, bool) and health >= _FOCUSED_ENTRY_MIN_HP
+        type(food) in (int, float) and food >= _FIRST_TOUCH_MIN_FOOD
+        and type(health) in (int, float) and health >= _FIRST_TOUCH_MIN_HP
+        and (portal_igniter(state) is not None or memo_for(state).has_active_portal(dimension="overworld"))
+    )
+
+
+def _first_touch_danger(status, baseline_hp) -> bool:
+    if _hazard(status):
+        return True
+    health = status.get("health")
+    if (type(health) in (int, float) and type(baseline_hp) in (int, float)
+            and health < baseline_hp - 0.01):
+        return True
+    hostile = status.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+    return type(dist) in (int, float) and 0 <= dist <= _FIRST_TOUCH_HOSTILE_RADIUS
+
+
+def return_from_first_touch(ex, state, landing, *, before_hp=None):
+    """Stay in or step straight back into the gate, then record the overworld return."""
+    card_hit("C-1564", "已到下界，原路回主世界")
+    memo = memo_for(state)
+    portal = landing.get("return_portal")
+    portal_cell = tuple(portal) if portal is not None else None
+    baseline = before_hp if type(before_hp) in (int, float) else landing.get("health")
+    for attempt in range(_FIRST_TOUCH_RETURN_POLLS):
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if _dimension(status) == "overworld":
+            memo.record_active_portal(_pos(status), dimension="overworld")
+            yield rec("portal_return", {"dimension": "overworld", "pos": list(_pos(status))})
+            return status
+        if portal_cell is not None:
+            foot = _cell(_pos(status))
+            if foot != portal_cell and _name(ex, foot) != PORTAL:
+                danger = landing.get("hazard") or _first_touch_danger(status, baseline)
+                if attempt == 0 or danger:
+                    if danger:
+                        card_hit("C-1564", "下界落地危险，立刻回到下界侧门框内")
+                    yield rec("move_to", ex.move_to(pos=_center(portal_cell), rng=0, stop_on=("hurt", "death")),
+                              pos=list(portal_cell), purpose="return_portal")
+        if attempt + 1 < _FIRST_TOUCH_RETURN_POLLS:
+            time.sleep(_FIRST_TOUCH_RETURN_SLEEP_S)
+            yield rec("wait_portal", reason="await_overworld_return")
+    raise EnvBlocked(
+        "首次摸门已到下界，但站在门框内等待仍未传送回主世界",
+        missing_predicate="nether_return_portal",
+        searched_volume=f"下界落点及门框，最多 {_FIRST_TOUCH_RETURN_POLLS} 次状态读取",
+        wake_on="chunk_moved",
     )

@@ -784,7 +784,8 @@ class PostDiamondPreparationTests(unittest.TestCase):
                                        shield=1, cooked=8, cobblestone=32)
         portal = rules._choose_goal_or_fallback(state, None)
         self.assertEqual(portal.skill.name, "build_and_enter_portal", portal.reason)
-        self.assertTrue(portal.skill.args["strict_preflight"])
+        self.assertTrue(portal.skill.args["first_touch"])
+        self.assertFalse(portal.skill.args["strict_preflight"])
 
     def test_roadside_observation_makes_known_book_materials_actionable(self):
         from mcagent.loop import LoopConfig, MainLoop
