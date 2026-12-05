@@ -11,7 +11,7 @@ from math import dist
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .field import equip_item, is_placement_space, place_block, scan_blocks
+from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_block, mining_blocks, mining_name
 from .nether_cast import (
@@ -23,12 +23,12 @@ from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
 from .nether_mining import _obsidian_underground, _work_route_to
 from .nether_portal_site import (
-    clear_cast_failure, plan_worksite, portal_failure, prepare_worksite, record_site_failure,
-    site_cooling, worksite_candidates,
+    clear_cast_failure, level_ground_foundation, plan_worksite, portal_failure, prepare_worksite,
+    record_site_failure, site_cooling, worksite_candidates,
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _stable_block, _standable, _standing, _step_head,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head,
     _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
@@ -405,6 +405,23 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
+def cast_leveled_foundation(ex, state, start):
+    """C-1576: level a dry 4×1 footing and hand it to the normal frame flow.
+
+    Returns ``(foot, stand)`` like the other builders, or ``None`` when no foundation
+    can be leveled beside the stance (carried blocks under six, or only water/lava/air).
+    """
+    foundation = yield from level_ground_foundation(ex, state, start, reserve_blocks=0)
+    if foundation is None:
+        return None
+    card_hit("C-1576", "没有现成平地，垫地基建门")
+    if state.count(OBSIDIAN) >= 10:
+        yield from build_pattern(ex, state, foundation.frame, stand=foundation.stand)
+        card_hit("C-1576", "没有现成平地，垫地基建门")
+        return foundation.frame.at(foundation.first, 1), foundation.stand
+    return (yield from _cast_portal_frame_from_lava(ex, state, start))
+
+
 def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None):
     """Prepare a witnessed local face, optionally within eight blocks of a live lava source."""
     if not best_pickaxe(state) or (cast and (
@@ -617,97 +634,25 @@ def build_pattern(ex, state, frame, *, stand):
     return frame
 
 
-# Placed under the four base cells when the natural surface is not level enough.
-_FOUNDATION_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "blackstone",
-                      "andesite", "diorite", "granite", "tuff", "dirt")
-
-
-def _adjacent_frame(start, front, column):
-    sx, sy, sz = start
-    if front[0]:
-        return Frame((sx - front[0], sy, sz - column), "z")
-    return Frame((sx - column, sy, sz - front[1]), "x")
-
-
-def _foundation_order(column, solid):
-    """Fill the four base cells outward from the stance column, one support face each."""
-    remaining = [u for u in range(4) if u not in solid]
-    order = []
-    if column in remaining:
-        # The cell directly in front of the stance touches the block the bot stands on.
-        order.append(column)
-        remaining.remove(column)
-    supported = {*solid, *order}
-    while remaining:
-        u = next((u for u in remaining if u - 1 in supported or u + 1 in supported), None)
-        if u is None:
-            return None
-        order.append(u)
-        remaining.remove(u)
-        supported.add(u)
-    return order
-
-
 def build_ground_portal(ex, state, start):
-    """C-1553: level a 4×1 foundation and place the minimum ring when no flat site exists.
+    """C-1553/C-1576: level a 4×1 foundation and place the minimum ring when no flat site exists.
 
-    The four base cells are filled outward from the cell directly in front of the
+    Protruding face blocks are dug and low footing cells are filled outward from the
     stance, so every new block has a solid face to click.  The frame itself uses the
     regular ``build_pattern`` (temporary corner supports) and may stand in open air.
     """
     if best_pickaxe(state) is None or state.count(OBSIDIAN) < 10:
         return None
-    status = state.refresh_status(ex.client, max_age_s=0)
-    if (_dimension(status) != "overworld" or _cell(_pos(status)) != start
-            or not _standing(ex, status)):
+    foundation = yield from level_ground_foundation(ex, state, start)
+    if foundation is None:
         return None
-    items = [item for item in _FOUNDATION_BLOCKS if state.count(item)]
-    if not items:
-        return None
-    for front in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-        for column in (1, 2):
-            frame = _adjacent_frame(start, front, column)
-            foot = frame.at(column, 0)
-            if (foot[0] + front[0], foot[1], foot[2] + front[1]) != start:
-                continue
-            cells = (*frame.ring, *frame.inside, *(_ground(frame.at(u, 0)) for u in range(4)))
-            blocks = mining_blocks(ex, cells, state=state)
-            if any(cell not in blocks for cell in cells):
-                continue
-            if any(bare(blocks[cell].get("name")) not in AIR | {OBSIDIAN} for cell in frame.ring):
-                continue
-            if any(bare(blocks[cell].get("name")) not in AIR for cell in frame.inside):
-                continue
-            solid, fill = set(), []
-            for u in range(4):
-                block = blocks[_ground(frame.at(u, 0))]
-                if _stable_block(block):
-                    solid.add(u)
-                elif is_placement_space(block):
-                    fill.append(u)
-                else:
-                    fill = None
-                    break
-            if fill is None:
-                continue
-            order = _foundation_order(column, solid)
-            if order is None or set(order) != set(fill):
-                continue
-            item = next((it for it in items if state.count(it) >= len(order) + 1), None)
-            if item is None:
-                continue
-            if order:
-                card_hit("C-1553", f"找不到平地：先用 {item} 垫 4×1 地基 {len(order)} 格再建门")
-            for u in order:
-                yield from place_block(ex, state, item, _ground(frame.at(u, 0)))
-            yield from build_pattern(ex, state, frame, stand=start)
-            after = mining_blocks(ex, (*frame.ring, *frame.inside), state=state, force=True)
-            if (any(bare(after.get(pos, {}).get("name")) != OBSIDIAN for pos in frame.ring)
-                    or any(bare(after.get(pos, {}).get("name")) not in AIR for pos in frame.inside)):
-                raise Replan("地表垫基门位未确认十格黑曜石门框和门内净空")
-            card_hit("C-1553", "圆石垫平 4×1 地基并放好十格门框，交回点火")
-            return frame.at(column, 1), start
-    return None
+    yield from build_pattern(ex, state, foundation.frame, stand=foundation.stand)
+    after = mining_blocks(ex, (*foundation.frame.ring, *foundation.frame.inside), state=state, force=True)
+    if (any(bare(after.get(pos, {}).get("name")) != OBSIDIAN for pos in foundation.frame.ring)
+            or any(bare(after.get(pos, {}).get("name")) not in AIR for pos in foundation.frame.inside)):
+        raise Replan("地表垫基门位未确认十格黑曜石门框和门内净空")
+    card_hit("C-1553", "圆石垫平 4×1 地基并放好十格门框，交回点火")
+    return foundation.frame.at(foundation.first, 1), foundation.stand
 
 
 def verify_portal_landing(ex, state):
