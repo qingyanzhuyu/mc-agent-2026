@@ -44,7 +44,7 @@ from .gravel import GravelSweep
 from .iron_gear import next_early_iron_gear
 from .iron_lava import try_fill_mine_lava
 from .iron_memo import (
-    MEMO_IRON_MAX_CUTS, MEMO_IRON_RANGE, approach_memo_iron, memo_iron_targets, nearest_memo_iron, short_memo_iron,
+    MEMO_IRON_RANGE, approach_memo_iron, memo_iron_targets, nearest_memo_iron, short_memo_iron,
 )
 from .iron_trip import (
     MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, SURFACE_RETRY_Y, _gear_bill, _local_station, check_trip_worksite,
@@ -94,7 +94,10 @@ from .ore_ledger import (
     OrePickupFull, ensure_ore_pickup_space, mine_reachable_ores_and_record, ore_category,
     ore_drift_cooling, query_harvestable_memo_ores, record_ore_observations, retreat_ore_drift, walk_dry_ore_route,
 )
-from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
+from .ore_tunnel import (
+    SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, VISIBLE_SHORT_ORE_RADIUS,
+    approach_short_ore, clear_iron_drop_route,
+)
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_replacement_urgent
 from .reach_check import _protected, move_or_fallback
 from .recipes import craft_recipe, craft_table_cooling
@@ -2976,7 +2979,7 @@ class SmeltIron(Skill):
             if len(refreshed) > len(vein):
                 vein = refreshed
         yield from self._dig_ore_batch(ex, state, vein, block_type, drop, status, epoch=epoch, scope=scope,
-                                       max_blocks=max_blocks)
+                                       max_blocks=max_blocks, protected=excluded.points if excluded else ())
 
     def _vein_surplus_budget(self, ex, state, status, block_type) -> int:
         if not _batch_footing(status) or _smelt_close_hostile(status):
@@ -3058,6 +3061,7 @@ class SmeltIron(Skill):
     def _dig_ore_batch(
         self, ex: "Executor", state: "State", vein: Sequence[Cell],
         block_type: str, drop: str, status: dict, *, epoch: int, scope: tuple[str, int, int], max_blocks: int,
+        protected: Collection[Cell] = (),
     ) -> Iterator[dict]:
         origin = status.get("pos")
         dimension = status.get("dimension")
@@ -3221,6 +3225,8 @@ class SmeltIron(Skill):
         supplement = has_room and missing > 0 and callable(getattr(ex.client, "get_entities", None))
         if supplement:
             check_context()
+            pickup_hp, pickup_hurt_at = state.hp, state.last_hurt_at
+            blocked_drops: set[Cell] = set()
             if multi and drop == "raw_iron":
                 card_hit("C-163", "整批铁矿未收齐，限制补捡为一个掉落实体")
             try:
@@ -3231,6 +3237,12 @@ class SmeltIron(Skill):
                     yield step
                     _check_ore_receipt(step.get("result") or {})
                     current_status()
+                    if expected_drop == "raw_iron" and step.get("error_code") == "path_not_found":
+                        error = step.get("error") or {}
+                        if (not error.get("target_unloaded") and not error.get("interrupted_by")
+                                and not error.get("dimension_changed")
+                                and error.get("cause") not in ("hurt", "death", "stop")):
+                            blocked_drops.add(block_cell(step["pos"]))
             except (EnvBlocked, DropPickupUnconfirmed):
                 current_status()
                 # 掉落可能在扫描期间被吸入；空扫描不代表背包没变。
@@ -3241,6 +3253,27 @@ class SmeltIron(Skill):
                     raise _UnsafeOreBatch(f"批量拾取被中断：{err}") from err
                 raise
             state.refresh_inventory(ex.client)
+            if (blocked_drops and state.count(expected_drop) - before < len(dug_cells)
+                    and not full_without_pickup_stack(state, (expected_drop,))):
+                scan = scan_entities(ex, state, "item", radius=6)
+                current_status()
+
+                def budget(cuts):
+                    if getattr(self, "_trip_scope", None) == scope:
+                        yield from self._trip_guard(ex, state, cuts=cuts, prepare=False)
+                        return True
+                    state.refresh_inventory(ex.client)
+                    return sum(trip_picks(state)) >= MIN_EXIT_USES + cuts
+
+                for entity in scan["entities"]:
+                    if _drop_name(entity) == expected_drop and block_cell(entity["pos"]) in blocked_drops:
+                        yield from clear_iron_drop_route(
+                            ex, state, entity["pos"], epoch=epoch, scope=scope, hp=pickup_hp,
+                            hurt_at=pickup_hurt_at, excluded=protected, budget=budget,
+                        )
+                        state.invalidate_inventory()
+                        state.refresh_inventory(ex.client)
+                        break
         gained = state.count(expected_drop) - before
         if multi:
             yield rec("ore_batch_summary", vein_size=len(dug_cells), pickup_calls=int(supplement),
@@ -3350,24 +3383,30 @@ class SmeltIron(Skill):
         cands = [
             pos for b in blocks if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and eligible(pos)
         ]
+        memo_tunnel = False
         if tunnel_targets is not None:
             visible = {tuple(pos) for pos in cands} if in_reach_only else set()
+            seen = {block_cell(pos) for row in blocks if isinstance(pos := row.get("pos"), list) and len(pos) == 3}
             for row in blocks:
                 pos, name = row.get("pos"), bare(row.get("name"))
                 if (name in SHORT_IRON_ORES and isinstance(pos, list) and len(pos) == 3
                         and tuple(pos) not in visible and abs(pos[1] - cur_cell[1]) <= SHORT_ORE_DY
-                        and math.dist(cur, block_center(pos)) <= SHORT_ORE_RADIUS and eligible(pos, shortcut=True)
+                        and math.dist(cur, block_center(pos)) <= VISIBLE_SHORT_ORE_RADIUS and eligible(pos, shortcut=True)
                         and not can_reach_block(ex, stance, pos, reach=MINING_REACH, reject_waterlogged=True)):
                     tunnel_targets[block_cell(pos)] = name
-            if in_reach_only:
-                # C-1523：近场扫描没有露铁时，台账里射程内的铁矿照样交给短隧原语去挖。
-                for name, cell in short_memo_iron(
-                    state, stance, excluded=excluded.points - excluded.walk_failed,
-                ):
-                    if (cell not in visible and not can_reach_block(
-                        ex, stance, cell, reach=MINING_REACH, reject_waterlogged=True,
-                    )):
-                        tunnel_targets[cell] = name
+            closest_visible = min((eye_to_block_dist(stance, cell) for cell in cands), default=math.inf)
+            for name, cell in short_memo_iron(
+                state, stance, excluded=excluded.points - excluded.walk_failed,
+                max_dy=SHORT_ORE_DY if in_reach_only else 1,
+            ):
+                if (name in ores and cell not in seen
+                        and eye_to_block_dist(stance, cell) < closest_visible and eligible(cell, shortcut=True)
+                        and not can_reach_block(ex, stance, cell, reach=MINING_REACH, reject_waterlogged=True)):
+                    tunnel_targets[cell] = name
+                    memo_tunnel = True
+                    if not in_reach_only:
+                        card_hit("C-1613", "常规探铁没有更近的露铁，将同层台账铁矿交给封闭短隧")
+                    else:
                         card_hit("C-1523", "近场无露铁，射程内的台账铁矿改由封闭短隧开采")
         if in_reach_only:
             if not cands:
@@ -3383,7 +3422,7 @@ class SmeltIron(Skill):
                         cands.append(list(cell))
                         card_hit("C-1523", "近场无露铁，台账里已在眼距内的铁矿直接可采")
             return cands
-        if not cands:
+        if not cands and not memo_tunnel:
             memo_hits = query_harvestable_memo_ores(
                 state,
                 ("iron_ore",),
@@ -3827,11 +3866,40 @@ class SmeltIron(Skill):
         blocked_chunks = flooded_chunks | exhausted_shafts
         blocked_stairs = _blocked_prospect_edges(state, saved_route, blocked_chunks)
         surface_origin = start
-        # C-1523：近场没有露铁时，把阶梯方向指向台账里最近的未采铁矿，而不是继续盲挖。
-        memo_guide = nearest_memo_iron(
-            state, {"pos": [start[0] + 0.5, float(start[1]), start[2] + 0.5]},
-            excluded=excluded.points, radius=MEMO_IRON_RANGE,
-        )
+        # Use the confirmed shaft landing, not the entry or a synthesized block center.
+        memo_stance = start
+        memo_guide = nearest_memo_iron(state, st0, excluded=excluded.points, radius=MEMO_IRON_RANGE)
+        memo_attempted: set[Cell] = set()
+
+        def refresh_memo_guide(status: dict, cell: Cell) -> None:
+            nonlocal memo_stance, memo_guide
+            if cell != memo_stance:
+                memo_stance = cell
+                memo_guide = nearest_memo_iron(
+                    state, status, excluded=excluded.points | memo_attempted, radius=MEMO_IRON_RANGE,
+                )
+
+        def try_memo_guide(status: dict, cell: Cell) -> Generator[dict, None, Cell | None]:
+            nonlocal memo_guide
+            refresh_memo_guide(status, cell)
+            target = memo_guide
+            if (target is None or target in memo_attempted or target in excluded.points
+                    or ore_drift_cooling(state, target, dim) or not iron_reentry_stance_safe(status)
+                    or abs(target[1] - cell[1]) > 1
+                    or math.dist(status["pos"], block_center(target)) > SHORT_ORE_RADIUS
+                    or under_feet(status["pos"], target)):
+                return None
+            memo_attempted.add(target)
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+            if cell != initial_cell:
+                card_hit("C-1613", "按井下实落位置刷新台账，转向同层已知铁矿")
+            reached = yield from self._memo_iron_cut(ex, state, target, excluded)
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+            if reached:
+                return target
+            voxel_cache_for(state).mark_unreachable("ore_drift", target, dimension=dim, ttl_s=60.0)
+            memo_guide = None
+            return None
         attempted_starts: set[tuple[int, int]] = set()
         local_blocked = False
 
@@ -4065,7 +4133,6 @@ class SmeltIron(Skill):
         stance_retries = 0
         dig_resync_stances: set[tuple[int, int, int]] = set()
         last_drift_step = -1
-        memo_tried = False
         try:
             while completed_steps < max_steps:
                 status = _halt_residual_motion(ex, state)
@@ -4098,9 +4165,6 @@ class SmeltIron(Skill):
                     resume_target = None
                     visited.clear()
                     heading = self._initial_heading(start, excluded.points)
-                    memo_guide = nearest_memo_iron(
-                        state, status, excluded=excluded.points, radius=MEMO_IRON_RANGE,
-                    )
                     backtracks = stance_retries = water_plug_failures = 0
                     blocked_heading = None
                     shaft_start_step = completed_steps
@@ -4108,12 +4172,14 @@ class SmeltIron(Skill):
                     seed_shaft = track_primary = can_seed_shaft(after_shore=True)
                 else:
                     align_trail(status, origin)
-                if (memo_guide is not None and y < _SURFACE_Y and abs(memo_guide[1] - y) <= 1
-                        and math.hypot(memo_guide[0] - x, memo_guide[2] - z) <= MEMO_IRON_MAX_CUTS + MINING_REACH):
-                    memo_tried = True
-                    if (yield from self._memo_iron_cut(ex, state, memo_guide, excluded)):
+                if y < _SURFACE_Y:
+                    if (target := (yield from try_memo_guide(status, origin))) is not None:
                         card_hit("C-1523", "阶梯已到台账铁矿同层，就地开封闭短隧")
-                        return [list(memo_guide)]
+                        return [list(target)]
+                    if block_cell(state.pos) != origin:
+                        continue  # A partial short tunnel can leave a new confirmed landing.
+                else:
+                    refresh_memo_guide(status, origin)
                 if long_trip:
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self._trip_target:
@@ -4537,7 +4603,13 @@ class SmeltIron(Skill):
         incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
         cave_limited = not water_blocked and blocked_heading is not None
-        searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
+        safe_end = not (water_blocked or local_blocked or cave_limited)
+        if safe_end and cur_end[1] < _SURFACE_Y:
+            if (target := (yield from try_memo_guide(state.st, cur_end))) is not None:
+                card_hit("C-1523", "铁层近场无露铁，按台账已知铁矿开同层封闭短隧")
+                return [list(target)]
+            cur_end = block_cell(state.pos)
+        searched_layer = safe_end and cur_end[1] <= branch_top
         if searched_layer:
             def skip_target(cell) -> bool:
                 stance = state.st if state.st.get("pos") is not None else state.pos
@@ -4556,12 +4628,6 @@ class SmeltIron(Skill):
                 if dx or dz:
                     heading_override = ((1 if dx > 0 else -1, 0) if abs(dx) >= abs(dz)
                                         else (0, 1 if dz > 0 else -1))
-            if (not memo_tried and memo_guide is not None and abs(memo_guide[1] - cur_end[1]) <= 1
-                    and math.hypot(memo_guide[0] - cur_end[0], memo_guide[2] - cur_end[2])
-                    <= MEMO_IRON_MAX_CUTS + MINING_REACH
-                    and (yield from self._memo_iron_cut(ex, state, memo_guide, excluded))):
-                card_hit("C-1523", "铁层近场无露铁，按台账已知铁矿开同层封闭短隧")
-                return [list(memo_guide)]
             zero_rounds = 0
             round_start = cur_end
             track_shaft = track_primary and cur_end == block_cell(waypoints[-1])
@@ -4820,19 +4886,21 @@ class SmeltIron(Skill):
                 frontier.extend(neighbors)
                 blocked.update(neighbors)
                 observed.difference_update(neighbors)
-            if blocked and _first_pick_batch(state):
+            if blocked:
                 # A drop lost over a cavity is not evidence against ore above a solid floor.
-                floors = {p: (p[0], p[1] - 1, p[2]) for p in map(tuple, nearby) if p in blocked}
-                if floors:
-                    blocks = mining_blocks(ex, floors.values(), state=state, max_age_s=MINING_PROBE_MAX_AGE_S)
-                    supported = {
-                        p for p, floor in floors.items()
-                        if (block := blocks.get(floor)) and bare(block.get("name")) in SOLID_SUPPORT
-                        and not matches_fluid(block)
-                    }
-                    if supported:
-                        blocked.difference_update(supported)
+                floors = {p: (p[0], p[1] - 1, p[2]) for p in blocked}
+                blocks = mining_blocks(ex, floors.values(), state=state, max_age_s=MINING_PROBE_MAX_AGE_S)
+                supported = {
+                    p for p, floor in floors.items()
+                    if (block := blocks.get(floor)) and bare(block.get("name")) in SOLID_SUPPORT
+                    and not matches_fluid(block)
+                }
+                if supported:
+                    blocked.difference_update(supported)
+                    if _first_pick_batch(state):
                         card_hit("C-1256", "补铁镐时同脉失收不拉黑已核验干燥实底的余矿")
+                    else:
+                        card_hit("C-1613", "普通补铁失收后保留同脉已核验干燥实底的余矿")
             excluded.points.update(blocked)
             excluded.walk_failed.difference_update(blocked)
         yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", vein_blacklisted=len(blocked))

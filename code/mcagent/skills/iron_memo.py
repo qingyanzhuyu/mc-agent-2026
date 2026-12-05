@@ -62,8 +62,12 @@ def nearest_memo_iron(
     excluded: Collection[Sequence[int]] = (),
     radius: float = MEMO_IRON_RANGE,
 ) -> Cell | None:
+    """Prefer a same-layer short tunnel over steering toward a deeper guide."""
     hits = memo_iron_targets(state, status, excluded=excluded, radius=radius)
-    return hits[0][1] if hits else None
+    if hits:
+        local = _same_layer_iron(hits, state, status, max_dy=_MEMO_IRON_LEVEL_DY)
+        return next((cell for _, cell in local), hits[0][1])
+    return None
 
 
 def short_memo_iron(
@@ -71,17 +75,22 @@ def short_memo_iron(
     status: Sequence[float] | dict | None = None,
     *,
     excluded: Collection[Sequence[int]] = (),
+    max_dy: int = SHORT_ORE_DY,
 ) -> list[tuple[str, Cell]]:
-    """台账铁矿中已在短隧射程（`SHORT_ORE_RADIUS`/`SHORT_ORE_DY`）内的目标。"""
+    """台账铁矿中已在短隧射程内的目标。"""
+    hits = memo_iron_targets(state, status, excluded=excluded, radius=SHORT_ORE_RADIUS)
+    return list(_same_layer_iron(hits, state, status, max_dy=max_dy))
+
+
+def _same_layer_iron(hits, state, status, *, max_dy):
     origin = status if status is not None else state.st
     pos = origin if isinstance(origin, (list, tuple)) else (origin or {}).get("pos") or state.pos
-    cur = block_cell(pos)
-    out: list[tuple[str, Cell]] = []
-    for name, cell in memo_iron_targets(state, origin, excluded=excluded):
-        if (name in SHORT_IRON_ORES and abs(cell[1] - cur[1]) <= SHORT_ORE_DY
-                and math.dist(pos, block_center(cell)) <= SHORT_ORE_RADIUS):
-            out.append((name, cell))
-    return out
+    y = block_cell(pos)[1]
+    for name, cell in hits:
+        if (name in SHORT_IRON_ORES and abs(cell[1] - y) <= max_dy
+                and math.dist(pos, block_center(cell)) <= SHORT_ORE_RADIUS
+                and not under_feet(pos, cell)):
+            yield name, cell
 
 
 def _in_reach(ex: "Executor", st: dict, target: Cell, reach: float) -> bool:

@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Generator, Iterator
-from itertools import pairwise, product
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
+from itertools import combinations, pairwise, product
 from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 SHORT_ORE_RADIUS = 30
+VISIBLE_SHORT_ORE_RADIUS = 8  # Far exposed ores keep the normal approach; ledger targets get the full range.
 SHORT_ORE_DY = 3
 SHORT_IRON_ORES = ("iron_ore", "deepslate_iron_ore")
 _MAX_CUTS = 8  # Four complete two-block-high wall columns.
@@ -104,9 +105,11 @@ def _horizontal_prefix(line: list[Cell], *, z_first: bool) -> list[Cell]:
     return path
 
 
-def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell], dim: str):
+def _plan(ex: Executor, st: dict, target: Cell, name: str | None, protected: set[Cell], dim: str):
     origin = block_cell(st["pos"])
     start = feet_pos(st)
+    pickup_only = name is None
+    max_cuts = 2 if pickup_only else _MAX_CUTS
     line = voxel_line_cells(foot_center(origin), foot_center((target[0], origin[1], target[2])))
     prefixes = [_horizontal_prefix(line, z_first=True)]
     if len(prefixes[0]) != len(line):
@@ -123,8 +126,8 @@ def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell],
     def plans(paths: list[list[Cell]]) -> list[tuple[str, Cell]] | None:
         stances = {cell: st if cell == origin else {**st, "pos": foot_center(cell)}
                    for path in paths for cell in path}
-        rays = {cell: tuple(_ray(here, target)) for cell, here in stances.items()
-                if _near_ore_pickup(cell, target)}
+        rays = {} if pickup_only else {cell: tuple(_ray(here, target)) for cell, here in stances.items()
+                                       if _near_ore_pickup(cell, target)}
         edges = {(a, b): _edge_geometry(start if a == origin else foot_center(a), foot_center(b), single_step=True)
                  for path in paths for a, b in pairwise(path)}
         cuts_and_rays = {target, *(p for ray in rays.values() for p in ray)}
@@ -136,7 +139,8 @@ def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell],
                 cells.update(floor | shell)
         cells.update(_probes(cuts_and_rays))
         blocks.update(mining_blocks(ex, cells - blocks.keys(), dimension=dim))
-        if _name(blocks, target) != name or _dry_edge(ex, start, start, blocks) is None:
+        if ((_name(blocks, target) not in _AIR if pickup_only else _name(blocks, target) != name)
+                or _dry_edge(ex, start, start, blocks) is None):
             return None
 
         for path in paths:
@@ -152,18 +156,22 @@ def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell],
                     if edge is None:
                         break
                     body, floor, shell = edge
-                    if (target in floor or any(_name(view, p) not in SOLID_SUPPORT for p in floor)
+                    if ((not pickup_only and target in floor) or any(_name(view, p) not in SOLID_SUPPORT for p in floor)
                             or any(_name(view, p) not in _DRY for p in shell)):
                         break
                     keep.update(floor)
                     blocked = sorted((p for p in body if _name(view, p) not in _AIR), key=lambda p: (-p[1], p))
-                    if used + len(blocked) > _MAX_CUTS or not all(
+                    if used + len(blocked) > max_cuts or not all(
                         cut(view, stances[previous], p, keep) for p in blocked
                     ):
                         break
                     actions.extend(("dig", p) for p in blocked)
                     actions.append(("move_to", cell))
                     used += len(blocked)
+                if pickup_only:
+                    if cell == target:
+                        return actions
+                    continue
                 # Never end at a peephole from which the drop cannot be picked up.
                 if target in keep or not (ray := rays.get(cell)):
                     continue
@@ -185,6 +193,13 @@ def _plan(ex: Executor, st: dict, target: Cell, name: str, protected: set[Cell],
     if flat is not None or target[1] == origin[1]:
         return flat
     dy = 1 if target[1] > origin[1] else -1
+    if pickup_only:
+        # A lower drop is not a landing: every descending edge must prove a one-block stair.
+        height = abs(target[1] - origin[1])
+        return plans([
+            [_up(cell, dy * sum(riser <= i for riser in risers)) for i, cell in enumerate(prefix)]
+            for prefix in prefixes for risers in combinations(range(1, len(prefix)), height)
+        ])
     return plans([prefix[:i] + [_up(p, dy) for p in prefix[i:]]
                   for prefix in prefixes for i in range(1, len(prefix))])
 
@@ -196,6 +211,88 @@ def _safe(st: dict) -> bool:
             and st.get("on_ground") is True
             and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
             and (not hostile or (type(dist) in (float, int) and 8 < dist < math.inf)))
+
+
+def clear_iron_drop_route(
+    ex: Executor, state: State, pos: Sequence[float], *, epoch: int, scope: tuple[str, int, int],
+    hp: float, hurt_at: float, excluded: Collection[Cell],
+    budget: Callable[[int], Generator[dict, None, bool]],
+) -> Generator[dict, None, None]:
+    """After a failed pickup move, prove a route with at most two wall cuts."""
+    dim = scope[0]
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not _safe(st) or state.safety_intent or state.in_safe_mode
+            or state.hp < hp or state.last_hurt_at > hurt_at
+            or math.dist(st["pos"], pos) > 6):
+        return
+    origin, target = block_cell(st["pos"]), block_cell(pos)
+
+    def check_context() -> None:
+        if (ex._preempt_epoch != epoch or state.world_scope() != scope or state.safety_intent
+                or state.in_safe_mode or state.hp < hp or state.last_hurt_at > hurt_at):
+            raise OreTunnelInterrupted("补捡粗铁时受击、被抢占或世界变化")
+
+    def stance(expected: Cell) -> dict:
+        status = state.refresh_status(ex.client, max_age_s=0)
+        check_context()
+        if not _safe(status) or block_cell(status["pos"]) != expected:
+            raise OreTunnelInterrupted("补捡粗铁时站位或敌情不安全")
+        return status
+
+    protected = set(excluded)
+    for route in recorded_mine_waypoints(state):
+        for point in route:
+            protected.update(_floor(feet_pos(point)))
+    path = _plan(ex, st, target, None, protected, dim)
+    cuts_left = sum(op == "dig" for op, _ in path or ())
+    if not cuts_left:
+        return
+
+    waypoints = [feet_pos(st)]
+    expected = origin
+    try:
+        for op, cell in path:
+            st = stance(expected)
+            if op == "dig":
+                if not (yield from budget(cuts_left)):
+                    return
+                name = mining_name(ex, cell, dimension=dim, force=True)
+                if name not in _ROCK:
+                    return
+                tool, _ = yield from _prepare_cut_pick(ex, state, name, STONE_OR_BETTER_PICKS, guarded=True)
+                st = stance(expected)
+                here = feet_pos(st)
+                blocks = mining_blocks(ex, _probes(tuple(_ray(st, cell))), dimension=dim, force=True)
+                if (_name(blocks, cell) != name or not _cuttable(blocks, cell, protected | _floor(here))
+                        or not _reachable(ex, st, cell, blocks)
+                        or _dry_edge(ex, here, here, blocks, force=True) is None):
+                    return
+                check_context()
+                with track_local_mutation(ex, state, cell, dimension=dim):
+                    result = ex.dig(list(cell), collect=False, tool=tool, retries=0, stop_on=_STOP)
+                yield rec("dig", result, pos=list(cell), reason="iron_drop_wall", collect=False)
+                if (result.get("warning") or bare(result.get("dug")) != name
+                        or result.get("interrupted_by") or result.get("dimension_changed")):
+                    raise OreTunnelInterrupted("补捡粗铁未确认安全清除岩块")
+                card_hit("C-1613", "寻路失败后清开近场粗铁掉落和干燥矿道之间的挡路岩块")
+                cuts_left -= 1
+            else:
+                if _dry_edge(ex, feet_pos(st), foot_center(cell), {}, single_step=True, force=True) is None:
+                    return
+                check_context()
+                floor = yield from _walk_edge(
+                    ex, state, feet_pos(st), foot_center(cell), dim=dim, scope=scope, epoch=epoch,
+                    reason="iron_drop_wall", single_step=True,
+                )
+                if floor is None:
+                    return
+                st = stance(cell)
+                protected.update(floor)
+                waypoints.append(feet_pos(st))
+                expected = cell
+    finally:
+        if len(waypoints) > 1:
+            record_mine_trail(state, waypoints, scope=scope, extend=True, dry_descent=True, allow_level=True)
 
 
 def approach_short_ore(
