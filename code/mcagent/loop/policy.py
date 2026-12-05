@@ -197,7 +197,7 @@ from .goals import (
     gear_preparation_view,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
-    obsidian_pick_ready, portal_frame_supplied, resolve_active_goals,
+    obsidian_pick_ready, portal_cast_needs_ignition, portal_frame_supplied, resolve_active_goals,
 )
 from .hunger_guard import choose_carried_food, choose_hunger_guard
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
@@ -2207,7 +2207,7 @@ class RulePlanner:
             name != NightShelter.name or not (shelter_at_stance(state, state.st) or can_seal_mine(state, state.st))
         )
 
-    def _focused_lava_dawn_wait(self, state: State) -> Optional[PlanDecision]:
+    def _focused_lava_chain_dawn_wait(self, state: State) -> Optional[PlanDecision]:
         if (self.target_goal == "lava_bucket" and not self._autonomous_target
                 and (goal := self.ledger_map.get("lava_bucket")) is not None
                 and not is_goal_achieved(goal, state, self.completed_advancements)
@@ -2215,6 +2215,18 @@ class RulePlanner:
                 and surface_lava_waits_for_dawn(state)):
             card_hit("C-1398", "已知岩浆远行等天亮，保留定向目标且不派夜间盲探")
             return PlanDecision(None, "idle", "等待天亮后赴已知岩浆点",
+                                objective_deferred=True, idle_wake_on="day")
+        if (self.target_goal == "enter_the_nether"
+                and (goal := self.ledger_map.get("enter_the_nether")) is not None
+                and not is_goal_achieved(goal, state, self.completed_advancements)
+                and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                and not state.count("iron_ingot") and is_night_shelter_window(state.st)
+                and _exposed_mine_stance(state) and portal_cast_needs_ignition(state)
+                and not memo_for(state).has_active_portal(dimension="overworld")):
+            card_hit("C-1579", "夜间露天缺点火铁锭，保留铸门目标，不改派采黑曜石")
+            if (reason := _night_shelter_reason(state)) and (shelter := self._try_make("night_shelter", {}, state)):
+                return PlanDecision(shelter, "rule", reason, objective_deferred=True)
+            return PlanDecision(None, "idle", "等待天亮后补铸门点火用铁锭",
                                 objective_deferred=True, idle_wake_on="day")
         return None
 
@@ -4974,7 +4986,7 @@ class RulePlanner:
             return wait
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
-        if (wait := self._focused_lava_dawn_wait(state)) is not None:
+        if (wait := self._focused_lava_chain_dawn_wait(state)) is not None:
             return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
             return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
@@ -6663,7 +6675,7 @@ class RulePlanner:
             if shelter_fallback is not None:
                 return shelter_fallback
 
-            if (wait := self._focused_lava_dawn_wait(state)) is not None:
+            if (wait := self._focused_lava_chain_dawn_wait(state)) is not None:
                 return wait
 
             post_diamond_surface = (

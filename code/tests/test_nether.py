@@ -366,6 +366,74 @@ class NetherContractTests(unittest.TestCase):
         self.assertTrue(build.args["first_touch"])
         self.assertFalse(build.args["strict_preflight"])
 
+    def test_focused_portal_prepares_ignition_before_mining_a_frame_for_a_known_pool(self):
+        # ep-001075 started with both filled buckets and a diamond pick, but no ignition.
+        world = NetherWorld(items={_PICK: 1, "iron_pickaxe": 1, "water_bucket": 1, "lava_bucket": 1,
+                                   "cobblestone": 64, "furnace": 1, "coal": 17, "diamond": 1})
+        world.st.update(is_day=True, health=12.48, food=13)
+        _, state = world.session()
+        memo = memo_for(state)
+        anchor = (12, 63, 0)
+        memo.record_landmark("surface_lava", anchor)
+        planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/lava_bucket",
+                                                "minecraft:story/mine_diamond"})
+
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        self.assertEqual((supply.name, supply.args["count"]), ("smelt_iron", 1))
+
+        world.items["iron_ingot"] = 1
+        state.set_inventory(world.inventory())
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(supply, GatherFlint, reason)
+
+        world.items.update(iron_ingot=0, flint_and_steel=1)
+        state.set_inventory(world.inventory())
+        build, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+        self.assertTrue(build.args["first_touch"])
+        self.assertFalse(build.args["build_only"])
+
+    def test_focused_portal_does_not_mine_obsidian_while_ignition_iron_waits_for_day(self):
+        world = NetherWorld(items={_PICK: 1, "iron_pickaxe": 1, "water_bucket": 1, "lava_bucket": 1,
+                                   "cobblestone": 64, "furnace": 1, "coal": 17})
+        world.st.update(is_day=False, health=12.48, food=13)
+        _, state = world.session()
+        memo_for(state).record_landmark("surface_lava", (12, 63, 0))
+        planner = RulePlanner(target_goal="enter_the_nether")
+
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNone(skill, reason)
+
+        decision = planner.choose_for_objective(state)
+        if decision.skill is None:
+            self.assertEqual(decision.idle_wake_on, "day", decision.reason)
+            self.assertTrue(decision.objective_deferred, decision.reason)
+        else:
+            self.assertEqual(decision.skill.name, "night_shelter", decision.reason)
+
+        world.st["is_day"] = True
+        state.set_status(world.status())
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        self.assertEqual((supply.name, supply.args["count"]), ("smelt_iron", 1))
+
+    def test_focused_portal_keeps_obsidian_route_when_ignition_has_no_usable_pool(self):
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1, "lava_bucket": 1})
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        anchor = (12, 63, 0)
+        memo.record_landmark("surface_lava", anchor)
+        memo.cool_cast_anchor(anchor, reason="unreachable")
+        memo.record_landmark("lava_source", (3, 63, 2), dimension="the_nether")
+
+        skill, reason = RulePlanner().for_objective("enter_the_nether").expand_objective_skill(state)
+        self.assertIsInstance(skill, MineObsidian, reason)
+        self.assertFalse(skill.args["fill_bucket"])
+        self.assertEqual(skill.args["count"], 10)
+
     def test_focused_portal_fills_empty_bucket_at_surface_before_casting(self):
         world = NetherWorld(items=_departure_supplies(obsidian=0, bucket=1))
         world.st["is_day"] = True

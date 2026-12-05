@@ -366,7 +366,8 @@ def choose_hunger_guard(rules, state: State, *, st: Mapping | None = None, shelt
             card_hit("C-1549", "残血无粮，短探仍不可用，派扇区外迁寻粮")
             return PlanDecision(survey, "rule", "残血无粮：短探不可用，分扇区外迁寻粮",
                                 objective_deferred=True, environment_recovery=True)
-        if day_safe:
+        if day_safe and float(st.get("food", 0)) > 0:
+            card_hit("C-1579", "白天安全且仍有饱食，补粮和两条外迁受阻后交回常规作业")
             card_hit("C-1555", "白天 16 格无敌但补粮/换位/外迁都派不出：不再空等，交回常规作业")
             return None
         if misses >= _COVER_MISS_LIMIT:

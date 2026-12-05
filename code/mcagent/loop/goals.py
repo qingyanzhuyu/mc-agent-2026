@@ -121,6 +121,10 @@ PORTAL_CHAIN_GOALS = frozenset(("form_obsidian", "enter_the_nether"))
 PORTAL_ARMOR_RETRY_S = 60.0
 PORTAL_OBSIDIAN_COUNT = 10
 _PORTAL_OBSIDIAN_STOCK = f"obsidian>={PORTAL_OBSIDIAN_COUNT}"
+_PORTAL_IGNITER_INPUT = "flint_and_steel|fire_charge>=1"
+_PORTAL_FLINT_SUPPLY = ("flint|flint_and_steel|fire_charge>=1", "gather_flint", ())
+_PORTAL_IGNITION_IRON = ("iron_ingot|flint_and_steel|fire_charge>=1", "smelt_iron", (("count", 1),))
+_PORTAL_CRAFT_IGNITER = (_PORTAL_IGNITER_INPUT, "craft_iron_gear", (("item", "flint_and_steel"),))
 _OBSIDIAN_BUCKET_SUPPLY = ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),))
 _OBSIDIAN_WATER_SUPPLY = ("water_bucket>=1", "mine_obsidian", (("fill_bucket", True),))
 _BUCKET_KIT_INPUT = f"{'|'.join(BUCKET_KIT_ITEMS)}>={BUCKET_KIT_SIZE}"
@@ -261,6 +265,8 @@ class GoalSpec:
             if memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state):
                 card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
                 return ()
+            if portal_cast_needs_ignition(state):
+                return ()  # Ignition is a casting input, not a prerequisite to mine a frame.
             if _portal_cast_prep_iron(state) is not None:
                 return ()  # Iron for the cast kit is a live material deficit, not a mining advancement.
             if bare(state.st.get("dimension") or "overworld") == "overworld" and obsidian_pick_ready(state):
@@ -336,6 +342,10 @@ class GoalSpec:
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
         if (self.id == "enter_the_nether" and not self.prereq_items
                 and not memo_for(state).has_active_portal(dimension="overworld")):
+            if portal_cast_needs_ignition(state):
+                card_hit("C-1579", "有水桶和可用岩浆线索，优先补点火物，不先采十块黑曜石")
+                return replace(self, prereq_items=(_PORTAL_IGNITER_INPUT,),
+                               gather_fallbacks=(_PORTAL_IGNITION_IRON, _PORTAL_FLINT_SUPPLY, _PORTAL_CRAFT_IGNITER))
             iron = _portal_cast_prep_iron(state)
             if iron is not None and (shortfall := iron - state.count("iron_ingot")) > 0:
                 need = f"iron_ingot>={iron}"
@@ -387,6 +397,16 @@ class GoalSpec:
 def _nether_bunker_ready(memo: WorldResourceMemo) -> bool:
     camp = memo.get_camp(dimension="the_nether")
     return isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1
+
+
+def portal_cast_needs_ignition(state: State) -> bool:
+    return (
+        state.ready and not state.inventory_dirty and state.world_scope()[0] == "overworld"
+        and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+        and state.count("water_bucket") > 0 and (lava := state.count("lava_bucket")) > 0
+        and portal_igniter(state) is None and not (state.count("flint") and state.count("iron_ingot"))
+        and (lava >= PORTAL_OBSIDIAN_COUNT or bool(lava_anchors(state)))
+    )
 
 
 def _portal_cast_prep_iron(state: State) -> int | None:
@@ -1033,9 +1053,7 @@ GOALS: tuple[GoalSpec, ...] = (
         done_advancements=("minecraft:story/enter_the_nether",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("flint|flint_and_steel|fire_charge>=1", "gather_flint", ()),
-            ("iron_ingot|flint_and_steel|fire_charge>=1", "smelt_iron", (("count", 1),)),
-            ("flint_and_steel|fire_charge>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
+            _PORTAL_FLINT_SUPPLY, _PORTAL_IGNITION_IRON, _PORTAL_CRAFT_IGNITER,
         ),
         budget_s=240.0,
         est_cost_s=95.0,
@@ -4044,7 +4062,16 @@ def rank_actionable_goals(
     actionable_chains: list[tuple[GoalSpec, list[GoalSpec], Optional[str]]] = []
     node_dependents: dict[str, set[str]] = {}
     node_downstream_score: dict[str, int] = {}
+    portal_goal = by_id.get("enter_the_nether")
+    ignition_focus = (
+        target_ids == {"enter_the_nether"} and portal_goal is not None
+        and portal_goal.prereq_items == (_PORTAL_IGNITER_INPUT,)
+    )
     for spec in active_goals:
+        if ignition_focus and spec.id not in target_ids:
+            # The static focus closure still contains frame mining and its ancestors.
+            # Don't run them as independent goals when the live cast route supersedes them.
+            continue
         g = by_id[spec.id]
         prep = focus_preps.get(g.id)
         if prep and (g.id in suspended_goals or is_goal_stopped_out(g, ep_goal_fails, ep_goal_elapsed)):

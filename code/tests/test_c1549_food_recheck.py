@@ -167,6 +167,19 @@ class HungerGuardFoodRecheckTests(unittest.TestCase):
             decision = choose_hunger_guard(rules, state)
         self.assertIsNone(decision, getattr(decision, "reason", ""))
 
+    def test_blocked_relocation_routes_keep_food_recheck_at_zero_food(self):
+        world, state, rules = self._world()
+        world.st["food"] = 0
+        state.set_status(world.status())
+        rules._food_search.scout_retry = ("overworld", 60.0)
+        rules._food_search.survey_retry = ("overworld", 60.0)
+
+        decision = choose_hunger_guard(rules, state)
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.idle_wake_on, "food_recheck")
+        self.assertTrue(decision.env_stalled)
+
 
 if __name__ == "__main__":
     unittest.main()
