@@ -342,6 +342,67 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
     return False
 
 
+def _unstick_shallow_surface(ex, state, st):
+    from . import nav_control
+    from .escape import _exec_step, _find_step_cell, _water_escape_active, _water_place_reachable
+    from .items import pick_placeable, total_placeable
+    from .tunnel_seal import protected_tunnel_seal
+    from .voxel_cache import voxel_cache_for
+    from .world_memo import memo_for
+
+    scope = state.world_scope(), state.connection_epoch, state.damage_epoch
+    dim = scope[0][0]
+
+    def swimming(status):
+        return (_water_escape_active(status, dim) and status.get("in_water") and not status.get("submerged")
+                and not status.get("in_vehicle") and not status.get("dimension_changing"))
+
+    pos = _valid_pos(st.get("pos"))
+    if pos is None or not swimming(st):
+        return False
+    if nav_control.available(ex):
+        state.refresh_inventory(ex.client)
+        if total_placeable(state):
+            st = state.refresh_status(ex.client, max_age_s=0)
+            pos = _valid_pos(st.get("pos"))
+            if scope != (state.world_scope(), state.connection_epoch, state.damage_epoch):
+                return False
+            if pos is None or not swimming(st):
+                return nav_control.on_dry_ground(ex, st)
+            item = pick_placeable(state)
+            cache = voxel_cache_for(state)
+            cell = _find_step_cell(ex, state, st, cache, dim, set())
+            memo = memo_for(state)
+            seal = protected_tunnel_seal(state)
+            if (cell is not None and cell[1] == math.floor(pos[1])
+                    and not memo.is_blocked(cell, dimension=dim)
+                    and not memo.is_near_void_edge(cell, dimension=dim, margin=3)
+                    and (seal is None or cell not in seal.cells)
+                    and _water_place_reachable(ex, st, pos, cell)):
+                card_hit("C-1630", "浅水登岸寻路停滞，放实心垫脚后短控上岸")
+                placed = yield from _exec_step(
+                    "place", lambda: ex.place(item, pos=list(cell), retries=0, stop_on=("hurt", "death")),
+                    on_ok=lambda: cache.invalidate(cell, dimension=dim), item=item, pos=list(cell),
+                    reason="shallow_surface_unstick",
+                )
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if scope != (state.world_scope(), state.connection_epoch, state.damage_epoch):
+                    return False
+                if nav_control.on_dry_ground(ex, st):
+                    return True
+                if placed and swimming(st) and (current := _valid_pos(st.get("pos"))) is not None:
+                    tread = (cell[0], cell[1] + 1, cell[2])
+                    if nav_control.shallow_banks(ex, st, block_cell(current)).get(tread) == 1:
+                        if (yield from nav_control.control_shallow_bank(ex, state, current, {tread: 1})):
+                            return True
+                    st = _state_dict(state)
+    if scope == (state.world_scope(), state.connection_epoch, state.damage_epoch) and swimming(st):
+        if (yield from try_low_roof_exit(ex, state, st)):
+            card_hit("C-1630", "浅水登岸失败后就地清开低顶岸口，已确认登岸")
+            return True
+    return False
+
+
 @register
 class EmergencyEscape(Skill):
     name = "emergency_escape"
@@ -572,7 +633,7 @@ class EmergencyEscape(Skill):
             local_shore = None
             if intent == "surface" and shallow is not None and escape_step is not None:
                 local_shore = yield from shallow_water.recover_shallow_shore(ex, state, st, shallow)
-            if local_shore is not None:
+            if local_shore:
                 ok = local_shore
             elif escape_step is not None:
                 if intent == "surface":
@@ -633,6 +694,14 @@ class EmergencyEscape(Skill):
                     state.refresh_status(ex.client, max_age_s=0)
             if intent == "surface":
                 st = _state_dict(state)
+                shallow_unstick = (not ok and isinstance(state, State)
+                                   and st.get("in_water") and not st.get("submerged"))
+                if shallow_unstick:
+                    ok = yield from _unstick_shallow_surface(ex, state, st)
+                    st = _state_dict(state)
+                    if ok:
+                        local_shore = None
+                        self._cooling_resurface_stalled = False
                 # Covered-air and horizontal recovery are explicit L2 successes.
                 # A first cooldown resurface only restores air; a fallback jump proves no landing.
                 if (night_surface and self._surface_from_below and not self._night_open_water
@@ -653,7 +722,7 @@ class EmergencyEscape(Skill):
                 if isinstance(state, State) and repeated_shore_failure(
                     state, shore_site, st,
                     failed=bool(reason and (self._night_open_water or not self._surface_from_below)),
-                ) and (yield from try_low_roof_exit(ex, state, st)):
+                ) and not shallow_unstick and (yield from try_low_roof_exit(ex, state, st)):
                     st = _state_dict(state)
                     self._cooling_resurface_stalled = False
                     ok = True

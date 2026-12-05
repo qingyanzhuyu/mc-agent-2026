@@ -36,7 +36,7 @@ class CastShallowWaterTests(unittest.TestCase):
             ({}, 12, None, ("surface", "in_water_night")),
             ({}, None, object(), ("surface", "in_water_recent_hurt")),
             ({"oxygen": 11}, None, None, ("surface", "in_water_night")),
-            ({"on_ground": False}, None, None, ("surface", "in_water_night")),
+            ({"on_ground": False, "pos": [0.5, 40.2, 0.5]}, None, None, None),
             ({"submerged": True}, None, None, ("surface", "submerged")),
             ({"pos": [0.5, 64, 0.5]}, None, None, ("surface", "in_water_night")),
         ):

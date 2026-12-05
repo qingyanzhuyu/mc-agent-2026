@@ -571,7 +571,7 @@ def _extract_escape_intent(
     shallow_night_water = False
     water_hostile = None
     if (night_water and st.get("in_water") and not st.get("in_vehicle") and not st.get("submerged")
-            and st.get("on_ground") is True and not st.get("in_lava")
+            and not st.get("in_lava")
             and type(oxygen := st.get("oxygen")) in (int, float) and math.isfinite(oxygen) and oxygen >= 12
             and (pos := st.get("pos")) and (pos[1] < 50 or is_underground(state))
             and not state.get_recent_hurt(max_age_s=6.0)):
@@ -664,7 +664,10 @@ def _extract_escape_intent(
         if night_water:
             if not shallow_night_water:
                 return "surface", "in_water_night"
-            card_hit("C-1625", "地下夜间浅水站立，氧气充足且无伤无近敌，不派登岸")
+            if st.get("on_ground") is True:
+                card_hit("C-1625", "地下夜间浅水站立，氧气充足且无伤无近敌，不派登岸")
+            elif record_night_water:
+                card_hit("C-1630", "地下夜间浅水轻浮且呼吸安全，不派登岸")
         elif isinstance(hostile, Mapping) and hostile:
             try:
                 hdist_w = float(hostile.get("dist", 99.0))
@@ -3261,6 +3264,20 @@ class RulePlanner:
                     and not portal_frame_supplied(state)):
                 card_hit("C-1608", "跳过浇筑捷径，等待钻石护体进度与钻石镐")
                 return None, "先完成钻石护体和钻石镐，再准备下界门", None
+            if (goal.id == "enter_the_nether" and not args.get("build_only")
+                    and state.world_scope()[0] == "overworld"
+                    and not (memo := memo_for(state)).has_active_portal(dimension="overworld")
+                    and memo.portal_obsidian_target() == PORTAL_OBSIDIAN_COUNT
+                    and (need := self._portal_obsidian_gather_count(state)) > (stock := state.count("obsidian"))):
+                supply, why, remaining = self._diagnose_skill(MineObsidian.name, {"count": need}, state)
+                if supply is not None:
+                    reason = f"建门前先补齐 {need} 块黑曜石"
+                    if not probe and need > PORTAL_OBSIDIAN_COUNT:
+                        card_hit("C-1630", "建门前有附魔台缺口，先补齐 14 块黑曜石再造门")
+                    return supply, reason, None
+                key = MineObsidian(count=need).cooldown_key(state)
+                if stock < PORTAL_OBSIDIAN_COUNT or (remaining is None and self.environment_block(key) is None):
+                    return None, why, remaining
             supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:
                 return supply, reason, None
