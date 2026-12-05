@@ -75,6 +75,7 @@ from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     focused_nether_entry_ready, nether_blast_block_shortfall, nether_preflight_missing,
 )
+from ..skills.nether_portal_recovery import needs_surface_portal_cast
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
@@ -2096,6 +2097,8 @@ class RulePlanner:
 
     @staticmethod
     def _requires_surface_skill(name: str, state: State, args: Mapping | None = None) -> bool:
+        if name == "build_and_enter_portal":
+            return needs_surface_portal_cast(state)
         if name == "manage_camp_chest" and args:
             mode = args.get("mode")
             if (mode == FIELD_STASH_MODE or (mode == "withdraw" and args.get("item", "auto") != "auto")

@@ -1,22 +1,103 @@
 """Choose a natural pool sill or a dry, bucket-fed portal worksite."""
 
+from math import dist
+
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .field import scan_blocks
+from .field import LocalMoveMiss, move_local, scan_blocks
 from .iron_lava import observe_lava_source
 from .items import best_pickaxe
 from .landmark_nav import LandmarkRouteBlocked, _ROUTE_COOLDOWN_S
 from .mine_return import ensure_crafting_table_ready
+from .nether_cast import cast_supplied
 from .nether_cast_access import UnstableLavaBank, approach_lava_pool, lava_anchors
 from .nether_mining import _obsidian_underground, _work_standing
 from .nether_portal import _cast_portal_frame_from_lava, build_shaped_portal
 from .nether_portal_site import local_portal_anchors, portal_failure
-from .nether_site import _cell, _pos, _standing
+from .nether_site import OBSIDIAN, _above, _cell, _center, _pos, _standable, _standing
 from .recipes import RECIPES, craft_recipe
+from .surface_return import is_underground
+from .world_memo import memo_for
+
+_CAST_SITE_RADIUS = 24
+_CAST_SITE_MIN_SOURCE = 8.0
+_CAST_SITE_LIMIT = 3
+# Level natural ground only; gravity blocks and fluids must not carry the frame.
+_CAST_SITE_GROUND = frozenset({
+    "grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol", "moss_block", "stone",
+    "andesite", "diorite", "granite", "tuff", "calcite", "deepslate", "snow_block", "mud", "clay",
+    "sandstone", "red_sandstone", "terracotta",
+})
 
 
 def _distance_squared(a, b):
     return sum((x - y) ** 2 for x, y in zip(a, b))
+
+
+def needs_surface_portal_cast(state) -> bool:
+    """Whether a frame without obsidian must be cast from an overworld pool reached on the surface.
+
+    Inside a closed mine there is no sill to pour on and the shore approach cannot leave the
+    pit; climbing out first is the only route that reaches a pool or hauls lava to level ground.
+    """
+    if state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld"):
+        return False
+    if not is_underground(state) or not cast_supplied(state):
+        return False
+    pos = state.st.get("pos")
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        return False
+    if any(_distance_squared(anchor, pos) <= _CAST_SITE_RADIUS ** 2 for anchor in lava_anchors(state)):
+        return False
+    card_hit("C-1502", "无黑曜石门框且近场无岩浆，建门前先返地表")
+    return True
+
+
+def dry_cast_sites(ex, state, sources, *, limit=_CAST_SITE_LIMIT):
+    """Level dry stances 8–24 m off a known pool, nearest first, for a bucket-fed frame."""
+    origin = _pos(state.st)
+    found = scan_blocks(ex, state, tuple(_CAST_SITE_GROUND), radius=_CAST_SITE_RADIUS, limit=64)["blocks"]
+    candidates = []
+    for row in found:
+        stand = _above(_cell(row["pos"]))
+        if (abs(stand[1] - origin[1]) > 2
+                or any(_distance_squared(stand, source) <= _CAST_SITE_MIN_SOURCE ** 2 for source in sources)):
+            continue
+        candidates.append(stand)
+    sites, probes = [], 0
+    for stand in sorted(dict.fromkeys(candidates), key=lambda cell: dist(origin, _center(cell))):
+        if probes >= 12 or len(sites) >= limit:
+            break
+        probes += 1
+        if not _standable(ex, stand):
+            continue
+        if not _work_standing(ex, {**state.st, "pos": _center(stand)}, force=True):
+            continue
+        sites.append(stand)
+    return sites
+
+
+def cast_from_dry_site(ex, state, sources):
+    """Carry remembered lava to a level dry stance when the steep shore has no sill frame."""
+    sources = tuple(sources) or tuple(lava_anchors(state))
+    for stand in dry_cast_sites(ex, state, sources):
+        before = state.refresh_status(ex.client, max_age_s=0)
+        health, hurt_at = before.get("health", 20), state.last_hurt_at
+        try:
+            yield from move_local(ex, state, _center(stand), rng=0, max_distance=_CAST_SITE_RADIUS,
+                                  require_move=True, stop_on=("hurt", "death"))
+        except (LocalMoveMiss, Replan):
+            continue
+        after = state.refresh_status(ex.client, max_age_s=0)
+        if (_cell(_pos(after)) != stand or after.get("health", 20) < health
+                or state.last_hurt_at > hurt_at or state.safety_intent or state.get_active_escape()
+                or not _work_standing(ex, after, force=True)):
+            continue
+        result = yield from build_shaped_portal(ex, state, stand, cast=True, open_rear=True, sources=None)
+        if result is not None:
+            card_hit("C-1502", f"池岸八格内无门位，移到 {stand} 干地桶运岩浆铸门")
+            return result
+    return None
 
 
 def prepare_portal_buckets(ex, state):
@@ -134,15 +215,27 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
         return (yield from _cast_portal_frame_from_lava(ex, state, start))
     except EnvBlocked as err:
         if err.missing_predicate == "safe_portal_site":
-            if hauling and can_cast_locally and (start != departure or not tried_open):
+            if hauling and can_cast_locally:
                 if sources is None:
                     sources = _nearby_sources(ex, state, start)
-                card_hit("C-1350", "池岸天然门位未找到，首轮在已核验干地试露背门位"
-                         if sources else "无近场岩浆源，首轮在已核验干地试露背桶运门位")
-                result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,
-                                                        sources=sources or None)
-                if result is not None:
-                    return result
+                if start != departure or not tried_open:
+                    card_hit("C-1350", "池岸天然门位未找到，首轮在已核验干地试露背门位"
+                             if sources else "无近场岩浆源，首轮在已核验干地试露背桶运门位")
+                    result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,
+                                                            sources=sources or None)
+                    if result is not None:
+                        return result
+                if sources:
+                    # C-1502: the eight-block sill window rejected every frame; the same dry
+                    # shore may still carry a bucket-fed frame farther from the lava.
+                    result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,
+                                                            sources=None)
+                    if result is not None:
+                        card_hit("C-1502", "池岸八格内无门位，改在近场干地桶运岩浆铸门")
+                        return result
+                    result = yield from cast_from_dry_site(ex, state, sources)
+                    if result is not None:
+                        return result
             raise portal_failure("没找到平地", err) from err
         if route_blocked is not None and err.missing_predicate == "portal_lava_sources":
             card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")
