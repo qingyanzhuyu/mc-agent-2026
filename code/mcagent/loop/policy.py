@@ -3275,28 +3275,35 @@ class RulePlanner:
                 return None, "先完成钻石护体和钻石镐，再准备下界门", None
             if (goal.id == "enter_the_nether" and not args.get("build_only")
                     and state.world_scope()[0] == "overworld"
-                    and not (memo := memo_for(state)).has_active_portal(dimension="overworld")
-                    and memo.portal_obsidian_target() == PORTAL_OBSIDIAN_COUNT
-                    and (need := self._portal_obsidian_gather_count(state)) > (stock := state.count("obsidian"))):
-                supply, why, remaining = self._diagnose_skill(MineObsidian.name, {"count": need}, state)
-                if supply is not None:
-                    reason = f"建门前先补齐 {need} 块黑曜石"
-                    if not probe and need > PORTAL_OBSIDIAN_COUNT:
-                        card_hit("C-1630", "建门前有附魔台缺口，先补齐 14 块黑曜石再造门")
-                    return supply, reason, None
-                if stock < PORTAL_OBSIDIAN_COUNT:
-                    return None, why, remaining
-                if (memo.query("obsidian", include_unreachable=True) or memo.lava_candidates()
-                        or any(pool.status == "bad" for pool in memo.lava_pools(include_unavailable=True))):
-                    if not probe and remaining is not None:
-                        card_hit("C-1631", "仍有黑曜石或岩浆线索，等待补满 14 块的采集冷却")
-                    return None, why, remaining
+                    and not (memo := memo_for(state)).has_active_portal(dimension="overworld")):
+                need = self._portal_obsidian_gather_count(state)
+                effective = self._effective_portal_obsidian(state)
+                stock = state.count("obsidian")
+                if effective < need and (effective == stock or not needs_surface_portal_cast(state)):
+                    count = stock + need - effective
+                    supply, why, remaining = self._diagnose_skill(MineObsidian.name, {"count": count}, state)
+                    if supply is not None:
+                        reason = f"建门前先补齐 {need} 块黑曜石"
+                        if not probe and count < need:
+                            card_hit("C-1635", f"已放置黑曜石折算后只补包内至 {count} 块")
+                        if not probe and need > PORTAL_OBSIDIAN_COUNT:
+                            card_hit("C-1630", "建门前有附魔台缺口，先补齐 14 块黑曜石再造门")
+                        return supply, reason, None
+                    if stock < memo.portal_obsidian_target():
+                        return None, why, remaining
+                    if (memo.query("obsidian", include_unreachable=True) or memo.lava_candidates()
+                            or any(pool.status == "bad" for pool in memo.lava_pools(include_unavailable=True))):
+                        if not probe and remaining is not None:
+                            card_hit("C-1631", "仍有黑曜石或岩浆线索，等待补满 14 块的采集冷却")
+                        return None, why, remaining
+                elif not probe and stock < need <= effective:
+                    card_hit("C-1635", "半成品门框计入备料上限，跳过建门前额外采矿")
             supply, reason, args = self._apply_nether_preflight(state, goal.skill, args, probe=probe)
             if supply is not None:
                 return supply, reason, None
         if (goal.id == "form_obsidian" and args.get("count", 1) == 1 and not args.get("fill_bucket")
                 and self._portal_stock_pending(state) and obsidian_pick_ready(state)):
-            count = self._portal_obsidian_gather_count(state)
+            count = self._portal_obsidian_gather_count(state) + state.count("obsidian") - self._effective_portal_obsidian(state)
             args = {**args, "count": count}
             if not probe:
                 card_hit("C-1077", f"黑曜石首趟直取 {PORTAL_OBSIDIAN_COUNT} 块门框用料")
@@ -3413,14 +3420,26 @@ class RulePlanner:
             return PORTAL_OBSIDIAN_COUNT + ENCHANT_TABLE_OBSIDIAN_COUNT
         return PORTAL_OBSIDIAN_COUNT
 
+    @staticmethod
+    def _effective_portal_obsidian(state: State) -> int:
+        return state.count("obsidian") + sum(
+            len(row.cells) for row in memo_for(state).partial_portals(dimension="overworld")
+        )
+
     def _night_portal_obsidian_need(self, state: State, *, underground_only: bool = False) -> int | None:
-        if (self._post_diamond_quota(state) is None
-                or not _night_mine_goal_pending(self, state, "enter_the_nether")
-                or state.count("obsidian") >= (need := self._portal_obsidian_gather_count(state))):
+        if self._post_diamond_quota(state) is None or not _night_mine_goal_pending(self, state, "enter_the_nether"):
             return None
+        need = self._portal_obsidian_gather_count(state)
+        stock = state.count("obsidian")
+        effective = self._effective_portal_obsidian(state)
+        if effective >= need:
+            if stock < need:
+                card_hit("C-1635", "半成品门框已补足备料上限，夜间不再补采黑曜石")
+            return None
+        count = stock + need - effective  # MineObsidian takes a carried inventory target.
         if not underground_only and obsidian_work_hint(state):
-            return need
-        return need if is_underground(state) and underground_obsidian_lead(state) else None
+            return count
+        return count if is_underground(state) and underground_obsidian_lead(state) else None
 
     def _try_night_portal_obsidian(self, state: State, need: int) -> Optional[Skill]:
         if ((state.hp >= 12.0 or is_underground(state))
@@ -4347,16 +4366,19 @@ class RulePlanner:
 
     def _portal_stock_pending(self, state: State) -> bool:
         portal = self.ledger_map.get("enter_the_nether")
-        return (
+        pending = (
             portal is not None and state.world_scope()[0] == "overworld"
             and portal.id not in self._abandoned_goals and portal.id not in self._hub_suspensions
             and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
-            and memo_for(state).portal_obsidian_target() == PORTAL_OBSIDIAN_COUNT
             and ((not self.target_goal or self._autonomous_target) and portal.stage in self.include_stages
                  or portal.id in normalize_goal_ids(self.target_goal))
             and not is_goal_achieved(portal, state, self.completed_advancements)
             and not memo_for(state).has_active_portal(dimension="overworld")
         )
+        if pending and self._effective_portal_obsidian(state) >= PORTAL_OBSIDIAN_COUNT:
+            card_hit("C-1635", "已放置门框计入备料，不扩大发现黑曜石的派工数量")
+            return False
+        return pending
 
     def _portal_step_cooling(self, goal: GoalSpec, state: State) -> bool:
         ready = all(check_item_expr(state, expr) for expr in goal.prereq_items)

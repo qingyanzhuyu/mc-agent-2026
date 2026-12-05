@@ -32,13 +32,25 @@ _HAZARDS = _FLUID | {"", "unknown", "void_air", "fire", "soul_fire", "powder_sno
 _FALLING = frozenset({"gravel", "sand", "red_sand", "suspicious_gravel", "suspicious_sand"})
 _CUTTABLE = frozenset({"netherrack", "basalt", "smooth_basalt", "blackstone", "soul_soil",
                        "crimson_nylium", "warped_nylium", "cobblestone", "stone", _DEBRIS, *_BYPRODUCTS})
-_SUPPORT = _CUTTABLE | {"bedrock", "obsidian", "crying_obsidian", "polished_blackstone", "nether_bricks"}
-_CUT_GEOMETRY = _AIR | _CUTTABLE | {"occluded"}
+_SUPPORT = _CUTTABLE | {
+    "bedrock", "obsidian", "crying_obsidian", "polished_blackstone", "nether_bricks", "soul_sand", "glowstone",
+}
+_CUT_GEOMETRY = _AIR | _CUTTABLE | {"occluded", "gravel"}
 _FLOOR_GEOMETRY = _SUPPORT | {"occluded"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _DIRECTIONS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _STOP_ON = ("hurt", "death")
 _LOCAL_CUT_ERRORS = frozenset({"protected_region", "dig_unconfirmed", "out_of_reach"})
+_SOFT_ROCK = frozenset({
+    "netherrack", "crimson_nylium", "warped_nylium", "soul_soil", "nether_quartz_ore", "cobblestone", "stone",
+})
+_SOFT_PICKS = ("stone_pickaxe", "copper_pickaxe", "iron_pickaxe")
+
+
+def _tread(pos) -> Cell:
+    x, y, z = block_cell(pos)
+    # Soul sand's collision surface is one eighth of a block below the nominal tread.
+    return (x, y + 1, z) if pos[1] - y == 0.875 else (x, y, z)
 
 
 def _above(cell: Cell, dy: int) -> Cell:
@@ -51,15 +63,19 @@ def _faces(cell: Cell):
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
 
 
-def debris_pick(inventory: dict) -> str | None:
+def _durable_pick(inventory: dict, order: tuple[str, ...]) -> str | None:
     held = inventory.get("held") or {}
     held_name = bare(held.get("name"))
-    for pick in DIAMOND_OR_BETTER_PICK_ORDER:
+    for pick in order:
         # A named /dig keeps the currently held instance if its name matches (§4.2).
         stacks = (held,) if pick == held_name else inventory.get("items") or ()
         if any(bare(stack.get("name")) == pick and (stack_remaining_durability(stack) or 0) > 1 for stack in stacks):
             return pick
     return None
+
+def debris_pick(inventory: dict) -> str | None:
+    return _durable_pick(inventory, DIAMOND_OR_BETTER_PICK_ORDER)
+
 
 
 class _Excavation:
@@ -76,7 +92,7 @@ class _Excavation:
                 or any(st.get(key) for key in ("on_fire", "in_lava", "in_water", "submerged", "in_vehicle"))):
             raise Replan("下界采掘环境、生命值或避险状态变化")
         if not st.get("pos") or (expected is not None and
-                                (st.get("on_ground") is not True or block_cell(st["pos"]) != expected)):
+                                (st.get("on_ground") is not True or _tread(st["pos"]) != expected)):
             raise Replan("下界采掘未确认干燥落脚点")
         return st
 
@@ -94,6 +110,12 @@ class _Excavation:
             return pick
         raise Replan("钻石镐或下界合金镐耐久不足，停止开凿")
 
+    def _soft_pick(self, name: str) -> str:
+        if name in _SOFT_ROCK:
+            if pick := _durable_pick(self.state.refresh_inventory(self.ex.client), _SOFT_PICKS):
+                return pick
+        return self._pick()
+
     def _dry(self, names, cells) -> bool:
         dry = True
         for cell in cells:
@@ -104,16 +126,16 @@ class _Excavation:
             dry &= name not in _HAZARDS
         return dry
 
-    def _dig(self, cell: Cell, name: str, st: dict):
-        pick = self._pick()
+    def _dig(self, cell: Cell, name: str, st: dict, *, collect: bool = False):
         if not can_reach_block(self.ex, st, cell, passable=_AIR, reject_waterlogged=True):
             return False
+        pick = self._soft_pick(name)
         category = ore_category(name)
         if category:
             record_ore_observations(self.state, ({"name": name, "pos": cell},))
         try:
             with track_local_mutation(self.ex, self.state, cell, dimension=self.scope[0]):
-                receipt = self.ex.dig(cell, tool=pick, collect=False, retries=0, stop_on=_STOP_ON)
+                receipt = self.ex.dig(cell, tool=pick, collect=collect, retries=0, stop_on=_STOP_ON)
         except Replan as exc:
             code, _ = failure(exc)
             if code not in _LOCAL_CUT_ERRORS:
@@ -121,7 +143,13 @@ class _Excavation:
             yield rec("dig", pos=cell, error_code=code)
             self._status(self.path[-1])
             return False
-        yield rec("dig", receipt, pos=cell, collect=False, reason="nether_debris_cut")
+        if pick in _SOFT_PICKS:
+            card_hit("C-1635", f"用 {pick} 开凿 {name}，保留钻石镐耐久")
+        if name == "gravel":
+            card_hit("C-1635", "清掉采掘通道中的砂砾，仍拒绝头顶落沙")
+        if collect:
+            card_hit("C-1635", "就地挖头顶残骸并请求主动拾取")
+        yield rec("dig", receipt, pos=cell, collect=collect, reason="nether_debris_cut")
         if (receipt.get("interrupted_by") or receipt.get("dimension_changed") or receipt.get("warning")
                 or (receipt.get("tool") and bare(receipt["tool"]) != pick)):
             raise Replan("下界采掘中断或工具不合格")
@@ -145,6 +173,8 @@ class _Excavation:
                 or any(names[c] not in _AIR for c in volume)):
             return False
         pos = foot_center(dest)
+        if names[floors[1]] == "soul_sand":
+            pos = (pos[0], pos[1] - 0.125, pos[2])
         receipt = self.ex.move_to(pos=pos, rng=0, timeout=4, retries=0, stop_on=_STOP_ON)
         step = rec("move_to", receipt, pos=pos, reason="nether_debris_step")
         try:
@@ -156,12 +186,14 @@ class _Excavation:
                    and monotonic() < deadline):
                 sleep(0.08)
                 st = self._status()
-            if (st.get("on_ground") is not True or block_cell(st["pos"]) != dest
+            if (st.get("on_ground") is not True or _tread(st["pos"]) != dest
                     or st.get("health", 20) < before.get("health", 20)):
                 raise Replan("下界采掘移动未安全落在已验证的目标格")
         except Replan:
             yield step
             raise
+        if any(names[c] in {"soul_sand", "glowstone"} for c in floors):
+            card_hit("C-1635", "已核验通过灵魂沙或荧石支撑的矿道")
         # A budget stop can close the generator at this yield. Keep the confirmed tread.
         if retrace:
             self.path.pop()
@@ -175,8 +207,12 @@ class _Excavation:
         return True
 
     def _confirm_pickup(self, dest: Cell, before: int):
-        deadline = monotonic() + 0.65
+        deadline = monotonic() + 1.5
+        extended = False
         while True:
+            if not extended and monotonic() >= deadline - 0.85:
+                card_hit("C-1635", "超过旧拾取窗口，继续核验远古残骸入包")
+                extended = True
             self._status(dest)
             refresh_inventory(self.ex, self.state)
             if self.state.count(_DEBRIS) > before:
@@ -210,7 +246,8 @@ class _Excavation:
             name = names[cell]
             if name in _AIR:
                 continue
-            if cell in self.reserved or name not in _CUTTABLE or not (yield from self._dig(cell, name, st)):
+            if (cell in self.reserved or (name not in _CUTTABLE and name != "gravel")
+                    or not (yield from self._dig(cell, name, st))):
                 return False
             opened = cell
             covered = names[roof] not in _AIR
@@ -254,7 +291,7 @@ class _Excavation:
                     before = self.state.count(_DEBRIS)
                     if (names.get(target) == _DEBRIS and self._dry(names, shell)
                             and names[_above(target, 1)] in _SUPPORT
-                            and (yield from self._dig(target, _DEBRIS, self._status(self.path[-1])))):
+                            and (yield from self._dig(target, _DEBRIS, self._status(self.path[-1]), collect=True))):
                         self._confirm_pickup(self.path[-1], before)
                         if self.state.count(_DEBRIS) >= self.count:
                             return
@@ -331,7 +368,7 @@ def retrace_debris_exit(ex, state, anchors, *, radius: int):
     """Walk an exact, same-life mining trail back towards an observed portal."""
     if not anchors:
         return False
-    here = block_cell(state.pos)
+    here = _tread(state.pos)
     current_gap = min(dist(here, anchor) for anchor in anchors)
     best = None
     for waypoints in recorded_mine_waypoints(state):
@@ -360,7 +397,7 @@ def excavate_debris(ex, state, st: dict, *, count: int, max_steps: int):
     refresh_inventory(ex, state)
     if state.count(_DEBRIS) >= count:
         return
-    start = block_cell(st["pos"])
+    start = _tread(st["pos"])
     mine = _Excavation(ex, state, [start], count=count)
     mine._status(start)
     mine._pick()

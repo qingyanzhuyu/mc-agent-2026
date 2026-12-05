@@ -8,7 +8,9 @@ from mcagent.skills import nether_portal
 from mcagent.skills.nether import BuildAndEnterPortal
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.nether_cast_access import approach_lava_pool
+from mcagent.skills.nether_portal_recovery import needs_surface_portal_cast
 from mcagent.skills.nether_portal_site import plan_worksite, prepare_worksite
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_nether import _arrive, _move
@@ -93,6 +95,20 @@ class PortalRecoveryTests(unittest.TestCase):
                 self.assertIn(tuple(last_tread), _apron(frame, front))
                 self.assertTrue(_backing(frame, front).isdisjoint(overworld))
                 self.assertEqual(actions.recovered, set(frame.ring))
+
+    def test_partial_portal_requires_surface_return_only_when_all_frames_are_high(self):
+        world, ex, state = self._world(items={"obsidian": 11}, extra={}, sources=())
+        memo = memo_for(state)
+        high = nether_portal.Frame((0, 47, 0), "x")
+        memo.record_partial_portal("overworld", high.base, high.axis, high.ring[:3], stand=(0, 47, -1))
+        self.assertFalse(needs_surface_portal_cast(state))
+        world.st["pos"] = [0.5, 35, 0.5]
+        state.refresh_status(ex.client, max_age_s=0)
+        remember_underground(state)
+        self.assertTrue(needs_surface_portal_cast(state))
+        low = nether_portal.Frame((0, 46, 5), "x")
+        memo.record_partial_portal("overworld", low.base, low.axis, low.ring[:3], stand=(0, 46, 4))
+        self.assertFalse(needs_surface_portal_cast(state))
 
     def test_partial_portal_spends_carried_obsidian_before_casting_exact_remainder(self):
         frame = nether_portal.Frame((-1, 64, -3), "x")

@@ -29,6 +29,7 @@ from .nether_site import (
     _standing, _walk,
 )
 from .recipes import RECIPES, craft_recipe
+from .sightline import feet_pos
 from .surface_return import is_underground
 from .world_memo import memo_for
 
@@ -50,12 +51,18 @@ def _distance_squared(a, b):
 def needs_surface_portal_cast(state) -> bool:
     """Whether the current underground portal job must finish on the surface.
 
-    With frame stock (including a remembered shell), try construction before surface
-    casting. The gallery still gets the first chance for a completely new frame.
+    A higher remembered shell takes priority over building a new underground frame.
+    The gallery still gets the first chance for a completely new frame.
     """
     if memo_for(state).has_active_portal(dimension="overworld"):
         return False
-    if memo_for(state).partial_portals(dimension="overworld"):
+    if rows := memo_for(state).partial_portals(dimension="overworld"):
+        # is_underground also validates the status position.
+        if is_underground(state):
+            y = feet_pos(state.st)[1]
+            if all(row.stand[1] - y >= 12 for row in rows):
+                card_hit("C-1635", "深层地下先返表，再去高处补造已记忆的半成品门")
+                return True
         return False
     if state.count(OBSIDIAN) >= 10:
         if not is_underground(state) or not gallery_exhausted(state):

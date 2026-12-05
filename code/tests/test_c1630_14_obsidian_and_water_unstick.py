@@ -6,6 +6,7 @@ from mcagent.loop.policy import GOAL_MAP, _extract_escape_intent
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.nether import MineObsidian
+from mcagent.skills.nether_portal import Frame
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -15,6 +16,29 @@ import test_portal_enchant_obsidian as portal_tests
 
 
 class PortalAndWaterTests(unittest.TestCase):
+    def test_counts_placed_obsidian_toward_day_and_night_stock(self):
+        goal = GOAL_MAP["enter_the_nether"]
+        for stock, expected in ((10, "mine_obsidian"), (11, "build_and_enter_portal")):
+            with self.subTest(stock=stock):
+                planner, state = portal_tests.PortalEnchantObsidianTests.setup_trip(
+                    self, "pending", obsidian=stock, water_bucket=1,
+                )
+                frame = Frame((0, 64, -3), "x")
+                memo_for(state).record_partial_portal(
+                    "overworld", frame.base, frame.axis, frame.ring[:3], stand=(0, 64, -2),
+                )
+                skill, reason, _ = planner._diagnose_goal_skill(goal, goal.args_dict, state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, expected)
+                with (patch.object(planner, "_post_diamond_quota", return_value=1),
+                      patch("mcagent.loop.policy._night_mine_goal_pending", return_value=True)):
+                    need = planner._night_portal_obsidian_need(state)
+                if stock == 10:
+                    self.assertEqual(skill.args["count"], 11)
+                    self.assertEqual(need, 11)
+                else:
+                    self.assertIsNone(need)
+
     def test_waits_for_fourteen_obsidian_while_either_lead_remains(self):
         goal = GOAL_MAP["enter_the_nether"]
         for lead in ("obsidian", "lava_source"):

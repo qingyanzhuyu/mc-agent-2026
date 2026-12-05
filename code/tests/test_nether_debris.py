@@ -28,6 +28,7 @@ class DebrisWorld(GridWorld):
         self.durability = durability
         self.ore_drops = set()
         self.ore_sightings = []
+        self.cuts = []
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -62,18 +63,24 @@ class DebrisWorld(GridWorld):
         if (name in {"bedrock", "lava"} or any(self.blocks.get((x + dx, y + dy, z + dz)) == "lava"
                                                for dx, dy, dz in _FACES)):
             raise AssertionError(f"unsafe cut {pos}")
-        if tool != "diamond_pickaxe" or self.durability <= 1:
-            raise AssertionError(f"dig with {tool=} {self.durability=}")
-        if collect:
-            raise AssertionError("excavation must not let dig pathfind to dropped items")
-        self.durability -= 1
-        if name == "ancient_debris":
+        if tool == "diamond_pickaxe":
+            if self.durability <= 1:
+                raise AssertionError(f"dig with {tool=} {self.durability=}")
+            self.durability -= 1
+        elif not self.items.get(tool) or name == "ancient_debris":
+            raise AssertionError(f"dig {name} with {tool=}")
+        if collect and (name != "ancient_debris" or (x, y - 2, z) != block_cell(self.st["pos"])):
+            raise AssertionError("only overhead debris may use active collection")
+        self.cuts.append((name, tool, collect))
+        if name == "ancient_debris" and not collect:
             self.ore_drops.add((x, z))
         return super().dig(pos, collect=collect, stop_on=stop_on)
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
         cx, cy, cz = block_cell(self.st["pos"])
+        cy = round(self.st["pos"][1])
         bx, by, bz = block_cell(pos)
+        by = round(pos[1])
         if (rng != 0 or abs(bx - cx) + abs(bz - cz) != 1 or abs(by - cy) > 1
                 or self.blocks.get((bx, by - 1, bz), "air") in ("air", "lava")
                 or any(self.blocks.get((bx, yy, bz), "air") != "air" for yy in range(by, max(cy, by) + 2))):
@@ -85,7 +92,8 @@ class DebrisWorld(GridWorld):
                                timeout=timeout, stop_on=stop_on)
 
     def landings(self):
-        return [block_cell(call["pos"]) for op, call in self.calls if op == "move_to"]
+        return [(math.floor(x), round(y), math.floor(z)) for op, call in self.calls if op == "move_to"
+                for x, y, z in (call["pos"],)]
 
 
 class DebrisPortalWorld(DebrisWorld):
@@ -112,6 +120,45 @@ class DebrisPortalWorld(DebrisWorld):
 
 
 class NetherDebrisTests(unittest.TestCase):
+    def test_uses_stone_for_soft_rock_and_crosses_gravel_over_safe_support(self):
+        world = DebrisWorld(15, ore=(2, 15, 0), edits={
+            (1, 16, 0): "gravel", (1, 14, 0): "soul_sand", (2, 14, 0): "glowstone",
+        })
+        world.items.update(stone_pickaxe=1, iron_pickaxe=1)
+        ex, state = world.session()
+        drive(MineAncientDebris(), ex, state)
+        self.assertIn((1, 15, 0), world.landings())
+        self.assertIn((2, 15, 0), world.landings())
+        self.assertIn(("gravel", "diamond_pickaxe", False), world.cuts)
+        self.assertIn(("netherrack", "stone_pickaxe", False), world.cuts)
+        self.assertNotIn(("netherrack", "diamond_pickaxe", False), world.cuts)
+        self.assertIn(("ancient_debris", "diamond_pickaxe", False), world.cuts)
+        self.assertEqual(state.count("ancient_debris"), 1)
+
+    def test_collects_overhead_debris_without_leaving_the_current_tread(self):
+        world = DebrisWorld(15, ore=(0, 17, 0), edits={(1, 18, 0): "air"})
+        ex, state = world.session()
+        clock = 0.0
+        inventory = world.inventory
+
+        def tick(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def delayed_inventory(*args, **kwargs):
+            snapshot = inventory(*args, **kwargs)
+            if clock < 0.85:
+                snapshot["items"] = [item for item in snapshot["items"] if item["name"] != "ancient_debris"]
+            return snapshot
+
+        with (patch.object(world, "inventory", side_effect=delayed_inventory),
+              patch("mcagent.skills.nether_debris.monotonic", side_effect=lambda: clock),
+              patch("mcagent.skills.nether_debris.sleep", side_effect=tick)):
+            drive(MineAncientDebris(), ex, state)
+        self.assertEqual(world.cuts, [("ancient_debris", "diamond_pickaxe", True)])
+        self.assertEqual(world.landings(), [])
+        self.assertEqual(state.count("ancient_debris"), 1)
+
     def test_reaches_y15_beyond_default_and_mines_a_newly_exposed_side_ore(self):
         ore = (31, 15, 1)
         gold, quartz = (26, 15, -1), (27, 16, 1)
