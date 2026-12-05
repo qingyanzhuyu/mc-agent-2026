@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
+from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision, RulePlanner
 from mcagent.loop.diamond_push import (
     FULL_DIAMOND_ARMOR, diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
 )
@@ -10,8 +10,10 @@ from mcagent.loop.goals import is_goal_achieved, rank_actionable_goals, survival
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import base, make
-from mcagent.skills.testing import CountingExecutor, GridWorld
+from mcagent.skills.mine_shelter import seal_mine
+from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_night_mine_materials import MaterialsMine
 
 
 SMELTED = "minecraft:story/smelt_iron"
@@ -369,6 +371,41 @@ class DiamondPushTests(unittest.TestCase):
                 decision = planner.select(state, [])
                 self.assertEqual((decision.skill.name, decision.skill.args),
                                  ("craft_iron_gear", {"item": "bucket", "reinforce": False}))
+
+    def test_sealed_mine_prioritizes_iron_for_lava_over_optional_enchant_diamond(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in
+                       ("smelt_iron", "iron_tools", "mine_diamond", "lava_bucket", "enchant_item"))
+        for stock, lava_done, shiny_done, expected, count, work_for in (
+            ({}, False, True, "smelt_iron", 2, "lava_bucket"),
+            ({"iron_ingot": 0, "raw_iron": 1, "water_bucket": 1}, False, True, "smelt_iron", 3, "lava_bucket"),
+            ({"bucket": 1}, False, True, "mine_diamond", 2, None),
+            ({}, True, True, "mine_diamond", 2, None),
+            ({"raw_iron": 2, "furnace": 1, "coal": 1}, False, True, "smelt_shelter_iron", None, None),
+            ({"raw_iron_block": 1}, False, True, "mine_diamond", 2, None),
+            ({"iron_ingot": 3}, False, True, "craft_iron_gear", None, None),
+            ({}, False, False, "mine_diamond", 4, None),
+        ):
+            with self.subTest(stock=stock, lava_done=lava_done, shiny_done=shiny_done):
+                world = MaterialsMine(**{"diamond": 1, "iron_ingot": 1, "crafting_table": 1, "shield": 1, **stock})
+                ex, state = world.underground_session()
+                drive(seal_mine(ex, state, state.st), ex)
+                state.set_inventory({**state.inventory, "armor": {"feet": {"name": "diamond_boots"}}})
+                planner = RulePlanner(ledger=ledger)
+                planner.completed_advancements.update({SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond"})
+                if shiny_done:
+                    planner.completed_advancements.add("minecraft:story/shiny_gear")
+                if lava_done:
+                    planner.completed_advancements.add("minecraft:story/lava_bucket")
+
+                decision = planner.choose(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.name, expected, decision.reason)
+                if count is not None:
+                    self.assertEqual(decision.skill.args["count"], count)
+                if expected == "craft_iron_gear":
+                    self.assertEqual(decision.skill.args["item"], "bucket")
+                if work_for is not None:
+                    self.assertEqual(decision.goal_work_for, work_for)
 
     def test_ready_shore_fishing_passes_strategy_and_dispatch_during_diamond_push(self):
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "lava_bucket", "tactical_fishing"))

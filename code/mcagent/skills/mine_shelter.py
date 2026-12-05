@@ -335,13 +335,14 @@ def _descent_target(state, info, y, *, diamond=False):
 
 def mine_work_candidates(
     state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False, first_iron=False, armor_iron_count=None,
-    client=None, armor_item="iron_helmet",
+    client=None, armor_item="iron_helmet", lava_bucket_pending=False,
 ):
     if info.get("hunt_window"):
         return
     stations = info.get('work_stations') or {}
     static_safe = mine_work_safe(state, st, info, in_place=True, client=client)
     bucket = False
+    need_lava_bucket = bucket_prep_only and lava_bucket_pending and not state.count('bucket')
     if static_safe:
         from .iron_gear import (
             FIRST_IRON_BOOTS_INGOTS, FIRST_IRON_HELMET_INGOTS, _can_craft,
@@ -374,7 +375,7 @@ def mine_work_candidates(
         if armor_ready:
             card_hit("C-1343", f"原 C-1298：封口矿道以当前铁料预算派发首件铁甲 {armor_item}")
             yield "craft_iron_gear", {"item": armor_item}
-        need_bucket = bucket_kit_priority(state)
+        need_bucket = need_lava_bucket or bucket_kit_priority(state)
         bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
                   and need_bucket and _can_craft("bucket", state, info))
         if bucket_prep_only and bucket:
@@ -407,6 +408,12 @@ def mine_work_candidates(
     if info.get('surface_shelter'):
         yield 'night_shelter_descent', {}
     if static_safe and mine_work_ready(state, st, info, client=client):
+        if need_lava_bucket and (shortfall := 3 - state.count('iron_ingot')) > 0:
+            from .iron import carried_iron_input_count
+
+            # The enclosing readiness check already reserves a usable stone-tier or better pick.
+            if carried_iron_input_count(state) < shortfall:
+                yield 'smelt_iron', {'count': shortfall}
         if not bucket_prep_only and armor_iron_count is not None:
             from .iron import carried_iron_input_count
             from .pick_budget import iron_pick_count

@@ -201,7 +201,7 @@ from .goals import (
 from .hunger_guard import choose_carried_food, choose_hunger_guard
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from . import opening_window
-from .night_mine_work import mine_supply_candidates
+from .night_mine_work import _pending as _night_mine_goal_pending, mine_supply_candidates
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
     choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
@@ -5502,7 +5502,7 @@ class RulePlanner:
                     return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args.get('item', skill.args)}",
                                         objective_deferred=True, goal_work_for=goal_id)
                 if mine:
-                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}")
+                    return PlanDecision(skill, "rule", f"封口矿道作业：{skill.name} {skill.args}", goal_work_for=goal_id)
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if mine:
                 if info.get("refuge_only") and self.environment_block(mine_work_scope(NightShelter.goal, info)):
@@ -5883,6 +5883,7 @@ class RulePlanner:
                 first_iron=self._first_iron_phase(state),
                 armor_iron_count=armor_iron, armor_item=armor_item,
                 client=self.station_client,
+                lava_bucket_pending=quota is not None and _night_mine_goal_pending(self, state, "lava_bucket"),
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == MineDiamond.name and quota is None and diamond_count < requested_diamonds:
@@ -5895,12 +5896,15 @@ class RulePlanner:
                         if not iron_pick_count(state):
                             card_hit("C-1343", f"原 C-1298：矿道内首镐前合成 {armor_item}")
                         return self._goal_decision(skill, f"封口矿道内先合 {armor_item} 再下钻")
-                    if armor_iron and name == SmeltIron.name and args.get("count") == armor_iron:
+                    if quota is None and armor_iron and name == SmeltIron.name and args.get("count") == armor_iron:
                         self._last_selected_goal_id = "obtain_armor"
                         card_hit("C-1234", f"封口矿道内先为 {armor_item} 补 {armor_iron} 铁锭")
                         return self._goal_decision(skill, f"先为 {armor_item} 开短铁批，再继续采钻")
                     if quota is not None and name != MineDiamond.name:
                         card_hit("C-1021", f"封口矿道内补桶套件：{name} {args}")
+                        if name == SmeltIron.name:
+                            card_hit("C-1615", f"缺取浆桶，封口矿道先补 {args['count']} 铁锭再考虑附魔备钻")
+                            return PlanDecision(skill, "rule", "封口矿道内先补取浆桶所需铁锭", goal_work_for="lava_bucket")
                     return PlanDecision(skill, "rule", "封口矿道内采钻或补基础铁器")
             return self._choose_mine_supply(state, shelter, score_chain_only=quota is not None)
         if (not covered and _armor_points_of(state) < 6 and (
