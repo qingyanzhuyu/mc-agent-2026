@@ -1454,6 +1454,8 @@ class RulePlanner:
     def release_target_goal(self, state: State, *, stopped_out: bool) -> None:
         """Return to the campaign ledger without losing observations or stop-loss accounting."""
         if stopped_out:
+            now = self._clock()
+            pos = _environment_position(state.st)
             for gid in normalize_goal_ids(self.target_goal):
                 spec = self.ledger_map[gid]
                 if is_goal_achieved(spec, state, self.completed_advancements):
@@ -1461,6 +1463,13 @@ class RulePlanner:
                 self._stopped_focus_goals.add(gid)
                 self._abandoned_goals.add(gid)
                 self._hub_suspensions.pop(gid, None)
+                if gid not in _FAST_RECOVERY_GOALS and gid not in self._side_stopped_meta:
+                    # A focused stop-out used to be permanent for the rest of the 8h run,
+                    # so a lead that only needed a new chunk (<2 min into the segment) was
+                    # never retried. Keep the stop site and let the ordinary side-goal gate
+                    # (600s and 48 horizontal blocks) hand it back to the campaign.
+                    self._side_stopped_meta[gid] = (now, pos)
+                    card_hit("C-1459", f"定向止损 {gid} 记下失败现场，冷却且换区块后交回战役复评")
         self.target_goal = None
         self._allow_diamond_prereqs = False
         self.active_goals = self._night_work_goals = resolve_active_goals(
@@ -1862,7 +1871,16 @@ class RulePlanner:
         candidates: list[tuple[int, float, str]] = []
         for goal in self.active_goals:
             gid = goal.id
-            if gid in exclude_goals or gid in self._stopped_focus_goals:
+            if gid in exclude_goals:
+                continue
+            focused_stop = gid in self._stopped_focus_goals
+            if focused_stop and (
+                self._hub_suspensions.get(gid) is not None
+                or not self._side_goal_ready_to_revive(gid, state, t_now)
+            ):
+                # A focused stop-out only stays retired while the bot is still at the
+                # failure site; once it has cooled down and left, the goal is ordinary
+                # side-goal material and may be re-evaluated by the campaign.
                 continue
             suspension = self._hub_suspensions.get(gid)
             if gid in _CORE_HUB_GOALS and suspension is not None:
@@ -1903,6 +1921,9 @@ class RulePlanner:
                 self.ep_goal_fails.pop(gid, None)
                 self._clear_single_goal_cooldown(gid, state)
                 self._side_stopped_meta.pop(gid, None)
+            if gid in self._stopped_focus_goals:
+                self._stopped_focus_goals.discard(gid)
+                card_hit("C-1459", f"定向止损的 {gid} 已冷却且离开失败现场，交回战役重新评估")
             if gid not in _FAST_RECOVERY_GOALS:
                 card_hit("C-396", f"{gid} 冷却与位移均满足且可展开，恢复支线")
             return gid
